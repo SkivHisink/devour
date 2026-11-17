@@ -40,7 +40,7 @@ $expectedGoVersion = 'go1.25.13'
 $expectedGoExecutableSha256 = `
     '3bb20857d8c61715618e4dc1463af5dac56874665dda15093258164a95c9bac6'
 $expectedGoModSha256 = `
-    '25cc57583b5d137d276ee05b4a1296da6b6b91a6d4d49480d3872f7b69da75c7'
+    '0a97a8290f56d09ba02baf49ae8a713d128fd5af88cfe8f6aa2fac9f6d633855'
 $expectedGoSumSha256 = `
     '01c6ea3eb2f592a662d468aa9e249d7a859c1ef74a94ab016f79aa6a3a825689'
 $expectedNdkRevision = '27.2.12479018'

@@ -113,7 +113,7 @@ param(
 
     [Parameter(ParameterSetName = 'Install')]
     [string] $AmneziaWireGuardTunnelSha256 =
-        '1b75ba51c7d09c787af3cfb280291ed42abb50eebb1d77da0788c2a07be51f93',
+        'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185',
 
     # Hysteria2 is opt-in until an elevated live endpoint gate has passed on
     # the target Windows build. Only the exact RHY20004 reproducible source
@@ -248,10 +248,10 @@ $PinnedWireGuardNtDllBytes = 1352800
 $PinnedWireGuardNtSignerCertificateSha256 =
     'c73ffdc13cdb6a85737c68af91ad99c80150d4c09336f01f4d45b04e979b811e'
 $PinnedAmneziaWireGuardTunnelSha256 =
-    '1b75ba51c7d09c787af3cfb280291ed42abb50eebb1d77da0788c2a07be51f93'
+    'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185'
 $PinnedAmneziaWireGuardTunnelBytes = 5309952
 $PinnedAmneziaWireGuardSourceTreeDigest =
-    '8889658ea7def8f4e7b5992277568d7fc57573e6fed10193c96e61b1e6df7392'
+    'eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f'
 $PinnedAmneziaWireGuardWintunSha256 =
     'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
 $PinnedAmneziaWireGuardWintunLicenseSha256 =
@@ -267,10 +267,10 @@ $PinnedEngineGoExecutableSha256 =
 $PinnedEngineBuildSignature =
     'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD'
 $PinnedHysteria2Sha256 =
-    '3c092288b87e0a31edcd8504fcb4539e195ffcef0c9d3ad420a7d2bf9d18065c'
+    '628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2'
 $PinnedHysteria2Bytes = 23809536
 $PinnedHysteria2SourceTreeDigest =
-    '1bfe0be3f3d5c183605fa5301602aeb54aad735d60e01bac95589db85d1597d5'
+    '8d800af21f22d4b54827f43d20f4672e06b18a52b859a378d5b6f624b6ed4c24'
 $PinnedHysteria2SourceTreeFiles = 3292
 # compress-v1.18.7-crypto-v0.56.0.patch: review record of the vendored tree.
 $PinnedHysteria2OverlayRecordSha256 =
@@ -284,10 +284,10 @@ $LegacyHysteria2EngineFiles = @(
     'compress-v1.18.7.patch',
     'compress-v1.18.7-crypto-v0.56.0.patch')
 $PinnedXraySha256 =
-    '0eda2b4da85c6c6d5959473cd445a75e05e10a94c0ad775adc954393477c0212'
+    'd50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd'
 $PinnedXrayBytes = 35804672
 $PinnedXraySourceTreeDigest =
-    '11891e0194846a33fada50f2ff24a0b34d8c76172d7ff96d3401872e221f0b9c'
+    '2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
 $PinnedXraySourceTreeFiles = 3730
 $PinnedXrayGoModSha256 =
     '41fe9d8813caefc68dd7abebd4a1a6ae54283c96943d650ccc418c1ed5c9a07a'
@@ -2902,11 +2902,11 @@ function Test-DevourAmneziaWireGuardBuildEvidence {
     $expected=[ordered]@{
         contract='RAWG0006'
         sourceDirectory='third_party/amneziawg-windows'
-        sourceTreeDigest='8889658ea7def8f4e7b5992277568d7fc57573e6fed10193c96e61b1e6df7392'
+        sourceTreeDigest='eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f'
         sourceTreeFiles='951'
         sourcePatchRecord='packaging/amneziawg-windows-v3-standby/physical-underlay-only.patch'
         sourcePatchRecordBytes='7687'
-        sourcePatchRecordSha256='d55417be98f10ff90dd4e8553f7f8baf3673c9b6ab252e820a30afdea83dad2e'
+        sourcePatchRecordSha256='ec7908c8c10a87ed7447f9c95b65564d42f91a61e5b7c25ecc7f333927dd1e2a'
     }
     foreach($entry in $expected.GetEnumerator()){
         $property=$Manifest.PSObject.Properties[$entry.Key]
@@ -3279,7 +3279,7 @@ function Test-DevourXrayBuildEvidence {
     # certify the new framed-stdin/EOF-close source or its rebuilt executable.
     $expected=[ordered]@{
         contract='RXRY0004';sourceDirectory='third_party/xray-core'
-        sourceTreeDigest='11891e0194846a33fada50f2ff24a0b34d8c76172d7ff96d3401872e221f0b9c'
+        sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
         signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD'
         authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
         symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';buildPriority='Idle'

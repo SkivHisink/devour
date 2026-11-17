@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param([Parameter(Mandatory)][string]$SourceDirectory,[string]$HelperDirectory='')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $path=Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1'
 . $path
@@ -111,7 +111,8 @@ Check-NativeIo ($startDetails.service_bootstrap_reason -eq 12 -and $startMapped.
 # Read the already-built assembly and its immutable pin as test inputs. Never
 # execute a loader, compile C#, or initialize protected native state. Only the
 # pure exception factories below run, as in the existing commit/rollback tests.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
+if(-not $HelperDirectory){$HelperDirectory=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'}
+$fixtureHelper=$HelperDirectory
 $fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 Check-NativeIo $fixturePin.Success 'Built fixture loader has no immutable assembly pin'

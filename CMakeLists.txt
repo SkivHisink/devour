@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -5247,7 +5247,7 @@ if(DEVOUR_BUILD_GUI)
                 "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/devour-installer-en-us.wxl")
             list(APPEND CPACK_WIX_BUILD_EXTRA_FLAGS
                 "-d" "DevourGuardDirectory=Devour" "-d" "DevourGuardFile=provision-agent.ps1"
-                "-d" "DevourGuardComponentGuid=1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD"
+                "-d" "DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27"
                 "-d" "DevourMsiGuardDll=${CMAKE_CURRENT_BINARY_DIR}/devour_msi_guard.dll")
         elseif(APPLE)
             set(CPACK_GENERATOR "DragNDrop")
@@ -5468,7 +5468,7 @@ if(DEVOUR_BUILD_TESTS)
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME windows-installer-scenario-recovery COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsInstallerScenarioRecoveryTests.ps1"
-            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_test(NAME windows-owned-service-configuration COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsOwnedServiceConfigurationTests.ps1"
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -5536,7 +5536,7 @@ if(DEVOUR_BUILD_TESTS)
         target_compile_features(devour_windows_agent_bootstrap_tests PRIVATE cxx_std_20)
         add_test(NAME windows-agent-bootstrap COMMAND devour_windows_agent_bootstrap_tests)
         add_test(NAME windows-bootstrap-ancestor-parity COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsBootstrapAncestorParityTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -NativeExecutable "$<TARGET_FILE:devour_windows_agent_bootstrap_tests>")
-        add_test(NAME windows-openvpn-preflight COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsOpenVpnPreflightTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME windows-openvpn-preflight COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsOpenVpnPreflightTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_executable(devour_windows_client_users_admin_tests tests/unit/WindowsClientUsersAdminTests.cpp)
         target_link_libraries(devour_windows_client_users_admin_tests PRIVATE devour_core)
         target_compile_features(devour_windows_client_users_admin_tests PRIVATE cxx_std_20)
@@ -5562,7 +5562,7 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-known-folder-storage-root COMMAND devour_windows_known_folder_storage_root_tests)
         add_test(NAME windows-public-agent-image-access COMMAND powershell.exe -NoProfile
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsPublicAgentImageAccessTests.ps1"
-            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
     endif()
 
     add_executable(devour_diagnostic_log_tests tests/unit/DiagnosticLogTests.cpp)
@@ -6349,7 +6349,8 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-install-failure-details
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsInstallFailureDetailsTests.ps1"
-                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}"
+                -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_test(NAME windows-bootstrap-protection-details
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsBootstrapProtectionDetailsTests.ps1"
@@ -6410,7 +6411,8 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-native-io-failure-details
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsNativeIoFailureDetailsTests.ps1"
-                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}"
+                -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_test(NAME windows-wfp-uninstall
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsWfpUninstallTests.ps1"

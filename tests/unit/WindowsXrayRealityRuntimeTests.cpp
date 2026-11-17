@@ -747,8 +747,8 @@ void guidAndBundleContractArePinned()
     TestEngineBundle bundle;
     const auto guid = windowsXrayRealityAdapterGuid("DevourXray");
     constexpr std::array<std::uint8_t, 16U> expected{
-        0xf9U, 0x6dU, 0xc4U, 0xb7U, 0x36U, 0xc3U, 0x5eU, 0xb6U,
-        0x3bU, 0xfaU, 0x23U, 0x4cU, 0xcfU, 0x62U, 0x10U, 0xe5U,
+        0xe8U, 0x2fU, 0xebU, 0x60U, 0x19U, 0x6eU, 0xa4U, 0x60U,
+        0x49U, 0xb3U, 0x0aU, 0xcdU, 0x79U, 0x3aU, 0xf8U, 0xadU,
     };
     expect(guid == expected &&
                windowsXrayRealityAdapterGuid("DevourXrayS1") ==
@@ -2078,8 +2078,8 @@ void orphanRemovalAuthorityRequiresExactInactiveOwnedWintun()
         "an arbitrary cleanup slot was accepted");
     const auto& slot = *windowsUserspaceAdapterCleanupSlot(1U);
     WindowsUserspaceAdapterCleanupEvidence exact{
-        .deviceInstanceId = L"SWD\\WINTUN\\{234B35CD-9CF4-EF3D-ACA4-1FD6F0F9570E}",
-        .netCfgInstanceId = L"{234b35cd-9cf4-ef3d-aca4-1fd6f0f9570e}",
+        .deviceInstanceId = L"SWD\\WINTUN\\{D571FE8D-EA99-4807-D79B-E7043FA6C7B9}",
+        .netCfgInstanceId = L"{d571fe8d-ea99-4807-d79b-e7043fa6c7b9}",
         .componentId = L"Wintun", .matchingDeviceId = L"wintun",
         .netDeviceClass = true, .childObservationReliable = true, .noChildren = true,
         .interfaceObservationReliable = true, .interfacePresent = true,
@@ -2140,8 +2140,8 @@ void setupApiPhantomAndPendingDevnodesCannotGainRemovalAuthority()
         "SetupAPI-openable phantom or failed CM observation was treated as physically present");
     const auto& slot = *windowsUserspaceAdapterCleanupSlot(1U);
     WindowsUserspaceAdapterCleanupEvidence phantom{
-        .deviceInstanceId = L"SWD\\WINTUN\\{234B35CD-9CF4-EF3D-ACA4-1FD6F0F9570E}",
-        .netCfgInstanceId = L"{234B35CD-9CF4-EF3D-ACA4-1FD6F0F9570E}",
+        .deviceInstanceId = L"SWD\\WINTUN\\{D571FE8D-EA99-4807-D79B-E7043FA6C7B9}",
+        .netCfgInstanceId = L"{D571FE8D-EA99-4807-D79B-E7043FA6C7B9}",
         .componentId = L"Wintun", .matchingDeviceId = L"Wintun",
         .netDeviceClass = true, .childObservationReliable = true, .noChildren = true,
         .interfaceObservationReliable = true, .interfacePresent = true,
@@ -2336,8 +2336,8 @@ void removedDevnodeAndDriverBindingDistinguishAnInertMibTombstone()
     expect(!windowsUserspaceAdapterLiveEvidenceReady(slot, tombstone, tombstone.interfaceLuid),
         "a removed-adapter MIB tombstone was treated as a live TUN during startup");
     auto live = tombstone;
-    live.deviceInstanceId = L"SWD\\WINTUN\\{234B35CD-9CF4-EF3D-ACA4-1FD6F0F9570E}";
-    live.netCfgInstanceId = L"{234B35CD-9CF4-EF3D-ACA4-1FD6F0F9570E}";
+    live.deviceInstanceId = L"SWD\\WINTUN\\{D571FE8D-EA99-4807-D79B-E7043FA6C7B9}";
+    live.netCfgInstanceId = L"{D571FE8D-EA99-4807-D79B-E7043FA6C7B9}";
     live.componentId = L"Wintun";
     live.matchingDeviceId = L"Wintun";
     live.netDeviceClass = true;
@@ -2359,8 +2359,8 @@ void phantomOwnWintunBindingNeedsFreshRegistrationProofBeforeScopedRemoval()
 {
     const auto& slot = *windowsUserspaceAdapterCleanupSlot(3U);
     WindowsUserspaceAdapterCleanupEvidence phantom{
-        .deviceInstanceId = L"SWD\\WINTUN\\{B7C46DF9-C336-B65E-3BFA-234CCF6210E5}",
-        .netCfgInstanceId = L"{b7c46df9-c336-b65e-3bfa-234ccf6210e5}",
+        .deviceInstanceId = L"SWD\\WINTUN\\{60EB2FE8-6E19-60A4-49B3-0ACD793AF8AD}",
+        .netCfgInstanceId = L"{60eb2fe8-6e19-60a4-49b3-0acd793af8ad}",
         .componentId = L"Wintun", .matchingDeviceId = L"wintun", .netDeviceClass = true,
         .interfaceObservationReliable = true, .interfacePresent = false,
         .devnodeAbsenceReliable = true, .devnodeAbsent = true,

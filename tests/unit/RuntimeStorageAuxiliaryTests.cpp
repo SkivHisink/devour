@@ -78,7 +78,7 @@ client::OwnLocalNetworkBinding roomBinding()
     value.metadata={.deploymentId=ProfileId,.entryCode="own",.controlIpv4="10.90.0.1",
         .endpointIpv4="192.0.2.20",.endpointPort=51820U,.sourceIpv4="10.90.0.2"};
     value.metadata.serverPublicKey.fill(7U);value.metadata.peerPublicKey.fill(9U);
-    value.selection={ProfileId,"06a18d46-345e-5513-8e8d-868460e9185c",1U,KeyId};
+    value.selection={ProfileId,"06a18d46-345e-4513-8e8d-868460e9185c",1U,KeyId};
     value.label="Synthetic A7 room";return value;
 }
 Json roomMetadata()

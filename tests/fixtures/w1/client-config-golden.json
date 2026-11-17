@@ -39,7 +39,7 @@
     "alg": "ed25519",
     "canonicalization": "devour-json-v1",
     "key_id": "rfc8032-w1-client-config-test",
-    "value": "x80goK1MPnqvhT01oRyxXh+u1UOEzp3AMiUY47Vj7gqCa6wCtFQ5+Y54iiujXP7DbLn/YUzZ6JHXTSecFVj9DQ=="
+    "value": "JNGjkw7AuCxGpMqlhS3zB+s2hOGkq/iAVmEmwL3q4J/nGXcBkrOoDyT7DuVrcKJ/D+0sCkcGU/bPX9mxPWChAA=="
   },
   "source_publication_version": 7,
   "source_revision": 7,

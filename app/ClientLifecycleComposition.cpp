@@ -524,7 +524,7 @@ KeyPoolControllerOptions makeKeyPoolControllerOptions(std::shared_ptr<client_run
         windowsClientStorageRootStatus();
     if (root.rootDirectory.empty() || !root.held) return {};
     auto store = std::make_shared<client::WindowsDpapiSelfHostedKeyStore>(
-        root.rootDirectory / "key-pool", "06a18d46-345e-5513-8e8d-868460e9185c");
+        root.rootDirectory / "key-pool", "06a18d46-345e-4513-8e8d-868460e9185c");
     return {
         .load = [store, owner, held = root.held]() {
             client::SelfHostedKeyStoreLoad result{.error=client::SelfHostedKeyStoreError::LockFailure};

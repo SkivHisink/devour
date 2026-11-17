@@ -1,7 +1,7 @@
 {
-  "canonical_signed_sha256": "852790388bad305e85e85aad69b9d36e96dcbe080507754540b1242fc528ca7c",
+  "canonical_signed_sha256": "3f465375a785b0f7db146e00dc1837a8a739d371c99b0d8a78fcf2ba805cee6d",
   "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-subscription\",\"schema\":2,\"source_publication_version\":0,\"source_revision\":0,\"subscription\":{\"as_of\":\"2026-10-08T12:00:00Z\",\"auto_renew\":true,\"device_limit\":3,\"entitlement_state\":\"active\",\"expires_at\":\"2026-10-11T12:00:00Z\",\"grace_until\":\"2026-10-12T12:00:00Z\",\"plan\":{\"title_b64\":\"0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==\",\"titles_b64\":{\"de\":\"VGVzdHRhcmlm\",\"en\":\"Rml4dHVyZSBwbGFu\",\"fr\":\"Rm9yZmFpdCBleGVtcGxl\",\"ru\":\"0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==\",\"zh\":\"5rWL6K+V5aWX6aSQ\"}},\"renew_url\":\"https://t.me/fixture_bot?start=topup_fixture\",\"traffic\":{\"device_used_bytes\":268435456,\"limit_bytes\":10737418240,\"used_bytes\":1073741824}},\"version\":45}",
-  "canonical_unsigned_sha256": "fadff9b2da3fb21305d965b93eebe5547397918d057605e3af7d38db84c4f616",
+  "canonical_unsigned_sha256": "50e000892b45185fc336422e412982efa88098dc903d0221dca891f4f77b4495",
   "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   "expected_decoded_title": "\u0423\u0447\u0435\u0431\u043d\u044b\u0439 \u0442\u0430\u0440\u0438\u0444",
   "expected_decoded_titles": {
@@ -13,7 +13,7 @@
   },
   "expected_entitlement_grace_deadline": "2026-10-12T12:00:00Z",
   "expected_entitlement_paid_deadline": "2026-10-11T12:00:00Z",
-  "expected_etag": "\"852790388bad305e85e85aad69b9d36e96dcbe080507754540b1242fc528ca7c\"",
+  "expected_etag": "\"3f465375a785b0f7db146e00dc1837a8a739d371c99b0d8a78fcf2ba805cee6d\"",
   "expected_kind": "devour-subscription",
   "expected_schema": 2,
   "expected_subscription": {
@@ -41,7 +41,7 @@
     }
   },
   "expected_version": 45,
-  "fixture_file_sha256": "79e2e7cc0a1498ea563452eb82127ce58dd2409b925bd872f326f24ca6be9639",
+  "fixture_file_sha256": "ea60867c00c3c4d45066b428295ea2d49b2fa5b0fb98135d03f971447e531071",
   "fixture_schema": 1,
   "plain_input_status": {
     "auto_renew": true,

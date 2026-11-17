@@ -408,7 +408,7 @@ public:
         if (!state_->survivingSession) return {};
         return {.state = agent::LocalAgentConnectionState::Connected,
             .selection = agent::LocalAgentSessionSelection{ServerA.toStdString(),
-                "06a18d46-345e-5513-8e8d-868460e9185c", 100U, "surviving-local-key"}};
+                "06a18d46-345e-4513-8e8d-868460e9185c", 100U, "surviving-local-key"}};
     }
     agent::LocalAgentSessionResult disconnectSession(std::string key) override
     {
@@ -1290,7 +1290,7 @@ public:
         if (!state_->survivingSession) return {};
         return {.state = agent::LocalAgentConnectionState::Connected,
             .selection = agent::LocalAgentSessionSelection{OwnTestServerA.toStdString(),
-                "06a18d46-345e-5513-8e8d-868460e9185c", 100U, "surviving-local-key"}};
+                "06a18d46-345e-4513-8e8d-868460e9185c", 100U, "surviving-local-key"}};
     }
     agent::LocalAgentSessionResult disconnectSession(std::string) override
     { state_->survivingSession = false; return {}; }

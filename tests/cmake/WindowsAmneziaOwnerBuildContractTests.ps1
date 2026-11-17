@@ -83,9 +83,9 @@ function New-Manifest([bool]$Owner=$false){
         contract='RAWG0006';managedCapability='agent_managed_firewall_v1';managedAbiSize=40;managedAbiVersion=2;managedFirewallMode=1
         managedCapabilityWord=171798822913;managedNeutralUnderlay='AGENT_SELECTED_ROUTED_UNDERLAY_V2'
         managedEntryPoint='DevourAgentManagedAwgTunnelServiceV2';managedCapabilityEntryPoint='DevourAgentManagedAwgCapabilityV2';legacyEntryPoint='WireGuardTunnelService'
-        sourceDirectory='third_party/amneziawg-windows';sourceTreeDigest='8889658ea7def8f4e7b5992277568d7fc57573e6fed10193c96e61b1e6df7392';sourceTreeFiles=951
+        sourceDirectory='third_party/amneziawg-windows';sourceTreeDigest='eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f';sourceTreeFiles=951
         sourcePatchRecord='packaging/amneziawg-windows-v3-standby/physical-underlay-only.patch';sourcePatchRecordBytes=7687
-        sourcePatchRecordSha256='d55417be98f10ff90dd4e8553f7f8baf3673c9b6ab252e820a30afdea83dad2e'
+        sourcePatchRecordSha256='ec7908c8c10a87ed7447f9c95b65564d42f91a61e5b7c25ecc7f333927dd1e2a'
         goVersion='go1.26.6';goExecutableSha256=$PinnedEngineGoExecutableSha256;goOpenPgpLinked=$false
         signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD';authenticode='NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD'
         library='tunnel.dll';bytes=$PinnedAmneziaWireGuardTunnelBytes;sha256=$PinnedAmneziaWireGuardTunnelSha256
@@ -206,7 +206,7 @@ $xrayEvidence=Get-TestFunction $provisionAst 'Test-DevourXrayBuildEvidence'
 Expect ($xrayEvidence.Extent.Text -ceq (Get-TestFunction $verifyAst 'Test-DevourXrayBuildEvidence').Extent.Text) 'Xray provisioner/verifier receipt validators drifted'
 . ([scriptblock]::Create($xrayEvidence.Extent.Text))
 $xrayReceipt=[pscustomobject][ordered]@{
-    contract='RXRY0004';sourceDirectory='third_party/xray-core';sourceTreeDigest='11891e0194846a33fada50f2ff24a0b34d8c76172d7ff96d3401872e221f0b9c';sourceTreeFiles=3730
+    contract='RXRY0004';sourceDirectory='third_party/xray-core';sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904';sourceTreeFiles=3730
     signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD';authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
     goOpenPgpLinked=$null;ownerBuildCount=1;reproducibilityVerified=$false;symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';ownerCpuLimitMax2=$true
     buildPriority='Idle';buildParallelism=1;goBuildCache='REUSED_EXISTING_CACHE_NOT_CLEANED'

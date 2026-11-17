@@ -19,7 +19,7 @@ namespace devour::client_runtime {
 using app::KeyPoolControllerOptions;
 using app::KeyPoolMutation;
 namespace {
-constexpr auto LocalDeviceId = "06a18d46-345e-5513-8e8d-868460e9185c";
+constexpr auto LocalDeviceId = "06a18d46-345e-4513-8e8d-868460e9185c";
 constexpr qint64 MaximumImportBytes = 128 * 1024;
 
 bool localFile(const QUrl& url)

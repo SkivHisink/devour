@@ -64,7 +64,7 @@ message(STATUS "PASS Linux/mobile artifact and toolchain pins preserved")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_VERSION "1.26.6")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_EXECUTABLE_SHA256 "5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_BYTES "5309952")
-expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256 "1b75ba51c7d09c787af3cfb280291ed42abb50eebb1d77da0788c2a07be51f93")
+expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256 "c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185")
 expect_material("packaging/amneziawg-windows-v3-security/security.mod"
     DEVOUR_AMNEZIAWG_WINDOWS_GO_MOD_BYTES DEVOUR_AMNEZIAWG_WINDOWS_GO_MOD_SHA256)
 expect_material("packaging/amneziawg-windows-v3-security/security.sum"
@@ -80,7 +80,7 @@ require_text("${verifier_source}" "AWG package verifier"
 message(STATUS "PASS Windows AWG security overlay and deployment pins")
 
 expect_pin(DEVOUR_HYSTERIA_WINDOWS_AMD64_BYTES "23809536")
-expect_pin(DEVOUR_HYSTERIA_WINDOWS_AMD64_SHA256 "3c092288b87e0a31edcd8504fcb4539e195ffcef0c9d3ad420a7d2bf9d18065c")
+expect_pin(DEVOUR_HYSTERIA_WINDOWS_AMD64_SHA256 "628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2")
 expect_pin(DEVOUR_HYSTERIA_WINDOWS_CRYPTO_VERSION "v0.56.0")
 expect_pin(DEVOUR_HYSTERIA_WINDOWS_TEXT_VERSION "v0.41.0")
 expect_material("packaging/hysteria-v2.12.1-security/${DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH}"
@@ -113,7 +113,7 @@ endforeach()
 message(STATUS "PASS Windows Hysteria overlay isolated from Linux")
 
 expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES "35804672")
-expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "0eda2b4da85c6c6d5959473cd445a75e05e10a94c0ad775adc954393477c0212")
+expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "d50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd")
 expect_material("packaging/xray-v26.3.27-security/windows/go.mod"
     DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_BYTES DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_SHA256)
 expect_material("packaging/xray-v26.3.27-security/windows/go.sum"

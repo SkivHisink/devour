@@ -7,8 +7,8 @@
       "endpoints": [
         "https://203.0.113.7:8443"
       ],
-      "key_id": "1f8b71887e8f5873f8ed9fe27f89c997",
-      "verifier_x": "gyxMqkw_S-gCqhQmavadRDY01imG_xOwYqDVzzrwszQ",
+      "key_id": "0ad5f742a4c77338663453e64dc50ab4",
+      "verifier_x": "A47p0ewgyLkRkjxA6JT0dlEhIyjtcVpcKTAnGqvcc0E",
       "payloadBits": 178,
       "checksum": 116591,
       "paddingBits": 2
@@ -20,8 +20,8 @@
         "https://203.0.113.7:8443",
         "https://198.51.100.19:443"
       ],
-      "key_id": "1f8b71887e8f5873f8ed9fe27f89c997",
-      "verifier_x": "gyxMqkw_S-gCqhQmavadRDY01imG_xOwYqDVzzrwszQ",
+      "key_id": "0ad5f742a4c77338663453e64dc50ab4",
+      "verifier_x": "A47p0ewgyLkRkjxA6JT0dlEhIyjtcVpcKTAnGqvcc0E",
       "payloadBits": 226,
       "checksum": 879548,
       "paddingBits": 4
@@ -32,8 +32,8 @@
       "endpoints": [
         "https://192.0.2.250:65535"
       ],
-      "key_id": "6938d8f5c7b20743eb405d91fd3514bc",
-      "verifier_x": "NlURd02Bpo2S4THDowdX3JkeMuvyQGZCNvo0AMqv31M",
+      "key_id": "160ca83be02e84b0793337b344c2eefe",
+      "verifier_x": "Ncd2UQ0sbCdlkXswudSKci38MQ6g95LxUO1BEJy4CkA",
       "payloadBits": 178,
       "checksum": 760422,
       "paddingBits": 2
@@ -45,8 +45,8 @@
         "https://192.0.2.1:1",
         "https://203.0.113.254:65535"
       ],
-      "key_id": "422cf5346b227c8958becadb82b79504",
-      "verifier_x": "_79Ok5RRU1glENtxGtxOQkgISXCaAqTQdUKY7RptxHM",
+      "key_id": "b9d1b74c1b63ddf4515e1df25ea4e620",
+      "verifier_x": "UUtL3UTKVk_j7ec_izJ1atPNLeFeuHYxRRxhd6psJUE",
       "payloadBits": 226,
       "checksum": 918756,
       "paddingBits": 4

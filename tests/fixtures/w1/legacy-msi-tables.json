@@ -128,19 +128,19 @@
     "components": [
       [
         "CM_CP_bin.devour_vpn_agent.exe",
-        "{50149553-A80D-5116-89EC-D9BBA82FC4F6}",
+        "{85EA3811-A285-5418-99CD-0ACA452E4F9C}",
         "CM_DP_bin",
         "CM_FP_bin.devour_vpn_agent.exe"
       ],
       [
         "CM_CP_install_devour.ps1",
-        "{41221368-F0AD-5377-ABBC-20E90CBFE8CF}",
+        "{19068140-8D51-5699-8F38-651980DC5622}",
         "INSTALL_ROOT",
         "CM_FP_install_devour.ps1"
       ],
       [
         "CM_CP_provision_agent.ps1",
-        "{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}",
+        "{BF36405B-D4EA-5D98-B199-AA1397335B27}",
         "INSTALL_ROOT",
         "CM_FP_provision_agent.ps1"
       ]
@@ -297,19 +297,19 @@
     "components": [
       [
         "CM_CP_bin.devour_vpn_agent.exe",
-        "{50149553-A80D-5116-89EC-D9BBA82FC4F6}",
+        "{85EA3811-A285-5418-99CD-0ACA452E4F9C}",
         "CM_DP_bin",
         "CM_FP_bin.devour_vpn_agent.exe"
       ],
       [
         "CM_CP_install_devour.ps1",
-        "{41221368-F0AD-5377-ABBC-20E90CBFE8CF}",
+        "{19068140-8D51-5699-8F38-651980DC5622}",
         "INSTALL_ROOT",
         "CM_FP_install_devour.ps1"
       ],
       [
         "CM_CP_provision_agent.ps1",
-        "{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}",
+        "{BF36405B-D4EA-5D98-B199-AA1397335B27}",
         "INSTALL_ROOT",
         "CM_FP_provision_agent.ps1"
       ]

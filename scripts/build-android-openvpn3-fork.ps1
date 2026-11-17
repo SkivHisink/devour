@@ -50,11 +50,11 @@ $expectedMplBytes = 17100
 $expectedMplSha256 = `
     '9303ea1cfbf049945652668089d753fb1a7e1f2e52c680615c3d2cea7515c118'
 $expectedBridgeSha256 = `
-    '39c40b5fb0342e2b48a34e77dcec46c281059f854bce0c5bef41d902f0068a60'
+    '2174f68140bef52aba643d642c1161370bd79a4f936f22599e6fc78d50c95a73'
 $expectedBridgeHeaderSha256 = `
     'e62c8f2718f18c71abcadc70d6032a10d8f9b3dcde86d5eb3b6817a3881ee9ae'
 $expectedJniSha256 = `
-    'dc631ab459d0985da17b5433fbd15999cf3699497394dba9362229d184ce0e54'
+    'a9d2cf09bd5dfdaf5d84b57e9fd489a2dd9b4c5d779e82a81330606fb1be64ed'
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
 function Resolve-RequiredExecutable([string] $Value, [string] $Name) {

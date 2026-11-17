@@ -36,7 +36,7 @@ client::OwnLocalNetworkBinding binding()
     result.metadata={.deploymentId=Deployment,.entryCode="own",.controlIpv4="10.90.0.1",
         .endpointIpv4="192.0.2.20",.endpointPort=51820,.sourceIpv4="10.90.0.2"};
     result.metadata.serverPublicKey.fill(7U);result.metadata.peerPublicKey.fill(9U);
-    result.selection={Deployment,"06a18d46-345e-5513-8e8d-868460e9185c",1U,Key};
+    result.selection={Deployment,"06a18d46-345e-4513-8e8d-868460e9185c",1U,Key};
     result.label="Synthetic desktop";return result;
 }
 Json metadata()

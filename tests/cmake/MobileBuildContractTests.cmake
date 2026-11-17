@@ -215,7 +215,7 @@ foreach(required_apple_simulator_contract IN ITEMS
         mios-simulator-version-min
         IPHONESIMULATOR_DEPLOYMENT_TARGET
         devour_certificate_sha256_test[.]go
-        736801ea1c31cee85568ed37fe15ee73f965d5688244f06b72badc9dd4d43469
+        9ae15dbbae54626673936b7992fbc7f5d8d03db2bda70b935731b02574c8c88d
         golang.org/x/crypto@v0[.]55[.]0
         golang.org/x/mod@v0[.]40[.]0
         golang.org/x/net@v0[.]58[.]0
@@ -254,7 +254,7 @@ if(NOT EXISTS "${apple_certificate_test}")
 endif()
 file(SHA256 "${apple_certificate_test}" apple_certificate_test_sha256)
 if(NOT apple_certificate_test_sha256 STREQUAL
-   "736801ea1c31cee85568ed37fe15ee73f965d5688244f06b72badc9dd4d43469")
+   "9ae15dbbae54626673936b7992fbc7f5d8d03db2bda70b935731b02574c8c88d")
     message(FATAL_ERROR
         "Apple sing-box certificate verifier test overlay hash drifted")
 endif()

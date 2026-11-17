@@ -1,9 +1,9 @@
 {
-  "canonical_signed_sha256": "c0ffd5183fc94406ea4dcd1c69634e82113535bcbd0fa552163c916dc46e1724",
+  "canonical_signed_sha256": "3ccbd687b4260d163b15671420b83ebb0631dc451dc34f748b02eca49f5ea11c",
   "canonical_unsigned_json": "{\"as_of\":\"2026-10-08T12:00:00Z\",\"audience\":\"devour\",\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-status\",\"schema\":1,\"services\":[{\"protocol\":\"wireguard\",\"role\":\"entry\",\"state\":\"UP\"},{\"protocol\":\"amneziawg\",\"role\":\"entry\",\"state\":\"DEGRADED\"},{\"protocol\":\"vless\",\"role\":\"entry\",\"state\":\"DOWN\"},{\"protocol\":\"hysteria2\",\"role\":\"entry\",\"state\":\"UNKNOWN\"},{\"protocol\":\"openvpn\",\"role\":\"entry\",\"state\":\"UNKNOWN\"},{\"protocol\":\"wireguard\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"amneziawg\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"vless\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"hysteria2\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"openvpn\",\"role\":\"exit\",\"state\":\"UNKNOWN\"}],\"source_publication_version\":0,\"source_revision\":0,\"version\":44}",
-  "canonical_unsigned_sha256": "5968f414dcb3a8516bd6a018cf6aa2a06adb7301bef0607744e320b73d7b4aa6",
+  "canonical_unsigned_sha256": "54d1d110353c562d3d5a60ec39b9c5c0ebe7278b66859ec5e6a4267b2743376d",
   "expected_audience": "devour",
-  "expected_etag": "\"c0ffd5183fc94406ea4dcd1c69634e82113535bcbd0fa552163c916dc46e1724\"",
+  "expected_etag": "\"3ccbd687b4260d163b15671420b83ebb0631dc451dc34f748b02eca49f5ea11c\"",
   "expected_kind": "devour-status",
   "expected_schema": 1,
   "expected_services": [
@@ -59,7 +59,7 @@
     }
   ],
   "expected_version": 44,
-  "fixture_file_sha256": "e1d71e201649408943ab7037320c9e0d926d05e02c0bb56e78b2ac17b0c2e8f2",
+  "fixture_file_sha256": "3ecffd4aeee062a6470183d878a874bc5ee93ee6aa0383c6da3437aa9808e90d",
   "fixture_schema": 1,
   "max_measurement_age_seconds": 300,
   "provenance": "Python server pure functions; public RFC8032 section7.1 TEST1 synthetic key",

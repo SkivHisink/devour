@@ -58,8 +58,8 @@ int main() {
         for (const auto* invalid : {"", "/absolute", "../escape", "bin/../escape", "bin//engine.dll", "bin/", "bin\\engine.dll",
                                     "C:/engine.dll", "bin/engine.dll:stream", "bin/name.", "bin/aux.txt", "bin/COM1", "bin/nul.dll", "a\t.dll"})
             expect(!bridgeRelativePath(invalid), "path aliases and command/path injection refused");
-        const std::vector<std::string> names{"DevourInstallerNative.dll", "bin/libcrypto-3-x64.dll", "bin/devour-vpn-agent.exe",
-            "provision-agent.ps1", "devour-install-diagnostics.ps1", "devour-installer-native.ps1", "devour-user-account.ps1"};
+        const std::vector<std::string> names{"DevourInstallerNative.dll", "bin/devour-vpn-agent.exe", "bin/libcrypto-3-x64.dll",
+            "devour-install-diagnostics.ps1", "devour-installer-native.ps1", "devour-user-account.ps1", "provision-agent.ps1"};
         const auto valid = manifest(names);
         expect(parseBridgeManifest(valid, attempt).size() == names.size(), "full bridge incl helper siblings/dependency pin");
         for (std::size_t missing = 0; missing < names.size(); ++missing) {

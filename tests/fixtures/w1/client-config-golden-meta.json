@@ -1,18 +1,18 @@
 {
-  "canonical_signed_sha256": "9e74f765d84703e9f1455d85c30f6308ffc981ae2f527e087fc5cbfd7b9ca886",
+  "canonical_signed_sha256": "41d882ae007385f5befaf24dd4ff13ccd003fba3e23b4d738cf862c94f8907ff",
   "canonical_unsigned_json": "{\"api_endpoints\":[{\"pin\":\"sha256/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"prio\":10,\"url\":\"https://api.example.com\"},{\"pin\":\"sha256/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"prio\":20,\"url\":\"https://backup.example.com:8443\"}],\"audience\":\"devour\",\"blocked_versions\":[\"0.3.45\"],\"expires_at\":\"2026-10-08T12:05:00Z\",\"flags\":{\"feature.alpha\":{\"on\":true,\"rollout_pct\":100},\"feature.beta\":{\"on\":true,\"rollout_pct\":37},\"feature.off\":{\"on\":false,\"rollout_pct\":100}},\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-client-config\",\"min_version\":\"0.3.46\",\"recommended_version\":\"0.3.47\",\"schema\":1,\"source_publication_version\":7,\"source_revision\":7,\"support\":{\"tg\":\"https://t.me/fixture_bot\",\"web\":\"https://support.example.com/help\"},\"ttl_s\":300,\"update\":null,\"version\":42}",
-  "canonical_unsigned_sha256": "6beb126f05d583d351b12941b1a400c5dabfbc2fa03d58dd538857801a4ef6d5",
+  "canonical_unsigned_sha256": "8b27f066b4f42773ec402fbfa216ddfd2d6e098ed0fc70e9ff663a6ad6379db9",
   "cryptography_version": "46.0.5",
   "current_client_version": "0.3.47",
   "device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-  "expected_etag": "\"9e74f765d84703e9f1455d85c30f6308ffc981ae2f527e087fc5cbfd7b9ca886\"",
+  "expected_etag": "\"41d882ae007385f5befaf24dd4ff13ccd003fba3e23b4d738cf862c94f8907ff\"",
   "expected_flag_states": {
     "feature.alpha": true,
     "feature.beta": false,
     "feature.off": false
   },
   "expected_rollout_bucket": 46,
-  "fixture_file_sha256": "8ad78726a3ae7505767fbfee4f2edd3e4f26ecd555f02dbd4f72817caefaa8ca",
+  "fixture_file_sha256": "34d1596ea4dcd2fc901651cfbbc109be469c043c539d87fd727517f745a7954a",
   "fixture_schema": 1,
   "provenance": "Python server pure contract/signing functions; public RFC 8032 section 7.1 TEST 1 synthetic key",
   "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",

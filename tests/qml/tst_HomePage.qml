@@ -913,8 +913,8 @@ TestCase {
         compare(controller.friendInviteTrialStatusSupported, false)
         compare(controller.applicationInviteRedemptionSupported, false)
         const inputs = ["inv_synthetic_friend", "https://t.me/fixture_bot?start=inv_synthetic",
-                        "208H44RM2MB1E60S38DHR78Y3WTMABCDEFGHIJKL",
-                        "\"208H44RM2MB1E60S38DHR78Y3WTMABCDEFGHIJKL\"", "devour://invite/synthetic"]
+                        "208H44RM2MB1E60S38DHR78Y3W69ABCDEFGHIJKL",
+                        "\"208H44RM2MB1E60S38DHR78Y3W69ABCDEFGHIJKL\"", "devour://invite/synthetic"]
         for (let input of inputs) {
             accessKeyDialog.keyText = controller.formatAccessKeyInput(input)
             compare(controller.isCompleteAccessKey(accessKeyDialog.keyText), false)
@@ -939,7 +939,7 @@ TestCase {
         const hint = findChild(accessKeyDialog, "accessKeyStatusReason")
         verify(button !== null && hint !== null)
         accessKeyDialog.keyText = testDriver.controller.formatAccessKeyInput(
-            "208h44rm2mb1e60s38dhr78y3wtm")
+            "208h44rm2mb1e60s38dhr78y3w69")
         compare(accessKeyDialog.keyComplete, false)
         compare(button.enabled, false)
         verify(hint.text.includes("old-format key"))

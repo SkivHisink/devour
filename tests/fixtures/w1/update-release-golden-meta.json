@@ -1,6 +1,6 @@
 {
   "canonical_unsigned_json": "{\"arch\":\"x64\",\"artifact\":{\"filename\":\"Devour-0.3.47-x64.msi\",\"product_code\":\"11111111-2222-3333-4444-555555555555\",\"product_version\":\"0.3.47\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":1048576,\"type\":\"msi\",\"upgrade_code\":\"3293ea6a-a489-504c-b448-46c35eb18fb8\"},\"audience\":\"devour-windows-update\",\"channel\":\"stable\",\"compatibility\":{\"allowed_sids_store\":1,\"awg_engine\":5,\"ipc\":6,\"min_installed_version\":\"0.3.46\",\"protection_store\":2,\"session_journal\":1,\"strict_pause_required\":false,\"strict_protection_release_required\":false,\"unsafe_cleanup_required\":false},\"expires_at\":\"2026-10-20T00:00:00Z\",\"issued_at\":\"2026-10-09T00:00:00Z\",\"kind\":\"devour-update-release\",\"notes\":{\"en\":\"Fixture release\",\"ru\":\"Fixture release\"},\"platform\":\"windows\",\"release_seq\":2,\"rollback\":{\"allowed\":false,\"reason\":null,\"target_version\":null},\"rollout\":{\"namespace\":\"w1.fixture\",\"pct\":100},\"schema\":2,\"urls\":[\"https://updates.example.com/Devour-0.3.47-x64.msi\"],\"version\":\"0.3.47\"}",
-  "canonical_unsigned_sha256": "f01da3101bbc678f14b9c92f4347fb78eaebc0c7bef254cac1f18b590ff455f3",
+  "canonical_unsigned_sha256": "a681b6c790bf4cc61f693c7b80e10d2e5320bc053e2161746d73acf0949c6621",
   "fixture_only": true,
   "public_key_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
 }

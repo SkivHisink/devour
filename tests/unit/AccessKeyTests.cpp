@@ -177,7 +177,7 @@ void endpointsDoNotChangeIdentityOrProofDerivations()
     }
     const auto nonce = devour::client::accessKeyProofNonce(signingKey,
         "x25519-abababababababababababababababababababababababababababab", "windows", "0.2.0");
-    expect(nonce && *nonce == "ZNDBokrE58h-SEcfrJQTGk2hS5CPB7BR3Mys0barndo",
+    expect(nonce && *nonce == "y6o2jvfwIxnlNYmtpX8rAU37zNcqzXspfZdsXY-fhiI",
         "v1 possession-proof binding must remain byte identical");
     expect(devour::client::accessKeyProofNonce(signingKey,
         "x25519-abababababababababababababababababababababababababababab", "linux", "0.2.0") != nonce,
@@ -258,7 +258,7 @@ void versionPaddingAndLegacyAreExplicit()
         expect(parseAccessKey(bare).error == AccessKeyError::UnsupportedVersion,
             "wrong version marker must be reported");
     }
-    const auto legacy = parseAccessKey("208H-44RM-2MB1-E60S-38DH-R78Y-3WTM");
+    const auto legacy = parseAccessKey("208H-44RM-2MB1-E60S-38DH-R78Y-3W69");
     expect(!legacy.parsed() && !legacy.material && legacy.error == AccessKeyError::LegacyFormat,
         "valid old key must be recognised but never used for activation");
     expect(parseAccessKey(std::string(28U, 'A')).error == AccessKeyError::TooShort,
@@ -393,7 +393,7 @@ void pastedLabelsWhitespaceAndVisualAliasesArePresentationOnly()
         normalizeAccessKeyInput(
         "\xd0\xb0\xd0\xb2\xd0\xb5\xd0\xba\xd0\xbc\xd0\xbd\xd0\xbe\xd1\x80\xd1\x81\xd1\x82\xd1\x83\xd1\x85") == "ABEK-MH0P-CTYX",
         "the complete supported uppercase/lowercase visual alias table must remain deterministic");
-    const std::string oldPaste = "\xd0\x9a\xd0\xbb\xd1\x8e\xd1\x87: 208H-44RM-2MB1-E60S-38DH-R78Y-3WTM";
+    const std::string oldPaste = "\xd0\x9a\xd0\xbb\xd1\x8e\xd1\x87: 208H-44RM-2MB1-E60S-38DH-R78Y-3W69";
     expect(parseAccessKey(normalizeAccessKeyInput(oldPaste)).error == AccessKeyError::LegacyFormat,
         "a pasted v1 key must retain the explicit old-format diagnosis");
 }

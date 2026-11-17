@@ -48,7 +48,7 @@ $expectedGoSumSha256 = `
     '10df81f47147b62da36a2b4e3953526f673bd6dfb35cc7a90896962dffd497d4'
 $expectedNdkRevision = '27.2.12479018'
 $expectedPatchSha256 = `
-    '70355a7c48abc1413a00337431ecb8353a986c5fb6837cf3eb562ca38979f7bc'
+    '410c6a384480f0a53055ef304e0c7a950f5d3fd07d24620c125b954197ffd5d6'
 $expectedPlatformProtectPatchSha256 = `
     '73353a3f4af94fa53d5653ee5d4ffc3671fe78f9649b16e829c280e4182fcd31'
 $expectedConfigurationSha256 = `

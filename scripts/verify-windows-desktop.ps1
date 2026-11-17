@@ -225,11 +225,11 @@ function Test-DevourAmneziaWireGuardBuildEvidence {
     $expected=[ordered]@{
         contract='RAWG0006'
         sourceDirectory='third_party/amneziawg-windows'
-        sourceTreeDigest='8889658ea7def8f4e7b5992277568d7fc57573e6fed10193c96e61b1e6df7392'
+        sourceTreeDigest='eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f'
         sourceTreeFiles='951'
         sourcePatchRecord='packaging/amneziawg-windows-v3-standby/physical-underlay-only.patch'
         sourcePatchRecordBytes='7687'
-        sourcePatchRecordSha256='d55417be98f10ff90dd4e8553f7f8baf3673c9b6ab252e820a30afdea83dad2e'
+        sourcePatchRecordSha256='ec7908c8c10a87ed7447f9c95b65564d42f91a61e5b7c25ecc7f333927dd1e2a'
     }
     foreach($entry in $expected.GetEnumerator()){
         $property=$Manifest.PSObject.Properties[$entry.Key]
@@ -271,7 +271,7 @@ function Test-DevourXrayBuildEvidence {
     # certify the new framed-stdin/EOF-close source or its rebuilt executable.
     $expected=[ordered]@{
         contract='RXRY0004';sourceDirectory='third_party/xray-core'
-        sourceTreeDigest='11891e0194846a33fada50f2ff24a0b34d8c76172d7ff96d3401872e221f0b9c'
+        sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
         signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD'
         authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
         symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';buildPriority='Idle'
@@ -1594,7 +1594,7 @@ if ($Package) {
             -LiteralPath $packagedAmneziaWg[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($amneziaWgHash -cne
-            '1b75ba51c7d09c787af3cfb280291ed42abb50eebb1d77da0788c2a07be51f93' -or
+            'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185' -or
             $packagedAmneziaWg[0].Length -ne 5309952) {
             throw 'Packaged AmneziaWG DLL failed the exact RAWG0006 byte/hash gate.'
         }
@@ -1626,7 +1626,7 @@ if ($Package) {
             $manifestContract.sourceDirectory -cne
                 'third_party/amneziawg-windows' -or
             $manifestContract.sourceTreeDigest -cne
-                '8889658ea7def8f4e7b5992277568d7fc57573e6fed10193c96e61b1e6df7392' -or
+                'eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f' -or
             $manifestContract.sourceTreeFiles -ne 951 -or
             $manifestContract.dependencyCryptoVersion -cne 'v0.56.0' -or
             $manifestContract.goVersion -cne 'go1.26.6' -or
@@ -1659,7 +1659,7 @@ if ($Package) {
             -LiteralPath $packagedHysteria[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($hysteriaHash -ne
-            '3c092288b87e0a31edcd8504fcb4539e195ffcef0c9d3ad420a7d2bf9d18065c' -or
+            '628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2' -or
             $packagedHysteria[0].Length -ne 23809536) {
             throw 'Packaged Hysteria2 executable failed the exact RHY20004 byte/hash gate.'
         }
@@ -1681,7 +1681,7 @@ if ($Package) {
             -not (Test-DevourHysteria2BuildEvidence -Manifest $manifestContract -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild) -or
             $manifestContract.sourceDirectory -cne 'third_party/hysteria' -or
             $manifestContract.sourceTreeDigest -cne
-                '1bfe0be3f3d5c183605fa5301602aeb54aad735d60e01bac95589db85d1597d5' -or
+                '8d800af21f22d4b54827f43d20f4672e06b18a52b859a378d5b6f624b6ed4c24' -or
             $manifestContract.sourceTreeFiles -ne 3292 -or
             $manifestContract.processContainment -cne 'JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE' -or
             $manifestContract.dependencyCompressVersion -cne 'v1.18.7' -or
@@ -1709,7 +1709,7 @@ if ($Package) {
             -LiteralPath $packagedXray[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($xrayHash -ne
-            '0eda2b4da85c6c6d5959473cd445a75e05e10a94c0ad775adc954393477c0212' -or
+            'd50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd' -or
             $packagedXray[0].Length -ne 35804672) {
             throw 'Packaged Xray executable failed the exact RXRY0004 byte/hash gate.'
         }
@@ -1736,7 +1736,7 @@ if ($Package) {
             -not (Test-DevourXrayBuildEvidence -Manifest $manifestContract -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild) -or
             $manifestContract.sourceDirectory -cne 'third_party/xray-core' -or
             $manifestContract.sourceTreeDigest -cne
-                '11891e0194846a33fada50f2ff24a0b34d8c76172d7ff96d3401872e221f0b9c' -or
+                '2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904' -or
             $manifestContract.sourceTreeFiles -ne 3730 -or
             $manifestContract.goExecutableSha256 -cne
                 '5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103' -or

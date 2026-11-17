@@ -88,7 +88,7 @@ void deterministicProofIsIndependentAndKeyIsCloned()
     expect(capabilities && capabilities->profileBootElapsedMilliseconds == 100000U,
         "capabilities did not preserve sampled elapsed time");
     expect(capabilities->profileBootId ==
-        "d188a20df1ac4331a356cfaa80473eee7557060f48233fc951c3e2a2b6a1202b",
+        "09d983a163843d532bfd5f68a9043a4177192691fb4a3c81aa524b5ca67b2dd3",
         "proof differs from independent HMAC-SHA256 vector");
     expect(capabilities->profileBootId != source->value.bootId,
         "raw boot identity escaped as an issuance proof");

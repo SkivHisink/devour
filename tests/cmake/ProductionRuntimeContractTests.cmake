@@ -774,7 +774,7 @@ foreach(required_mobile_backend_pin IN ITEMS
         0dcb6a520397a6fa804307ea300dac01a6ae280dcc1d003254e4716163676926
         ba98f8a460a178ec28548181c947d03e16159b75906fdb297f7711161012707c
         a81868e03e7bfe49b6d04b9e61e8a777832231da6125bbd056ece89684f13f81
-        25cc57583b5d137d276ee05b4a1296da6b6b91a6d4d49480d3872f7b69da75c7
+        0a97a8290f56d09ba02baf49ae8a713d128fd5af88cfe8f6aa2fac9f6d633855
         01c6ea3eb2f592a662d468aa9e249d7a859c1ef74a94ab016f79aa6a3a825689
         1[.]25[.]13
         f333402bd9cbe0f3eeb02507bd14e23d7d639280
@@ -1614,7 +1614,7 @@ foreach(required_android_wireguard_candidate_builder_contract IN ITEMS
         f333402bd9cbe0f3eeb02507bd14e23d7d639280
         go1[.]25[.]13
         3bb20857d8c61715618e4dc1463af5dac56874665dda15093258164a95c9bac6
-        25cc57583b5d137d276ee05b4a1296da6b6b91a6d4d49480d3872f7b69da75c7
+        0a97a8290f56d09ba02baf49ae8a713d128fd5af88cfe8f6aa2fac9f6d633855
         01c6ea3eb2f592a662d468aa9e249d7a859c1ef74a94ab016f79aa6a3a825689
         27[.]2[.]12479018
         "ValidateSet[(]'arm64-v8a', 'x86_64'[)]"
@@ -2014,7 +2014,7 @@ endif()
 foreach(required_windows_amneziawg_security_contract IN ITEMS
         go1[.]26[.]6
         5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103
-        1b75ba51c7d09c787af3cfb280291ed42abb50eebb1d77da0788c2a07be51f93
+        c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185
         security[.]mod
         security[.]sum
         goOpenPgpLinked)

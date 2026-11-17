@@ -1,9 +1,9 @@
 {
   "canonical_request_binding_json": "{\"idempotency_key\":\"diagnostic-fixture-c5-0001\",\"kind\":\"devour-diagnostics-request\",\"package\":{\"app_version\":\"0.3.47\",\"checks\":[{\"duration_ms\":20,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"dns\"},{\"duration_ms\":40,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"entry\"},{\"duration_ms\":3000,\"error\":\"timeout\",\"result\":\"timeout\",\"stage\":\"exit\"},{\"duration_ms\":0,\"error\":\"none\",\"result\":\"skipped\",\"stage\":\"connectivity\"},{\"duration_ms\":80,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"api\"}],\"consent\":true,\"counters\":{\"rx_bytes\":600,\"switches\":2,\"tx_bytes\":400},\"platform\":\"windows\",\"protocol\":\"wireguard\",\"schema\":1},\"version\":1}",
   "canonical_request_json": "{\"app_version\":\"0.3.47\",\"checks\":[{\"duration_ms\":20,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"dns\"},{\"duration_ms\":40,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"entry\"},{\"duration_ms\":3000,\"error\":\"timeout\",\"result\":\"timeout\",\"stage\":\"exit\"},{\"duration_ms\":0,\"error\":\"none\",\"result\":\"skipped\",\"stage\":\"connectivity\"},{\"duration_ms\":80,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"api\"}],\"consent\":true,\"counters\":{\"rx_bytes\":600,\"switches\":2,\"tx_bytes\":400},\"platform\":\"windows\",\"protocol\":\"wireguard\",\"schema\":1}",
-  "canonical_signed_sha256": "b5768fbb5ea5949f01853e2daecf1d18a523bc31d7eb667005a39c24995624cc",
-  "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"diagnostics\":{\"as_of\":\"2026-10-08T12:00:00Z\",\"expires_at\":\"2026-10-15T12:00:00Z\",\"request_sha256\":\"c1dcb47a7c870a6b76db3222ac819d291b5322770a0bd78e5378693fd3ecae21\",\"ticket\":\"RB-FIXTURE20261008C5\"},\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-diagnostics-ticket\",\"schema\":1,\"source_publication_version\":0,\"source_revision\":0,\"version\":46}",
-  "canonical_unsigned_sha256": "6df378e176f1bd2549acf72c73bba9517e3066c2e10f17fe798c0b07590008e6",
+  "canonical_signed_sha256": "9c2aee84f76fd1fe86834409e15f71221360fbe7512e0b7a6aa80775abb08f4a",
+  "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"diagnostics\":{\"as_of\":\"2026-10-08T12:00:00Z\",\"expires_at\":\"2026-10-15T12:00:00Z\",\"request_sha256\":\"072569bd0a00dd5d44448721e827361fc0b795a30f4611a9b93b68666fc4240c\",\"ticket\":\"RB-FIXTURE20261008C5\"},\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-diagnostics-ticket\",\"schema\":1,\"source_publication_version\":0,\"source_revision\":0,\"version\":46}",
+  "canonical_unsigned_sha256": "39360616214939ab91df8aa9dab1cb7b564fcf9e5d21217c954cae86c2827e24",
   "diagnostics_request": {
     "app_version": "0.3.47",
     "checks": [
@@ -49,14 +49,14 @@
     "schema": 1
   },
   "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-  "expected_etag": "\"b5768fbb5ea5949f01853e2daecf1d18a523bc31d7eb667005a39c24995624cc\"",
+  "expected_etag": "\"9c2aee84f76fd1fe86834409e15f71221360fbe7512e0b7a6aa80775abb08f4a\"",
   "expected_kind": "devour-diagnostics-ticket",
-  "expected_request_sha256": "c1dcb47a7c870a6b76db3222ac819d291b5322770a0bd78e5378693fd3ecae21",
+  "expected_request_sha256": "072569bd0a00dd5d44448721e827361fc0b795a30f4611a9b93b68666fc4240c",
   "expected_schema": 1,
   "expected_ticket": "RB-FIXTURE20261008C5",
   "expected_ticket_retention_deadline": "2026-10-15T12:00:00Z",
   "expected_version": 46,
-  "fixture_file_sha256": "cdb9bac04eb19972f01360327240fdb8ab8824d0c7b8f6aa213373fdd0ec9d09",
+  "fixture_file_sha256": "45c410aa97e04007379c480e17af074adbb17b352fe82126fd4a9c5fe287565b",
   "fixture_schema": 1,
   "idempotency_key": "diagnostic-fixture-c5-0001",
   "provenance": "Pure server Python contracts; RFC8032 section7.1 TEST1 public synthetic key",

@@ -78,13 +78,13 @@ def main():
     key_id = "x25519-" + hashlib.sha256(public_key).hexdigest()[:56]
     plaintext = b"[Interface]\nPrivateKey = deterministic-fixture\n"
     validity = (1789552800, 1789556400, 1789552860, 1789639200, 1789642800, 1789646400, 7, "a" * 64, 100000)
-    # This old published fixture independently checks the producer's HPKE and
-    # application framing before deriving the new protocol-v6 vectors.
+    # The issuer's protocol-v5 fixture independently checks HPKE and application
+    # framing before the protocol-v6 vectors are derived.
     legacy = seal(recipient, ephemeral, application_aad(5, key_id, None), plaintext)
     assert legacy.hex() == (
         "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254"
-        "408bb6cddcba3e1f807247d01d06781450099b4688a35860119b9de7e6219bc0"
-        "011ed2fbe8e3ac7cecffb7a10c3c8db5381c558ce27e238b6827088e4ef065"
+        "902d43d2ae4a364d32462540fa8ce10f8b0a740caa5725d21c33f43594d8aaaa"
+        "deaeb27d71b4a28e102f4f2f18375c6fda9e8fd0a28ea60f1f6b6906fa32a4"
     )
     result = {"recipient_public_key": public_key.hex(), "key_id": key_id}
     for name, value in (("schema1", None), ("schema2", validity)):

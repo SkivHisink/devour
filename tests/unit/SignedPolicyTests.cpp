@@ -323,7 +323,7 @@ void canonicalAsciiAndJsonNumbers()
     auto raw = config().dump(4);
     expect(trust.acceptClientConfig(raw).accepted(),"whitespace changed signed canonical meaning");
     raw = config().dump(); const auto pos = raw.find("devour-client-config");
-    raw.replace(pos,1U,"\\u0072");
+    raw.replace(pos,1U,"\\u0064");
     expect(trust.acceptClientConfig(raw).accepted(),"equivalent ASCII escape changed signed meaning");
 }
 void strictSemverAndVersionRestrictions()

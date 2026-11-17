@@ -1,11 +1,12 @@
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param([Parameter(Mandatory)][string]$SourceDirectory,[string]$HelperDirectory='')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 Import-Module Microsoft.PowerShell.Utility
 Import-Module Microsoft.PowerShell.Management
 . (Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1')
 # Load the exact pinned built helper for CleanupProfiles with an explicit
 # in-memory backend. The top-level native entry remains forbidden.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
+if(-not $HelperDirectory){$HelperDirectory=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'}
+$fixtureHelper=$HelperDirectory
 $fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 if(-not $fixturePin.Success){throw 'Built fixture loader has no immutable assembly pin'}

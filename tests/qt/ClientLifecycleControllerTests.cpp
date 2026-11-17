@@ -4201,7 +4201,7 @@ void accessKeyFormAcceptsBothEndpointLengthsAndChecksEveryWholeKey()
 
 void legacyAccessKeyFormExplainsHowToObtainANewKey()
 {
-    const QString legacyKey = QStringLiteral("208H-44RM-2MB1-E60S-38DH-R78Y-3WTM");
+    const QString legacyKey = QStringLiteral("208H-44RM-2MB1-E60S-38DH-R78Y-3W69");
     expect(!ApplicationController::isCompleteAccessKey(legacyKey),
         "a legacy key enabled activation without bootstrap addresses");
     expect(ApplicationController::accessKeyInputGuidance(legacyKey) ==
@@ -4556,7 +4556,7 @@ void malformedAccessKeyNeverLeavesTheDevice()
           QStringLiteral("inv_synthetic_friend"),
           QStringLiteral("https://t.me/fixture_bot?start=inv_synthetic"),
           QStringLiteral("devour://invite/synthetic"),
-          QStringLiteral("208H44RM2MB1E60S38DHR78Y3WTMABCDEFGHIJKL")}) {
+          QStringLiteral("208H44RM2MB1E60S38DHR78Y3W69ABCDEFGHIJKL")}) {
         controller->activate(rejected);
         expect(
             !controller->busy(),

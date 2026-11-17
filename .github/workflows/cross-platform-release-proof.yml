@@ -1,8 +1,12 @@
 name: Cross-platform release proof
 
 on:
-  # Manual until self-hosted runners are registered for this repository.
   workflow_dispatch:
+  # Release branches only until self-hosted runners are registered for this
+  # repository, so a push to main never queues jobs nobody can run.
+  push:
+    branches:
+      - "release/**"
 
 permissions:
   contents: read

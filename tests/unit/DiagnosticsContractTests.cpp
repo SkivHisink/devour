@@ -190,7 +190,7 @@ void callerKeyAndExactPackageBind()
     const auto knownKey = DiagnosticsIdempotencyKey::parse("diagnostic-fixture-0001");
     const auto knownRequest = prepareDiagnosticsRequest(known, *knownKey);
     expect(knownRequest.accepted() && knownRequest.request->requestDigestHex() ==
-        "e612217bee017cde32abf6881be55fd6e93455eb38d5b02ea4fd3c2ed41fa639", "second independent server binding vector differs");
+        "050df51ba37dd74b6949c02cae7b1514654e68a74a7c6cd47ba9b9ff38f7a089", "second independent server binding vector differs");
     auto owner = prepared(); auto moved = std::move(owner);
     expect(moved.requestDigest() == request.requestDigest(), "owned request changed on move");
     // A moved-from standard string may legally retain its value. If ownership

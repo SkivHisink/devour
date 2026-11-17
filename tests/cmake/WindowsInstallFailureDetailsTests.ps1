@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$SourceDirectory)
+﻿param([Parameter(Mandatory)][string]$SourceDirectory,[string]$HelperDirectory='')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $path=Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1'
 . $path
@@ -9,7 +9,8 @@ Check-Details ($parseErrors.Count -eq 0) 'Diagnostics source parse failed'
 # Load only exact already-built helper bytes pinned by its generated loader.
 # The source-tree bootstrap intentionally has no sibling DLL/loader. Invoke
 # ONLY pure MergeMetadata; all native/file IO below stays in-memory fake.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
+if(-not $HelperDirectory){$HelperDirectory=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'}
+$fixtureHelper=$HelperDirectory
 $fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 Check-Details $fixturePin.Success 'Built fixture loader has no immutable helper pin'

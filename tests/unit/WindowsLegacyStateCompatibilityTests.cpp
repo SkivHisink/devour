@@ -1028,7 +1028,7 @@ void wfpLegacyOwnershipTagsAndFilterKeysAreFrozen()
     const auto endpointIdentity =
         fixedBytes<16U>("0700000000000000a1abc5b6a9885446");
     const auto blockIdentity =
-        fixedBytes<16U>("296e9daa4079624599d35106776ae51e");
+        fixedBytes<16U>("11f3a3894079624599d35106776ae51e");
     const auto lanBlockIdentity =
         fixedBytes<16U>("00000000000000004c4e0d100a280000");
     const auto bypassPermitIdentity =

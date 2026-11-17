@@ -63,9 +63,9 @@ function(devour_validate_android_openvpn3_candidate)
         "vcpkgCommit|40f3c709db80acf154ac4b17a1f83c564ebd022e"
         "opensslVersion|3.6.3"
         "ndkRevision|27.2.12479018"
-        "bridgeSha256|39c40b5fb0342e2b48a34e77dcec46c281059f854bce0c5bef41d902f0068a60"
+        "bridgeSha256|2174f68140bef52aba643d642c1161370bd79a4f936f22599e6fc78d50c95a73"
         "bridgeHeaderSha256|e62c8f2718f18c71abcadc70d6032a10d8f9b3dcde86d5eb3b6817a3881ee9ae"
-        "jniSha256|dc631ab459d0985da17b5433fbd15999cf3699497394dba9362229d184ce0e54"
+        "jniSha256|a9d2cf09bd5dfdaf5d84b57e9fd489a2dd9b4c5d779e82a81330606fb1be64ed"
         "license|MPL-2.0"
         "licenseFile|openvpn3-mpl-2.0.txt"
         "licenseBytes|17100"
@@ -120,9 +120,9 @@ function(devour_validate_android_openvpn3_candidate)
     endif()
     get_filename_component(_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     foreach(_entry IN ITEMS
-            "mobile/openvpn3-fork/DevourOpenVpn3Bridge.cpp|39c40b5fb0342e2b48a34e77dcec46c281059f854bce0c5bef41d902f0068a60"
+            "mobile/openvpn3-fork/DevourOpenVpn3Bridge.cpp|2174f68140bef52aba643d642c1161370bd79a4f936f22599e6fc78d50c95a73"
             "mobile/openvpn3-fork/DevourOpenVpn3Bridge.h|e62c8f2718f18c71abcadc70d6032a10d8f9b3dcde86d5eb3b6817a3881ee9ae"
-            "android/openvpn3-fork/jni.cpp|dc631ab459d0985da17b5433fbd15999cf3699497394dba9362229d184ce0e54")
+            "android/openvpn3-fork/jni.cpp|a9d2cf09bd5dfdaf5d84b57e9fd489a2dd9b4c5d779e82a81330606fb1be64ed")
         string(REPLACE "|" ";" _parts "${_entry}")
         list(GET _parts 0 _file)
         list(GET _parts 1 _pin)

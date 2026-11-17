@@ -566,7 +566,7 @@ function Assert-DevourMsiCanonicalRootTables {
         if((Get-MsiSingleField $Database ("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$($pair[0])'") 1) -cne $pair[1]){throw 'MSI immutable guard metadata invalid'}
     }
     if((Get-MsiRowCount $Database "SELECT ``Condition`` FROM ``LaunchCondition`` WHERE ``Condition``='DevourRootGuardPassed'") -ne 1){throw 'MSI native guard admission condition missing'}
-    if((Get-MsiSingleField $Database "SELECT ``ComponentId`` FROM ``CompLocator`` WHERE ``Signature_``='DevourProvisionerSignature'" 1) -cne '{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}') {throw 'MSI protected GUI continuity component GUID invalid'}
+    if((Get-MsiSingleField $Database "SELECT ``ComponentId`` FROM ``CompLocator`` WHERE ``Signature_``='DevourProvisionerSignature'" 1) -cne '{BF36405B-D4EA-5D98-B199-AA1397335B27}') {throw 'MSI protected GUI continuity component GUID invalid'}
     if((Get-MsiSingleField $Database "SELECT ``Type`` FROM ``CompLocator`` WHERE ``Signature_``='DevourProvisionerSignature'" 1 -Integer) -ne 1) {throw 'MSI protected GUI continuity locator type invalid'}
     foreach($obsolete in @('DevourClearPriorDirectory','DevourCapturePriorDirectory','SetDevourExecuteRootGuard')){
         if((Get-MsiRowCount $Database ("SELECT ``Action`` FROM ``CustomAction`` WHERE ``Action``='$obsolete'")) -ne 0){throw 'MSI obsolete first-sequence-only guard survives'}
@@ -891,7 +891,7 @@ try {
         '-D', "CPACK_WIX_TEMPLATE=$wixTemplate",
         '-D', "CPACK_WIX_PATCH_FILE=$optionalPatch",
         '-D', 'CPACK_WIX_CULTURES=en-US',
-        '-D', "CPACK_WIX_BUILD_EXTRA_FLAGS=-loc;$installerStrings;-d;DevourGuardDirectory=Devour;-d;DevourGuardFile=provision-agent.ps1;-d;DevourGuardComponentGuid=1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD;-d;DevourMsiGuardDll=$rootGuardDll"
+        '-D', "CPACK_WIX_BUILD_EXTRA_FLAGS=-loc;$installerStrings;-d;DevourGuardDirectory=Devour;-d;DevourGuardFile=provision-agent.ps1;-d;DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27;-d;DevourMsiGuardDll=$rootGuardDll"
     )
     $cpackOutput = @(& $cpackExecutable @cpackArguments 2>&1)
     $cpackExitCode = $LASTEXITCODE
@@ -981,15 +981,20 @@ try {
         throw 'MSI lost transactional current-payload relocation ordering'
     }
     # Stable critical components/keypaths are shared by accepted .45/.46 MSI.
+    $identityMismatches = @()
     foreach ($component in @(
-            @('CM_CP_provision_agent.ps1','{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}','CM_FP_provision_agent.ps1'),
-            @('CM_CP_install_devour.ps1','{41221368-F0AD-5377-ABBC-20E90CBFE8CF}','CM_FP_install_devour.ps1'),
-            @('CM_CP_bin.devour_vpn_agent.exe','{50149553-A80D-5116-89EC-D9BBA82FC4F6}','CM_FP_bin.devour_vpn_agent.exe'))) {
+            @('CM_CP_provision_agent.ps1','{BF36405B-D4EA-5D98-B199-AA1397335B27}','CM_FP_provision_agent.ps1'),
+            @('CM_CP_install_devour.ps1','{19068140-8D51-5699-8F38-651980DC5622}','CM_FP_install_devour.ps1'),
+            @('CM_CP_bin.devour_vpn_agent.exe','{85EA3811-A285-5418-99CD-0ACA452E4F9C}','CM_FP_bin.devour_vpn_agent.exe'))) {
         $query="SELECT ``ComponentId``, ``KeyPath`` FROM ``Component`` WHERE ``Component``='$($component[0])'"
-        if ((Get-MsiSingleField $database $query 1) -cne $component[1] -or
-                (Get-MsiSingleField $database $query 2) -cne $component[2]) {
-            throw 'MSI changed critical legacy shared component identity'
+        $actualComponentId = Get-MsiSingleField $database $query 1
+        $actualKeyPath = Get-MsiSingleField $database $query 2
+        if ($actualComponentId -cne $component[1] -or $actualKeyPath -cne $component[2]) {
+            $identityMismatches += "$($component[0]) is $actualComponentId / $actualKeyPath"
         }
+    }
+    if ($identityMismatches.Count -ne 0) {
+        throw ('MSI changed critical legacy shared component identity: ' + ($identityMismatches -join '; '))
     }
     $shortcutFeatureQuery =
         "SELECT ``Feature_Parent``, ``Level`` FROM ``Feature`` WHERE ``Feature``='DevourDesktopShortcutFeature'"

@@ -55,7 +55,7 @@ $bootstrap=Join-Path $temp 'link-bootstrap.wxs'
 </Wix>
 '@)
 $linked=Join-Path $temp 'production-ui.wixipl'
-$guardDefines=@('-d','DevourGuardDirectory=Devour','-d','DevourGuardFile=provision-agent.ps1','-d','DevourGuardComponentGuid=1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD','-d',('DevourMsiGuardDll='+(Join-Path $SourceDirectory 'out/build/desktop-windows-release/devour_msi_guard.dll')))
+$guardDefines=@('-d','DevourGuardDirectory=Devour','-d','DevourGuardFile=provision-agent.ps1','-d','DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27','-d',('DevourMsiGuardDll='+(Join-Path $SourceDirectory 'out/build/desktop-windows-release/devour_msi_guard.dll')))
 & $wix build $bootstrap $fragment $rootFragment @guardDefines -arch x64 -ext $ui -ext $util -o $linked *> (Join-Path $temp 'linked-positive.log')
 if($LASTEXITCODE -ne 0){throw ('Actual WixUI post-link failed: '+[IO.File]::ReadAllText((Join-Path $temp 'linked-positive.log')))}
 $badGuard=Join-Path $temp 'invalid-root-guard-order.wxs'

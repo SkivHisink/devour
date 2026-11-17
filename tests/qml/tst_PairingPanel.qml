@@ -22,7 +22,7 @@ TestCase {
         const field = findChild(panel, "devicePairingCode")
         const begin = findChild(panel, "devicePairingBegin")
         for (let input of ["inv_synthetic_friend", "https://t.me/fixture_bot?start=inv_synthetic",
-                           "208H44RM2MB1E60S38DHR78Y3WTM"]) {
+                           "208H44RM2MB1E60S38DHR78Y3W69"]) {
             field.text = input
             compare(begin.enabled, false)
             verify(!testDriver.controller.beginDevicePairing(input))

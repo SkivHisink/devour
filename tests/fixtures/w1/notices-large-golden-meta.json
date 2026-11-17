@@ -1,11 +1,11 @@
 {
   "canonical_signed_bytes": 76638,
-  "canonical_signed_sha256": "3b995c3e7afb1bf06afe22ae2c8f1948ad6b5658b09ec9c5fda51b7a68761b9f",
+  "canonical_signed_sha256": "9e381a15a162f1e83085adbff4b641ed94de631f03a46ae302e137b5aadaad7b",
   "canonical_unsigned_bytes": 76443,
-  "canonical_unsigned_sha256": "76128124b3caf7297560c17c35700e5295a8bce3dff6f19835ccbe48ddaf7930",
+  "canonical_unsigned_sha256": "825446572b093a40dc650a67d4e67d906437946ca38c82dd7d68df0fd056e46c",
   "device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-  "expected_etag": "\"3b995c3e7afb1bf06afe22ae2c8f1948ad6b5658b09ec9c5fda51b7a68761b9f\"",
+  "expected_etag": "\"9e381a15a162f1e83085adbff4b641ed94de631f03a46ae302e137b5aadaad7b\"",
   "expected_kind": "devour-notices",
   "expected_locale": "ru",
   "expected_notice_ids": [
@@ -31,7 +31,7 @@
   },
   "expected_version": 47,
   "fixture_file_bytes": 77561,
-  "fixture_file_sha256": "ffb7ff7916d50b10b8a368cb7149ee7405aa6eb52e427016ff01b2b0825055e5",
+  "fixture_file_sha256": "cb787d3486812deeff9e7198dbfe8bf579f79508964352bc715188e6e29f79c1",
   "fixture_schema": 1,
   "matching_context": {
     "app_version": "0.3.47",

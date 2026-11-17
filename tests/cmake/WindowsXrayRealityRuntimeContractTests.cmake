@@ -134,7 +134,7 @@ read_required("scripts/build-windows-engines-from-source.ps1" build_source)
 require_contains("${build_source}" "Xray vendored source build"
     RXRY0004
     third_party/xray-core
-    0eda2b4da85c6c6d5959473cd445a75e05e10a94c0ad775adc954393477c0212
+    d50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd
     "'google.golang.org/grpc' = 'v1.83.2'"
     "-gcflags=all=-l=4"
     "core.build=$commitShort"

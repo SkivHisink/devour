@@ -119,7 +119,7 @@ function Get-MsiSingleField {param($Database,[string]$Query,[int]$Field,[switch]
   return $(if($setter){if($script:mutation -eq 'leaf-prefiles'){800}else{1000}}else{if($script:mutation -eq 'leaf-order'){1003}elseif($script:mutation -eq 'leaf-prefiles'){900}else{1001}})
  }
  if($action -in @('DevourStageRelocation','DevourProvisionService','DevourPrepareRollbackState','DevourRemoveService')){return $(if($Query.Contains('Condition')){'same-condition'}else{1002})}
- if($Query.Contains('CompLocator')){if($Integer){return 1};return $(if($script:mutation -eq 'continuity'){'{00000000-0000-0000-0000-000000000000}'}else{'{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}'})}
+ if($Query.Contains('CompLocator')){if($Integer){return 1};return $(if($script:mutation -eq 'continuity'){'{00000000-0000-0000-0000-000000000000}'}else{'{BF36405B-D4EA-5D98-B199-AA1397335B27}'})}
  if($Query.Contains('CustomAction')){if($Field -eq 1){return 1};if($Field -eq 2){return 'DevourMsiGuardBinary'};return [regex]::Match($Query,"Action``='([^']+)'").Groups[1].Value}
  if($Query.Contains('Property')){
   if($Query.Contains('DevourGuardDirectory')){return $(if($script:mutation -eq 'target'){'UserWritable'}else{'Devour'})}

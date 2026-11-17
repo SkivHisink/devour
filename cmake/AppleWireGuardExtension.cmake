@@ -372,7 +372,7 @@ if(_devour_apple_combined_input_count EQUAL 4)
        NOT _devour_apple_combined_singBoxTree STREQUAL
            "672c41f925539e51ca282bf12e67641f3b4ad781" OR
        NOT _devour_apple_combined_singBoxSourcePatchSha256 STREQUAL
-           "70355a7c48abc1413a00337431ecb8353a986c5fb6837cf3eb562ca38979f7bc" OR
+           "410c6a384480f0a53055ef304e0c7a950f5d3fd07d24620c125b954197ffd5d6" OR
        NOT _devour_apple_combined_singBoxPlatformProtectPatchSha256 STREQUAL
            "73353a3f4af94fa53d5653ee5d4ffc3671fe78f9649b16e829c280e4182fcd31" OR
        NOT _devour_apple_combined_singBoxBuildTags STREQUAL
