@@ -1,0 +1,18 @@
+# CPack changes CMAKE_INSTALL_PREFIX at install time for relocatable archive
+# generators. Resolve it then, not while configuring this script, so the same
+# prune applies to both the /usr-rooted DEB and prefix-stripped TGZ payloads.
+set(devour_linux_deploy_root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+if(devour_linux_deploy_root STREQUAL "" OR
+   NOT IS_ABSOLUTE "${devour_linux_deploy_root}")
+    message(FATAL_ERROR
+        "Linux Qt runtime prune requires an absolute deploy root")
+endif()
+
+# These plugins are not used by Devour: the UI has no TIFF content, uses no
+# GTK theme integration, and exposes no QML debugger endpoint. Leaving them in
+# the package adds libtiff5/GTK dependencies and production debug tooling.
+file(REMOVE
+    "${devour_linux_deploy_root}/lib/devour/plugins/imageformats/libqtiff.so"
+    "${devour_linux_deploy_root}/lib/devour/plugins/platformthemes/libqgtk3.so")
+file(REMOVE_RECURSE
+    "${devour_linux_deploy_root}/lib/devour/plugins/qmltooling")

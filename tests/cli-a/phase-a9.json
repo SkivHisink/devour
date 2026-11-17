@@ -1,0 +1,143 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a9",
+  "label": "cli-a9",
+  "aggregateTarget": "devour_cli_a9_tests",
+  "prerequisite": "Canonical A8a AFTER and fresh A9 BEFORE 320 PASS/15 FAIL/68 NOT_EXECUTED of403; no waiver",
+  "environment": "Host PC pure/inert only; A8 native exit and trust unchanged; A12 native proof NOT_EXECUTED; shipped GUI in-process until A13",
+  "tests": [
+    {
+      "name": "cli-a9.parser",
+      "target": "devour_cli_parser_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_parser_tests.exe"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/CliParserTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 real keyboard/paste/terminal semantics NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.json",
+      "target": "devour_cli_json_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_json_tests.exe"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/CliJsonTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 actual inherited stdout/closed pipe process behavior NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.secret-input",
+      "target": "devour_cli_secret_input_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_secret_input_tests.exe"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/CliSecretInputTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 actual console no-echo/mode restoration/cancellation NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.real-daemon-bridge",
+      "target": "devour_cli_daemon_integration_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_daemon_integration_tests.exe",
+        "real-daemon-bridge"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliDaemonIntegrationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 native-owner-pipe and real-agent-protocols NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.detach-lifecycle",
+      "target": "devour_cli_daemon_integration_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_daemon_integration_tests.exe",
+        "detach-lifecycle"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliDaemonIntegrationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 terminal-lifecycle/logoff and no-duplicate-connect with two actual console processes NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.readonly-no-launch",
+      "target": "devour_cli_daemon_integration_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_daemon_integration_tests.exe",
+        "readonly-no-launch"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliDaemonIntegrationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 native discovery/receipt/ACL/session acceptance NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.legacy-hold-fence",
+      "target": "devour_cli_daemon_integration_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_daemon_integration_tests.exe",
+        "legacy-hold-fence"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliDaemonIntegrationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 actual native operation receipt and A13 shipped legacy adapter switch NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a9.emergency-stop",
+      "target": "devour_cli_daemon_integration_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_daemon_integration_tests.exe",
+        "emergency-stop"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliDaemonIntegrationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Built behavioral RED then actual source/inert GREEN; no native acceptance claim",
+      "a12NotExecuted": "A12 native guard release/internet reachability latency NOT_EXECUTED"
+    }
+  ]
+}

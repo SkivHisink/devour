@@ -1,0 +1,166 @@
+diff --git a/third_party/amneziawg-windows/defaultroutemonitor.go b/third_party/amneziawg-windows/defaultroutemonitor.go
+--- a/third_party/amneziawg-windows/defaultroutemonitor.go
++++ b/third_party/amneziawg-windows/defaultroutemonitor.go
+@@ -22,14 +22,12 @@
+ 	"github.com/amnezia-vpn/amneziawg-windows/v3/tunnel/winipcfg"
+ )
+ 
+-func bindSocketRoute(family winipcfg.AddressFamily, binder conn.BindSocketToInterface, ourLUID winipcfg.LUID, lastLUID *winipcfg.LUID, lastIndex *uint32, blackholeWhenLoop bool) error {
++func bindSocketRoute(family winipcfg.AddressFamily, binder conn.BindSocketToInterface, ourLUID winipcfg.LUID, lastLUID *winipcfg.LUID, lastIndex *uint32, blackholeWhenLoop bool, physicalOnly bool) error {
+ 	r, err := winipcfg.GetIPForwardTable2(family)
+ 	if err != nil {
+ 		return err
+ 	}
+-	lowestMetric := ^uint32(0)
+-	index := uint32(0)       // Zero is "unspecified", which for IP_UNICAST_IF resets the value, which is what we want.
+-	luid := winipcfg.LUID(0) // Hopefully luid zero is unspecified, but hard to find docs saying so.
++	choice := defaultRouteChoice{}
+ 	for i := range r {
+ 		if r[i].DestinationPrefix.PrefixLength != 0 || r[i].InterfaceLUID == ourLUID {
+ 			continue
+@@ -38,24 +36,28 @@
+ 		if err != nil || ifrow.OperStatus != winipcfg.IfOperStatusUp {
+ 			continue
+ 		}
++		// The private neutral-helper mode is a direct-underlay probe. Another
++		// Devour tunnel can own the lowest default route while this helper is
++		// warming, so binding solely by that metric would probe through it.
++		// An observed, connected hardware interface is required in this mode.
++		hardware := ifrow.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
++		unsuitable := ifrow.InterfaceAndOperStatusFlags&(winipcfg.IAOSFFilterInterface|winipcfg.IAOSFNotMediaConnected|winipcfg.IAOSFPaused) != 0
+ 
+ 		iface, err := r[i].InterfaceLUID.IPInterface(family)
+ 		if err != nil {
+ 			continue
+ 		}
+ 
+-		if r[i].Metric+iface.Metric < lowestMetric {
+-			lowestMetric = r[i].Metric + iface.Metric
+-			index = r[i].InterfaceIndex
+-			luid = r[i].InterfaceLUID
+-		}
++		choice.consider(uint64(r[i].InterfaceLUID), r[i].InterfaceIndex, r[i].Metric, iface.Metric, true, hardware, unsuitable, physicalOnly)
+ 	}
++	index := choice.index
++	luid := winipcfg.LUID(choice.luid)
+ 	if luid == *lastLUID && index == *lastIndex {
+ 		return nil
+ 	}
+ 	*lastLUID = luid
+ 	*lastIndex = index
+-	blackhole := blackholeWhenLoop && index == 0
++	blackhole := (physicalOnly || blackholeWhenLoop) && index == 0
+ 	if family == windows.AF_INET {
+ 		log.Printf("Binding v4 socket to interface %d (blackhole=%v)", index, blackhole)
+ 		return binder.BindSocketToInterface4(index, blackhole)
+@@ -66,7 +68,7 @@
+ 	return nil
+ }
+ 
+-func monitorDefaultRoutes(family winipcfg.AddressFamily, binder conn.BindSocketToInterface, autoMTU bool, blackholeWhenLoop bool, tun *tun.NativeTun) ([]winipcfg.ChangeCallback, error) {
++func monitorDefaultRoutes(family winipcfg.AddressFamily, binder conn.BindSocketToInterface, autoMTU bool, blackholeWhenLoop bool, tun *tun.NativeTun, physicalOnly bool) ([]winipcfg.ChangeCallback, error) {
+ 	var minMTU uint32
+ 	if family == windows.AF_INET {
+ 		minMTU = 576
+@@ -78,7 +80,7 @@
+ 	lastIndex := ^uint32(0)
+ 	lastMTU := uint32(0)
+ 	doIt := func() error {
+-		err := bindSocketRoute(family, binder, ourLUID, &lastLUID, &lastIndex, blackholeWhenLoop)
++		err := bindSocketRoute(family, binder, ourLUID, &lastLUID, &lastIndex, blackholeWhenLoop, physicalOnly)
+ 		if err != nil {
+ 			return err
+ 		}
+diff --git a/third_party/amneziawg-windows/interfacewatcher.go b/third_party/amneziawg-windows/interfacewatcher.go
+--- a/third_party/amneziawg-windows/interfacewatcher.go
++++ b/third_party/amneziawg-windows/interfacewatcher.go
+@@ -105,7 +105,11 @@
+ 	// Devour: as tunnel/interfacewatcher.go - bind the tunnel's own sockets to
+ 	// the default-route interface before the tunnel takes the default route.
+ 	log.Printf("Monitoring default %s routes", ipversion)
+-	*changeCallbacks, err = monitorDefaultRoutes(family, iw.binder, iw.conf.Interface.MTU == 0, hasDefaultRoute(family, iw.conf.Peers), iw.tun)
++	// Only the authenticated managed boundary plus the agent's neutral helper
++	// projection selects physical-only binding. Legacy quick configuration and
++	// the existing managed full-payload path keep their established behavior.
++	physicalOnly := iw.agentManagedFirewall && iw.conf.Interface.TableOff && len(iw.conf.Interface.Addresses) == 0 && len(iw.conf.Interface.DNS) == 0
++	*changeCallbacks, err = monitorDefaultRoutes(family, iw.binder, iw.conf.Interface.MTU == 0, hasDefaultRoute(family, iw.conf.Peers), iw.tun, physicalOnly)
+ 	if err != nil {
+ 		iw.errors <- interfaceWatcherError{services.ErrorBindSocketsToDefaultRoutes, err}
+ 		return
+diff --git a/third_party/amneziawg-windows/defaultroutechoice.go b/third_party/amneziawg-windows/defaultroutechoice.go
+new file mode 100644
+--- /dev/null
++++ b/third_party/amneziawg-windows/defaultroutechoice.go
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: MIT */
++
++package main
++
++// A dependency-free projection of the observed default routes. Keeping this
++// choice separate lets the neutral helper's underlay rule be tested without
++// opening sockets, changing routes, or starting a tunnel service.
++type defaultRouteChoice struct {
++	luid   uint64
++	index  uint32
++	metric uint64
++	found  bool
++}
++
++func (choice *defaultRouteChoice) consider(luid uint64, index, routeMetric, interfaceMetric uint32, usable, hardware, unsuitable, physicalOnly bool) {
++	if !usable || (physicalOnly && (!hardware || unsuitable)) {
++		return
++	}
++	metric := uint64(routeMetric) + uint64(interfaceMetric)
++	if !choice.found || metric < choice.metric {
++		*choice = defaultRouteChoice{luid: luid, index: index, metric: metric, found: true}
++	}
++}
+diff --git a/third_party/amneziawg-windows/defaultroutechoice_test.go b/third_party/amneziawg-windows/defaultroutechoice_test.go
+new file mode 100644
+--- /dev/null
++++ b/third_party/amneziawg-windows/defaultroutechoice_test.go
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++
++package main
++
++import "testing"
++
++func TestNeutralHelperChoosesPhysicalUnderlay(t *testing.T) {
++	var choice defaultRouteChoice
++	// Active WG has the best metric, and must never carry the reserve probe.
++	choice.consider(10, 10, 0, 0, true, false, false, true)
++	choice.consider(20, 20, 10, 25, true, true, false, true)
++	choice.consider(30, 30, 5, 10, true, true, false, true)
++	if !choice.found || choice.luid != 30 || choice.index != 30 {
++		t.Fatalf("neutral helper did not choose lowest physical route: %+v", choice)
++	}
++}
++
++func TestNeutralHelperHasNoFallbackToUnverifiedRoute(t *testing.T) {
++	var choice defaultRouteChoice
++	choice.consider(10, 10, 0, 0, true, false, false, true)
++	choice.consider(20, 20, 0, 0, false, true, false, true)
++	choice.consider(30, 30, 0, 0, true, true, true, true)
++	if choice.found || choice.index != 0 || choice.luid != 0 {
++		t.Fatalf("neutral helper accepted unavailable or unverified underlay: %+v", choice)
++	}
++}
++
++func TestLegacyRouteChoiceKeepsVirtualDefault(t *testing.T) {
++	var choice defaultRouteChoice
++	choice.consider(10, 10, 0, 0, true, false, false, false)
++	choice.consider(20, 20, 10, 25, true, true, false, false)
++	if !choice.found || choice.luid != 10 {
++		t.Fatalf("legacy binding behavior changed: %+v", choice)
++	}
++}
++
++func TestRouteMetricAdditionCannotWrap(t *testing.T) {
++	var choice defaultRouteChoice
++	choice.consider(10, 10, ^uint32(0), 10, true, true, false, true)
++	choice.consider(20, 20, 20, 20, true, true, false, true)
++	if choice.luid != 20 {
++		t.Fatalf("overflow metric defeated physical route choice: %+v", choice)
++	}
++}

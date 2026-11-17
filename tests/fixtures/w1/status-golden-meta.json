@@ -1,0 +1,114 @@
+{
+  "canonical_signed_sha256": "c0ffd5183fc94406ea4dcd1c69634e82113535bcbd0fa552163c916dc46e1724",
+  "canonical_unsigned_json": "{\"as_of\":\"2026-10-08T12:00:00Z\",\"audience\":\"devour\",\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-status\",\"schema\":1,\"services\":[{\"protocol\":\"wireguard\",\"role\":\"entry\",\"state\":\"UP\"},{\"protocol\":\"amneziawg\",\"role\":\"entry\",\"state\":\"DEGRADED\"},{\"protocol\":\"vless\",\"role\":\"entry\",\"state\":\"DOWN\"},{\"protocol\":\"hysteria2\",\"role\":\"entry\",\"state\":\"UNKNOWN\"},{\"protocol\":\"openvpn\",\"role\":\"entry\",\"state\":\"UNKNOWN\"},{\"protocol\":\"wireguard\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"amneziawg\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"vless\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"hysteria2\",\"role\":\"exit\",\"state\":\"UNKNOWN\"},{\"protocol\":\"openvpn\",\"role\":\"exit\",\"state\":\"UNKNOWN\"}],\"source_publication_version\":0,\"source_revision\":0,\"version\":44}",
+  "canonical_unsigned_sha256": "5968f414dcb3a8516bd6a018cf6aa2a06adb7301bef0607744e320b73d7b4aa6",
+  "expected_audience": "devour",
+  "expected_etag": "\"c0ffd5183fc94406ea4dcd1c69634e82113535bcbd0fa552163c916dc46e1724\"",
+  "expected_kind": "devour-status",
+  "expected_schema": 1,
+  "expected_services": [
+    {
+      "protocol": "wireguard",
+      "role": "entry",
+      "state": "UP"
+    },
+    {
+      "protocol": "amneziawg",
+      "role": "entry",
+      "state": "DEGRADED"
+    },
+    {
+      "protocol": "vless",
+      "role": "entry",
+      "state": "DOWN"
+    },
+    {
+      "protocol": "hysteria2",
+      "role": "entry",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "openvpn",
+      "role": "entry",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "wireguard",
+      "role": "exit",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "amneziawg",
+      "role": "exit",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "vless",
+      "role": "exit",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "hysteria2",
+      "role": "exit",
+      "state": "UNKNOWN"
+    },
+    {
+      "protocol": "openvpn",
+      "role": "exit",
+      "state": "UNKNOWN"
+    }
+  ],
+  "expected_version": 44,
+  "fixture_file_sha256": "e1d71e201649408943ab7037320c9e0d926d05e02c0bb56e78b2ac17b0c2e8f2",
+  "fixture_schema": 1,
+  "max_measurement_age_seconds": 300,
+  "provenance": "Python server pure functions; public RFC8032 section7.1 TEST1 synthetic key",
+  "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "server_source_sha256": {
+    "client_api/contracts/client-notices.schema.json": "e4f42ad85c6b947f576ee850a2c21ded1574596b18a085a00a3df2930366fd32",
+    "client_api/contracts/client-status.schema.json": "034dc0a38fff8a572ab822d3b9cc45e4c2b0bda13ba16bca6b09ed513a3189cb",
+    "client_api/manifest_crypto.py": "d8e983fb800a34058b801f2bcfa4922aeea2ef780b95a3b571f205b8dc1c9da2",
+    "client_api/notices.py": "b2dfe893ba5f60ac0b52dcfce550f807853eb8945bb27762b4e098d6d069bb2a",
+    "client_api/status_contract.py": "b118d297b5848b2e700f3395594d40120357a40858181d9da1ec43f8994265f7"
+  },
+  "signing_key_id": "rfc8032-w1-c3-test",
+  "source_refs": {
+    "canonical": "client_api/status_contract.py:124",
+    "payload": "client_api/status_contract.py:26",
+    "shape": "client_api/status_contract.py:89"
+  },
+  "synthetic_source_samples": [
+    {
+      "checked_at": "2026-10-08T12:00:00Z",
+      "ok": true,
+      "protocol": "wireguard",
+      "role": "entry"
+    },
+    {
+      "checked_at": "2026-10-08T12:00:00Z",
+      "ok": true,
+      "protocol": "amneziawg",
+      "resource_degraded": true,
+      "role": "entry"
+    },
+    {
+      "checked_at": "2026-10-08T12:00:00Z",
+      "ok": false,
+      "protocol": "vless",
+      "role": "entry"
+    },
+    {
+      "checked_at": "2026-10-08T11:54:59Z",
+      "ok": true,
+      "protocol": "hysteria2",
+      "role": "entry"
+    },
+    {
+      "checked_at": "2026-10-08T12:00:01Z",
+      "ok": true,
+      "protocol": "openvpn",
+      "role": "entry"
+    }
+  ],
+  "verification_time": "2026-10-08T12:01:00Z"
+}

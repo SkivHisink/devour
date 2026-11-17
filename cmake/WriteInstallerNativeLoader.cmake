@@ -1,0 +1,5 @@
+if(NOT EXISTS "${DLL}" OR NOT EXISTS "${TEMPLATE}" OR OUTPUT STREQUAL "")
+    message(FATAL_ERROR "Installer native helper inputs missing")
+endif()
+file(SHA256 "${DLL}" DEVOUR_INSTALLER_NATIVE_SHA256)
+configure_file("${TEMPLATE}" "${OUTPUT}" @ONLY NEWLINE_STYLE CRLF)

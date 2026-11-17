@@ -1,0 +1,94 @@
+diff --git a/option/tls.go b/option/tls.go
+index 31339732..0344b19c 100644
+--- a/option/tls.go
++++ b/option/tls.go
+@@ -107,6 +107,7 @@ type OutboundTLSOptions struct {
+ 	Certificate                badoption.Listable[string]          `json:"certificate,omitempty"`
+ 	CertificatePath            string                              `json:"certificate_path,omitempty"`
+ 	CertificatePublicKeySHA256 badoption.Listable[[]byte]          `json:"certificate_public_key_sha256,omitempty"`
++	DevourCertificateSHA256    badoption.Listable[[]byte]          `json:"-"`
+ 	ClientCertificate          badoption.Listable[string]          `json:"client_certificate,omitempty"`
+ 	ClientCertificatePath      string                              `json:"client_certificate_path,omitempty"`
+ 	ClientKey                  badoption.Listable[string]          `json:"client_key,omitempty"`
+diff --git a/common/tls/std_client.go b/common/tls/std_client.go
+index 4f092278..83fce40b 100644
+--- a/common/tls/std_client.go
++++ b/common/tls/std_client.go
+@@ -112,7 +112,8 @@ func NewSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 		}
+ 	}
+ 	if len(options.CertificatePublicKeySHA256) > 0 {
+-		if len(options.Certificate) > 0 || options.CertificatePath != "" {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" ||
++			len(options.DevourCertificateSHA256) > 0 {
+ 			return nil, E.New("certificate_public_key_sha256 is conflict with certificate or certificate_path")
+ 		}
+ 		tlsConfig.InsecureSkipVerify = true
+@@ -121,6 +122,17 @@ func NewSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 			return verifyPublicKeySHA256(options.CertificatePublicKeySHA256, rawCerts, tlsConfig.Time)
+ 		}
+ 	}
++	if len(options.DevourCertificateSHA256) > 0 {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" ||
++			len(options.CertificatePublicKeySHA256) > 0 {
++			return nil, E.New("Devour certificate pin conflicts with another certificate verifier")
++		}
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
++			return verifyDevourCertificateSHA256(
++				options.DevourCertificateSHA256, rawCerts)
++		}
++	}
+ 	if len(options.ALPN) > 0 {
+ 		tlsConfig.NextProtos = options.ALPN
+ 	}
+@@ -240,3 +252,19 @@ func verifyPublicKeySHA256(knownHashValues [][]byte, rawCerts [][]byte, timeFunc
+ 	}
+ 	return E.New("unrecognized remote public key: ", base64.StdEncoding.EncodeToString(hashValue[:]))
+ }
++
++func verifyDevourCertificateSHA256(knownHashValues [][]byte, rawCerts [][]byte) error {
++	if len(rawCerts) == 0 {
++		return E.New("remote certificate chain is empty")
++	}
++	hashValue := sha256.Sum256(rawCerts[0])
++	for _, value := range knownHashValues {
++		if len(value) == sha256.Size && bytes.Equal(value, hashValue[:]) {
++			return nil
++		}
++	}
++	return E.New(
++		"unrecognized remote certificate: ",
++		base64.StdEncoding.EncodeToString(hashValue[:]),
++	)
++}
+diff --git a/common/tls/utls_client.go b/common/tls/utls_client.go
+index a6a20da1..de52f96e 100644
+--- a/common/tls/utls_client.go
++++ b/common/tls/utls_client.go
+@@ -170,5 +170,6 @@ func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 	if len(options.CertificatePublicKeySHA256) > 0 {
+-		if len(options.Certificate) > 0 || options.CertificatePath != "" {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" ||
++			len(options.DevourCertificateSHA256) > 0 {
+ 			return nil, E.New("certificate_public_key_sha256 is conflict with certificate or certificate_path")
+ 		}
+ 		tlsConfig.InsecureSkipVerify = true
+@@ -177,6 +178,17 @@ func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 			return verifyPublicKeySHA256(options.CertificatePublicKeySHA256, rawCerts, tlsConfig.Time)
+ 		}
+ 	}
++	if len(options.DevourCertificateSHA256) > 0 {
++		if len(options.Certificate) > 0 || options.CertificatePath != "" ||
++			len(options.CertificatePublicKeySHA256) > 0 {
++			return nil, E.New("Devour certificate pin conflicts with another certificate verifier")
++		}
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
++			return verifyDevourCertificateSHA256(
++				options.DevourCertificateSHA256, rawCerts)
++		}
++	}
+ 	if len(options.ALPN) > 0 {
+ 		tlsConfig.NextProtos = options.ALPN
+ 	}

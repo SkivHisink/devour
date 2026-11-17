@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Devour
+Comment=Connect to a Devour-managed VPN profile
+Exec=Devour
+TryExec=Devour
+Icon=network-vpn
+Terminal=false
+StartupNotify=true
+Categories=Network;Security;
+Keywords=VPN;WireGuard;AmneziaWG;Xray;Hysteria2;OpenVPN;

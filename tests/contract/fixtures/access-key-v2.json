@@ -1,0 +1,55 @@
+{
+  "format": "devour.access-key.v2",
+  "vectors": [
+    {
+      "wire": "G004-1061-050R-3GG2-8A1C-60T3-GFSC-0721-S0ZC-E7DW",
+      "secretHex": "000102030405060708090a0b0c0d0e0f",
+      "endpoints": [
+        "https://203.0.113.7:8443"
+      ],
+      "key_id": "1f8b71887e8f5873f8ed9fe27f89c997",
+      "verifier_x": "gyxMqkw_S-gCqhQmavadRDY01imG_xOwYqDVzzrwszQ",
+      "payloadBits": 178,
+      "checksum": 116591,
+      "paddingBits": 2
+    },
+    {
+      "wire": "G004-1061-050R-3GG2-8A1C-60T3-GFSC-0721-S0ZF-336S-0K06-XXDE-Y0",
+      "secretHex": "000102030405060708090a0b0c0d0e0f",
+      "endpoints": [
+        "https://203.0.113.7:8443",
+        "https://198.51.100.19:443"
+      ],
+      "key_id": "1f8b71887e8f5873f8ed9fe27f89c997",
+      "verifier_x": "gyxMqkw_S-gCqhQmavadRDY01imG_xOwYqDVzzrwszQ",
+      "payloadBits": 226,
+      "checksum": 879548,
+      "paddingBits": 4
+    },
+    {
+      "wire": "QZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZR0-005Y-QZZY-WTCR",
+      "secretHex": "ffffffffffffffffffffffffffffffff",
+      "endpoints": [
+        "https://192.0.2.250:65535"
+      ],
+      "key_id": "6938d8f5c7b20743eb405d91fd3514bc",
+      "verifier_x": "NlURd02Bpo2S4THDowdX3JkeMuvyQGZCNvo0AMqv31M",
+      "payloadBits": 178,
+      "checksum": 760422,
+      "paddingBits": 2
+    },
+    {
+      "wire": "G000-0000-0000-0000-0000-0000-00R0-0040-8007-5G0W-FYZZ-ZY0K-J0",
+      "secretHex": "00000000000000000000000000000000",
+      "endpoints": [
+        "https://192.0.2.1:1",
+        "https://203.0.113.254:65535"
+      ],
+      "key_id": "422cf5346b227c8958becadb82b79504",
+      "verifier_x": "_79Ok5RRU1glENtxGtxOQkgISXCaAqTQdUKY7RptxHM",
+      "payloadBits": 226,
+      "checksum": 918756,
+      "paddingBits": 4
+    }
+  ]
+}

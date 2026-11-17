@@ -1,0 +1,16 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace devour::app::version {
+
+// Core version: the Client API contract and update checks use only this.
+inline constexpr std::string_view String = "@PROJECT_VERSION@";
+// Shown to people: <core>-<platform>-<platform UI version> on mobile builds.
+inline constexpr std::string_view Display = "@DEVOUR_DISPLAY_VERSION@";
+inline constexpr std::uint32_t Major = @PROJECT_VERSION_MAJOR@;
+inline constexpr std::uint32_t Minor = @PROJECT_VERSION_MINOR@;
+inline constexpr std::uint32_t Patch = @PROJECT_VERSION_PATCH@;
+
+} // namespace devour::app::version

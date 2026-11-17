@@ -1,0 +1,22 @@
+{
+  "audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "diagnostics": {
+    "as_of": "2026-10-08T12:00:00Z",
+    "expires_at": "2026-10-15T12:00:00Z",
+    "request_sha256": "c1dcb47a7c870a6b76db3222ac819d291b5322770a0bd78e5378693fd3ecae21",
+    "ticket": "RB-FIXTURE20261008C5"
+  },
+  "expires_at": "2026-10-08T12:05:00Z",
+  "issued_at": "2026-10-08T12:00:00Z",
+  "kind": "devour-diagnostics-ticket",
+  "schema": 1,
+  "signature": {
+    "alg": "ed25519",
+    "canonicalization": "devour-json-v1",
+    "key_id": "rfc8032-w1-c4-c5-test",
+    "value": "cDdV7gUWwJkriVMX0EJIjBWiedWrCdjEOOC0SOvduXBozHv+GJY+i4zHlv8eDUc+y/oHL8EM6hjzxLvjv2gqCw=="
+  },
+  "source_publication_version": 0,
+  "source_revision": 0,
+  "version": 46
+}

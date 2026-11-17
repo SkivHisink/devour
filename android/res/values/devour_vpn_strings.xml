@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="devour_vpn_channel_name">Devour connection</string>
+    <string name="devour_vpn_channel_description">Status of the active Devour connection</string>
+    <string name="devour_vpn_notification_title">Devour</string>
+    <string name="devour_vpn_notification_text">VPN protection is active</string>
+    <string name="devour_vpn_disconnect">Disconnect</string>
+    <string name="devour_vpn_profile_expired">VPN stopped because the connection profile expired or could not be validated. Open Devour to refresh it and reconnect.</string>
+</resources>

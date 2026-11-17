@@ -1,0 +1,318 @@
+[
+  {
+    "version": "0.3.45",
+    "msiSHA256": "6ed24ba973863901ee7ec1bf2631bae633fe467d73b0e804fc9f124f15ce5f5c",
+    "readOnly": true,
+    "executed": false,
+    "customActions": [
+      [
+        "DevourCaptionUpdate",
+        "51",
+        "DEVOUR_SETUP_CAPTION",
+        "[ProductName] Update"
+      ],
+      [
+        "DevourHeadingUpdateFrom",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "Update [ProductName] from version [DEVOUR_INSTALLED_VERSION] to [ProductVersion]"
+      ],
+      [
+        "DevourHeadingUpdate",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "Update [ProductName] to version [ProductVersion]"
+      ],
+      [
+        "DevourHeadingReinstall",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "[ProductName] [ProductVersion] is already installed. Click Repair to reinstall it."
+      ],
+      [
+        "DevourButtonUpdate",
+        "51",
+        "DEVOUR_INSTALL_BUTTON",
+        "&Update"
+      ],
+      [
+        "DevourButtonReinstall",
+        "51",
+        "DEVOUR_INSTALL_BUTTON",
+        "Re&pair"
+      ],
+      [
+        "DevourLaunchApplication",
+        "226",
+        "CM_DP_bin",
+        "\"[INSTALL_ROOT]bin\\Devour.exe\""
+      ],
+      [
+        "SetDevourProvisionService",
+        "51",
+        "DevourProvisionService",
+        "\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"[INSTALL_ROOT]install-devour.ps1\" -AcknowledgeUnsignedCanary -WireGuardOnly -TargetUserSid [UserSID] -LogPath \"[CommonAppDataFolder]Devour\\install.log\""
+      ],
+      [
+        "DevourProvisionService",
+        "3073",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ],
+      [
+        "SetDevourRemoveService",
+        "51",
+        "DevourRemoveService",
+        "\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"[INSTALL_ROOT]provision-agent.ps1\" -Uninstall -CleanupAgentExecutable \"[INSTALL_ROOT]bin\\devour-vpn-agent.exe\""
+      ],
+      [
+        "DevourRemoveService",
+        "3073",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ],
+      [
+        "DevourCloseApplication",
+        "65",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ]
+    ],
+    "sequences": [
+      [
+        "SetDevourProvisionService",
+        "NOT REMOVE~=\"ALL\"",
+        "6598"
+      ],
+      [
+        "DevourProvisionService",
+        "NOT REMOVE~=\"ALL\"",
+        "6599"
+      ],
+      [
+        "SetDevourRemoveService",
+        "REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE",
+        "3498"
+      ],
+      [
+        "DevourRemoveService",
+        "REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE",
+        "3499"
+      ],
+      [
+        "DevourCloseApplication",
+        "",
+        "1399"
+      ],
+      [
+        "InstallFiles",
+        "",
+        "4000"
+      ],
+      [
+        "RemoveExistingProducts",
+        "",
+        "1501"
+      ],
+      [
+        "InstallInitialize",
+        "",
+        "1500"
+      ],
+      [
+        "InstallFinalize",
+        "",
+        "6600"
+      ]
+    ],
+    "components": [
+      [
+        "CM_CP_bin.devour_vpn_agent.exe",
+        "{50149553-A80D-5116-89EC-D9BBA82FC4F6}",
+        "CM_DP_bin",
+        "CM_FP_bin.devour_vpn_agent.exe"
+      ],
+      [
+        "CM_CP_install_devour.ps1",
+        "{41221368-F0AD-5377-ABBC-20E90CBFE8CF}",
+        "INSTALL_ROOT",
+        "CM_FP_install_devour.ps1"
+      ],
+      [
+        "CM_CP_provision_agent.ps1",
+        "{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}",
+        "INSTALL_ROOT",
+        "CM_FP_provision_agent.ps1"
+      ]
+    ]
+  },
+  {
+    "version": "0.3.46",
+    "msiSHA256": "83b585e3f031f92ae900d3a986d1dbb5880032c5e6b89114189a844fa7505ebc",
+    "readOnly": true,
+    "executed": false,
+    "customActions": [
+      [
+        "DevourCaptionUpdate",
+        "51",
+        "DEVOUR_SETUP_CAPTION",
+        "[ProductName] Update"
+      ],
+      [
+        "DevourHeadingUpdateFrom",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "Update [ProductName] from version [DEVOUR_INSTALLED_VERSION] to [ProductVersion]"
+      ],
+      [
+        "DevourHeadingUpdate",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "Update [ProductName] to version [ProductVersion]"
+      ],
+      [
+        "DevourHeadingReinstall",
+        "51",
+        "DEVOUR_WELCOME_HEADING",
+        "[ProductName] [ProductVersion] is already installed. Click Repair to reinstall it."
+      ],
+      [
+        "DevourButtonUpdate",
+        "51",
+        "DEVOUR_INSTALL_BUTTON",
+        "&Update"
+      ],
+      [
+        "DevourButtonReinstall",
+        "51",
+        "DEVOUR_INSTALL_BUTTON",
+        "Re&pair"
+      ],
+      [
+        "DevourLaunchApplication",
+        "226",
+        "CM_DP_bin",
+        "\"[INSTALL_ROOT]bin\\Devour.exe\""
+      ],
+      [
+        "SetDevourProvisionService",
+        "51",
+        "DevourProvisionService",
+        "\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"[INSTALL_ROOT]install-devour.ps1\" -AcknowledgeUnsignedCanary -WireGuardOnly -TargetUserSid [UserSID] -LogPath \"[CommonAppDataFolder]Devour\\install.log\""
+      ],
+      [
+        "DevourProvisionService",
+        "3073",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ],
+      [
+        "SetDevourPrepareRollbackState",
+        "51",
+        "DevourPrepareRollbackState",
+        "\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"[INSTALL_ROOT]provision-agent.ps1\" -PrepareRollbackStateOnly"
+      ],
+      [
+        "DevourPrepareRollbackState",
+        "3073",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ],
+      [
+        "SetDevourRemoveService",
+        "51",
+        "DevourRemoveService",
+        "\"[System64Folder]WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"[INSTALL_ROOT]provision-agent.ps1\" -Uninstall -CleanupAgentExecutable \"[INSTALL_ROOT]bin\\devour-vpn-agent.exe\""
+      ],
+      [
+        "DevourRemoveService",
+        "3073",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ],
+      [
+        "DevourCloseApplication",
+        "65",
+        "Wix4UtilCA_X64",
+        "WixQuietExec"
+      ]
+    ],
+    "sequences": [
+      [
+        "SetDevourProvisionService",
+        "NOT REMOVE~=\"ALL\"",
+        "6598"
+      ],
+      [
+        "DevourProvisionService",
+        "NOT REMOVE~=\"ALL\"",
+        "6599"
+      ],
+      [
+        "SetDevourPrepareRollbackState",
+        "REMOVE~=\"ALL\"",
+        "3497"
+      ],
+      [
+        "DevourPrepareRollbackState",
+        "REMOVE~=\"ALL\"",
+        "3498"
+      ],
+      [
+        "SetDevourRemoveService",
+        "REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE",
+        "3496"
+      ],
+      [
+        "DevourRemoveService",
+        "REMOVE~=\"ALL\" AND NOT UPGRADINGPRODUCTCODE",
+        "3499"
+      ],
+      [
+        "DevourCloseApplication",
+        "",
+        "1399"
+      ],
+      [
+        "InstallFiles",
+        "",
+        "4000"
+      ],
+      [
+        "RemoveExistingProducts",
+        "",
+        "1501"
+      ],
+      [
+        "InstallInitialize",
+        "",
+        "1500"
+      ],
+      [
+        "InstallFinalize",
+        "",
+        "6600"
+      ]
+    ],
+    "components": [
+      [
+        "CM_CP_bin.devour_vpn_agent.exe",
+        "{50149553-A80D-5116-89EC-D9BBA82FC4F6}",
+        "CM_DP_bin",
+        "CM_FP_bin.devour_vpn_agent.exe"
+      ],
+      [
+        "CM_CP_install_devour.ps1",
+        "{41221368-F0AD-5377-ABBC-20E90CBFE8CF}",
+        "INSTALL_ROOT",
+        "CM_FP_install_devour.ps1"
+      ],
+      [
+        "CM_CP_provision_agent.ps1",
+        "{1B48A373-A9F2-5FF1-83A1-2D69DF4F5DCD}",
+        "INSTALL_ROOT",
+        "CM_FP_provision_agent.ps1"
+      ]
+    ]
+  }
+]

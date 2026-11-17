@@ -1,0 +1,50 @@
+{
+  "canonical_signed_sha256": "b132f7f9d2203f0f8fd3c226e65e689dcfce77ff08be375899071a036cde00c0",
+  "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-notices\",\"locale\":\"ru\",\"notices\":[{\"action\":{\"kind\":\"open_url\",\"url\":\"https://support.example.com/fixture-notice?view=public\"},\"ends_at\":\"2026-10-08T13:00:00Z\",\"id\":\"fixture-maintenance\",\"revision\":2,\"severity\":\"warning\",\"starts_at\":\"2026-10-08T11:00:00Z\",\"target\":{\"app_lt\":\"0.4.0\",\"entries\":[\"entry_fixture\"],\"exits\":[\"exit_fixture\"],\"protocols\":[\"wireguard\"]},\"text_b64\":\"0J/Qu9Cw0L3QvtCy0L7QtSDQvtCx0YHQu9GD0LbQuNCy0LDQvdC40LUg0YPRh9C10LHQvdC+0LPQviDRgdC10YDQstC40YHQsC4=\"},{\"action\":null,\"ends_at\":\"2026-10-08T13:00:00Z\",\"id\":\"fixture-information\",\"revision\":2,\"severity\":\"info\",\"starts_at\":\"2026-10-08T11:00:00Z\",\"target\":{\"app_lt\":null,\"entries\":[],\"exits\":[],\"protocols\":[]},\"text_b64\":\"0KPRh9C10LHQvdC+0LUg0L7QsdGK0Y/QstC70LXQvdC40LU6INGB0L7QtdC00LjQvdC10L3QuNC1INC/0YDQvtCy0LXRgNGP0LXRgtGB0Y8g0LvQvtC60LDQu9GM0L3Qvi4=\"}],\"schema\":1,\"source_publication_version\":9,\"source_revision\":7,\"version\":43}",
+  "canonical_unsigned_sha256": "8c0c6eb9cf916f102de8bb0349847e982dfc3d1d5ab53f0889ff398c9d82570b",
+  "device_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "expected_decoded_texts": {
+    "fixture-information": "\u0423\u0447\u0435\u0431\u043d\u043e\u0435 \u043e\u0431\u044a\u044f\u0432\u043b\u0435\u043d\u0438\u0435: \u0441\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u0442\u0441\u044f \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u043e.",
+    "fixture-maintenance": "\u041f\u043b\u0430\u043d\u043e\u0432\u043e\u0435 \u043e\u0431\u0441\u043b\u0443\u0436\u0438\u0432\u0430\u043d\u0438\u0435 \u0443\u0447\u0435\u0431\u043d\u043e\u0433\u043e \u0441\u0435\u0440\u0432\u0438\u0441\u0430."
+  },
+  "expected_etag": "\"b132f7f9d2203f0f8fd3c226e65e689dcfce77ff08be375899071a036cde00c0\"",
+  "expected_kind": "devour-notices",
+  "expected_locale": "ru",
+  "expected_notice_ids": [
+    "fixture-maintenance",
+    "fixture-information"
+  ],
+  "expected_schema": 1,
+  "expected_version": 43,
+  "fixture_file_sha256": "8c57b6cc456294b96313087bf12d099c38aa6fae25c783016585472640275c88",
+  "fixture_schema": 1,
+  "matching_context": {
+    "app_version": "0.3.47",
+    "keys": [
+      {
+        "entry": "entry_fixture",
+        "exit": "exit_fixture",
+        "protocol": "wireguard"
+      }
+    ]
+  },
+  "provenance": "Python server pure functions; public RFC8032 section7.1 TEST1 synthetic key",
+  "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "server_source_sha256": {
+    "client_api/contracts/client-notices.schema.json": "e4f42ad85c6b947f576ee850a2c21ded1574596b18a085a00a3df2930366fd32",
+    "client_api/contracts/client-status.schema.json": "034dc0a38fff8a572ab822d3b9cc45e4c2b0bda13ba16bca6b09ed513a3189cb",
+    "client_api/manifest_crypto.py": "d8e983fb800a34058b801f2bcfa4922aeea2ef780b95a3b571f205b8dc1c9da2",
+    "client_api/notices.py": "b2dfe893ba5f60ac0b52dcfce550f807853eb8945bb27762b4e098d6d069bb2a",
+    "client_api/status_contract.py": "b118d297b5848b2e700f3395594d40120357a40858181d9da1ec43f8994265f7"
+  },
+  "signing_key_id": "rfc8032-w1-c3-test",
+  "source_refs": {
+    "action": "client_api/notices.py:507",
+    "payload": "client_api/notices.py:164",
+    "shape": "client_api/notices.py:230",
+    "target": "client_api/notices.py:345",
+    "text": "client_api/notices.py:201"
+  },
+  "verification_time": "2026-10-08T12:01:00Z"
+}

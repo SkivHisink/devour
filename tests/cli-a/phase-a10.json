@@ -1,0 +1,159 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a10",
+  "label": "cli-a10",
+  "aggregateTarget": "devour_cli_a10_tests",
+  "prerequisite": "Canonical A9 AFTER and fresh A10 BEFORE 328 PASS/15 FAIL/68 NOT_EXECUTED of411; no waiver or allowed-failure list",
+  "environment": "Host PC inert services and in-process API/agent transports only; test-owned temporary roots; no GUI/daemon/agent/service start, native helper, installation or live network; A8 trust/pins unchanged; native acceptance remains A12 NOT_EXECUTED and shipped GUI remains in-process until A13",
+  "tests": [
+    {
+      "name": "cli-a10.account-key-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "account-key-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimeAccountWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runAccountWorkflows",
+        "poolWorkflows",
+        "lifecycleWorkflows",
+        "accountTransitions",
+        "blockedStageStop",
+        "centralPoolWorkflows"
+      ],
+      "evidence": "Actual RuntimeAccountCommands::execute/completion (src/client_runtime/RuntimeAccountCommands.cpp:128,94) and RuntimeKeyPool use existing lifecycle/account/catalog services with private synthetic input, admitted protected-store contracts and inert lower transports. Assertions bind activation/recovery/import, account transitions, pool list/select/remove, exact staged-child receipt and Stop revocation of blocked preparation; unsupported export requires a concrete typed source reason. Execution evidence is the preserved built RED and subsequent raw results under out/diag/cli-a10; metadata is not execution proof.",
+      "a12NotExecuted": "A12 native current-user DPAPI/key-pool/account restart, locked/unloaded profile behavior, live enrollment/recovery/import providers and actual engine preparation after connected account/key transitions remain NOT_EXECUTED. The source services are RuntimeAccountCommands::execute/completion (src/client_runtime/RuntimeAccountCommands.cpp:128,94), RuntimeKeyPool and the existing ClientLifecycleController/ClientAccounts writers; their injected store/transport proof does not establish installed multi-process ownership or provider acceptance."
+    },
+    {
+      "name": "cli-a10.route-protocol-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "route-protocol-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimeWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main",
+        "routeWorkflows"
+      ],
+      "evidence": "routeWorkflows drives RuntimeCommands::route/query (src/client_runtime/RuntimeCommands.cpp:244,381), the real A3/A4 intent transaction, existing orchestrator and inert lower agent. Assertions require one exact receipt-matched protocol transaction, durable desired intent, refusal of stale route CAS and unsupported protocol despite old Online, and same-ID replay without another Connect. First raw RED and all subsequent raw CTest results remain in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 actual WireGuard/AmneziaWG/Xray/Hysteria2 execution, live entry/exit/protocol handover and failed-switch retention, authenticated native request/core/service generations, egress/DNS/IPv4/IPv6 coverage and protected reconnect remain NOT_EXECUTED. RuntimeCommands::route/query (src/client_runtime/RuntimeCommands.cpp:244,381) and ClientOrchestrator::runtimeStart (src/client_runtime/ClientOrchestratorRuntimeIntent.cpp:116) are exercised with injected receipts, not installed engine or network acceptance."
+    },
+    {
+      "name": "cli-a10.protection-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "protection-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimePolicyWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runProtectionWorkflows"
+      ],
+      "evidence": "runProtectionWorkflows calls RuntimePolicyCommands::protectionCommand/completion (src/client_runtime/RuntimePolicyCommands.cpp:179,246) and existing ProtectionController admission with inert lower results. Normal/NoBlocking/Strict, explicit pause consent/deadline, resume/release, refused/stale/revoked work and typed retained or unknown outcomes are checked through actual controller effects; existing protection guards are unchanged. Built RED and each subsequent raw result are retained in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 native protection coordinator/WFP/firewall effects, real pause deadline across suspend/restart, retained protection after IPC loss and physical release of blocking in Normal/NoBlocking/Strict remain NOT_EXECUTED. RuntimePolicyCommands::protectionCommand (src/client_runtime/RuntimePolicyCommands.cpp:246) delegates the unchanged ProtectionController requestProtectionMode/requestPause/requestResume/requestRelease path (app/ProtectionController.cpp:306,324,336,344); inert acknowledgements are not native guard or internet-opening evidence."
+    },
+    {
+      "name": "cli-a10.split-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "split-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimePolicyWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runSplitWorkflows"
+      ],
+      "evidence": "runSplitWorkflows exercises RuntimePolicyCommands::splitCommand (src/client_runtime/RuntimePolicyCommands.cpp:289) and SplitTunnelController::applyRuntimeDraft (app/SplitTunnelController.cpp:289), with real canonical QSettings files in a fixture root and explicit inert policy admission. Site/app mode/add/remove, Apply/Discard/CAS, concurrent existing GUI draft changes, Stop during admission and precise missing-backend/unsupported-engine refusal are checked without claiming active native routing. Raw RED and all later results remain in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 actual OS route/WFP/executable identity and PID-reuse effects for site/app bypass or inverse policies, live per-engine split coverage and leak behavior remain NOT_EXECUTED. SplitTunnelController::applyRuntimeDraft (app/SplitTunnelController.cpp:289) is verified only through its admitted candidate and fixture store; unavailable protocol or missing acknowledged backend cases from RuntimePolicyCommands::splitCommand (src/client_runtime/RuntimePolicyCommands.cpp:289) remain typed unavailable rather than simulated active routing."
+    },
+    {
+      "name": "cli-a10.local-network-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "local-network-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimePresentationWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runLocalNetworkWorkflows",
+        "auxiliaryWorkflows"
+      ],
+      "evidence": "RuntimePresentationCommands::rooms/completion (src/client_runtime/RuntimePresentationCommands.cpp:138,314) drives existing operator and OwnLocalNetworkController services, actual own-client signing/enrollment with in-process transport, private Join/Create/Close and authenticated roster/route barriers. auxiliaryWorkflows uses the existing serialized OpenVPN LAN worker and exact accepted/completed mutation receipt (src/client_runtime/ClientOrchestrator.cpp:1357), proving Connect/Stop/release and rejection cannot complete from generic connected state or status polls. Physical LAN and protected invitation export have distinct source-bound unavailable results. First RED and raw later results remain in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 live operator/own room servers, real peer authentication and roster deployment/expiry into routes, peer reachability and native auxiliary OpenVPN TLS/engine/protection effects remain NOT_EXECUTED. Source boundaries are RuntimePresentationCommands::rooms/completion (src/client_runtime/RuntimePresentationCommands.cpp:138,314), OwnLocalNetworkController rosterAuthenticated/routesApplied and ClientOrchestrator::requestOpenVpnLanOperation (src/client_runtime/ClientOrchestrator.cpp:1357). Physical-LAN allow/deny has no current backend and protected invitation export lacks a secure destination adapter; neither is established by room or auxiliary success."
+    },
+    {
+      "name": "cli-a10.presentation-workflows",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "presentation-workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimePresentationWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runPresentationWorkflows"
+      ],
+      "evidence": "runPresentationWorkflows checks RuntimeLanguagePreferences::set (src/client_runtime/RuntimeLanguagePreferences.cpp:41) against the shared GUI writer/revision and real fixture QSettings; RuntimeLogReader::read (src/client_runtime/RuntimeLogReader.cpp:21) against successful actual bounded DiagnosticLog sink writes, sanitized uint64 JSONL export and cursor restart/retention gaps; and RuntimePresentationCommands::diagnostics/completion (src/client_runtime/RuntimePresentationCommands.cpp:225,314) against real DiagnosticsSubmissionRuntime with inert native start/cancel. Reading never starts checks or submits, wrong/replayed jobs and old Results cannot complete. Built RED and all raw verification records remain in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 installed-user diagnostic directory/security and real-process log history/fault behavior, live DNS/egress diagnostic probes and authenticated provider submission/receipt, and GUI plus actual console processes observing one shared language revision remain NOT_EXECUTED. Source adapters are RuntimeLogReader::read (src/client_runtime/RuntimeLogReader.cpp:21), RuntimePresentationCommands::diagnostics (src/client_runtime/RuntimePresentationCommands.cpp:225) and RuntimeLanguagePreferences::set/shared AppPreferences writer (src/client_runtime/RuntimeLanguagePreferences.cpp:41; app/AppPreferences.cpp:163). Fixture sink bytes and injected check/cancel do not establish live probes, translated product TUI or shipped GUI remote cutover."
+    },
+    {
+      "name": "cli-a10.confirmation-policy",
+      "target": "devour_cli_confirmation_tests",
+      "command": [
+        "${BUILD_DIR}/devour_cli_confirmation_tests.exe",
+        "confirmation-policy"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/CliConfirmationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main",
+        "exactOneUseAndBackendEffect",
+        "exactBindingAndStaleness",
+        "stopPrecedesPendingConfirmation",
+        "cliConfirmedFlow",
+        "protocolAndTypedOutput"
+      ],
+      "evidence": "Actual A3/A4/A5 server/controller/settings effects exercise RuntimeCommands::effectBinding/execute (src/client_runtime/RuntimeCommands.cpp:102,113) through the real CLI review/consume flow. Tests bind exact effect/target/revision/operation/peer, one-use tokens, replay/changed/stale/modal bypass refusal, Stop precedence, strict typed output and secret/control redaction. Linked tests/unit/CliExportTests.cpp:85 verifies explicit sanitized NewOnly export bytes/receipt and fixture destination refusals. First built RED and every later raw result are retained in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 confirmation over the actual authenticated installed pipe with real principal/session/held-peer identities, two real console processes, real terminal keyboard/paste/no-echo review and native close/logoff restoration remain NOT_EXECUTED. RuntimeCommands::effectBinding/execute (src/client_runtime/RuntimeCommands.cpp:102,113), cli/CommandDispatcher and the in-process confirmation fixture establish token policy only. Fixture export security checks in tests/unit/CliExportTests.cpp:85 do not establish installed/foreign-session destination identity or native multi-process adversarial races."
+    },
+    {
+      "name": "cli-a10.intent-matched-completion",
+      "target": "devour_runtime_workflow_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_workflow_tests.exe",
+        "intent-matched-completion"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimeWorkflowTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main",
+        "intentCompletion"
+      ],
+      "evidence": "intentCompletion drives the real RuntimeCommands route/query and ordinary runtimeStop paths; exact operation receipts are contrasted with generic old Online and wrong-operation receipts. Linked tests/unit/RuntimeWorkflowJournalTests.cpp:216 covers protected workflow admission/codec, CAS/replay, Stop-revoked callbacks, exact internal parent/child origin, reconstruction outcome_unknown and retired IDs using the injected durable-I/O contract. No duplicate Connect or late completion may revive revoked desired intent. Built RED and every subsequent raw result remain in out/diag/cli-a10.",
+      "a12NotExecuted": "A12 real process crash/restart with the current-user DPAPI journal, native engine/agent receipt identity and core/service generations during failed handover, late OS callbacks after owner Stop, physical internet opening and Stop/release latency remain NOT_EXECUTED. RuntimeCommands::query (src/client_runtime/RuntimeCommands.cpp:381), ClientOrchestrator::runtimeStart/runtimeStop (src/client_runtime/ClientOrchestratorRuntimeIntent.cpp:116,180) and the MemoryRuntimeStorage-backed journal suite (tests/unit/RuntimeWorkflowJournalTests.cpp:216) provide source/inert proof only, not native recovery or reachability acceptance."
+    }
+  ]
+}

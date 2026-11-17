@@ -1,0 +1,20 @@
+# Qt's default deployment omits system-directory libraries and cannot discover
+# OpenSSL loaded with dlopen(). Complete the owner's explicit runtime closure
+# after Qt's QML/plugin deployment and pruning, then repair copied ELF RPATHs.
+# The agent is already identity-pinned; its bytes must never change here.
+include("@CMAKE_CURRENT_SOURCE_DIR@/cmake/LinuxRuntimeClosure.cmake")
+devour_deploy_linux_runtime_closure(
+    ROOT "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}"
+    LIBDIR "lib/devour"
+    BINDIR "@CMAKE_INSTALL_BINDIR@"
+    LIBEXECDIR "@CMAKE_INSTALL_LIBEXECDIR@"
+    ARCHITECTURE "@CMAKE_LIBRARY_ARCHITECTURE@"
+    PATCHELF "@DEVOUR_PATCHELF_EXECUTABLE@"
+    AGENT_SHA256 "@DEVOUR_LINUX_AGENT_EXPECTED_SHA256@"
+    TLS_SSL "@DEVOUR_LINUX_TLS_SSL_LIBRARY@"
+    TLS_SSL_SHA256 "@DEVOUR_LINUX_TLS_SSL_SHA256@"
+    TLS_CRYPTO "@DEVOUR_LINUX_TLS_CRYPTO_LIBRARY@"
+    TLS_CRYPTO_SHA256 "@DEVOUR_LINUX_TLS_CRYPTO_SHA256@"
+    TLS_LICENSE "@DEVOUR_LINUX_TLS_LICENSE@"
+    SEARCH_DIRS @DEVOUR_LINUX_RUNTIME_LIBRARY_DIRS@
+)

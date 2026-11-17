@@ -1,0 +1,13 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a1",
+  "label": "cli-a1",
+  "aggregateTarget": "devour_cli_a1_tests",
+  "runtimeTarget": "devour_client_runtime",
+  "configuration": "Windows desktop Release; headless consumer, runtime-only configuration deferred A2",
+  "tests": [
+    {"name": "cli-a1.headless-lifecycle", "target": "devour_client_runtime_headless_tests", "command": ["${BUILD_DIR}/devour_client_runtime_headless_tests.exe"], "safety": "inert", "source": "tests/cli-a/ClientRuntimeHeadlessTests.cpp", "checks": "QCoreApplication; production lifecycle Worker; passive construction; idle bootstrap; worker-affine shutdown twice; no optional effects"},
+    {"name": "cli-a1.headless-link-graph", "command": ["${PYTHON3}", "${SOURCE_DIR}/tests/cli-a/check_runtime_boundary.py", "--build", "${BUILD_DIR}", "--require-whole-archive"], "safety": "pure", "source": "tests/cli-a/check_runtime_boundary.py", "checks": "whole-archive production runtime resolves in actual generated executable link closure with Core/Network; excludes Gui/Qml/Quick/Widgets"},
+    {"name": "cli-a1.gui-link-negative-control", "command": ["${PYTHON3}", "${SOURCE_DIR}/tests/cli-a/check_runtime_boundary.py", "--build", "${BUILD_DIR}", "--consumer", "devour_key_pool_controller_tests.exe", "--expect-gui-rejection"], "safety": "pure", "source": "tests/cli-a/check_runtime_boundary.py", "checks": "same checker rejects existing GUI-linked consumer; no GUI executable is launched"}
+  ]
+}

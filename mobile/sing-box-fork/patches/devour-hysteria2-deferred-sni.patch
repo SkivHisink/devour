@@ -1,0 +1,103 @@
+diff --git a/option/hysteria2.go b/option/hysteria2.go
+--- a/option/hysteria2.go
++++ b/option/hysteria2.go
+@@ -112,13 +112,14 @@
+ type Hysteria2OutboundOptions struct {
+ 	DialerOptions
+ 	ServerOptions
+-	ServerPorts badoption.Listable[string] `json:"server_ports,omitempty"`
+-	HopInterval badoption.Duration         `json:"hop_interval,omitempty"`
+-	UpMbps      int                        `json:"up_mbps,omitempty"`
+-	DownMbps    int                        `json:"down_mbps,omitempty"`
+-	Obfs        *Hysteria2Obfs             `json:"obfs,omitempty"`
+-	Password    string                     `json:"password,omitempty"`
+-	Network     NetworkList                `json:"network,omitempty"`
++	DevourDeferSNI bool                       `json:"-"`
++	ServerPorts    badoption.Listable[string] `json:"server_ports,omitempty"`
++	HopInterval    badoption.Duration         `json:"hop_interval,omitempty"`
++	UpMbps         int                        `json:"up_mbps,omitempty"`
++	DownMbps       int                        `json:"down_mbps,omitempty"`
++	Obfs           *Hysteria2Obfs             `json:"obfs,omitempty"`
++	Password       string                     `json:"password,omitempty"`
++	Network        NetworkList                `json:"network,omitempty"`
+ 	OutboundTLSOptionsContainer
+ 	BrutalDebug bool `json:"brutal_debug,omitempty"`
+ }
+diff --git a/protocol/hysteria2/outbound.go b/protocol/hysteria2/outbound.go
+--- a/protocol/hysteria2/outbound.go
++++ b/protocol/hysteria2/outbound.go
+@@ -2,8 +2,8 @@
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"net"
+-	"os"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -14,6 +14,7 @@
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/protocol/tuic"
++	"github.com/sagernet/sing-box/devourmobile/deferredsni"
+ 	"github.com/sagernet/sing-quic/hysteria"
+ 	"github.com/sagernet/sing-quic/hysteria2"
+ 	"github.com/sagernet/sing/common"
+@@ -36,13 +37,19 @@
+ type Outbound struct {
+ 	outbound.Adapter
+ 	logger logger.ContextLogger
+-	client *hysteria2.Client
++	client *deferredsni.DeferredClient
+ }
+ 
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
+ 	options.UDPFragmentDefault = true
+ 	if options.TLS == nil || !options.TLS.Enabled {
+ 		return nil, C.ErrTLSRequired
++	}
++	if options.DevourDeferSNI {
++		if len(options.TLS.DevourCertificateSHA256) != 1 ||
++			len(options.TLS.DevourCertificateSHA256[0]) != sha256.Size {
++			return nil, E.New("deferred SNI requires a certificate pin")
++		}
+ 	}
+ 	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, common.PtrValueOrDefault(options.TLS))
+ 	if err != nil {
+@@ -65,7 +72,7 @@
+ 		return nil, err
+ 	}
+ 	networkList := options.Network.Build()
+-	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
++	clientOptions := hysteria2.ClientOptions{
+ 		Context:            ctx,
+ 		Dialer:             outboundDialer,
+ 		Logger:             logger,
+@@ -79,7 +86,13 @@
+ 		Password:           options.Password,
+ 		TLSConfig:          tlsConfig,
+ 		UDPDisabled:        !common.Contains(networkList, N.NetworkUDP),
+-	})
++	}
++	client, err := deferredsni.New(ctx, tlsConfig, options.Server, options.DevourDeferSNI,
++		func(clientCtx context.Context, config tls.Config) (deferredsni.Client, error) {
++			opts := clientOptions
++			opts.Context, opts.TLSConfig = clientCtx, config
++			return hysteria2.NewClient(opts)
++		})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -112,9 +125,9 @@
+ }
+ 
+ func (h *Outbound) InterfaceUpdated() {
+-	h.client.CloseWithError(E.New("network changed"))
++	h.client.Reset(E.New("network changed"))
+ }
+ 
+ func (h *Outbound) Close() error {
+-	return h.client.CloseWithError(os.ErrClosed)
++	return h.client.Close()
+ }

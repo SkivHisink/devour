@@ -1,0 +1,1772 @@
+#include "agent/LocalAgentVpnAgent.h"
+
+#include "agent/ProtocolDescriptor.h"
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace devour::agent {
+void LocalAgentVpnAgent::cancelPendingConnect() noexcept
+{
+    // This is intentionally the only cross-thread operation on the bridge.
+    // The IPC client owns its independently synchronized cancellation lane.
+    try { (void)client_.cancelConnect(); } catch (...) { }
+}
+
+void LocalAgentVpnAgent::setReconnectAuthority(std::optional<protection::Generation> authority) noexcept
+{
+    // A local request snapshot, set while the serial bridge is quiescent.
+    // Already dispatched operations retain their captured authority below.
+    reconnectAuthority_ = std::move(authority);
+}
+
+namespace {
+
+[[nodiscard]] std::string knownProtectionFailure(const std::string_view code)
+{
+    // The IPC adapter supplies only these fixed enum-derived names. Never
+    // promote arbitrary driver/process text over a typed error into the UI.
+    static constexpr std::array<std::string_view, 16> Known{
+        "protection_unavailable", "protection_unauthorized", "protection_machine_busy",
+        "protection_stale_generation", "protection_idempotency_conflict",
+        "protection_invalid_duration", "protection_strict_pause_unavailable",
+        "protection_clock_untrusted", "protection_profile_expired",
+        "protection_cleanup_required", "protection_durable_write_required",
+        "protection_native_stage_mismatch", "protection_recovery_required",
+        "protection_safe_mode_active", "protection_codec_invalid", "protection_overflow",
+    };
+    if (std::ranges::find(Known, code) == Known.end()) return {};
+    if (code == "protection_machine_busy") return "machine_busy";
+    if (code == "protection_cleanup_required") return "cleanup_required";
+    if (code == "protection_clock_untrusted") return "clock_untrusted";
+    if (code == "protection_profile_expired") return "profile_expired";
+    return std::string(code);
+}
+
+[[nodiscard]] bool knownNativeFailure(const std::string_view code) noexcept
+{
+    static constexpr std::array<std::string_view, 14U> Known{
+        "engine_exited", "engine_start_failure", "driver_upgrade_required",
+        "foreign_vpn_full_tunnel", "foreign_vpn_transport_unsupported",
+        "foreign_vpn_transport_untrusted", "foreign_vpn_inventory_unavailable",
+        "direct_lan_choice_unavailable", "direct_lan_snapshot_unavailable",
+        "connect_deadline_exceeded", "unauthorized", "certificate_pin_failure",
+        "adapter_operation_timeout", "userspace_retirement_debt"};
+    return std::ranges::find(Known, code) != Known.end();
+}
+
+[[nodiscard]] bool knownProbeDiagnostic(const std::string_view code) noexcept
+{
+    static constexpr std::array<std::string_view, 7U> Known{
+        "egress_probe_failed", "xray_probe_connect_failed", "xray_probe_send_failed",
+        "xray_probe_receive_failed", "xray_probe_tls_failed", "xray_probe_proxy_failed",
+        "xray_probe_response_invalid"};
+    return std::ranges::find(Known, code) != Known.end();
+}
+
+[[nodiscard]] failover::HealthSnapshot legacyProbeDiagnostic(const std::string_view code)
+{
+    // A 0.4.3 service omits native evidence on this diagnostic error. Preserve
+    // Unknown, including across repeated reads; only an established owned
+    // controller path may retain it. This cannot authenticate a new path.
+    failover::HealthSnapshot unknown;
+    unknown.telemetryAvailable = false;
+    unknown.peerStatisticsAvailable = false;
+    unknown.errorCode = code;
+    unknown.egressCheckFailed = true;
+    return unknown;
+}
+
+[[nodiscard]] std::string resultErrorCode(
+    const LocalAgentSessionResult& result)
+{
+    if (auto code = knownProtectionFailure(result.adapterErrorCode); !code.empty()) return code;
+    if (knownNativeFailure(result.adapterErrorCode) || knownProbeDiagnostic(result.adapterErrorCode))
+        return result.adapterErrorCode;
+    if (result.error != LocalAgentError::None) {
+        return std::string(localAgentErrorCode(result.error));
+    }
+    if (result.sessionError !=
+        LocalAgentSessionError::None) {
+        return std::string(
+            localAgentSessionErrorCode(
+                result.sessionError));
+    }
+    return "session_state_mismatch";
+}
+
+[[nodiscard]] failover::HealthSnapshot nativeFailureHealth(const std::string_view code)
+{
+    auto failure = failover::HealthSnapshot::hardFailureSample();
+    if (knownNativeFailure(code)) failure.errorCode = code;
+    return failure;
+}
+
+[[nodiscard]] std::string standbyErrorCode(
+    const LocalAgentStandbyResult& result)
+{
+    if (auto code = knownProtectionFailure(result.adapterErrorCode); !code.empty()) return code;
+    if (knownNativeFailure(result.adapterErrorCode) || knownProbeDiagnostic(result.adapterErrorCode))
+        return result.adapterErrorCode;
+    if (result.error != LocalAgentError::None) {
+        return std::string(localAgentErrorCode(result.error));
+    }
+    if (result.sessionError != LocalAgentSessionError::None) {
+        return std::string(
+            localAgentSessionErrorCode(result.sessionError));
+    }
+    if (!result.adapterErrorCode.empty()) {
+        return result.adapterErrorCode;
+    }
+    if (!result.status.detailCode.empty()) {
+        return result.status.detailCode;
+    }
+    return "standby_state_mismatch";
+}
+
+[[nodiscard]] std::string standbyErrorCode(
+    const LocalAgentPromotionResult& result)
+{
+    if (auto code = knownProtectionFailure(result.adapterErrorCode); !code.empty()) return code;
+    if (knownNativeFailure(result.adapterErrorCode) || knownProbeDiagnostic(result.adapterErrorCode))
+        return result.adapterErrorCode;
+    if (result.error != LocalAgentError::None) {
+        return std::string(localAgentErrorCode(result.error));
+    }
+    if (result.sessionError != LocalAgentSessionError::None) {
+        return std::string(
+            localAgentSessionErrorCode(result.sessionError));
+    }
+    if (!result.adapterErrorCode.empty()) {
+        return result.adapterErrorCode;
+    }
+    if (!result.status.detailCode.empty()) {
+        return result.status.detailCode;
+    }
+    return "standby_state_mismatch";
+}
+
+[[nodiscard]] bool completedStandbyRollback(
+    const LocalAgentPromotionResult& result,
+    const LocalAgentTunnelIdentity& expectedActive) noexcept
+{
+    // The named-pipe client exposes a payload only after the ACK receipt.
+    // Semantic promotion failure is final when rollback has durably retained
+    // this active identity and removed its reserve; it must not be retried.
+    return result.error == LocalAgentError::None &&
+        result.sessionError != LocalAgentSessionError::None &&
+        !result.promoted && !result.protectedTerminal &&
+        result.rollbackAttempted && result.rollbackSucceeded && result.oldActiveRetained &&
+        result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve &&
+        result.status.active == std::optional<LocalAgentTunnelIdentity>{expectedActive};
+}
+
+[[nodiscard]] bool canRequestProtectionRelease(
+    const LocalAgentSessionResult& result) noexcept
+{
+    return result.error == LocalAgentError::None &&
+        result.state == LocalAgentConnectionState::Disconnected &&
+        !result.selection.has_value();
+}
+
+[[nodiscard]] const ProtocolDescriptor* descriptorFor(
+    const failover::Candidate& candidate) noexcept
+{
+    return findProtocolDescriptor(candidate.protocol);
+}
+
+[[nodiscard]] bool isAmneziaWireGuardProtocol(
+    const failover::Candidate& candidate) noexcept
+{
+    const auto* descriptor = descriptorFor(candidate);
+    return descriptor != nullptr &&
+        descriptor->engine == ProtocolEngineKind::AmneziaWireGuard;
+}
+
+[[nodiscard]] failover::PathState pathStateForStandby(
+    const LocalAgentStandbyState state,
+    const std::optional<LocalAgentTunnelIdentity>& identity) noexcept
+{
+    switch (state) {
+    case LocalAgentStandbyState::Ready:
+        return identity.has_value() && identity->interfaceId != 0U
+            ? failover::PathState::Ready
+            : failover::PathState::Preparing;
+    case LocalAgentStandbyState::Preparing:
+        return failover::PathState::Preparing;
+    case LocalAgentStandbyState::Promoting:
+        return failover::PathState::Draining;
+    case LocalAgentStandbyState::ProtectedTerminal:
+        return failover::PathState::Failed;
+    case LocalAgentStandbyState::Dropping:
+    case LocalAgentStandbyState::Empty:
+    case LocalAgentStandbyState::Unavailable:
+        return failover::PathState::Stopped;
+    }
+    return failover::PathState::Failed;
+}
+
+[[nodiscard]] bool isFullIdentity(
+    const LocalAgentTunnelIdentity& identity) noexcept
+{
+    return isValidLocalAgentTunnelIdentity(identity, true);
+}
+
+} // namespace
+
+LocalAgentVpnAgent::LocalAgentVpnAgent(
+    LocalAgentVpnProfileBinding profile,
+    ILocalAgentClient& client,
+    client::IRequestIdGenerator& operationIds,
+    std::function<std::chrono::steady_clock::time_point()> healthClock)
+    : profile_(std::move(profile)),
+      client_(client),
+      operationIds_(operationIds),
+      healthClock_(healthClock ? std::move(healthClock) : [] { return std::chrono::steady_clock::now(); })
+{
+    if (profile_.profileId.empty() ||
+        profile_.deviceId.empty() ||
+        profile_.manifestVersion == 0U) {
+        throw std::invalid_argument(
+            "invalid local-agent VPN profile binding");
+    }
+}
+
+void LocalAgentVpnAgent::enableKillSwitch()
+{
+    // This is a failover-policy intent. The privileged adapter owns the
+    // actual WFP guard and will not report Connected before guarded commit.
+    protectionEnabled_ = true;
+}
+
+void LocalAgentVpnAgent::disableKillSwitch()
+{
+    // An explicit release never replays a connect whose answer was lost:
+    // stopping must not bring a tunnel up first.
+    if (stopCleanupPending_ || hasStandbyStopDebt()) {
+        disconnect();
+        if (stopCleanupPending_ || hasStandbyStopDebt()) {
+            return;
+        }
+    }
+    if (!resolvePendingDisconnect()) {
+        return;
+    }
+    lastResult_ = client_.sessionStatus();
+    applyObservedState(lastResult_);
+    if (lastResult_.error == LocalAgentError::None &&
+        (lastResult_.state == LocalAgentConnectionState::Connected ||
+         lastResult_.state == LocalAgentConnectionState::CleanupRequired)) {
+        // A session the caller holds no tunnel handle for: that lost connect,
+        // one the service applied although the caller saw it fail, or a
+        // teardown that ended in CleanupRequired after the caller already
+        // discarded its handle. End it in the service (a DisconnectSession
+        // also retries the cleanup) before any release is considered; the
+        // release below still requires a confirmed clean Disconnected.
+        disconnect();
+        if (pendingDisconnectKey_.has_value() ||
+            pendingStandbyDrop_.has_value() ||
+            reserve_.has_value()) {
+            return;
+        }
+        lastResult_ = client_.sessionStatus();
+        applyObservedState(lastResult_);
+    }
+    if (!canRequestProtectionRelease(lastResult_) ||
+        reserve_.has_value() || pendingStandbyDrop_.has_value() ||
+        pendingStandbyPrepare_.has_value() ||
+        pendingStandbyPromotion_.has_value()) {
+        return;
+    }
+    // Confirmed clean: no lost connect left a session behind.
+    pendingConnect_.reset();
+    active_.reset();
+    retired_.clear();
+    if (!pendingReleaseProtectionKey_.has_value()) {
+        pendingReleaseProtectionKey_ =
+            nextIdempotencyKey("release-protection:");
+    }
+    if (resolvePendingReleaseProtection()) {
+        protectionEnabled_ = false;
+    }
+}
+
+bool LocalAgentVpnAgent::adoptServiceOwnedCleanup(const bool retainPrimary, const bool protectedState)
+{
+    // A service-owned transition is admitted only while the GUI's calls are
+    // quiescent. Unresolved GUI receipts are not discarded by a status read.
+    if (pendingConnect_ || pendingDisconnectKey_ || pendingReleaseProtectionKey_ || pendingStandbyPrepare_ ||
+        pendingStandbyDrop_ || pendingStandbyPromotion_ || stopCleanupPending_) return false;
+    reserve_.reset(); retired_.clear();
+    if (!retainPrimary) { active_.reset(); activeCandidateId_.reset(); }
+    protectionEnabled_ = protectedState;
+    lastResult_ = {.state = LocalAgentConnectionState::Disconnected};
+    return true;
+}
+
+bool LocalAgentVpnAgent::isKillSwitchEnabled() const
+{
+    return protectionEnabled_;
+}
+
+bool LocalAgentVpnAgent::adoptServiceSession(const LocalAgentSessionResult& result,
+    const std::vector<failover::Candidate>& candidates)
+{
+    return adoptServiceSession(result, candidates, std::nullopt);
+}
+
+bool LocalAgentVpnAgent::adoptServiceSession(const LocalAgentSessionResult& result,
+    const std::vector<failover::Candidate>& candidates,
+    const std::optional<protection::Generation> generation)
+{
+    if (pendingConnect_ || pendingDisconnectKey_ || pendingReleaseProtectionKey_ || pendingStandbyPrepare_ ||
+        pendingStandbyDrop_ || pendingStandbyPromotion_ || stopCleanupPending_ || !result.succeeded() ||
+        result.state != LocalAgentConnectionState::Connected || !result.selection ||
+        result.selection->profileId != profile_.profileId || result.selection->deviceId != profile_.deviceId ||
+        result.selection->manifestVersion != profile_.manifestVersion) return false;
+    const auto candidate = std::ranges::find(candidates, result.selection->candidateId, &failover::Candidate::id);
+    if (candidate == candidates.end() || !descriptorFor(*candidate)) return false;
+    candidateProtocols_[candidate->id] = candidate->protocol;
+    const bool generationChanged = generation && observedServiceGeneration_ &&
+        *generation != *observedServiceGeneration_;
+    const bool selectionChanged = (active_ && active_->selection != result.selection) ||
+        (activeHealthUnavailable_ && activeHealthUnavailable_->selection != *result.selection);
+    if (generationChanged || selectionChanged) activeHealthUnavailable_.reset();
+    if (selectionChanged) observedServiceGeneration_.reset();
+    if (generation) observedServiceGeneration_ = generation;
+    reserveHealthUnavailable_.reset();
+    // A new service process owns different native standby identities. A
+    // read-only primary adoption must not replay an old reserve mutation.
+    reserve_.reset();
+    retired_.clear();
+    // Re-reading Connected proves ownership, not fresh health. Preserve the
+    // local handle and the original unknown-health deadline for this lifetime,
+    // including after presentation cleanup has retired the previous handle.
+    if (generationChanged || selectionChanged) {
+        active_.reset();
+        activeCandidateId_.reset();
+    }
+    lastResult_ = result;
+    applyObservedState(lastResult_);
+    protectionEnabled_ = true;
+    return active_.has_value();
+}
+
+bool LocalAgentVpnAgent::setConnectionSplitTunnelPolicy(SplitTunnelPolicy policy)
+{
+    if (!isValidSplitTunnelPolicy(policy)) return false;
+    if (policy.mode == SplitTunnelMode::Include || !policy.domains.empty() || policy.applicationsMode != SplitTunnelMode::Off) {
+        const auto capabilities = client_.capabilities();
+        if (((policy.mode == SplitTunnelMode::Include || !policy.domains.empty()) && !capabilities.inverseSplitTunnelAvailable) ||
+            (policy.applicationsMode != SplitTunnelMode::Off && !capabilities.applicationSplitTunnelAvailable)) return false;
+    }
+    connectionSplitPolicy_ = std::move(policy);
+    return true;
+}
+
+bool LocalAgentVpnAgent::adoptExplicitOwnerRelease(const ProtectionSnapshot& snapshot)
+{
+    if (!validProtectionSnapshot(snapshot) || !snapshot.available ||
+        snapshot.error != protection::ProtectionError::None ||
+        snapshot.phase != protection::ProtectionPhase::IdleOpen ||
+        (snapshot.observed != ProtectionObservation::Open &&
+            snapshot.observed != ProtectionObservation::Absent &&
+            !(snapshot.mode == protection::ProtectionMode::NoBlocking &&
+                snapshot.observed == ProtectionObservation::Unknown)) ||
+        snapshot.lanRestoreRequired) return false;
+
+    // The caller just completed authenticated typed ReleaseOwnedProtection.
+    // That completion proves Stop released internet, even when optional WFP
+    // observation remains Unknown in NoBlocking. The native service owns any
+    // remaining retirement/cleanup. Retire old GUI receipts here because
+    // replaying a lost response could recreate a stopped operation.
+    pendingConnect_.reset();
+    pendingDisconnectKey_.reset();
+    pendingReleaseProtectionKey_.reset();
+    pendingStandbyPrepare_.reset();
+    pendingStandbyDrop_.reset();
+    pendingStandbyPromotion_.reset();
+    active_.reset();
+    reserve_.reset();
+    retired_.clear();
+    activeCandidateId_.reset();
+    candidateProtocols_.clear();
+    activeHealthUnavailable_.reset();
+    observedServiceGeneration_.reset();
+    reserveHealthUnavailable_.reset();
+    lastStandbyError_.clear();
+    standbyCapabilitiesCache_.reset();
+    standbyCapabilitiesExpires_ = {};
+    standbyCapabilitiesRetryAt_ = {};
+    standbyCapabilitiesRetryAttempt_ = 0U;
+    stopCleanupPending_ = false;
+    protectionEnabled_ = false;
+    lastResult_ = {.state = LocalAgentConnectionState::Disconnected};
+    return true;
+}
+
+failover::AgentConnectResult LocalAgentVpnAgent::connect(
+    const failover::Candidate& candidate)
+{
+    if (connectionSplitPolicy_.applicationsMode != SplitTunnelMode::Off &&
+        !applicationSplitTunnelProtocolSupported(candidate.protocol))
+        return failover::AgentConnectResult::failure("application_split_protocol_unavailable");
+    if (connectionSplitPolicy_.routingRulesEnabled && !routingRulesProtocolSupported(candidate.protocol))
+        return failover::AgentConnectResult::failure("routing_rules_protocol_unavailable");
+    if (stopCleanupPending_) {
+        // Standby receipts are a generation barrier. Only explicit all-role
+        // Stop/release may retire those debts; starting a new generation must
+        // not silently consume another observation and discard their handles.
+        if (hasStandbyStopDebt()) return failover::AgentConnectResult::failure("stop_cleanup_pending");
+        // A service restart can have finished the old cleanup while the last
+        // GUI receipt was lost. Retry Stop before a fresh explicit connect.
+        disconnect();
+        if (stopCleanupPending_) return failover::AgentConnectResult::failure("stop_cleanup_pending");
+    }
+    if (!protectionEnabled_) {
+        return failover::AgentConnectResult::failure(
+            "protection_not_requested");
+    }
+    if (!resolvePendingDisconnect() || !resolvePendingReleaseProtection()) {
+        return failover::AgentConnectResult::failure(
+            resultErrorCode(lastResult_));
+    }
+
+    candidateProtocols_[candidate.id] = candidate.protocol;
+    const auto expected = selectionFor(candidate);
+    if (pendingConnect_.has_value()) {
+        if (pendingConnect_->selection != expected) {
+            if (!resolvePendingConnect()) {
+                return failover::AgentConnectResult::failure(
+                    resultErrorCode(lastResult_));
+            }
+            if (activeCandidateId_.has_value()) {
+                return failover::AgentConnectResult::failure(
+                    "already_active");
+            }
+        } else {
+            lastResult_ = client_.connectSession(
+                expected,
+                pendingConnect_->idempotencyKey, pendingConnect_->splitPolicy,
+                pendingConnect_->reconnectAuthority);
+            if (lastResult_.error ==
+                LocalAgentError::Unavailable) {
+                return failover::AgentConnectResult::failure(
+                    resultErrorCode(lastResult_));
+            }
+            pendingConnect_.reset();
+            applyObservedState(lastResult_);
+            return connectResult(lastResult_, expected);
+        }
+    }
+
+    // A newly admitted request gets a new observation budget; replaying an
+    // unresolved Connect above does not renew it.
+    activeHealthUnavailable_.reset();
+    observedServiceGeneration_.reset();
+    PendingConnect operation{
+        .selection = expected,
+        .idempotencyKey =
+            nextIdempotencyKey("connect-session:"),
+        .splitPolicy = connectionSplitPolicy_,
+        .reconnectAuthority = reconnectAuthority_,
+    };
+    lastResult_ = client_.connectSession(
+        operation.selection,
+        operation.idempotencyKey, operation.splitPolicy, operation.reconnectAuthority);
+    if (lastResult_.error ==
+        LocalAgentError::Unavailable) {
+        pendingConnect_.emplace(std::move(operation));
+        return failover::AgentConnectResult::failure(
+            resultErrorCode(lastResult_));
+    }
+    applyObservedState(lastResult_);
+    return connectResult(lastResult_, expected);
+}
+
+void LocalAgentVpnAgent::disconnect()
+{
+    // Never replays a pending (ambiguous) connect: a stop must not bring the
+    // tunnel up. Whatever that connect may have created is ended below by an
+    // ordinary DisconnectSession, and the pending connect is retired once the
+    // service confirms it is disconnected.
+    // DisconnectSession cancels and cleans every role. A failed standby
+    // replay must not prevent active teardown or replay prepare/promotion.
+    stopCleanupPending_ = true;
+    if (!resolvePendingDisconnect()) {
+        return;
+    }
+
+    lastResult_ = client_.sessionStatus();
+    applyObservedState(lastResult_);
+    if (lastResult_.error ==
+        LocalAgentError::Unavailable) {
+        return;
+    }
+    if (lastResult_.error == LocalAgentError::None &&
+        lastResult_.state ==
+            LocalAgentConnectionState::Disconnected) {
+        pendingConnect_.reset();
+        active_.reset();
+        // A clean status can reflect a receipt written before an error was
+        // returned. Explicit Stop must still finish the backend cleanup/WAL.
+    }
+
+    std::string operation =
+        nextIdempotencyKey("disconnect-session:");
+    lastResult_ =
+        client_.disconnectSession(operation);
+    if (lastResult_.error ==
+        LocalAgentError::Unavailable) {
+        pendingDisconnectKey_.emplace(
+            std::move(operation));
+        return;
+    }
+    applyObservedState(lastResult_);
+    if (lastResult_.error == LocalAgentError::None &&
+        lastResult_.state ==
+            LocalAgentConnectionState::Disconnected) {
+        pendingConnect_.reset();
+        active_.reset();
+        if (lastResult_.succeeded()) {
+            reconcileStoppedStandby();
+        }
+    }
+}
+
+failover::HealthSnapshot LocalAgentVpnAgent::health()
+{
+    if (stopCleanupPending_) {
+        return failover::HealthSnapshot::hardFailureSample();
+    }
+    const auto sampleStarted = healthClock_();
+    const auto result = client_.counterHealth();
+    const auto protocol = activeCandidateId_ ? candidateProtocols_.find(*activeCandidateId_) : candidateProtocols_.end();
+    const std::string* code = protocol == candidateProtocols_.end() ? nullptr : &protocol->second;
+    const bool boundSample = activeCandidateId_ && result.succeeded() &&
+        result.snapshot->selection == LocalAgentSessionSelection{.profileId = profile_.profileId,
+            .deviceId = profile_.deviceId, .manifestVersion = profile_.manifestVersion,
+            .candidateId = *activeCandidateId_};
+    if (boundSample) {
+        auto mapped = mapHealth(*result.snapshot, code);
+        mapped.egressCheckFailed = result.adapterErrorCode == "egress_probe_failed";
+        if (mapped.isOnline()) {
+            activeHealthUnavailable_.reset();
+            return mapped;
+        }
+    }
+    if (activeCandidateId_ && activeHealthUnavailable_ && activeHealthUnavailable_->transportUnavailable) {
+        // After losing the service, a new native failure belongs to the
+        // restarted worker, not the old GUI path. SessionStatus must first
+        // adopt that worker's authoritative selection or report its terminal
+        // result. Generic failover must not create another Connect/Stop.
+        return unavailableHealth({.profileId = profile_.profileId, .deviceId = profile_.deviceId,
+                .manifestVersion = profile_.manifestVersion, .candidateId = *activeCandidateId_},
+            sampleStarted, activeHealthUnavailable_, true);
+    }
+    if (activeCandidateId_ && !result.snapshot && result.error == LocalAgentError::None &&
+        result.sessionError == LocalAgentSessionError::HealthUnavailable &&
+        knownProbeDiagnostic(result.adapterErrorCode)) {
+        activeHealthUnavailable_.reset();
+        return legacyProbeDiagnostic(result.adapterErrorCode);
+    }
+    // A fixed native failure is evidence, not missing telemetry. Preserve it
+    // before the bounded unavailable-observation grace can hide its cause.
+    if (activeCandidateId_ && !result.snapshot && knownNativeFailure(result.adapterErrorCode)) {
+        activeHealthUnavailable_.reset();
+        return nativeFailureHealth(result.adapterErrorCode);
+    }
+    // A refused read carries no verdict about the tunnel (for example, a
+    // protection generation that advanced while the request waited). It gets
+    // the same bounded grace as missing telemetry, not an instant switch.
+    const bool refusedRead = (result.error == LocalAgentError::Rejected ||
+        result.error == LocalAgentError::AuthenticationRequired) &&
+        result.sessionError == LocalAgentSessionError::None && result.adapterErrorCode.empty();
+    if (activeCandidateId_ && !result.snapshot &&
+        (result.error == LocalAgentError::Unavailable || refusedRead ||
+            (result.error == LocalAgentError::None && result.sessionError == LocalAgentSessionError::HealthUnavailable &&
+                !result.snapshot))) {
+        return unavailableHealth({.profileId = profile_.profileId, .deviceId = profile_.deviceId,
+                .manifestVersion = profile_.manifestVersion, .candidateId = *activeCandidateId_},
+            sampleStarted, activeHealthUnavailable_, result.error == LocalAgentError::Unavailable);
+    }
+    if (!result.succeeded() ||
+        !activeCandidateId_.has_value() ||
+        result.snapshot->selection.profileId !=
+            profile_.profileId ||
+        result.snapshot->selection.deviceId !=
+            profile_.deviceId ||
+        result.snapshot->selection.manifestVersion !=
+            profile_.manifestVersion ||
+        result.snapshot->selection.candidateId !=
+            *activeCandidateId_) {
+        return nativeFailureHealth(result.adapterErrorCode);
+    }
+    auto mapped = mapHealth(*result.snapshot, code);
+    mapped.egressCheckFailed = result.adapterErrorCode == "egress_probe_failed";
+    return mapped;
+}
+
+failover::HealthSnapshot LocalAgentVpnAgent::unavailableHealth(
+    const LocalAgentSessionSelection& selection,
+    const std::chrono::steady_clock::time_point sampleStarted,
+    std::optional<UnavailableHealthObservation>& observation,
+    const bool transportUnavailable)
+{
+    const auto now = healthClock_();
+    if (!observation || observation->selection != selection)
+        observation = UnavailableHealthObservation{selection, sampleStarted};
+    observation->transportUnavailable = observation->transportUnavailable || transportUnavailable;
+    const bool expired = now < observation->since || now - observation->since >= std::chrono::seconds{10};
+    if (expired && !observation->transportUnavailable) {
+        auto failure = failover::HealthSnapshot::hardFailureSample();
+        // Local provenance for the selection-bound health grace. A known
+        // native failure must still reach normal failover, even during recovery.
+        failure.errorCode = "native_health_unavailable_timeout";
+        return failure;
+    }
+    // Missing telemetry is neither positive proof nor a native failure.
+    // Failover keeps its current path only within this bounded grace.
+    failover::HealthSnapshot unknown;
+    unknown.telemetryAvailable = false;
+    if (observation->transportUnavailable)
+        // IPC absence proves nothing about the old tunnel. Converting this
+        // into native death made failover send DisconnectSession after an
+        // agent crash, erasing the user's durable Connected intent. The GUI
+        // retires its presentation after the grace, then discovers read-only.
+        unknown.errorCode = expired ? "service_unavailable_timeout" : "service_unavailable";
+    return unknown;
+}
+
+failover::TunnelAgentCapabilities LocalAgentVpnAgent::capabilities() const
+{
+    const auto caps = standbyCapabilities();
+    const bool supported = caps.extensionVersion >= 2U
+        ? std::ranges::any_of(caps.protocolPairs, [&caps](const auto& pair) {
+              return localAgentStandbyPairSupported(
+                  caps, pair.activeProtocol, pair.reserveProtocol);
+          })
+        : localAgentStandbyPairSupported(caps, "wg_adaptive", "wg_adaptive");
+    return {
+        .supportsWarmStandby = supported,
+        .supportsDrain = false,
+        .supportsStableInnerIdentity = false,
+        .maximumConcurrentTunnels = supported ? 2U : 1U,
+        .supportsMakeBeforeBreak = false,
+    };
+}
+
+failover::TunnelPrepareResult LocalAgentVpnAgent::prepare(
+    const failover::Candidate& candidate)
+{
+    if (!active_.has_value()) {
+        const auto connected = connect(candidate);
+        if (!connected.connected) {
+            return failover::TunnelPrepareResult::failure(
+                connected.errorCode);
+        }
+        if (!active_.has_value()) {
+            return failover::TunnelPrepareResult::failure(
+                "session_state_mismatch");
+        }
+        return failover::TunnelPrepareResult::success(
+            active_->handle);
+    }
+    return prepareStandby(candidate);
+}
+
+failover::StandbySupportStatus LocalAgentVpnAgent::standbySupport(
+    const failover::Candidate& candidate) const
+{
+    if ((connectionSplitPolicy_.applicationsMode != SplitTunnelMode::Off &&
+            !applicationSplitTunnelProtocolSupported(candidate.protocol)) ||
+        (connectionSplitPolicy_.routingRulesEnabled && !routingRulesProtocolSupported(candidate.protocol)))
+        return {.supported = false, .reason = failover::StandbyUnavailableReason::AgentUnsupported};
+    const auto caps = standbyCapabilities();
+    if (!capabilities().supportsWarmStandby) {
+        return {
+            .supported = false,
+            .reason = failover::StandbyUnavailableReason::AgentUnsupported,
+        };
+    }
+    if (!active_.has_value()) {
+        return {
+            .supported = false,
+            .reason = failover::StandbyUnavailableReason::ActiveCandidateUnknown,
+        };
+    }
+    failover::Candidate activeCandidate{
+        .id = active_->candidateId,
+        .protocol = active_->protocol,
+    };
+    if (caps.extensionVersion < 2U &&
+        isAmneziaWireGuardProtocol(activeCandidate) &&
+        !caps.activeAwgWireGuardReserveAvailable) {
+        return {
+            .supported = false,
+            .reason = failover::StandbyUnavailableReason::
+                ActiveAwgStandbyUnsupported,
+        };
+    }
+    if (!localAgentStandbyPairSupported(
+            caps, active_->protocol, candidate.protocol)) {
+        return {
+            .supported = false,
+            .reason = failover::StandbyUnavailableReason::AgentUnsupported,
+        };
+    }
+    return {
+        .supported = true,
+        .reason = failover::StandbyUnavailableReason::None,
+    };
+}
+
+failover::TunnelPrepareResult LocalAgentVpnAgent::prepareStandby(
+    const failover::Candidate& candidate)
+{
+    if (connectionSplitPolicy_.applicationsMode != SplitTunnelMode::Off &&
+        !applicationSplitTunnelProtocolSupported(candidate.protocol))
+        return failover::TunnelPrepareResult::failure("application_split_protocol_unavailable");
+    if (connectionSplitPolicy_.routingRulesEnabled && !routingRulesProtocolSupported(candidate.protocol))
+        return failover::TunnelPrepareResult::failure("routing_rules_protocol_unavailable");
+    if (stopCleanupPending_) {
+        return failover::TunnelPrepareResult::failure("stop_cleanup_pending");
+    }
+    if (!protectionEnabled_) {
+        return failover::TunnelPrepareResult::failure(
+            "protection_not_requested");
+    }
+    if (!resolvePendingStandbyDrop() ||
+        !resolvePendingStandbyPromotion()) {
+        return failover::TunnelPrepareResult::failure(
+            lastStandbyError_.empty() ? "unavailable" : lastStandbyError_);
+    }
+    const auto pendingSelection = pendingStandbyPrepare_
+        ? std::optional{pendingStandbyPrepare_->selection} : std::nullopt;
+    if (!resolvePendingStandbyPrepare()) {
+        if (lastStandbyError_ == "unavailable" && pendingStandbyPrepare_ &&
+            reserve_ && reserve_->handle == pendingStandbyPrepare_->handle &&
+            reserve_->selection == pendingStandbyPrepare_->selection) {
+            return failover::TunnelPrepareResult::pending(reserve_->handle,
+                reserve_->candidateId, lastStandbyError_);
+        }
+        return failover::TunnelPrepareResult::failure(
+            lastStandbyError_.empty() ? "unavailable" : lastStandbyError_);
+    }
+    if (pendingSelection && reserve_ && reserve_->selection == pendingSelection &&
+        (reserve_->state == failover::PathState::Preparing ||
+            reserve_->state == failover::PathState::Ready)) {
+        // A retry may have selected a different candidate while the original
+        // service reply was lost. Adopt the confirmed operation, including its
+        // original identity, rather than attempting a second reserve.
+        return failover::TunnelPrepareResult::success(
+            reserve_->handle, reserve_->candidateId);
+    }
+    if (reserve_.has_value() && reserve_->state == failover::PathState::Failed &&
+        !dropStandby(reserve_->handle)) {
+        return failover::TunnelPrepareResult::failure("standby_drop_failed");
+    }
+    const auto support = standbySupport(candidate);
+    if (!support.supported) {
+        return failover::TunnelPrepareResult::failure(
+            support.reason == failover::StandbyUnavailableReason::
+                    ActiveAwgStandbyUnsupported
+                ? "active_awg_standby_unsupported"
+                : "standby_unsupported");
+    }
+    if (reserve_.has_value()) {
+        if (reserve_->selection ==
+            std::optional<LocalAgentSessionSelection>{selectionFor(candidate)}) {
+            return failover::TunnelPrepareResult::success(
+                reserve_->handle, reserve_->candidateId);
+        }
+        return failover::TunnelPrepareResult::failure(
+            "standby_already_active");
+    }
+
+    candidateProtocols_[candidate.id] = candidate.protocol;
+    const LocalAgentSessionSelection selection = selectionFor(candidate);
+    PendingStandbyPrepare operation{
+        .handle = assignHandle(),
+        .candidate = candidate,
+        .selection = selection,
+        .idempotencyKey =
+            nextIdempotencyKey("prepare-standby:"),
+        .splitPolicy = connectionSplitPolicy_,
+    };
+    auto result = client_.prepareStandby(
+        operation.selection,
+        operation.idempotencyKey, operation.splitPolicy);
+    if (result.error == LocalAgentError::Unavailable) {
+        reserve_ = Instance{
+            .handle = operation.handle,
+            .role = Role::Reserve,
+            .candidateId = candidate.id,
+            .protocol = candidate.protocol,
+            .state = failover::PathState::Preparing,
+            .selection = selection,
+        };
+        pendingStandbyPrepare_.emplace(std::move(operation));
+        return failover::TunnelPrepareResult::pending(
+            reserve_->handle, reserve_->candidateId, standbyErrorCode(result));
+    }
+    reserve_ = Instance{
+        .handle = operation.handle,
+        .role = Role::Reserve,
+        .candidateId = candidate.id,
+        .protocol = candidate.protocol,
+        .state = failover::PathState::Preparing,
+        .selection = selection,
+    };
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        if (result.status.state == LocalAgentStandbyState::Empty ||
+            result.status.state == LocalAgentStandbyState::Unavailable) {
+            reserve_.reset();
+        }
+        return failover::TunnelPrepareResult::failure(
+            standbyErrorCode(result));
+    }
+    if (!reserve_.has_value() ||
+        reserve_->selection !=
+            std::optional<LocalAgentSessionSelection>{selection}) {
+        reserve_ = Instance{
+            .handle = operation.handle,
+            .role = Role::Reserve,
+            .candidateId = candidate.id,
+            .protocol = candidate.protocol,
+            .state = pathStateForStandby(result.status.state,
+                result.status.reserve),
+            .identity = result.status.reserve,
+            .selection = selection,
+        };
+    } else if (reserve_->handle == failover::InvalidTunnelHandle) {
+        reserve_->handle = operation.handle;
+    }
+    return failover::TunnelPrepareResult::success(
+        reserve_->handle, reserve_->candidateId);
+}
+
+failover::TunnelPromotionResult LocalAgentVpnAgent::promoteStandby(
+    const failover::TunnelHandle expectedActiveHandle,
+    const failover::TunnelHandle reserveHandle)
+{
+    if (stopCleanupPending_) {
+        return {
+            .promoted = false,
+            .errorCode = "stop_cleanup_pending",
+            .oldActiveRetained = false,
+            .protectedTerminal = true,
+        };
+    }
+    const bool resolvingPromotion = pendingStandbyPromotion_.has_value();
+    if (!resolvePendingStandbyPromotion() ||
+        !resolvePendingStandbyPrepare() ||
+        !resolvePendingStandbyDrop()) {
+        return {
+            .promoted = false,
+            .errorCode = "unavailable",
+            .oldActiveRetained = active_.has_value(),
+            .protectedTerminal = false,
+        };
+    }
+    if (active_.has_value() && active_->handle == reserveHandle) {
+        return {
+            .promoted = true,
+            .oldActiveRetained = false,
+            .protectedTerminal = false,
+        };
+    }
+    if (resolvingPromotion && active_ && active_->handle == expectedActiveHandle &&
+        !reserve_ && !lastStandbyError_.empty()) {
+        return {.promoted = false, .errorCode = lastStandbyError_,
+            .oldActiveRetained = true, .protectedTerminal = false};
+    }
+    static_cast<void>(reconcileStandbyReadOnly());
+    if (!active_.has_value() || !reserve_.has_value() ||
+        active_->handle != expectedActiveHandle ||
+        reserve_->handle != reserveHandle ||
+        !active_->identity.has_value() ||
+        !reserve_->identity.has_value() ||
+        !isFullIdentity(*active_->identity) ||
+        !isFullIdentity(*reserve_->identity) ||
+        !isCompatibleLocalAgentPromotionIdentityPair(
+            *active_->identity,
+            *reserve_->identity)) {
+        return {
+            .promoted = false,
+            .errorCode = "standby_identity_mismatch",
+            .oldActiveRetained = active_.has_value(),
+            .protectedTerminal = false,
+        };
+    }
+
+    PendingStandbyPromotion operation{
+        .activeHandle = expectedActiveHandle,
+        .reserveHandle = reserveHandle,
+        .active = *active_->identity,
+        .reserve = *reserve_->identity,
+        .idempotencyKey = nextIdempotencyKey("promote-standby:"),
+    };
+    auto result = client_.promoteStandby(
+        operation.active,
+        operation.reserve,
+        operation.idempotencyKey);
+    if (result.error == LocalAgentError::Unavailable) {
+        if (reconcileStandbyReadOnly() &&
+            active_.has_value() && active_->handle == reserveHandle) {
+            auto replay = client_.promoteStandby(
+                operation.active,
+                operation.reserve,
+                operation.idempotencyKey);
+            if (!replay.succeeded()) {
+                applyStandbyStatus(replay.status);
+                lastStandbyError_ = standbyErrorCode(replay);
+                if (!completedStandbyRollback(replay, operation.active)) {
+                    pendingStandbyPromotion_.emplace(std::move(operation));
+                }
+                return {
+                    .promoted = false,
+                    .errorCode = lastStandbyError_,
+                    .oldActiveRetained = replay.oldActiveRetained,
+                    .protectedTerminal = replay.protectedTerminal,
+                };
+            }
+            applyStandbyStatus(replay.status);
+            return {
+                .promoted = true,
+                .oldActiveRetained = replay.oldActiveRetained,
+                .protectedTerminal = replay.protectedTerminal,
+            };
+        }
+        pendingStandbyPromotion_.emplace(std::move(operation));
+        return {
+            .promoted = false,
+            .errorCode = "unavailable",
+            .oldActiveRetained = active_.has_value(),
+            .protectedTerminal = false,
+        };
+    }
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        return {
+            .promoted = false,
+            .errorCode = standbyErrorCode(result),
+            .oldActiveRetained = result.oldActiveRetained,
+            .protectedTerminal = result.protectedTerminal,
+        };
+    }
+    if (active_.has_value() && active_->handle != reserveHandle &&
+        reserve_.has_value() && reserve_->handle == reserveHandle) {
+        auto old = std::move(*active_);
+        old.role = Role::Retired;
+        old.state = failover::PathState::Stopped;
+        retired_.push_back(std::move(old));
+        active_ = std::move(*reserve_);
+        active_->role = Role::Active;
+        active_->state = failover::PathState::Active;
+        activeCandidateId_ = active_->candidateId;
+        reserve_.reset();
+    }
+    return {
+        .promoted = true,
+        .oldActiveRetained = result.oldActiveRetained,
+        .protectedTerminal = result.protectedTerminal,
+    };
+}
+
+bool LocalAgentVpnAgent::activate(const failover::TunnelHandle handle)
+{
+    if (stopCleanupPending_) {
+        return false;
+    }
+    if (active_.has_value() && active_->handle == handle) {
+        active_->state = failover::PathState::Active;
+        return true;
+    }
+    if (reserve_.has_value() && reserve_->handle == handle) {
+        return false;
+    }
+    return false;
+}
+
+void LocalAgentVpnAgent::drain(const failover::TunnelHandle handle)
+{
+    if (active_.has_value() && active_->handle == handle) {
+        active_->state = failover::PathState::Draining;
+    }
+}
+
+void LocalAgentVpnAgent::destroy(const failover::TunnelHandle handle)
+{
+    if (stopCleanupPending_) {
+        disconnect();
+        return;
+    }
+    if (reserve_.has_value() && reserve_->handle == handle) {
+        (void)dropStandby(handle);
+        return;
+    }
+    if (active_.has_value() && active_->handle == handle) {
+        disconnect();
+        return;
+    }
+    auto found = std::ranges::find(
+        retired_, handle, &Instance::handle);
+    if (found != retired_.end()) {
+        retired_.erase(found);
+    }
+}
+
+bool LocalAgentVpnAgent::dropStandby(
+    const failover::TunnelHandle handle)
+{
+    if (stopCleanupPending_) {
+        // A repeated controller Stop may no longer hold an active handle.
+        // Retry only all-role cleanup, never an obsolete standby mutation.
+        disconnect();
+        return !stopCleanupPending_ && !hasStandbyStopDebt();
+    }
+    const auto retainUnsettledPrepare = [this, handle] {
+        if (!pendingStandbyPrepare_ || pendingStandbyPrepare_->handle != handle) return false;
+        // Empty is an observation, not a receipt settling an earlier create.
+        // The original worker may still publish its reserve after this read.
+        preservePendingStandbyPrepareRole();
+        return true;
+    };
+    if (!resolvePendingStandbyDrop()) {
+        (void)retainUnsettledPrepare();
+        return false;
+    }
+    if (!reserve_.has_value() || reserve_->handle != handle || !reserve_->identity.has_value()) {
+        static_cast<void>(reconcileStandbyReadOnly());
+        if (pendingStandbyPrepare_ && pendingStandbyPrepare_->handle == handle &&
+            (!reserve_ || reserve_->handle != handle || !reserve_->identity)) {
+            // Empty cannot settle a create, including one never dispatched.
+            // Replay its exact key/selection/policy to obtain a receipt or an
+            // identity for scoped cleanup. This caller owns the drop, so a
+            // terminal replay must not recursively call dropStandby().
+            static_cast<void>(resolvePendingStandbyPrepare(false));
+        }
+        if (!reserve_.has_value() || reserve_->handle != handle) {
+            if (retainUnsettledPrepare()) return false;
+            return true;
+        }
+    }
+    if (!reserve_->identity.has_value()) {
+        return false;
+    }
+    if (pendingStandbyPrepare_ && pendingStandbyPrepare_->handle == handle &&
+        reserve_->selection != pendingStandbyPrepare_->selection) {
+        return false;
+    }
+    PendingStandbyDrop operation{
+        .handle = handle,
+        .reserve = *reserve_->identity,
+        .idempotencyKey = nextIdempotencyKey("drop-standby:"),
+    };
+    auto result = client_.dropStandby(
+        operation.reserve,
+        operation.idempotencyKey);
+    if (result.error == LocalAgentError::Unavailable) {
+        if (reconcileStandbyReadOnly() && !reserve_.has_value()) {
+            auto replay = client_.dropStandby(
+                operation.reserve,
+                operation.idempotencyKey);
+            if (!replay.succeeded()) {
+                applyStandbyStatus(replay.status);
+                lastStandbyError_ = standbyErrorCode(replay);
+                pendingStandbyDrop_.emplace(std::move(operation));
+                (void)retainUnsettledPrepare();
+                return false;
+            }
+            applyStandbyStatus(replay.status);
+            if (pendingStandbyPrepare_ &&
+                pendingStandbyPrepare_->selection == operation.reserve.selection &&
+                replay.status.state == LocalAgentStandbyState::Empty && !replay.status.reserve) {
+                pendingStandbyPrepare_.reset();
+            }
+            return true;
+        }
+        pendingStandbyDrop_.emplace(std::move(operation));
+        return false;
+    }
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        (void)retainUnsettledPrepare();
+        return false;
+    }
+    if (pendingStandbyPrepare_ &&
+        pendingStandbyPrepare_->selection == operation.reserve.selection &&
+        result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve) {
+        pendingStandbyPrepare_.reset();
+    }
+    if (reserve_.has_value() && reserve_->handle == handle &&
+        result.status.state == LocalAgentStandbyState::Empty) {
+        reserve_.reset();
+    }
+    return !reserve_.has_value();
+}
+
+failover::HealthSnapshot LocalAgentVpnAgent::health(
+    const failover::TunnelHandle handle)
+{
+    if (stopCleanupPending_) {
+        return failover::HealthSnapshot::hardFailureSample();
+    }
+    if (active_.has_value() && active_->handle == handle) {
+        return health();
+    }
+    if (pendingStandbyPrepare_ && pendingStandbyPrepare_->handle == handle &&
+        !resolvePendingStandbyPrepare()) {
+        if (lastStandbyError_ == "unavailable" && pendingStandbyPrepare_ &&
+            reserve_ && reserve_->handle == handle &&
+            reserve_->selection == pendingStandbyPrepare_->selection) {
+            // A missing mutation receipt cannot prove failure, readiness or
+            // absence. Keep its handle/key without spending candidate cooldown.
+            failover::HealthSnapshot unknown;
+            unknown.telemetryAvailable = false;
+            unknown.peerStatisticsAvailable = false;
+            unknown.errorCode = "unavailable";
+            return unknown;
+        }
+        return nativeFailureHealth(lastStandbyError_);
+    }
+    if (!reserve_.has_value() || reserve_->handle != handle || !reserve_->selection) {
+        return failover::HealthSnapshot::hardFailureSample();
+    }
+    const auto expectedSelection = *reserve_->selection;
+    const auto expectedIdentity = reserve_->identity;
+    const auto sampleStarted = healthClock_();
+    const auto result = client_.standbyHealth();
+    if (result.status.reserve.has_value() &&
+        (result.status.reserve->selection != expectedSelection ||
+            (expectedIdentity.has_value() &&
+                (result.status.reserve->generation != expectedIdentity->generation ||
+                    (expectedIdentity->interfaceId != 0U &&
+                        result.status.reserve->interfaceId != expectedIdentity->interfaceId))))) {
+        return failover::HealthSnapshot::hardFailureSample();
+    }
+    if (!result.reserveHealth && result.error == LocalAgentError::None &&
+        result.sessionError == LocalAgentSessionError::HealthUnavailable &&
+        knownProbeDiagnostic(result.adapterErrorCode)) {
+        reserveHealthUnavailable_.reset();
+        return legacyProbeDiagnostic(result.adapterErrorCode);
+    }
+    if (!result.reserveHealth && knownNativeFailure(result.adapterErrorCode)) {
+        reserveHealthUnavailable_.reset();
+        return nativeFailureHealth(result.adapterErrorCode);
+    }
+    if (!result.reserveHealth &&
+        (result.error == LocalAgentError::Unavailable ||
+            (result.error == LocalAgentError::None && result.sessionError == LocalAgentSessionError::HealthUnavailable &&
+                result.status.state == LocalAgentStandbyState::Ready)))
+        return unavailableHealth(expectedSelection, sampleStarted, reserveHealthUnavailable_,
+            result.error == LocalAgentError::Unavailable);
+    reserveHealthUnavailable_.reset();
+    applyStandbyStatus(result.status);
+    if (result.error == LocalAgentError::None &&
+        (result.sessionError == LocalAgentSessionError::None ||
+            result.sessionError == LocalAgentSessionError::HealthUnavailable) &&
+        result.status.state == LocalAgentStandbyState::Preparing &&
+        result.status.reserve.has_value() &&
+        isValidLocalAgentTunnelIdentity(*result.status.reserve, false) &&
+        reserve_.has_value() && reserve_->handle == handle &&
+        (!result.reserveHealth.has_value() ||
+            result.reserveHealth->selection == expectedSelection)) {
+        // The worker may not have a native instance yet. Preparing also
+        // covers waiting for a fresh handshake: neither case proves Ready.
+        return result.reserveHealth.has_value() && result.reserveHealth->hardFailure
+            ? failover::HealthSnapshot::hardFailureSample()
+            : failover::HealthSnapshot::softFailure();
+    }
+    if (!result.succeeded() || result.status.state != LocalAgentStandbyState::Ready ||
+        !result.status.reserve.has_value() ||
+        !isFullIdentity(*result.status.reserve) ||
+        !result.reserveHealth.has_value() ||
+        !reserve_.has_value() || reserve_->handle != handle ||
+        result.reserveHealth->selection != expectedSelection) {
+        return nativeFailureHealth(result.adapterErrorCode);
+    }
+    return mapHealth(*result.reserveHealth, &reserve_->protocol);
+}
+
+failover::PathState LocalAgentVpnAgent::pathState(
+    const failover::TunnelHandle handle) const
+{
+    const Instance* instance = findInstance(handle);
+    return instance == nullptr ? failover::PathState::Stopped
+                               : instance->state;
+}
+
+std::vector<failover::TunnelDescriptor> LocalAgentVpnAgent::tunnels() const
+{
+    std::vector<failover::TunnelDescriptor> result;
+    if (active_.has_value()) {
+        result.push_back({
+            .handle = active_->handle,
+            .candidateId = active_->candidateId,
+            .state = active_->state,
+        });
+    }
+    if (reserve_.has_value()) {
+        result.push_back({
+            .handle = reserve_->handle,
+            .candidateId = reserve_->candidateId,
+            .state = reserve_->state,
+        });
+    }
+    for (const auto& instance : retired_) {
+        result.push_back({
+            .handle = instance.handle,
+            .candidateId = instance.candidateId,
+            .state = instance.state,
+        });
+    }
+    return result;
+}
+
+std::optional<failover::TunnelHandle>
+LocalAgentVpnAgent::activeTunnel() const
+{
+    return active_.has_value()
+        ? std::optional<failover::TunnelHandle>{active_->handle}
+        : std::nullopt;
+}
+
+const LocalAgentSessionResult&
+LocalAgentVpnAgent::lastSessionResult() const noexcept
+{
+    return lastResult_;
+}
+
+std::string LocalAgentVpnAgent::nextIdempotencyKey(
+    const char* prefix)
+{
+    return std::string(prefix) +
+        operationIds_.nextUuid();
+}
+
+LocalAgentSessionSelection
+LocalAgentVpnAgent::selectionFor(
+    const failover::Candidate& candidate) const
+{
+    return {
+        .profileId = profile_.profileId,
+        .deviceId = profile_.deviceId,
+        .manifestVersion = profile_.manifestVersion,
+        .candidateId = candidate.id,
+    };
+}
+
+bool LocalAgentVpnAgent::resolvePendingConnect()
+{
+    if (!pendingConnect_.has_value()) {
+        return true;
+    }
+    lastResult_ = client_.connectSession(
+        pendingConnect_->selection,
+        pendingConnect_->idempotencyKey, pendingConnect_->splitPolicy,
+        pendingConnect_->reconnectAuthority);
+    if (lastResult_.error ==
+        LocalAgentError::Unavailable) {
+        return false;
+    }
+    // Resolving an ambiguous Connect can install a native session even when
+    // the caller is now asking for a different candidate (already_active).
+    (void)connectResult(lastResult_, pendingConnect_->selection);
+    pendingConnect_.reset();
+    applyObservedState(lastResult_);
+    return true;
+}
+
+bool LocalAgentVpnAgent::resolvePendingDisconnect()
+{
+    if (!pendingDisconnectKey_.has_value()) {
+        return true;
+    }
+    lastResult_ = client_.disconnectSession(
+        *pendingDisconnectKey_);
+    if (lastResult_.error ==
+        LocalAgentError::Unavailable) {
+        return false;
+    }
+    pendingDisconnectKey_.reset();
+    applyObservedState(lastResult_);
+    return true;
+}
+
+bool LocalAgentVpnAgent::resolvePendingReleaseProtection()
+{
+    if (!pendingReleaseProtectionKey_.has_value()) {
+        return true;
+    }
+    lastResult_ = client_.releaseProtection(*pendingReleaseProtectionKey_);
+    if (lastResult_.error == LocalAgentError::Unavailable) {
+        return false;
+    }
+    pendingReleaseProtectionKey_.reset();
+    applyObservedState(lastResult_);
+    return lastResult_.succeeded() &&
+        lastResult_.state == LocalAgentConnectionState::Disconnected &&
+        !lastResult_.selection.has_value();
+}
+
+bool LocalAgentVpnAgent::hasStandbyStopDebt() const noexcept
+{
+    return reserve_.has_value() || !retired_.empty() ||
+        pendingStandbyPrepare_.has_value() ||
+        pendingStandbyDrop_.has_value() ||
+        pendingStandbyPromotion_.has_value();
+}
+
+void LocalAgentVpnAgent::reconcileStoppedStandby()
+{
+    if (!hasStandbyStopDebt()) {
+        stopCleanupPending_ = false;
+        return;
+    }
+    // Retire ambiguous operation keys only after both the legacy session
+    // result and the extension confirm that Stop cleaned every role.
+    const auto observed = client_.standbyHealth();
+    if (!observed.succeeded() ||
+        observed.status.state != LocalAgentStandbyState::Empty ||
+        observed.status.active.has_value() ||
+        observed.status.reserve.has_value()) {
+        lastStandbyError_ = "stop_cleanup_pending";
+        return;
+    }
+    reserve_.reset();
+    retired_.clear();
+    pendingStandbyPrepare_.reset();
+    pendingStandbyDrop_.reset();
+    pendingStandbyPromotion_.reset();
+    lastStandbyError_.clear();
+    stopCleanupPending_ = false;
+}
+
+bool LocalAgentVpnAgent::resolvePendingStandbyPrepare(const bool dropFailedPrepare)
+{
+    if (!pendingStandbyPrepare_.has_value()) {
+        return true;
+    }
+    const auto operation = *pendingStandbyPrepare_;
+    // A previous Empty observation may have removed the local role. Restore
+    // its handle before another read can discover the completed operation.
+    preservePendingStandbyPrepareRole();
+    const auto retireFailedPrepare = [this, &operation, dropFailedPrepare](const LocalAgentStandbyResult& result) {
+        // A transport failure remains ambiguous and keeps its exact key.
+        // A semantic terminal answer may retire that key only after the
+        // matching role has been durably dropped, or proved absent.
+        if (result.error != LocalAgentError::None ||
+            result.sessionError == LocalAgentSessionError::None) return;
+        if (result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve) {
+            pendingStandbyPrepare_.reset();
+        } else if (dropFailedPrepare && result.status.state == LocalAgentStandbyState::ProtectedTerminal &&
+            result.status.reserve && result.status.reserve->selection == operation.selection &&
+            reserve_ && reserve_->identity == result.status.reserve &&
+            dropStandby(reserve_->handle)) {
+            pendingStandbyPrepare_.reset();
+        }
+    };
+    if (reconcileStandbyReadOnly() && reserve_.has_value() &&
+        reserve_->selection == operation.selection) {
+        auto replay = client_.prepareStandby(
+            operation.selection,
+            operation.idempotencyKey, operation.splitPolicy);
+        if (!replay.succeeded()) {
+            if (replay.error == LocalAgentError::None) {
+                applyStandbyStatus(replay.status);
+            }
+            if (replay.error == LocalAgentError::Unavailable) {
+                preservePendingStandbyPrepareRole();
+            }
+            retireFailedPrepare(replay);
+            lastStandbyError_ = standbyErrorCode(replay);
+            return false;
+        }
+        applyStandbyStatus(replay.status);
+        pendingStandbyPrepare_.reset();
+        lastStandbyError_.clear();
+        return true;
+    }
+    auto result = client_.prepareStandby(
+        operation.selection,
+        operation.idempotencyKey, operation.splitPolicy);
+    if (result.error == LocalAgentError::Unavailable) {
+        preservePendingStandbyPrepareRole();
+        lastStandbyError_ = standbyErrorCode(result);
+        return false;
+    }
+    if (result.error == LocalAgentError::None) {
+        // An authenticated empty read can race completion of this exact
+        // operation. Its later success or terminal identity must retain the
+        // controller's handle, including when the caller will drop it.
+        preservePendingStandbyPrepareRole();
+    }
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        retireFailedPrepare(result);
+        lastStandbyError_ = standbyErrorCode(result);
+        return false;
+    }
+    pendingStandbyPrepare_.reset();
+    lastStandbyError_.clear();
+    return true;
+}
+
+bool LocalAgentVpnAgent::adoptProtectedDisconnect(const ProtectionSnapshot& snapshot)
+{
+    using namespace protection;
+    const bool noBlocking = snapshot.mode == ProtectionMode::NoBlocking;
+    if (!validProtectionSnapshot(snapshot) || !snapshot.available || snapshot.error != ProtectionError::None ||
+        snapshot.lanRestoreRequired ||
+        (noBlocking ? snapshot.phase != ProtectionPhase::IdleOpen
+                    : snapshot.phase != ProtectionPhase::DisconnectedProtected || snapshot.observed != ProtectionObservation::Protected))
+        return false;
+    // Cleanup has been confirmed by the typed service receipt. Reuse the
+    // local retirement bookkeeping only; this issues no Release or status RPC.
+    auto localRetirement = snapshot;
+    localRetirement.phase = ProtectionPhase::IdleOpen;
+    localRetirement.observed = ProtectionObservation::Open;
+    if (!adoptExplicitOwnerRelease(localRetirement)) return false;
+    protectionEnabled_ = true;
+    return true;
+}
+
+void LocalAgentVpnAgent::preservePendingStandbyPrepareRole()
+{
+    if (!pendingStandbyPrepare_ || reserve_) return;
+    const auto& operation = *pendingStandbyPrepare_;
+    reserve_ = Instance{
+        .handle = operation.handle,
+        .role = Role::Reserve,
+        .candidateId = operation.candidate.id,
+        .protocol = operation.candidate.protocol,
+        .state = failover::PathState::Preparing,
+        .selection = operation.selection,
+    };
+}
+
+bool LocalAgentVpnAgent::resolvePendingStandbyDrop()
+{
+    if (!pendingStandbyDrop_.has_value()) {
+        return true;
+    }
+    const auto operation = *pendingStandbyDrop_;
+    if (reconcileStandbyReadOnly() && !reserve_.has_value()) {
+        auto replay = client_.dropStandby(
+            operation.reserve,
+            operation.idempotencyKey);
+        if (!replay.succeeded()) {
+            applyStandbyStatus(replay.status);
+            lastStandbyError_ = standbyErrorCode(replay);
+            return false;
+        }
+        applyStandbyStatus(replay.status);
+        if (pendingStandbyPrepare_ && pendingStandbyPrepare_->selection == operation.reserve.selection &&
+            replay.status.state == LocalAgentStandbyState::Empty && !replay.status.reserve) {
+            pendingStandbyPrepare_.reset();
+        }
+        pendingStandbyDrop_.reset();
+        lastStandbyError_.clear();
+        return true;
+    }
+    auto result = client_.dropStandby(
+        operation.reserve,
+        operation.idempotencyKey);
+    if (result.error == LocalAgentError::Unavailable) {
+        lastStandbyError_ = standbyErrorCode(result);
+        return false;
+    }
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        lastStandbyError_ = standbyErrorCode(result);
+        return false;
+    }
+    pendingStandbyDrop_.reset();
+    if (pendingStandbyPrepare_ && pendingStandbyPrepare_->selection == operation.reserve.selection &&
+        result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve) {
+        pendingStandbyPrepare_.reset();
+    }
+    lastStandbyError_.clear();
+    return true;
+}
+
+bool LocalAgentVpnAgent::resolvePendingStandbyPromotion()
+{
+    if (!pendingStandbyPromotion_.has_value()) {
+        return true;
+    }
+    const auto operation = *pendingStandbyPromotion_;
+    if (reconcileStandbyReadOnly() && active_.has_value() &&
+        active_->handle == operation.reserveHandle) {
+        auto replay = client_.promoteStandby(
+            operation.active,
+            operation.reserve,
+            operation.idempotencyKey);
+        if (!replay.succeeded()) {
+            applyStandbyStatus(replay.status);
+            lastStandbyError_ = standbyErrorCode(replay);
+            if (completedStandbyRollback(replay, operation.active)) {
+                pendingStandbyPromotion_.reset();
+                return true;
+            }
+            return false;
+        }
+        applyStandbyStatus(replay.status);
+        pendingStandbyPromotion_.reset();
+        lastStandbyError_.clear();
+        return true;
+    }
+    auto result = client_.promoteStandby(
+        operation.active,
+        operation.reserve,
+        operation.idempotencyKey);
+    if (result.error == LocalAgentError::Unavailable) {
+        lastStandbyError_ = standbyErrorCode(result);
+        return false;
+    }
+    applyStandbyStatus(result.status);
+    if (!result.succeeded()) {
+        lastStandbyError_ = standbyErrorCode(result);
+        if (completedStandbyRollback(result, operation.active)) {
+            pendingStandbyPromotion_.reset();
+            return true;
+        }
+        return false;
+    }
+    pendingStandbyPromotion_.reset();
+    lastStandbyError_.clear();
+    return true;
+}
+
+void LocalAgentVpnAgent::applyObservedState(
+    const LocalAgentSessionResult& result)
+{
+    if (result.error != LocalAgentError::None) {
+        return;
+    }
+    if (result.state ==
+            LocalAgentConnectionState::Connected ||
+        result.state ==
+            LocalAgentConnectionState::CleanupRequired) {
+        if (result.selection.has_value()) {
+            activeCandidateId_ =
+                result.selection->candidateId;
+            const auto protocol = candidateProtocols_.find(
+                result.selection->candidateId);
+            if (!active_.has_value()) {
+                active_ = Instance{
+                    .handle = assignHandle(),
+                    .role = Role::Active,
+                    .candidateId = result.selection->candidateId,
+                    .protocol = protocol == candidateProtocols_.end()
+                        ? std::string{} : protocol->second,
+                    .state = failover::PathState::Active,
+                    .selection = result.selection,
+                };
+            } else {
+                active_->candidateId = result.selection->candidateId;
+                if (protocol != candidateProtocols_.end()) {
+                    active_->protocol = protocol->second;
+                }
+                active_->state = failover::PathState::Active;
+                active_->selection = result.selection;
+            }
+        }
+        return;
+    }
+    activeCandidateId_.reset();
+    active_.reset();
+    activeHealthUnavailable_.reset();
+}
+
+void LocalAgentVpnAgent::applyStandbyStatus(
+    const LocalAgentStandbyStatus& status)
+{
+    if (status.active.has_value()) {
+        const auto& activeIdentity = *status.active;
+        const auto reserveWasPromoted = reserve_.has_value() &&
+            reserve_->identity.has_value() &&
+            reserve_->identity->generation == activeIdentity.generation;
+        if (reserveWasPromoted) {
+            if (active_.has_value()) {
+                auto old = std::move(*active_);
+                old.role = Role::Retired;
+                old.state = failover::PathState::Stopped;
+                retired_.push_back(std::move(old));
+            }
+            active_ = std::move(*reserve_);
+            active_->role = Role::Active;
+            active_->state = failover::PathState::Active;
+            active_->identity = activeIdentity;
+            active_->selection = activeIdentity.selection;
+            activeCandidateId_ = active_->candidateId;
+            reserve_.reset();
+        } else if (active_.has_value()) {
+            active_->identity = activeIdentity;
+            active_->selection = activeIdentity.selection;
+            active_->candidateId = activeIdentity.selection.candidateId;
+            active_->state = failover::PathState::Active;
+            activeCandidateId_ = active_->candidateId;
+        }
+    }
+
+    if (status.reserve.has_value()) {
+        const auto& reserveIdentity = *status.reserve;
+        if (!reserve_.has_value()) {
+            reserve_ = Instance{
+                .handle = assignHandle(),
+                .role = Role::Reserve,
+                .candidateId = reserveIdentity.selection.candidateId,
+                .protocol = {},
+                .state = pathStateForStandby(status.state,
+                    status.reserve),
+                .identity = reserveIdentity,
+                .selection = reserveIdentity.selection,
+            };
+        } else {
+            reserve_->identity = reserveIdentity;
+            reserve_->selection = reserveIdentity.selection;
+            reserve_->candidateId =
+                reserveIdentity.selection.candidateId;
+            reserve_->state = pathStateForStandby(
+                status.state,
+                status.reserve);
+        }
+        if (reserve_->protocol.empty()) {
+            const auto protocol = candidateProtocols_.find(
+                reserve_->candidateId);
+            if (protocol != candidateProtocols_.end()) {
+                reserve_->protocol = protocol->second;
+            }
+        }
+    } else if (status.state == LocalAgentStandbyState::Empty ||
+               status.state == LocalAgentStandbyState::Unavailable) {
+        reserve_.reset();
+    } else if (reserve_.has_value()) {
+        reserve_->state = pathStateForStandby(status.state, status.reserve);
+    }
+}
+
+failover::AgentConnectResult
+LocalAgentVpnAgent::connectResult(
+    const LocalAgentSessionResult& result,
+    const LocalAgentSessionSelection& expected)
+{
+    if (result.succeeded() &&
+        result.state ==
+            LocalAgentConnectionState::Connected &&
+        result.selection ==
+            std::optional<LocalAgentSessionSelection>{
+                expected}) {
+        ++acceptedConnectSequence_;
+        return failover::AgentConnectResult::success();
+    }
+    return failover::AgentConnectResult::failure(
+        resultErrorCode(result));
+}
+
+LocalAgentStandbyCapabilities
+LocalAgentVpnAgent::standbyCapabilities() const
+{
+    const auto now = healthClock_();
+    if (standbyCapabilitiesCache_ && now < standbyCapabilitiesExpires_) return *standbyCapabilitiesCache_;
+    if (now < standbyCapabilitiesRetryAt_) return {.admissionError=LocalAgentError::Unavailable};
+    LocalAgentStandbyCapabilities observed;
+    try { observed = client_.extensionCapabilities(); }
+    catch (...) { observed.admissionError = LocalAgentError::Unavailable; }
+    if (observed.admissionError != LocalAgentError::None) {
+        standbyCapabilitiesCache_.reset();
+        const auto delay = std::chrono::seconds{1U << (std::min)(standbyCapabilitiesRetryAttempt_, 2U)};
+        if (standbyCapabilitiesRetryAttempt_ < 2U) ++standbyCapabilitiesRetryAttempt_;
+        standbyCapabilitiesRetryAt_ = now + delay;
+        return {.admissionError=observed.admissionError};
+    }
+    standbyCapabilitiesRetryAttempt_ = 0U;
+    standbyCapabilitiesRetryAt_ = {};
+    standbyCapabilitiesCache_ = observed;
+    // Even a confirmed unsupported answer belongs to one service lifetime.
+    // A later service upgrade/restart is rediscovered without restarting GUI.
+    standbyCapabilitiesExpires_ = now + std::chrono::seconds{30};
+    return observed;
+}
+
+LocalAgentVpnAgent::Instance* LocalAgentVpnAgent::findInstance(
+    const failover::TunnelHandle handle)
+{
+    if (active_.has_value() && active_->handle == handle) {
+        return &*active_;
+    }
+    if (reserve_.has_value() && reserve_->handle == handle) {
+        return &*reserve_;
+    }
+    auto found = std::ranges::find(
+        retired_, handle, &Instance::handle);
+    return found == retired_.end() ? nullptr : &*found;
+}
+
+const LocalAgentVpnAgent::Instance* LocalAgentVpnAgent::findInstance(
+    const failover::TunnelHandle handle) const
+{
+    if (active_.has_value() && active_->handle == handle) {
+        return &*active_;
+    }
+    if (reserve_.has_value() && reserve_->handle == handle) {
+        return &*reserve_;
+    }
+    const auto found = std::ranges::find(
+        retired_, handle, &Instance::handle);
+    return found == retired_.end() ? nullptr : &*found;
+}
+
+failover::TunnelHandle LocalAgentVpnAgent::assignHandle()
+{
+    return nextHandle_++;
+}
+
+bool LocalAgentVpnAgent::reconcileStandbyReadOnly()
+{
+    const auto result = client_.standbyHealth();
+    if (result.error == LocalAgentError::Unavailable) {
+        return false;
+    }
+    applyStandbyStatus(result.status);
+    return result.error == LocalAgentError::None;
+}
+
+failover::HealthSnapshot LocalAgentVpnAgent::mapHealth(
+    const LocalAgentHealthSnapshot& snapshot,
+    const std::string* protocol) const
+{
+    // Userspace engines report their own entry transport evidence. Diagnostic
+    // proxy requests need not create any TUN RX. Unknown protocols
+    // keep the WireGuard peer receive requirement.
+    const auto* descriptor = protocol == nullptr
+        ? nullptr : findProtocolDescriptor(*protocol);
+    return {
+        .engineHealthy = snapshot.engineHealthy,
+        .nativeAuthenticated = snapshot.nativeAuthenticated,
+        .rxObserved = snapshot.rxObserved,
+        .dnsHealthy = snapshot.dnsHealthy,
+        .egressProbeHealthy = snapshot.egressProbeHealthy,
+        .hardFailure = snapshot.hardFailure,
+        .receiveRequired = descriptor == nullptr ||
+            (descriptor->engine != ProtocolEngineKind::Hysteria2 &&
+             descriptor->engine != ProtocolEngineKind::XrayReality),
+        .rxBytes = snapshot.rxBytes,
+        .txBytes = snapshot.txBytes,
+        .counterIdentity = snapshot.counterIdentity,
+        .peerStatisticsAvailable = snapshot.peerStatisticsAvailable,
+        .handshakeAgeBucket = snapshot.handshakeAgeBucket,
+        .probeFresh = snapshot.probeFresh,
+        .actualExitRegion = snapshot.probeFresh && snapshot.dnsHealthy && snapshot.egressProbeHealthy
+            ? snapshot.actualExitRegion : std::string{},
+    };
+}
+
+} // namespace devour::agent

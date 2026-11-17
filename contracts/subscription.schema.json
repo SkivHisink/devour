@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/subscription.schema.json",
+  "title": "Devour device subscription status",
+  "description": "Optional operator capability: the plan the authenticated device draws on and its traffic in the current period. limit_bytes null means unlimited.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "plan", "expires_at", "auto_renew", "traffic", "as_of"],
+  "properties": {
+    "schema": { "const": 1 },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "titles"],
+      "properties": {
+        "title": { "$ref": "#/$defs/title" },
+        "titles": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 8,
+          "propertyNames": { "pattern": "^[a-z]{2}$" },
+          "additionalProperties": { "$ref": "#/$defs/title" }
+        }
+      }
+    },
+    "expires_at": { "$ref": "#/$defs/timestamp" },
+    "auto_renew": { "type": "boolean" },
+    "traffic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used_bytes", "limit_bytes", "device_used_bytes"],
+      "properties": {
+        "used_bytes": { "$ref": "#/$defs/bytes" },
+        "limit_bytes": {
+          "oneOf": [
+            { "$ref": "#/$defs/positiveBytes" },
+            { "type": "null" }
+          ]
+        },
+        "device_used_bytes": { "$ref": "#/$defs/bytes" }
+      }
+    },
+    "as_of": { "$ref": "#/$defs/timestamp" }
+  },
+  "$defs": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "positiveBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  }
+}

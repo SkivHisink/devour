@@ -1,0 +1,150 @@
+# Built with the helper. The hash is immutable package content, never a sibling
+# mutable hash file or a caller/environment override.
+$Script:DevourInstallerNativeExpectedSha256='@DEVOUR_INSTALLER_NATIVE_SHA256@'
+$Script:DevourInstallerNativeLeaf=Join-Path $PSScriptRoot 'DevourInstallerNative.dll'
+function Get-DevourFileSha256 {
+    param([Parameter(Mandatory)][Alias('LiteralPath')][string]$Path)
+    for($attempt=0;$attempt -lt 4;$attempt++){
+        $stream=$null;$sha=$null
+        try{$stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            $sha=[Security.Cryptography.SHA256]::Create()
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+        }catch{
+            $origin=$_.Exception
+            while($origin.InnerException){$origin=$origin.InnerException}
+            $native=$origin.HResult -band 0xffff
+            if($attempt -ge 3 -or ($origin -isnot [IO.IOException] -and $origin -isnot [UnauthorizedAccessException]) -or $native -notin @(5,32,33,170)){throw}
+            [Threading.Thread]::Sleep(@(25,50,100)[$attempt])
+        }finally{if($sha){$sha.Dispose()};if($stream){$stream.Dispose()}}
+    }
+}
+
+function Test-DevourInstallerNativeDescriptor {
+    param([Security.AccessControl.FileSystemSecurity]$Security,[bool]$Directory,[bool]$VolumeRoot=$false,
+          [string]$VerifiedDomainAdministratorsSid='',[bool]$StrictDirectory=$false)
+    $trusted=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    # Production supplies this only from the exact pinned helper's local LSA
+    # observation. A RID or a display name is never domain membership proof.
+    if($Directory -and -not$StrictDirectory -and $VerifiedDomainAdministratorsSid -cmatch '^S-1-5-21-([0-9]{1,10})-([0-9]{1,10})-([0-9]{1,10})-512$'){
+        try{if(([Security.Principal.SecurityIdentifier]::new($VerifiedDomainAdministratorsSid)).Value -ceq $VerifiedDomainAdministratorsSid){$trusted+=$VerifiedDomainAdministratorsSid}}catch{}
+    }
+    $owner=$Security.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if($trusted -cnotcontains $owner){return $false}
+    $raw=[Security.AccessControl.RawSecurityDescriptor]::new($Security.GetSecurityDescriptorBinaryForm(),0)
+    if(-not $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0){return $false}
+    foreach($ace in $raw.DiscretionaryAcl){
+        # Windows PowerShell 5.1 cannot reliably bind enum-to-enum -band for
+        # the boxed AceFlags returned by a real RawAcl enumerator. Compare the
+        # same numeric bits; no descriptor or principal rule is relaxed.
+        if(([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0){continue}
+        if($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback){return $false}
+        if($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessDenied){continue}
+        if($ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed){return $false}
+        if($trusted -ccontains $ace.SecurityIdentifier.Value){continue}
+        [uint32]$mask=[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$ace.AccessMask),0)
+        [uint32]$writes=if($Directory -and -not$StrictDirectory){if($VolumeRoot){0x500c0040}else{0x500d0040}}else{0x500d0156}
+        if(($mask -band $writes) -ne 0){return $false}
+    };return $true
+}
+function Assert-DevourInstallerNativeAncestors {
+    param([string]$Path,[Reflection.Assembly]$VerifiedAssembly)
+    # Query only the type from the exact byte-pinned assembly, not a colliding
+    # process-global type. This accessor performs local read-only LSA queries.
+    $type=$VerifiedAssembly.GetType('DevourInstallLogNative',$true,$false)
+    $domainSid=[string]$type.GetProperty('JoinedDomainAdministratorsSid').GetValue($null,$null)
+    $leafParent=[IO.Path]::GetDirectoryName($Path)
+    $cursor=$leafParent
+    $held=[Collections.Generic.List[IDisposable]]::new()
+    try{while($cursor){
+        # The contract above proved that this visible type is from the same
+        # verified exact assembly. Retain the canonical no-reparse directory
+        # without delete sharing and inspect security on that exact handle.
+        $handle=[DevourPrivilegedPathNative]::Hold($cursor,$true)
+        $held.Add($handle)
+        $volume=$cursor -ceq [IO.Path]::GetPathRoot($cursor) -and [DevourPrivilegedPathNative]::IsImmutableVolumeRoot($cursor,$handle)
+        $strict=$cursor -ieq $leafParent -or $cursor -match '\\(?:Devour|Devour|DevourAgent|DevourSetup(?:-[^\\]+)?)(?:\\|$)'
+        $security=[Security.AccessControl.DirectorySecurity]::new()
+        $security.SetSecurityDescriptorBinaryForm([DevourPrivilegedPathNative]::Security($handle))
+        if(-not(Test-DevourInstallerNativeDescriptor $security $true $volume $domainSid $strict)){
+            $owner=$security.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            $raw=[Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(),0)
+            $badSid=$owner;[uint32]$badMask=0x80000
+            foreach($ace in $raw.DiscretionaryAcl){
+                if($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+                   ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
+                   $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed){continue}
+                $sid=$ace.SecurityIdentifier.Value
+                if($sid -cin @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') -or
+                   (-not$strict -and $domainSid -and $sid -ceq $domainSid)){continue}
+                $mask=[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$ace.AccessMask),0)
+                $writes=if($strict){0x500d0156}elseif($volume){0x500c0040}else{0x500d0040}
+                if(($mask -band $writes) -ne 0){$badSid=$sid;$badMask=$mask;break}
+            }
+            $detail='sid='+$badSid+'; mask=0x'+$badMask.ToString('X8')+'; path='+$cursor
+            $detail=[regex]::Replace($detail,'[\x00-\x1f\x7f]','_')
+            if($detail.Length -gt 1536){$detail=$detail.Substring(0,1533)+'...'}
+            $failure=[IO.IOException]::new('Installer helper ancestor ACL refused; '+$detail)
+            $failure.Data['DevourAclDetail']=$detail
+            throw $failure
+        }
+        $parent=[IO.Directory]::GetParent($cursor);$cursor=if($parent){$parent.FullName}else{$null}
+    }}finally{foreach($handle in $held){$handle.Dispose()}}
+}
+function Initialize-DevourInstallerNative {
+    $retained=$null;$sha=$null;$cacheLocked=$false
+    $domain=[AppDomain]::CurrentDomain
+    $cacheName='Devour.InstallerNative.VerifiedAssembly.v1'
+    $contract=@('DevourPrivilegedPathNative','DevourInstallLogNative','DevourIndividualUserNative','DevourServiceStatusReadOnly','DevourInstallerProcess','Devour.LongPath')
+    try{
+        # A child .ps1 has a new Script scope, but CLR types remain loaded in
+        # this AppDomain. Recheck the incoming protected file even on reuse;
+        # neither a Script variable nor an unrelated preload is authority.
+        $path=[IO.Path]::GetFullPath($Script:DevourInstallerNativeLeaf)
+        if($Script:DevourInstallerNativeExpectedSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'Installer helper pin is unavailable'}
+        if(([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0){throw 'Installer helper leaf is redirected'}
+        $retained=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        if(-not(Test-DevourInstallerNativeDescriptor $retained.GetAccessControl() $false)){throw 'Installer helper leaf is writable'}
+        if($retained.Length -lt 1024 -or $retained.Length -gt 1048576){throw 'Installer helper size refused'}
+        $sha=[Security.Cryptography.SHA256]::Create();$actual=[BitConverter]::ToString($sha.ComputeHash($retained)).Replace('-','').ToLowerInvariant()
+        if($actual -cne $Script:DevourInstallerNativeExpectedSha256){throw 'Installer helper SHA256 pin refused'}
+        # Serialize first publication across runspaces. The immutable tuple is
+        # a process-lifetime strong reference to only our verified exact bytes.
+        $cacheLocked=[Threading.Monitor]::TryEnter($domain,10000)
+        if(-not $cacheLocked){throw 'Installer helper verified assembly cache is busy'}
+        $cached=$domain.GetData($cacheName)
+        if($null -ne $cached){
+            if($cached -isnot [Tuple[Reflection.Assembly,string]] -or $cached.Item2 -cne $actual){throw 'Installer helper verified assembly pin collision'}
+            $assembly=$cached.Item1
+            foreach($name in $contract){
+                $owned=$assembly.GetType($name,$false,$false);$visible=$name -as [type]
+                if(-not $owned -or -not $visible -or
+                    -not [object]::ReferenceEquals($owned.Assembly,$assembly) -or
+                    -not [object]::ReferenceEquals($visible.Assembly,$assembly) -or
+                    -not [object]::ReferenceEquals($owned,$visible)){throw 'Installer helper type collision: '+$name}
+            }
+            Assert-DevourInstallerNativeAncestors -Path $path -VerifiedAssembly $assembly
+            $Script:DevourInstallerNativeAssembly=$assembly
+            return
+        }
+        $retained.Position=0;[byte[]]$bytes=New-Object byte[] ([int]$retained.Length);$offset=0
+        while($offset -lt $bytes.Length){$read=$retained.Read($bytes,$offset,$bytes.Length-$offset);if($read -eq 0){throw 'Installer helper read incomplete'};$offset+=$read}
+        foreach($name in $contract){if($name -as [type]){throw 'Installer helper global type already supplied without verified assembly cache: '+$name}}
+        # Load the exact bytes hashed from the retained no-write/no-delete leaf,
+        # never reopen the path through Assembly.LoadFrom or invoke a compiler.
+        $assembly=[Reflection.Assembly]::Load($bytes)
+        foreach($name in $contract){
+            $owned=$assembly.GetType($name,$false,$false);$visible=$name -as [type]
+            if(-not $owned -or -not $visible -or
+                -not [object]::ReferenceEquals($owned.Assembly,$assembly) -or
+                -not [object]::ReferenceEquals($visible.Assembly,$assembly) -or
+                -not [object]::ReferenceEquals($owned,$visible)){throw 'Installer helper contract type missing or collided: '+$name}
+        }
+        # Cache is byte identity, never path admission. Retain it even when a
+        # subsequent ancestor refusal occurs so a safe retry cannot collide
+        # with the already loaded, verified exact assembly in this AppDomain.
+        $domain.SetData($cacheName,[Tuple[Reflection.Assembly,string]]::new($assembly,$actual))
+        Assert-DevourInstallerNativeAncestors -Path $path -VerifiedAssembly $assembly
+        $Script:DevourInstallerNativeAssembly=$assembly
+    }catch{throw [IO.IOException]::new('RB_INSTALLER_NATIVE_REFUSED: '+$_.Exception.Message,$_.Exception)}
+    finally{if($cacheLocked){[Threading.Monitor]::Exit($domain)};if($sha){$sha.Dispose()};if($retained){$retained.Dispose()}}
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CPackWiXPatch>
+    <CPackWiXFragment Id="#PRODUCTFEATURE">
+        <Feature
+            Id="DevourDesktopShortcutFeature"
+            Title="Shortcuts"
+            Description="Devour shortcuts on the desktop and in the Start menu."
+            Level="1"
+            AllowAdvertise="no">
+            <ComponentRef Id="DevourDesktopShortcutComponent"/>
+            <ComponentRef Id="DevourStartMenuShortcutComponent"/>
+        </Feature>
+    </CPackWiXFragment>
+</CPackWiXPatch>

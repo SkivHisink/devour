@@ -1,0 +1,28 @@
+package @PACKAGE@
+
+/*
+#include <stdint.h>
+*/
+import "C"
+
+//export @PREFIX@TrafficStatistics
+func @PREFIX@TrafficStatistics(handle C.int32_t, received *C.int64_t, sent *C.int64_t) C.int32_t {
+	if received == nil || sent == nil {
+		return 0
+	}
+	@REGISTRY@.Lock()
+	defer @REGISTRY@.Unlock()
+	tunnel := @REGISTRY@.handles[int32(handle)]
+	if tunnel == nil || !tunnel.configured {
+		return 0
+	}
+	select {
+	case <-tunnel.device.Wait():
+		return 0
+	default:
+	}
+	rx, tx := tunnel.device.DevourTrafficStatistics()
+	*received = C.int64_t(rx)
+	*sent = C.int64_t(tx)
+	return 1
+}

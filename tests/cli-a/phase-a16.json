@@ -1,0 +1,113 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a16",
+  "label": "cli-a16",
+  "aggregateTarget": "devour_cli_a16_tests",
+  "classification": "Linux-only; offline namespace lab explicitly configured; A17 unsupported",
+  "tests": [
+    {
+      "disabled": false,
+      "timeout": 120,
+      "prerequisite": "Linux x64 ext4; pinned jammy GCC12 + official Qt6.11.0 + vcpkg x64-linux; no live state or production transport",
+      "name": "cli-a16.linux-headless-graph",
+      "target": "devour_a16_headless_link_probe",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/tests/cli-a/check_linux_headless_graph.py",
+        "--build",
+        "${BUILD_DIR}",
+        "--gui-build",
+        "${SOURCE_DIR}/out/build/cli-a16-linux-gui",
+        "--report",
+        "${BUILD_DIR}/cli-a16-headless-graph-result.json"
+      ],
+      "safety": "inert",
+      "source": "tests/cli-a/check_linux_headless_graph.py",
+      "symbols": [
+        "inspect",
+        "headless"
+      ],
+      "evidence": "Built ELF readelf+ldd and actual map closure for console, clientd, whole runtime/control probe; real GUI negative; separate GUI and successful all_qmllint stage receipt"
+    },
+    {
+      "disabled": false,
+      "timeout": 120,
+      "prerequisite": "Linux x64 ext4; pinned jammy GCC12 + official Qt6.11.0 + vcpkg x64-linux; no live state or production transport",
+      "name": "cli-a16.linux-platform-composition",
+      "target": "devour_linux_platform_composition_tests",
+      "command": [
+        "${BUILD_DIR}/devour_linux_platform_composition_tests"
+      ],
+      "safety": "inert",
+      "source": "tests/cli-a/LinuxPlatformCompositionTests.cpp",
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Typed explicit A17 refusals, no native owner lease or composition callbacks; canonical CLI refusal; production daemon refusal before factories"
+    },
+    {
+      "disabled": true,
+      "timeout": 120,
+      "prerequisite": "Explicit DEVOUR_CLI_A16_LAB=ON; root in authorized lab-wsl; one continuous foreground WSL holder; offline namespaces; F3 raw boot-bound receipts",
+      "name": "cli-a16.namespace-boundary",
+      "target": "devour_cli_a16_tests",
+      "command": [
+        "/bin/bash",
+        "${SOURCE_DIR}/scripts/cli-a/test-linux-namespace-boundary.sh",
+        "--offline",
+        "--evidence-parent",
+        "${BUILD_DIR}/cli-a16-namespace-evidence"
+      ],
+      "safety": "network-lab",
+      "source": "scripts/cli-a/linux_namespace_lab.py",
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Pinned original netns FD/inode; same boot/raw root snapshots before unshare and after cleanup; contained offline DUT+fixture and escape negative controls"
+    },
+    {
+      "disabled": false,
+      "timeout": 120,
+      "prerequisite": "Linux x64 ext4; pinned jammy GCC12 + official Qt6.11.0 + vcpkg x64-linux; no live state or production transport",
+      "name": "cli-a16.pty-contract",
+      "target": "devour_linux_terminal_fixture",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/scripts/cli-a/test-linux-terminal.py",
+        "--binary",
+        "${BUILD_DIR}/devour_linux_terminal_fixture",
+        "--product-binary",
+        "${BUILD_DIR}/devour",
+        "--report",
+        "${BUILD_DIR}/cli-a16-terminal-result.json"
+      ],
+      "safety": "inert",
+      "source": "scripts/cli-a/test-linux-terminal.py",
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Real production frontend rendering with injected fake control only; PTY/plain/dumb/NO_COLOR/no-tty, resize, sanitizer, detach and terminal restoration"
+    },
+    {
+      "disabled": false,
+      "timeout": 120,
+      "prerequisite": "Linux x64 ext4; pinned jammy GCC12 + official Qt6.11.0 + vcpkg x64-linux; no live state or production transport",
+      "name": "cli-a16.linux-registry",
+      "target": "devour_cli_a16_tests",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/tests/cli-a/check_a16_registry.py",
+        "--build",
+        "${BUILD_DIR}",
+        "--source",
+        "${SOURCE_DIR}"
+      ],
+      "safety": "pure",
+      "source": "tests/cli-a/check_a16_registry.py",
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Five exact names/argv/labels/disabled state, actual aggregate dependencies, missing/duplicate/command/label/disabled negative controls"
+    }
+  ]
+}

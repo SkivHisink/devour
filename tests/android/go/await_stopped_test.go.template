@@ -1,0 +1,104 @@
+package waitcontract
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeDevice struct {
+	done    chan struct{}
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (d *fakeDevice) Wait() chan struct{} {
+	d.once.Do(func() { close(d.entered) })
+	return d.done
+}
+
+type fakeTunnel struct{ device *fakeDevice }
+
+var testRegistry = struct {
+	sync.Mutex
+	handles map[int32]*fakeTunnel
+}{handles: make(map[int32]*fakeTunnel)}
+
+func fixture() *fakeDevice {
+	d := &fakeDevice{done: make(chan struct{}), entered: make(chan struct{})}
+	testRegistry.Lock()
+	testRegistry.handles = map[int32]*fakeTunnel{7: {device: d}}
+	testRegistry.Unlock()
+	return d
+}
+
+func receive(t *testing.T, event <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-event:
+	case <-time.After(2 * time.Second):
+		t.Fatal(message)
+	}
+}
+
+func result(t *testing.T, stopped <-chan int32) {
+	t.Helper()
+	select {
+	case value := <-stopped:
+		if value != 1 {
+			t.Fatalf("terminal status = %d", value)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminal channel did not release the waiter")
+	}
+}
+
+func TestAwaitStoppedReleasesRegistryBeforeWaiting(t *testing.T) {
+	d := fixture()
+	stopped := make(chan int32, 1)
+	go func() { stopped <- awaitStopped(7) }()
+	receive(t, d.entered, "waiter did not snapshot the device")
+	select {
+	case <-stopped:
+		t.Fatal("open device produced a terminal event")
+	default:
+	}
+	closed := make(chan struct{})
+	go func() {
+		testRegistry.Lock()
+		delete(testRegistry.handles, 7)
+		testRegistry.Unlock()
+		close(d.done)
+		close(closed)
+	}()
+	receive(t, closed, "terminal wait retained the registry lock needed by close")
+	result(t, stopped)
+}
+
+func TestAwaitStoppedAcceptsAlreadyRemovedHandle(t *testing.T) {
+	testRegistry.Lock()
+	testRegistry.handles = make(map[int32]*fakeTunnel)
+	testRegistry.Unlock()
+	stopped := make(chan int32, 1)
+	go func() { stopped <- awaitStopped(7) }()
+	result(t, stopped)
+}
+
+func TestAwaitStoppedRetainsTheOriginalDeviceSnapshot(t *testing.T) {
+	d := fixture()
+	stopped := make(chan int32, 1)
+	go func() { stopped <- awaitStopped(7) }()
+	receive(t, d.entered, "waiter did not snapshot the old device")
+	replacement := &fakeDevice{done: make(chan struct{}), entered: make(chan struct{})}
+	testRegistry.Lock()
+	testRegistry.handles[7] = &fakeTunnel{device: replacement}
+	testRegistry.Unlock()
+	close(replacement.done)
+	select {
+	case <-stopped:
+		t.Fatal("replacement device close released the old generation watcher")
+	default:
+	}
+	close(d.done)
+	result(t, stopped)
+}

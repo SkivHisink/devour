@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://api.devour.invalid/schemas/public-configuration-v1.json",
+  "title": "Devour public configuration v1",
+  "description": "Untrusted discovery metadata for operator comparison through an independently authenticated channel. It never authorizes changing client trust anchors.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "origins", "manifest", "signing"],
+  "properties": {
+    "schema": {"const": 1},
+    "kind": {"const": "devour-public-configuration"},
+    "origins": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 9, "maxLength": 2048, "format": "uri", "pattern": "^https://"}
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "local_agent_protocol_version", "minimum_client_version", "epoch"],
+      "properties": {
+        "schema": {"type": "integer", "enum": [1, 2]},
+        "local_agent_protocol_version": {"type": "integer", "enum": [5, 6]},
+        "minimum_client_version": {"type": "string", "maxLength": 32, "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "epoch": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"schema": {"const": 1}}},
+          "then": {"properties": {"epoch": {"const": 0}}},
+          "else": {"properties": {"local_agent_protocol_version": {"const": 6}, "epoch": {"minimum": 1}}}
+        }
+      ]
+    },
+    "signing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "key_id", "public_key_hex"],
+      "properties": {
+        "alg": {"const": "ed25519"},
+        "key_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]*$"},
+        "public_key_hex": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+      }
+    }
+  }
+}

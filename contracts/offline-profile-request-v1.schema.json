@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/offline-profile-request-v1.schema.json",
+  "title": "Devour offline signed profile request v1",
+  "description": "Public metadata only; not an authorization. Maximum encoded input is 4096 bytes. The issuing operator must independently authorize the enrolled device owner. Minimum version is inclusive and is strictly greater than the client's known accepted or rejected signed manifest floor.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "device_id", "profile_id", "recipient_key_id", "boot_session_id", "boot_elapsed_milliseconds", "minimum_manifest_version"],
+  "properties": {
+    "schema": {"const": 1},
+    "kind": {"const": "devour-offline-profile-request"},
+    "device_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "profile_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "recipient_key_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+    "boot_session_id": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "boot_elapsed_milliseconds": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "minimum_manifest_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+  }
+}

@@ -1,0 +1,1119 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Devour Client API",
+    "version": "1.0.0",
+    "description": "Device enrollment, sender-constrained session, signed profile delivery, reconciliation, revocation, and public capability catalog for Devour.",
+    "license": {
+      "name": "License terms pending legal decision",
+      "identifier": "LicenseRef-Pending"
+    }
+  },
+  "servers": [
+    {
+      "url": "{baseUrl}",
+      "variables": {
+        "baseUrl": {
+          "default": "https://api.devour.invalid"
+        }
+      }
+    }
+  ],
+  "paths": {
+    "/v1/enrollment/challenge": {
+      "post": {
+        "summary": "Create a one-time device enrollment challenge",
+        "operationId": "createEnrollmentChallenge",
+        "security": [
+          {},
+          {
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/LanCapabilities"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentChallengeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One-time challenge bound to the submitted device public keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentChallengeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/enrollment/complete": {
+      "post": {
+        "summary": "Complete device enrollment with proof of possession",
+        "operationId": "completeEnrollment",
+        "security": [
+          {
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/LanCapabilities"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          },
+          {
+            "$ref": "#/components/parameters/ProfileBootId"
+          },
+          {
+            "$ref": "#/components/parameters/ProfileBootElapsed"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentCompleteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Enrolled device, rotating refresh credential, short-lived access token, and signed bootstrap manifest. A retry of the same logical completion returns the original idempotent outcome; its access token can already be expired and must then be treated as unusable while the returned refresh credential is used to obtain a fresh session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentCompleteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "410": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/session/refresh": {
+      "post": {
+        "summary": "Rotate the device refresh credential and access token",
+        "operationId": "refreshSession",
+        "security": [
+          {
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRefreshRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated refresh credential and short-lived sender-constrained access token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionTokens"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/profile": {
+      "get": {
+        "summary": "Fetch the current signed device profile",
+        "operationId": "getProfileManifest",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          },
+          {
+            "$ref": "#/components/parameters/LanCapabilities"
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "X-Devour-Client-Version",
+            "in": "header",
+            "required": false,
+            "description": "Current binary version, not necessarily its enrollment version. Capability advertisement only; device authentication remains DPoP. Schema-2 issuance requires version 0.3.0 or newer and may upgrade a persisted legacy profile. Omission uses the enrollment version.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/ProfileBootId"
+          },
+          {
+            "$ref": "#/components/parameters/ProfileBootElapsed"
+          },
+          {
+            "name": "X-Devour-Profile-Refresh",
+            "in": "header",
+            "required": false,
+            "description": "Requests authenticated bounded reissuance for a locally rejected lease. Requires If-None-Match and X-Devour-Profile-Min-Version. Only the current ETag may advance issuance; a stale ETag returns the already published successor without another version increase. Rate limits and version/epoch compare-and-swap apply.",
+            "schema": { "const": "required" }
+          },
+          {
+            "name": "X-Devour-Profile-Min-Version",
+            "in": "header",
+            "required": false,
+            "description": "Rejected signed version; the consumer requires a strictly newer signed profile. Only valid together with X-Devour-Profile-Refresh: required and If-None-Match.",
+            "schema": {
+              "type": "string",
+              "maxLength": 20,
+              "pattern": "^[1-9][0-9]{0,19}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed schema-1 or schema-2 profile manifest. Schema 2 carries signed refresh, offline connection and continuation deadlines. The ETag is an opaque cache validator, not a trust decision.",
+            "headers": {
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              }
+            },
+            "content": {
+              "application/vnd.devour.profile+json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "./profile-manifest.schema.json" },
+                    { "$ref": "./profile-manifest-v2.schema.json" }
+                  ]
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The previously accepted manifest is current; the client must revalidate cached bytes before use."
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "410": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/profile/reconcile": {
+      "post": {
+        "summary": "Request reconciliation of the logical device profile",
+        "operationId": "reconcileProfile",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Idempotent reconcile operation accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/subscription": {
+      "get": {
+        "summary": "Plan and traffic status of the authenticated device (optional capability)",
+        "description": "Operators that do not publish plan data answer 404 subscription_unavailable; clients hide the status and must not treat it as a failure. limit_bytes null means an unlimited plan. used_bytes covers the whole plan in the current period; device_used_bytes only this device.",
+        "operationId": "getSubscriptionStatus",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current plan and traffic status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./subscription.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/exits": {
+      "get": {
+        "summary": "Exits the authenticated device may use (optional capability)",
+        "description": "404 exits_unavailable when the operator offers no choice; clients hide the control.",
+        "operationId": "getDeviceExits",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Offered exits and the current one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./exits.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Move every peer of the authenticated device to an offered exit",
+        "description": "Seamless server-side switch; no new peers or credentials. Choosing the current exit is a no-op. 409 exit_unavailable for an exit not offered.",
+        "operationId": "selectDeviceExit",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "exit"
+                ],
+                "properties": {
+                  "exit": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_]{2,16}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new exit state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./exits.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/devices/{device_id}": {
+      "delete": {
+        "summary": "Revoke a device and its active credential family",
+        "operationId": "revokeDevice",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/DpopProof"
+          },
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Device, sessions, refresh family, and all profile candidates are durably revoked. The completed operation ID authorizes ordered local cleanup.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationCompleted"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "404": {
+            "$ref": "#/components/responses/ApiError"
+          },
+          "409": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    },
+    "/v1/public-configuration": {
+      "get": {
+        "summary": "Inspect the already loaded public manifest signer and issuance policy",
+        "description": "Public operator discovery only. Obtain through an independently authenticated SSH or previously pinned TLS channel; this unsigned response never authorizes a client to add or replace trust anchors. Performs no private-file read, key generation, signing, enrollment, profile renewal or outbox work. Only the existing per-peer rate-limit bucket is updated.",
+        "operationId": "getPublicConfiguration",
+        "security": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/RequestId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded public origins, actual manifest policy and the currently loaded Ed25519 public key. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "./public-configuration.schema.json" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ApiError" },
+          "429": { "$ref": "#/components/responses/ApiError" },
+          "503": { "$ref": "#/components/responses/ApiError" }
+        }
+      }
+    },
+    "/v1/catalog": {
+      "get": {
+        "summary": "Fetch the signed public client capability catalog",
+        "operationId": "getClientCatalog",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed public client/protocol capability catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogDocument"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/ApiError"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "DpopAccessToken": {
+        "type": "http",
+        "scheme": "DPoP",
+        "description": "Short-lived sender-constrained access token. Bearer fallback is not permitted."
+      },
+      "DpopProof": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "DPoP",
+        "description": "RFC 9449 proof JWT with EdDSA, public Ed25519 JWK, jti, htm, htu, iat, and server nonce when challenged. Protected-resource calls also include ath."
+      }
+    },
+    "parameters": {
+      "LanCapabilities": {
+        "name": "X-RB-LAN-Capabilities",
+        "in": "header",
+        "required": false,
+        "description": "Explicit runtime support for managed dual-stack LAN profiles. LAN activation keys require this value before enrollment reservation and each profile GET, including cached responses; omission returns 426 client_upgrade_required. Version alone never grants support. Currently advertised only by the matching Windows application.",
+        "schema": { "const": "lan-profile-v1" }
+      },
+      "ProfileBootElapsed": {
+        "name": "X-Devour-Profile-Boot-Elapsed-Ms",
+        "in": "header",
+        "required": false,
+        "description": "Elapsed milliseconds sampled by the privileged agent together with Profile-Boot-ID before this request. Both headers must be present or absent. Signed as boot_elapsed_milliseconds; the consumer ages issued_at using elapsed time even for a never-staged cache entry. Required for schema-2 issuance.",
+        "schema": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        }
+      },
+      "ProfileBootId": {
+        "name": "X-Devour-Profile-Boot-ID",
+        "in": "header",
+        "required": false,
+        "description": "Opaque privileged-agent HMAC issuance proof binding its native boot identity to the paired elapsed sample. It changes with elapsed and is not a stable boot identifier; the issuer must not renew solely because it changed. Required for schema-2 issuance; signed as boot_session_id and authenticated in candidate HPKE AAD. It conveys no API authorization. A completion retry returns its original receipt even after boot changes; authenticated profile recovery obtains a fresh higher version using the current issuance pair afterwards.",
+        "schema": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "RequestId": {
+        "name": "X-Request-ID",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "A retry of the same logical mutation reuses this key while using a fresh X-Request-ID and, for DPoP-protected operations, a fresh DPoP proof. The server revalidates every proof, scopes the key to the operation, caller or enrollment key tuple, and canonical request, and retains the original outcome for at least 86,400 seconds. Reuse for a different logical request returns 409 Conflict.",
+        "x-idempotency-retention-seconds": 86400,
+        "schema": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        }
+      },
+      "DpopProof": {
+        "name": "DPoP",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 4096
+        }
+      }
+    },
+    "responses": {
+      "ApiError": {
+        "description": "Stable redacted error. Credentials, enrollment codes, tokens, proofs, and manifest envelopes are never reflected.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ApiProblem"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "PublicEd25519Jwk": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kty",
+          "crv",
+          "x"
+        ],
+        "properties": {
+          "kty": {
+            "const": "OKP"
+          },
+          "crv": {
+            "const": "Ed25519"
+          },
+          "x": {
+            "$ref": "#/components/schemas/Base64Url32"
+          }
+        }
+      },
+      "EnrollmentChallengeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Exactly one authorisation is presented. A single-use enrollment_code is a bearer secret and travels in the body. An account access key never does: only access_key_id travels, and possession is proven by the DPoP header signed with the key.",
+        "required": [
+          "device_signing_jwk",
+          "device_encryption_public_key",
+          "encryption_key_id",
+          "platform",
+          "app_version"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "enrollment_code"
+            ]
+          },
+          {
+            "required": [
+              "access_key_id"
+            ]
+          }
+        ],
+        "properties": {
+          "enrollment_code": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 64,
+            "pattern": "^[A-Z0-9-]+$",
+            "x-sensitive": true
+          },
+          "access_key_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Non-enumerable id of an account access key. Not a secret and not sufficient on its own: the request must also carry a DPoP proof signed with the key."
+          },
+          "device_signing_jwk": {
+            "$ref": "#/components/schemas/PublicEd25519Jwk"
+          },
+          "device_encryption_public_key": {
+            "$ref": "#/components/schemas/Base64Url32"
+          },
+          "encryption_key_id": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9._-]+$"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "windows",
+              "macos",
+              "linux"
+            ]
+          },
+          "app_version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          }
+        }
+      },
+      "EnrollmentChallengeResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "challenge_id",
+          "nonce",
+          "expires_at",
+          "server_time"
+        ],
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "nonce": {
+            "type": "string",
+            "minLength": 22,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "server_time": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "EnrollmentCompleteRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "challenge_id"
+        ],
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "EnrollmentCompleteResponse": {
+        "unevaluatedProperties": false,
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionTokens"
+          },
+          {
+            "type": "object",
+            "required": [
+              "device_id",
+              "profile_id",
+              "encryption_key_id",
+              "signed_manifest"
+            ],
+            "properties": {
+              "device_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "profile_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "encryption_key_id": {
+                "type": "string",
+                "minLength": 16,
+                "maxLength": 64
+              },
+              "signed_manifest": {
+                "oneOf": [
+                  { "$ref": "./profile-manifest.schema.json" },
+                  { "$ref": "./profile-manifest-v2.schema.json" }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "SessionRefreshRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "device_id",
+          "refresh_credential"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "refresh_credential": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 2048,
+            "x-sensitive": true
+          }
+        }
+      },
+      "SessionTokens": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "token_type",
+          "access_token",
+          "access_expires_at",
+          "refresh_credential",
+          "refresh_family_id"
+        ],
+        "properties": {
+          "token_type": {
+            "const": "DPoP"
+          },
+          "access_token": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 4096,
+            "x-sensitive": true
+          },
+          "access_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "refresh_credential": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 2048,
+            "x-sensitive": true
+          },
+          "refresh_family_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "ReconcileRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profile_id",
+          "reason",
+          "last_accepted_version"
+        ],
+        "properties": {
+          "profile_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "missing_candidate",
+              "credential_rotation",
+              "cache_recovery",
+              "manual_repair"
+            ]
+          },
+          "last_accepted_version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "OperationAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation_id",
+          "state"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "running",
+              "completed"
+            ]
+          }
+        }
+      },
+      "OperationCompleted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation_id",
+          "state"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "const": "completed"
+          }
+        }
+      },
+      "CatalogDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "issued_at",
+          "expires_at",
+          "minimum_client_version",
+          "protocols",
+          "signature"
+        ],
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "issued_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "minimum_client_version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          },
+          "protocols": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{2,64}$"
+            }
+          },
+          "signature": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "alg",
+              "canonicalization",
+              "key_id",
+              "value"
+            ],
+            "properties": {
+              "alg": {
+                "const": "ed25519"
+              },
+              "canonicalization": {
+                "const": "devour-json-v1"
+              },
+              "key_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+              },
+              "value": {
+                "type": "string",
+                "minLength": 88,
+                "maxLength": 88,
+                "pattern": "^[A-Za-z0-9+/]{86}==$",
+                "contentEncoding": "base64"
+              }
+            }
+          }
+        }
+      },
+      "ApiProblem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "request_id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{2,64}$"
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "retry_after_sec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          }
+        }
+      },
+      "Base64Url32": {
+        "type": "string",
+        "minLength": 43,
+        "maxLength": 43,
+        "pattern": "^[A-Za-z0-9_-]{43}$"
+      }
+    }
+  }
+}

@@ -1,0 +1,127 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a7",
+  "label": "cli-a7",
+  "aggregateTarget": "devour_cli_a7_tests",
+  "prerequisite": "Canonical A6 AFTER and fresh full safe BEFORE:310 PASS/15 FAIL/64 NOT_EXECUTED of389; no waiver.",
+  "environment": "Windows host-PC: six pure/inert QtCore gates only; disabled native-helper DPAPI restart is lab-only. No GUI/daemon/agent/service/native helpers/network/install. Build cli-a -j2; CTest<=6; protection cohorts -j1; TEMP/TMP diag/tmp; native checker NOT_BUILT.",
+  "tests": [
+    {
+      "name": "cli-a7.storage-single-writer",
+      "target": "devour_runtime_storage_ownership_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_storage_ownership_tests.exe",
+        "storage-single-writer"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/RuntimeStorageOwnershipTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RuntimeStorageOwnership::runMutation",
+        "runtimeOwnedCredentialStore",
+        "runRuntimeStorageStopTests",
+        "runRuntimeStorageAuxiliaryTests"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    },
+    {
+      "name": "cli-a7.dpapi-identity-contract",
+      "target": "devour_runtime_storage_ownership_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_storage_ownership_tests.exe",
+        "dpapi-identity-contract"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/RuntimeStorageOwnershipTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RuntimeStorageOwnership::create"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    },
+    {
+      "name": "cli-a7.dpapi-restart-roundtrip",
+      "target": "devour_runtime_dpapi_restart_fixture",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_dpapi_restart_fixture.exe",
+        "--lab-roundtrip"
+      ],
+      "safety": "native-helper",
+      "source": "tests/helpers/RuntimeDpapiRestartFixture.cpp",
+      "timeout": 45,
+      "symbols": [
+        "main",
+        "roundtrip",
+        "child",
+        "verifyCiphertexts",
+        "roomRoundtrip"
+      ],
+      "evidence": "NOT_EXECUTED on host PC; lab-only native helper; synthetic values and task-owned DPAPI root required; A12 native acceptance",
+      "disabled": true
+    },
+    {
+      "name": "cli-a7.gui-property-parity",
+      "target": "devour_remote_runtime_adapter_tests",
+      "command": [
+        "${BUILD_DIR}/devour_remote_runtime_adapter_tests.exe",
+        "gui-property-parity"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RemoteRuntimeAdapterTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RemoteRuntimeAdapter",
+        "RuntimePresentationView"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    },
+    {
+      "name": "cli-a7.gui-remote-actions",
+      "target": "devour_remote_runtime_adapter_tests",
+      "command": [
+        "${BUILD_DIR}/devour_remote_runtime_adapter_tests.exe",
+        "gui-remote-actions"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RemoteRuntimeAdapterTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RemoteRuntimeAdapter",
+        "ClientControlClient",
+        "A4RuntimeControlAdapter::dispatch"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    },
+    {
+      "name": "cli-a7.language-revision",
+      "target": "devour_remote_runtime_adapter_tests",
+      "command": [
+        "${BUILD_DIR}/devour_remote_runtime_adapter_tests.exe",
+        "language-revision"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RemoteRuntimeAdapterTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RemoteRuntimeAdapter::retranslate"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    },
+    {
+      "name": "cli-a7.frontend-no-store-writes",
+      "target": "devour_remote_runtime_adapter_tests",
+      "command": [
+        "${BUILD_DIR}/devour_remote_runtime_adapter_tests.exe",
+        "frontend-no-store-writes"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RemoteRuntimeAdapterTests.cpp",
+      "timeout": 45,
+      "symbols": [
+        "RemoteRuntimeAdapter",
+        "ClientControlClient::detach"
+      ],
+      "evidence": "out/diag/cli-a7/ctest-green-verified-a7-gates.xml; first raw RED and full safe AFTER retained; QtCore/injected contracts only"
+    }
+  ]
+}

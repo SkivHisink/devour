@@ -1,0 +1,21 @@
+/out/
+/build/
+/.cache/
+/.cmake/
+CMakeUserPresets.json
+compile_commands.json
+*.user
+*.user.*
+
+
+# Local build/tool leftovers (never source)
+/_CPack_Packages/
+/.codex-tmp/
+/vcpkg_installed/
+/qtbase/
+/*.obj
+/aqtinstall.log
+*.stackdump
+/chk.txt
+/--version
+/.exe

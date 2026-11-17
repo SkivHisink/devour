@@ -1,0 +1,25 @@
+diff --git a/common/dialer/default.go b/common/dialer/default.go
+--- a/common/dialer/default.go
++++ b/common/dialer/default.go
+@@ -112,9 +112,6 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDia
+ 					networkStrategy = common.Ptr(C.NetworkStrategyDefault)
+ 					defaultNetworkStrategy = true
+ 				}
+-				bindFunc := networkManager.ProtectFunc()
+-				dialer.Control = control.Append(dialer.Control, bindFunc)
+-				listener.Control = control.Append(listener.Control, bindFunc)
+ 			} else {
+ 				bindFunc := networkManager.AutoDetectInterfaceFunc()
+ 				dialer.Control = control.Append(dialer.Control, bindFunc)
+@@ -121,6 +118,11 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDia
+ 				listener.Control = control.Append(listener.Control, bindFunc)
+ 			}
+ 		}
++		if platformInterface != nil && platformInterface.UsePlatformAutoDetectInterfaceControl() {
++			protectFunc := networkManager.ProtectFunc()
++			dialer.Control = control.Append(dialer.Control, protectFunc)
++			listener.Control = control.Append(listener.Control, protectFunc)
++		}
+ 		if options.RoutingMark == 0 && defaultOptions.RoutingMark != 0 {
+ 			dialer.Control = control.Append(dialer.Control, setMarkWrapper(networkManager, defaultOptions.RoutingMark, true))
+ 			listener.Control = control.Append(listener.Control, setMarkWrapper(networkManager, defaultOptions.RoutingMark, true))

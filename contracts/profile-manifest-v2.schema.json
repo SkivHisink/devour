@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.devour.example/v2/profile-manifest.schema.json",
+  "title": "Devour profile manifest schema 2",
+  "description": "Signed, device-scoped profile with separate refresh, activation, offline-use and existing-tunnel boundaries.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "profile_id",
+    "device_id",
+    "version",
+    "issued_at",
+    "refresh_after",
+    "not_before",
+    "not_after",
+    "offline_usable_until",
+    "continue_existing_until",
+    "epoch",
+    "boot_session_id",
+    "boot_elapsed_milliseconds",
+    "min_client_version",
+    "strategy",
+    "exit_policy",
+    "failover",
+    "candidates",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": 2
+    },
+    "profile_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "device_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "issued_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "refresh_after": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Signed soft-refresh boundary; the profile remains usable after this instant."
+    },
+    "not_before": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Earliest instant at which this credential epoch may start a session."
+    },
+    "not_after": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Absolute credential-epoch boundary, including existing sessions."
+    },
+    "offline_usable_until": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Last instant at which a new session may start without a refreshed profile."
+    },
+    "continue_existing_until": {
+      "$ref": "#/$defs/timestamp",
+      "description": "Signed upper bound for an already-established session; local policy may impose an earlier bound."
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "boot_session_id": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Opaque agent-authenticated issuance proof: HMAC-SHA256 over the domain-separated native boot identity and paired elapsed sample, using the agent-owned encryption private key. It is not a raw boot identifier and changes with elapsed. The agent recomputes this proof at the signed elapsed value; changed boot or substituted future elapsed is rejected even for a never-staged profile."
+    },
+    "boot_elapsed_milliseconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "Signed uint64 elapsed-clock sample obtained with boot_session_id from the privileged agent before issuance. The agent derives effective time from issued_at plus elapsed progress, without restarting lifetime on first staging."
+    },
+    "min_client_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "strategy": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "stable",
+        "manual"
+      ]
+    },
+    "exit_policy": {
+      "$ref": "./profile-manifest.schema.json#/$defs/exitPolicy"
+    },
+    "failover": {
+      "$ref": "./profile-manifest.schema.json#/$defs/failoverPolicy"
+    },
+    "candidates": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 40,
+      "items": {
+        "$ref": "./profile-manifest.schema.json#/$defs/candidate"
+      }
+    },
+    "signature": {
+      "$ref": "#/$defs/signature"
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "canonicalization",
+        "key_id",
+        "value"
+      ],
+      "properties": {
+        "alg": {
+          "const": "ed25519"
+        },
+        "canonicalization": {
+          "const": "devour-json-v2"
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 88,
+          "maxLength": 88,
+          "pattern": "^[A-Za-z0-9+/]{86}==$",
+          "contentEncoding": "base64"
+        }
+      }
+    }
+  }
+}

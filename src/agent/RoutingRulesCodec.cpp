@@ -1,0 +1,218 @@
+#include "agent/RoutingRulesCodec.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+
+namespace devour::agent {
+namespace {
+
+using Json = nlohmann::json;
+
+std::string lowercase(std::string_view value)
+{
+    std::string result(value);
+    std::ranges::transform(result, result.begin(), [](const char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    return result;
+}
+
+std::string trimmed(std::string_view value)
+{
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.front() == '\r' || value.front() == '\n'))
+        value.remove_prefix(1U);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r' || value.back() == '\n'))
+        value.remove_suffix(1U);
+    return std::string(value);
+}
+
+std::optional<RoutingRuleAction> actionForTag(std::string tag)
+{
+    tag = lowercase(tag);
+    if (tag.find("block") != std::string::npos || tag.find("blackhole") != std::string::npos ||
+        tag.find("reject") != std::string::npos || tag.find("deny") != std::string::npos)
+        return RoutingRuleAction::Block;
+    if (tag.find("direct") != std::string::npos || tag.find("freedom") != std::string::npos ||
+        tag.find("bypass") != std::string::npos)
+        return RoutingRuleAction::Direct;
+    if (tag.empty()) return std::nullopt;
+    return RoutingRuleAction::Proxy;
+}
+
+std::string_view tagForAction(const RoutingRuleAction action)
+{
+    switch (action) {
+    case RoutingRuleAction::Direct: return "direct";
+    case RoutingRuleAction::Block: return "block";
+    case RoutingRuleAction::Proxy: break;
+    }
+    return "proxy";
+}
+
+// Xray domain value -> our canonical matcher. A bare Xray string is a
+// substring match, so it becomes keyword:.
+std::optional<std::string> importDomainValue(const std::string& raw)
+{
+    auto value = trimmed(raw);
+    const auto colon = value.find(':');
+    const auto kind = colon == std::string::npos ? std::string{} : lowercase(std::string_view(value).substr(0U, colon));
+    std::string matcher;
+    if (kind == "regexp") matcher = "regexp:" + value.substr(colon + 1U);
+    else if (kind == "domain" || kind == "full" || kind == "keyword" || kind == "geosite") matcher = lowercase(value);
+    else if (colon == std::string::npos) matcher = "keyword:" + lowercase(value);
+    else return std::nullopt; // ext:, dotless:, unknown prefixes
+    return isValidRoutingDomainMatcher(matcher) ? std::optional{matcher} : std::nullopt;
+}
+
+std::optional<std::string> importIpValue(const std::string& raw)
+{
+    auto value = lowercase(trimmed(raw));
+    return isValidRoutingIpMatcher(value) ? std::optional{value} : std::nullopt;
+}
+
+} // namespace
+
+RoutingRulesImport importRoutingRulesJson(const std::string_view text)
+{
+    RoutingRulesImport result;
+    Json root;
+    try {
+        root = Json::parse(text.begin(), text.end());
+    } catch (...) {
+        result.error = "json";
+        return result;
+    }
+    const Json* rules = nullptr;
+    RoutingRulesDocument document;
+    if (root.is_array()) {
+        rules = &root;
+    } else if (root.is_object()) {
+        const Json* routing = root.contains("routing") && root["routing"].is_object() ? &root["routing"] : &root;
+        if (routing->contains("rules") && (*routing)["rules"].is_array()) rules = &(*routing)["rules"];
+        if (root.contains("devour") && root["devour"].is_object() && root["devour"].contains("final") &&
+            root["devour"]["final"].is_string() && root["devour"]["final"] == "direct")
+            document.final = RoutingRuleAction::Direct;
+    }
+    if (rules == nullptr) {
+        result.error = "shape";
+        return result;
+    }
+    for (const auto& rule : *rules) {
+        if (!rule.is_object()) { ++result.skippedRules; continue; }
+        // Only destination rules have a Devour meaning; rules that also key
+        // on ports, protocols, users or inbounds would change their sense.
+        bool unsupported = false;
+        for (const auto& [key, value] : rule.items()) {
+            static_cast<void>(value);
+            if (key != "type" && key != "domain" && key != "domains" && key != "ip" && key != "outboundTag" &&
+                key != "ruleTag" && key != "balancerTag") unsupported = true;
+        }
+        const auto tag = rule.contains("outboundTag") && rule["outboundTag"].is_string()
+            ? actionForTag(rule["outboundTag"].get<std::string>()) : std::nullopt;
+        if (unsupported || !tag) { ++result.skippedRules; continue; }
+        RoutingRule imported{.action = *tag};
+        for (const auto* field : {"domain", "domains"}) {
+            if (!rule.contains(field) || !rule[field].is_array()) continue;
+            for (const auto& value : rule[field]) {
+                const auto matcher = value.is_string() ? importDomainValue(value.get<std::string>()) : std::nullopt;
+                if (!matcher || std::ranges::find(imported.domains, *matcher) != imported.domains.end()) {
+                    if (!matcher) ++result.skippedValues;
+                    continue;
+                }
+                imported.domains.push_back(*matcher);
+            }
+        }
+        if (rule.contains("ip") && rule["ip"].is_array()) {
+            for (const auto& value : rule["ip"]) {
+                const auto matcher = value.is_string() ? importIpValue(value.get<std::string>()) : std::nullopt;
+                if (!matcher || std::ranges::find(imported.ips, *matcher) != imported.ips.end()) {
+                    if (!matcher) ++result.skippedValues;
+                    continue;
+                }
+                imported.ips.push_back(*matcher);
+            }
+        }
+        if (imported.domains.empty() && imported.ips.empty()) { ++result.skippedRules; continue; }
+        if (imported.domains.size() + imported.ips.size() > MaximumRoutingRuleMatchers) {
+            result.error = "limits";
+            return result;
+        }
+        document.rules.push_back(std::move(imported));
+    }
+    if (document.rules.empty()) {
+        result.error = "empty";
+        return result;
+    }
+    if (!isValidSplitTunnelPolicy(routingRulesPolicy(document))) {
+        result.error = "limits";
+        return result;
+    }
+    result.document = std::move(document);
+    return result;
+}
+
+std::string exportRoutingRulesJson(const RoutingRulesDocument& document)
+{
+    Json rules = Json::array();
+    for (const auto& rule : document.rules) {
+        Json entry{{"type", "field"}, {"outboundTag", std::string(tagForAction(rule.action))}};
+        if (!rule.domains.empty()) entry["domain"] = rule.domains;
+        if (!rule.ips.empty()) entry["ip"] = rule.ips;
+        rules.push_back(std::move(entry));
+    }
+    Json root{{"routing", {{"domainStrategy", "AsIs"}, {"rules", std::move(rules)}}},
+              {"devour", {{"version", 1}, {"final", std::string(tagForAction(document.final))}}}};
+    return root.dump(2);
+}
+
+std::optional<RoutingMatcherInput> normalizeRoutingMatcher(const std::string_view text)
+{
+    auto value = trimmed(text);
+    if (value.empty()) return std::nullopt;
+    const auto colon = value.find(':');
+    const auto kind = colon == std::string::npos ? std::string{} : lowercase(std::string_view(value).substr(0U, colon));
+    if (kind == "geoip") {
+        auto matcher = lowercase(value);
+        if (isValidRoutingIpMatcher(matcher)) return RoutingMatcherInput{.ip = true, .matcher = std::move(matcher)};
+        return std::nullopt;
+    }
+    if (kind == "domain" || kind == "full" || kind == "keyword" || kind == "geosite" || kind == "regexp") {
+        auto matcher = kind == "regexp" ? "regexp:" + value.substr(colon + 1U) : lowercase(value);
+        if (isValidRoutingDomainMatcher(matcher)) return RoutingMatcherInput{.ip = false, .matcher = std::move(matcher)};
+        return std::nullopt;
+    }
+    // Plain address or prefix.
+    if (auto ip = lowercase(value); isValidRoutingIpMatcher(ip)) return RoutingMatcherInput{.ip = true, .matcher = std::move(ip)};
+    // A plain name means "this site and its subdomains".
+    auto name = lowercase(value);
+    if (name.starts_with("http://")) name.erase(0U, 7U);
+    if (name.starts_with("https://")) name.erase(0U, 8U);
+    if (const auto slash = name.find('/'); slash != std::string::npos) name.resize(slash);
+    if (name.starts_with("*.")) name.erase(0U, 2U);
+    if (name.starts_with(".")) name.erase(0U, 1U);
+    auto matcher = "domain:" + name;
+    if (isValidRoutingDomainMatcher(matcher)) return RoutingMatcherInput{.ip = false, .matcher = std::move(matcher)};
+    return std::nullopt;
+}
+
+std::optional<RoutingRulesDocument> routingRulesPreset(const std::string_view id)
+{
+    if (id == "russia-direct") {
+        return RoutingRulesDocument{.final = RoutingRuleAction::Proxy, .rules = {
+            {.action = RoutingRuleAction::Direct, .domains = {"geosite:category-ru"}, .ips = {"geoip:ru", "geoip:private"}}}};
+    }
+    if (id == "blocked-only") {
+        return RoutingRulesDocument{.final = RoutingRuleAction::Direct, .rules = {
+            {.action = RoutingRuleAction::Proxy, .domains = {"geosite:ru-blocked"}, .ips = {"geoip:ru-blocked"}}}};
+    }
+    if (id == "all-vpn") return RoutingRulesDocument{.final = RoutingRuleAction::Proxy};
+    return std::nullopt;
+}
+
+SplitTunnelPolicy routingRulesPolicy(const RoutingRulesDocument& document)
+{
+    return SplitTunnelPolicy{.routingRulesEnabled = true, .routingFinal = document.final, .routingRules = document.rules};
+}
+
+} // namespace devour::agent

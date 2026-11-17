@@ -1,0 +1,132 @@
+{
+  "canonical_signed_sha256": "852790388bad305e85e85aad69b9d36e96dcbe080507754540b1242fc528ca7c",
+  "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-subscription\",\"schema\":2,\"source_publication_version\":0,\"source_revision\":0,\"subscription\":{\"as_of\":\"2026-10-08T12:00:00Z\",\"auto_renew\":true,\"device_limit\":3,\"entitlement_state\":\"active\",\"expires_at\":\"2026-10-11T12:00:00Z\",\"grace_until\":\"2026-10-12T12:00:00Z\",\"plan\":{\"title_b64\":\"0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==\",\"titles_b64\":{\"de\":\"VGVzdHRhcmlm\",\"en\":\"Rml4dHVyZSBwbGFu\",\"fr\":\"Rm9yZmFpdCBleGVtcGxl\",\"ru\":\"0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==\",\"zh\":\"5rWL6K+V5aWX6aSQ\"}},\"renew_url\":\"https://t.me/fixture_bot?start=topup_fixture\",\"traffic\":{\"device_used_bytes\":268435456,\"limit_bytes\":10737418240,\"used_bytes\":1073741824}},\"version\":45}",
+  "canonical_unsigned_sha256": "fadff9b2da3fb21305d965b93eebe5547397918d057605e3af7d38db84c4f616",
+  "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "expected_decoded_title": "\u0423\u0447\u0435\u0431\u043d\u044b\u0439 \u0442\u0430\u0440\u0438\u0444",
+  "expected_decoded_titles": {
+    "de": "Testtarif",
+    "en": "Fixture plan",
+    "fr": "Forfait exemple",
+    "ru": "\u0423\u0447\u0435\u0431\u043d\u044b\u0439 \u0442\u0430\u0440\u0438\u0444",
+    "zh": "\u6d4b\u8bd5\u5957\u9910"
+  },
+  "expected_entitlement_grace_deadline": "2026-10-12T12:00:00Z",
+  "expected_entitlement_paid_deadline": "2026-10-11T12:00:00Z",
+  "expected_etag": "\"852790388bad305e85e85aad69b9d36e96dcbe080507754540b1242fc528ca7c\"",
+  "expected_kind": "devour-subscription",
+  "expected_schema": 2,
+  "expected_subscription": {
+    "as_of": "2026-10-08T12:00:00Z",
+    "auto_renew": true,
+    "device_limit": 3,
+    "entitlement_state": "active",
+    "expires_at": "2026-10-11T12:00:00Z",
+    "grace_until": "2026-10-12T12:00:00Z",
+    "plan": {
+      "title_b64": "0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==",
+      "titles_b64": {
+        "de": "VGVzdHRhcmlm",
+        "en": "Rml4dHVyZSBwbGFu",
+        "fr": "Rm9yZmFpdCBleGVtcGxl",
+        "ru": "0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==",
+        "zh": "5rWL6K+V5aWX6aSQ"
+      }
+    },
+    "renew_url": "https://t.me/fixture_bot?start=topup_fixture",
+    "traffic": {
+      "device_used_bytes": 268435456,
+      "limit_bytes": 10737418240,
+      "used_bytes": 1073741824
+    }
+  },
+  "expected_version": 45,
+  "fixture_file_sha256": "79e2e7cc0a1498ea563452eb82127ce58dd2409b925bd872f326f24ca6be9639",
+  "fixture_schema": 1,
+  "plain_input_status": {
+    "auto_renew": true,
+    "device_used_bytes": 268435456,
+    "entitlement_state": "active",
+    "expires_at": 1791720000,
+    "grace_until": 1791806400,
+    "limit_bytes": 10737418240,
+    "title": "\u0423\u0447\u0435\u0431\u043d\u044b\u0439 \u0442\u0430\u0440\u0438\u0444",
+    "titles": {
+      "de": "Testtarif",
+      "en": "Fixture plan",
+      "fr": "Forfait exemple",
+      "ru": "\u0423\u0447\u0435\u0431\u043d\u044b\u0439 \u0442\u0430\u0440\u0438\u0444",
+      "zh": "\u6d4b\u8bd5\u5957\u9910"
+    },
+    "used_bytes": 1073741824
+  },
+  "provenance": "Pure server Python contracts; RFC8032 section7.1 TEST1 public synthetic key",
+  "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "requested_subscription_schema_header": "2",
+  "server_source_sha256": {
+    "client_api/contracts/client-diagnostics-request.schema.json": "7e8a2dd0603109474e3d226e3890ac49e118cb495b91fe06cd6cdbe2984e39bc",
+    "client_api/contracts/client-diagnostics-ticket.schema.json": "4a73515bd90a8e0cfb3b6ff8cbb0f4ba16d8751d037ce664a459cc4516390784",
+    "client_api/contracts/subscription-v2.schema.json": "85fecc9f782fa79785c449f2930e60cf583df38595f8ad41d802c38bc66d8d03",
+    "client_api/diagnostics_contract.py": "f21c491310f52ef4ef072fed5ff1ba315f62e749d32a1f36e810d1e5f7d88a7e",
+    "client_api/manifest_crypto.py": "d8e983fb800a34058b801f2bcfa4922aeea2ef780b95a3b571f205b8dc1c9da2",
+    "client_api/subscription_v2.py": "235a1cd6ac3bc72701718c3692124f86a3a4b26997967d1efcc5ef15ef68cf45"
+  },
+  "shape_negative_vectors": [
+    {
+      "name": "boolean-schema",
+      "op": "replace",
+      "path": "/schema",
+      "value": true
+    },
+    {
+      "name": "nonzero-source",
+      "op": "replace",
+      "path": "/source_revision",
+      "value": 1
+    },
+    {
+      "name": "boolean-counter",
+      "op": "replace",
+      "path": "/subscription/traffic/used_bytes",
+      "value": true
+    },
+    {
+      "name": "zero-limited-quota",
+      "op": "replace",
+      "path": "/subscription/traffic/limit_bytes",
+      "value": 0
+    },
+    {
+      "name": "device-limit-too-large",
+      "op": "replace",
+      "path": "/subscription/device_limit",
+      "value": 33
+    },
+    {
+      "name": "bad-renew-action",
+      "op": "replace",
+      "path": "/subscription/renew_url",
+      "value": "https://t.me/fixture_bot?start=other"
+    },
+    {
+      "name": "noncanonical-title",
+      "op": "replace",
+      "path": "/subscription/plan/title_b64",
+      "value": "Zg"
+    },
+    {
+      "name": "unknown-inner-field",
+      "op": "add",
+      "path": "/subscription/unexpected",
+      "value": "fixture"
+    }
+  ],
+  "signing_key_id": "rfc8032-w1-c4-c5-test",
+  "source_refs": {
+    "payload": "client_api/subscription_v2.py:37",
+    "renew_url": "client_api/subscription_v2.py:346",
+    "shape": "client_api/subscription_v2.py:84",
+    "title": "client_api/subscription_v2.py:309"
+  },
+  "verification_time": "2026-10-08T12:01:00Z"
+}

@@ -1,0 +1,103 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+
+namespace devour::agent::detail {
+
+// This queue schedules only requests which have not opened the ordinary pipe.
+// An accepted request keeps its full authentication/environment/ACK transaction.
+// Independent Stop, cancellation and protection lanes never enter this queue.
+class WindowsNamedPipeRequestQueue final {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr unsigned MaximumProofBypasses = 4U;
+    static constexpr auto MaximumFifoWait = std::chrono::seconds(2);
+
+    class Reservation final {
+    public:
+        Reservation(WindowsNamedPipeRequestQueue& queue, const Clock::time_point deadline,
+            const bool firstProof, const std::function<bool()>& canceled = {}) : queue_(queue)
+        {
+            Waiter waiter{firstProof, Clock::now()};
+            std::unique_lock lock(queue_.mutex_);
+            if (waiter.queued >= deadline) return;
+            queue_.pending_.push_back(&waiter);
+            queue_.changed_.notify_all();
+            try {
+                while (Clock::now() < deadline) {
+                    if (canceled && canceled()) break;
+                    if (!queue_.active_ && queue_.nextLocked() == &waiter) {
+                        const bool bypass = queue_.pending_.front() != &waiter;
+                        queue_.pending_.erase(std::find(queue_.pending_.begin(), queue_.pending_.end(), &waiter));
+                        queue_.proofBypasses_ = bypass ? queue_.proofBypasses_ + 1U : 0U;
+                        queue_.active_ = true;
+                        admitted_ = true;
+                        return;
+                    }
+                    // Local Stop can overtake a Connect before the service sees it.
+                    // Recheck its operation flag within 10 ms; do not depend on the
+                    // service's shorter pending-cancellation latch surviving a long
+                    // accepted request ahead of this one.
+                    const auto wake = canceled ? (std::min)(deadline, Clock::now() + std::chrono::milliseconds(10))
+                        : deadline;
+                    queue_.changed_.wait_until(lock, wake);
+                }
+            } catch (...) {
+                // A canceled-operation predicate may throw. Its stack waiter
+                // must never remain in the shared queue after unwinding.
+                queue_.pending_.erase(std::find(queue_.pending_.begin(), queue_.pending_.end(), &waiter));
+                queue_.changed_.notify_all();
+                throw;
+            }
+            queue_.pending_.erase(std::find(queue_.pending_.begin(), queue_.pending_.end(), &waiter));
+            queue_.changed_.notify_all();
+        }
+        ~Reservation()
+        {
+            if (!admitted_) return;
+            std::lock_guard lock(queue_.mutex_);
+            queue_.active_ = false;
+            queue_.changed_.notify_all();
+        }
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+        [[nodiscard]] bool admitted() const noexcept { return admitted_; }
+    private:
+        WindowsNamedPipeRequestQueue& queue_;
+        bool admitted_{false};
+    };
+
+    // Read-only synchronization aid: tests wait for queue admission rather than
+    // assuming a newly created thread has reached a particular instruction.
+    [[nodiscard]] std::size_t pending() const
+    {
+        std::lock_guard lock(mutex_);
+        return pending_.size();
+    }
+
+private:
+    struct Waiter { bool firstProof; Clock::time_point queued; };
+    [[nodiscard]] Waiter* nextLocked() const
+    {
+        if (pending_.empty()) return nullptr;
+        if (proofBypasses_ < MaximumProofBypasses &&
+            Clock::now() - pending_.front()->queued < MaximumFifoWait) {
+            const auto proof = std::find_if(pending_.begin(), pending_.end(),
+                [](const Waiter* waiter) { return waiter->firstProof; });
+            if (proof != pending_.end()) return *proof;
+        }
+        return pending_.front();
+    }
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Waiter*> pending_;
+    bool active_{false};
+    unsigned proofBypasses_{0U};
+};
+
+} // namespace devour::agent::detail

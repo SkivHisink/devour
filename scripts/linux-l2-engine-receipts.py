@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""L2 native Go engine stages; no Docker, agents, shell evaluation, or pin edits.
+
+Invoke through build-linux-l2-engines.sh in the owned jammy chroot and through
+the L1 detached runner. Host CPU/RAM/disk preflight and group STOP/CONT remain
+the runner's responsibility. Each numbered stage builds one release pass with
+fresh, isolated module/build caches. Only pass 1 also builds a non-packaged
+openpgp audit twin. Successful caches are removed to bound ext4 growth.
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import urllib.request
+
+
+GO_METADATA_URL = "https://go.dev/dl/?mode=json&include=all"
+EXCLUDED = ("core/internal/integration_tests/test.key",
+            "app/internal/http/test.key", "vendor/github.com/subosito/gotenv/.env",
+            "vendor/github.com/subosito/gotenv/.env.invalid")
+SOURCE_SCOPE = "BUILD_INPUTS_EXCLUDING_SECRET_TEST_FIXTURES_V2_SANITIZED_L2"
+ENGINE_NAMES = {"hysteria": "hysteria", "xray": "xray", "awg": "amneziawg-go"}
+BUNDLE_DIRS = {"hysteria": "hysteria2", "xray": "xray", "awg": "amneziawg"}
+
+
+def utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def exact(path, expected_sha, expected_bytes=None):
+    path = Path(path)
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError("Expected regular file: " + str(path))
+    actual = {"file": str(path), "bytes": path.stat().st_size, "sha256": digest(path)}
+    if actual["sha256"] != expected_sha or (expected_bytes is not None and
+                                             actual["bytes"] != int(expected_bytes)):
+        raise RuntimeError("Exact file verification failed: " + json.dumps(actual))
+    return actual
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def secret_like(name):
+    parts = PurePosixPath(name).parts
+    return any(part.lower() in ("secrets", ".env") or part.lower().startswith(".env.") for part in parts) or \
+        PurePosixPath(name).suffix.lower() in (".key", ".pem", ".pfx", ".p12")
+
+
+def source_tree(root, exclusions=()):
+    root = Path(root)
+    lines = [name + "\tEXCLUDED_TEST_FIXTURE\n" for name in exclusions]
+    for base, dirs, files in os.walk(str(root), followlinks=False):
+        for name in dirs + files:
+            path = Path(base) / name
+            if path.is_symlink():
+                raise RuntimeError("Symlink in source tree: " + str(path))
+        for name in files:
+            path = Path(base) / name
+            relative = path.relative_to(root).as_posix()
+            if relative in exclusions:
+                continue
+            if secret_like(relative):
+                raise RuntimeError("Refusing secret-like source path: " + relative)
+            if not relative.isascii() or any(ord(c) < 32 or ord(c) > 126 for c in relative):
+                raise RuntimeError("Source digest requires printable ASCII paths")
+            lines.append("{}\t{}\t{}\n".format(relative, path.stat().st_size, digest(path)))
+    text = "".join(sorted(lines))
+    return {"files": len(lines), "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}, text
+
+
+def pins_from(path):
+    text = Path(path).read_text(encoding="utf-8-sig")
+    pins = dict(re.findall(r'set\((DEVOUR_[A-Z0-9_]+)\s+"([^"\r\n]*)"\s*\)', text))
+    for _ in range(5):
+        pins = {key: re.sub(r"\$\{([^}]+)\}", lambda m: pins[m.group(1)], value)
+                for key, value in pins.items()}
+    return pins
+
+
+def verify_snapshot_inputs(source, prefix, snapshot_manifest):
+    """Bind sanitized Hysteria inputs to the fast snapshot, without fixtures."""
+    snapshot_manifest = Path(snapshot_manifest)
+    expected = {}
+    for line in snapshot_manifest.read_text(encoding="utf-8-sig").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
+        if not match:
+            raise RuntimeError("Invalid original snapshot checksum record")
+        relative = match.group(2).replace("\\", "/")
+        if relative.startswith(prefix + "/"):
+            name = relative[len(prefix) + 1:]
+            if secret_like(name):
+                raise RuntimeError("Snapshot manifest unexpectedly includes forbidden Hysteria fixture")
+            expected[name] = match.group(1).lower()
+    actual = {path.relative_to(source / prefix).as_posix(): path
+              for path in (source / prefix).rglob("*") if path.is_file()}
+    if not expected or set(expected) != set(actual):
+        raise RuntimeError("Hysteria file set differs from original sanitized snapshot")
+    for name, sha256 in expected.items():
+        exact(actual[name], sha256)
+    return {"file": str(snapshot_manifest), "sha256": digest(snapshot_manifest), "verifiedFiles": len(expected)}
+
+
+def fetch(url, path, sha=None, size=None):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise RuntimeError("Refusing symlink download target: " + str(path))
+    if not path.exists():
+        temporary = path.with_name(path.name + ".download")
+        request = urllib.request.Request(url, headers={"User-Agent": "Devour-L2-build-receipts/1"})
+        with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as target:
+            if not response.geturl().startswith("https://"):
+                raise RuntimeError("Refusing non-HTTPS download redirect")
+            shutil.copyfileobj(response, target)
+        temporary.replace(path)
+    if sha is not None:
+        return exact(path, sha, size)
+    return {"file": str(path), "bytes": path.stat().st_size, "sha256": digest(path)}
+
+
+def extract_archive(archive, target):
+    """Extract only safe regular source files, stripping one archive root."""
+    target = Path(target)
+    if target.exists():
+        raise RuntimeError("Refusing to overlay extracted source/toolchain: " + str(target))
+    temporary = target.with_name(target.name + ".extracting")
+    if temporary.exists():
+        raise RuntimeError("Interrupted extraction needs inspection: " + str(temporary))
+    temporary.mkdir(parents=True)
+    skipped = []
+    with tarfile.open(str(archive), "r:gz") as bundle:
+        for member in bundle:
+            raw = PurePosixPath(member.name)
+            if raw.is_absolute() or ".." in raw.parts:
+                raise RuntimeError("Unsafe archive path")
+            parts = raw.parts[1:]
+            if not parts:
+                continue
+            relative = PurePosixPath(*parts).as_posix()
+            if secret_like(relative):
+                skipped.append(relative)
+                continue
+            output = temporary.joinpath(*parts)
+            if member.isdir():
+                output.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.extractfile(member) as source, output.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
+                output.chmod(member.mode & 0o755)
+            else:
+                raise RuntimeError("Unsupported archive member (no links/devices): " + relative)
+    temporary.replace(target)
+    return skipped
+
+
+def verify_archive_source(archive, target, overlays=None):
+    expected = {}
+    with tarfile.open(str(archive), "r:gz") as bundle:
+        for member in bundle:
+            if not member.isfile():
+                continue
+            relative = PurePosixPath(*PurePosixPath(member.name).parts[1:]).as_posix()
+            if secret_like(relative):
+                continue
+            with bundle.extractfile(member) as stream:
+                sha256 = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    sha256.update(block)
+                expected[relative] = sha256.hexdigest()
+    expected.update(overlays or {})
+    actual = {path.relative_to(target).as_posix(): path for path in target.rglob("*") if path.is_file()}
+    if set(actual) != set(expected):
+        raise RuntimeError("Extracted engine file set differs from pinned archive")
+    for relative, sha256 in expected.items():
+        exact(actual[relative], sha256)
+
+
+def run(command, output, env=None, cwd=None, allow_failure=False, timeout=None):
+    print("RUN " + json.dumps([str(part) for part in command]), flush=True)
+    with Path(output).open("w", encoding="utf-8") as stream:
+        result = subprocess.run([str(part) for part in command], cwd=cwd, env=env,
+                                stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
+    if result.returncode and not allow_failure:
+        raise RuntimeError("Command exited {} (see {})".format(result.returncode, output))
+    return result.returncode
+
+
+def prepare(source, root, pins, snapshot_manifest):
+    downloads = root / "downloads"
+    metadata_path = downloads / "go-downloads.json"
+    metadata_receipt = fetch(GO_METADATA_URL, metadata_path)
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    result = {"utc": utc(), "actualBuildMode": "OFFICIAL_GO_ARCHIVE_NO_DOCKER",
+              "metadataUrl": GO_METADATA_URL, "metadata": metadata_receipt, "toolchains": {}}
+    for version in ("go" + pins["DEVOUR_HYSTERIA_GO_VERSION"], pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"]):
+        entries = [item for release in metadata if release["version"] == version
+                   for item in release["files"] if item.get("os") == "linux" and
+                   item.get("arch") == "amd64" and item.get("kind") == "archive"]
+        if len(entries) != 1 or not re.fullmatch(r"[0-9a-f]{64}", entries[0]["sha256"]):
+            raise RuntimeError("Official metadata has no unambiguous pinned archive: " + version)
+        item = entries[0]
+        if item["filename"] != version + ".linux-amd64.tar.gz":
+            raise RuntimeError("Unexpected official toolchain filename")
+        archive = downloads / item["filename"]
+        archive_receipt = fetch("https://go.dev/dl/" + item["filename"], archive,
+                                item["sha256"], item["size"])
+        toolchain = root / "toolchains" / version
+        skipped = extract_archive(archive, toolchain) if not toolchain.exists() else None
+        go = toolchain / "bin/go"
+        version_log = root / "receipts" / (version + "-version.txt")
+        run([go, "version"], version_log, env={"PATH": "/usr/bin:/bin", "GOENV": "off", "GOTOOLCHAIN": "local"})
+        if version_log.read_text().strip() != "go version " + version + " linux/amd64":
+            raise RuntimeError("Official extracted toolchain version mismatch")
+        result["toolchains"][version] = {"archiveUrl": "https://go.dev/dl/" + item["filename"],
+            "published": item, "archive": archive_receipt, "compilerSha256": digest(go),
+            "goToolSha256": {name: digest(toolchain / "pkg/tool/linux_amd64" / name)
+                             for name in ("compile", "link", "asm")},
+            "goRoot": str(toolchain), "excludedSecretLikePaths": skipped,
+            "metadataSha256": metadata_receipt["sha256"]}
+
+    hysteria = source / pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"]
+    tree, manifest = source_tree(hysteria, EXCLUDED)
+    snapshot_receipt = verify_snapshot_inputs(source, pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"], snapshot_manifest)
+    (root / "receipts/hysteria-source-tree.tsv").write_text(manifest, encoding="utf-8")
+    result["hysteriaSource"] = dict(tree, scope=SOURCE_SCOPE, snapshot=snapshot_receipt,
+        excludedTestFixtures=list(EXCLUDED),
+        historicalWindowsDigest=pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_TREE_DIGEST"],
+        historicalWindowsScope=pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_TREE_DIGEST_SCOPE"],
+        scopeDifference="Extra .env.invalid fixture is absent in the sanitized L2 snapshot; name-only marker added; Windows pins unchanged")
+
+    specifications = (
+        ("awg", "DEVOUR_AMNEZIAWG_GO", "https://github.com/amnezia-vpn/amneziawg-go/archive/refs/tags/" + pins["DEVOUR_AMNEZIAWG_GO_TAG"] + ".tar.gz"),
+        ("xray", "DEVOUR_XRAY", "https://github.com/XTLS/Xray-core/archive/refs/tags/" + pins["DEVOUR_XRAY_TAG"] + ".tar.gz"),
+        ("hysteria", "DEVOUR_HYSTERIA", "https://github.com/apernet/hysteria/archive/refs/tags/" + pins["DEVOUR_HYSTERIA_TAG"] + ".tar.gz"))
+    for engine, prefix, url in specifications:
+        archive = downloads / pins[prefix + "_SOURCE_ARCHIVE"]
+        receipt = fetch(url, archive, pins[prefix + "_SOURCE_ARCHIVE_SHA256"], pins[prefix + "_SOURCE_ARCHIVE_BYTES"])
+        result[engine + "Archive"] = dict(receipt, url=url)
+        if engine != "hysteria":
+            target = root / "sources" / engine
+            if not target.exists():
+                result[engine + "ExcludedSecretLikePaths"] = extract_archive(archive, target)
+
+    awg = root / "sources/awg"
+    for name, suffix in (("LICENSE", "LICENSE"), ("go.mod", "MOD"), ("go.sum", "SUM")):
+        key = "DEVOUR_AMNEZIAWG_GO_" + ("GO_" + suffix if suffix in ("MOD", "SUM") else suffix)
+        # Canonical module pins are DEVOUR_AMNEZIAWG_GO_MOD/SUM (one GO).
+        key = key.replace("_GO_GO_", "_GO_")
+        exact(awg / name, pins[key + "_SHA256"], pins[key + "_BYTES"])
+    xray = root / "sources/xray"
+    overlay = source / "packaging/xray-v26.3.27-security"
+    for name, suffix in (("go.mod", "MOD"), ("go.sum", "SUM")):
+        original = xray / name
+        upstream_sha = pins["DEVOUR_XRAY_UPSTREAM_GO_" + suffix + "_SHA256"]
+        reviewed_sha = pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_SHA256"]
+        if digest(original) not in (upstream_sha, reviewed_sha):
+            raise RuntimeError("Unexpected extracted Xray module lock: " + name)
+        exact(overlay / name, reviewed_sha, pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_BYTES"])
+        shutil.copyfile(overlay / name, original)
+    for engine, path in (("awg", awg), ("xray", xray)):
+        prefix = "DEVOUR_AMNEZIAWG_GO" if engine == "awg" else "DEVOUR_XRAY"
+        overlays = None if engine == "awg" else {
+            name: pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_SHA256"]
+            for name, suffix in (("go.mod", "MOD"), ("go.sum", "SUM"))}
+        verify_archive_source(downloads / pins[prefix + "_SOURCE_ARCHIVE"], path, overlays)
+        tree, manifest = source_tree(path)
+        result[engine + "Source"] = tree
+        (root / ("receipts/" + engine + "-source-tree.tsv")).write_text(manifest, encoding="utf-8")
+    exact(xray / "LICENSE", pins["DEVOUR_XRAY_LICENSE_SHA256"], pins["DEVOUR_XRAY_LICENSE_BYTES"])
+    exact(hysteria / "LICENSE.md", pins["DEVOUR_HYSTERIA_LICENSE_SHA256"], pins["DEVOUR_HYSTERIA_LICENSE_BYTES"])
+    patch = source / "packaging/hysteria-v2.12.1-security" / pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH"]
+    result["hysteriaOverlay"] = exact(patch, pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_SHA256"],
+                                      pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_BYTES"])
+    release = "https://github.com/XTLS/Xray-core/releases/download/" + pins["DEVOUR_XRAY_TAG"] + "/"
+    archive_name = pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE"]
+    fetch(release + archive_name, downloads / archive_name,
+          pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_BYTES"])
+    fetch(release + archive_name + ".dgst", downloads / (archive_name + ".dgst"),
+          pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_BYTES"])
+    if "SHA2-256= " + pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_SHA256"] not in \
+       (downloads / (archive_name + ".dgst")).read_text():
+        raise RuntimeError("Xray published digest does not cover archive pin")
+    result["pinsSha256"] = digest(source / "cmake/ProtocolEnginePins.cmake")
+    write_json(root / "receipts/prepare.json", result)
+
+
+def flags(engine, audit=False):
+    common = ["-trimpath", "-buildvcs=false"]
+    if engine == "hysteria":
+        base = "github.com/apernet/hysteria/app/v2/cmd."
+        values = {"appVersion": "v2.12.1", "appDate": "2026-08-09T01:58:23Z",
+                  "appType": "release", "appToolchain": "go1.26.6 linux/amd64",
+                  "appCommit": "14e9fff1d972ab0187ac7fcf75b9514dc8664065",
+                  "libVersion": "v0.61.1-0.20260806010916-184d081eef3e",
+                  "appPlatform": "linux", "appArch": "amd64"}
+        metadata = " ".join("-X " + ("'{}{}={}'" if " " in value else "{}{}={}").format(base, key, value)
+                            for key, value in values.items())
+        return ["-mod=vendor"] + common + (["-gcflags=all=-l=4"] if audit else []) + \
+            ["-ldflags=" + metadata + (" -buildid=" if audit else " -s -w -buildid=")], "./app"
+    if engine == "xray":
+        return ["-mod=readonly"] + common + ["-gcflags=all=-l=4",
+            "-ldflags=-X github.com/xtls/xray-core/core.build=d2758a0" +
+            (" -buildid=" if audit else " -s -w -buildid=")], "./main"
+    return ["-mod=readonly"] + common + (["-gcflags=all=-l=4"] if audit else []) + \
+        ["-ldflags=-buildid="], "."
+
+
+def build(source, root, pins, stage, jobs):
+    engine, number = stage.split("-")
+    prepared = json.loads((root / "receipts/prepare.json").read_text())
+    if digest(source / "cmake/ProtocolEnginePins.cmake") != prepared["pinsSha256"]:
+        raise RuntimeError("Engine pins changed after prepare")
+    version = pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"] if engine == "awg" else "go" + pins["DEVOUR_HYSTERIA_GO_VERSION"]
+    toolchain = prepared["toolchains"][version]
+    go_root = Path(toolchain["goRoot"])
+    go = go_root / "bin/go"
+    exact(go, toolchain["compilerSha256"])
+    for name, sha256 in toolchain["goToolSha256"].items():
+        exact(go_root / "pkg/tool/linux_amd64" / name, sha256)
+    src = source / pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"] if engine == "hysteria" else root / "sources" / engine
+    source_receipt, _ = source_tree(src, EXCLUDED if engine == "hysteria" else ())
+    if source_receipt["sha256"] != prepared[engine + "Source"]["sha256"]:
+        raise RuntimeError("Engine source changed after prepare")
+    if engine == "awg":
+        # --version is safe only because this exact verified source returns
+        # before warning(), interface parsing and tun.CreateTUN. Recheck the
+        # source guard before executing the newly built binary.
+        main_go = (src / "main.go").read_text(encoding="utf-8")
+        if not re.search(r'func main\(\)\s*\{\s*if len\(os.Args\) == 2 && os.Args\[1\] == "--version"\s*\{[^}]*return\s*\}', main_go):
+            raise RuntimeError("Pinned AWG source lacks the reviewed safe --version early return")
+    work = root / "runs" / stage
+    cache = root / "caches" / stage
+    if work.exists() or cache.exists():
+        raise RuntimeError("Stage already exists; inspect before an explicit rerun: " + stage)
+    work.mkdir(parents=True)
+    for name in ("mod", "build", "tmp", "gopath"):
+        (cache / name).mkdir(parents=True)
+    env = {"PATH": str(go_root / "bin") + ":/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "GOENV": "off", "GOTOOLCHAIN": "local", "GOROOT": str(go_root), "CGO_ENABLED": "0",
+           "GOOS": "linux", "GOARCH": "amd64", "GOAMD64": "v1", "GOMAXPROCS": str(jobs),
+           "GOFLAGS": "-p=" + str(jobs), "GOPATH": str(cache / "gopath"),
+           "GOCACHE": str(cache / "build"), "GOMODCACHE": str(cache / "mod"), "TMPDIR": str(cache / "tmp"),
+           "GOWORK": str(src / "go.work") if engine == "hysteria" else "off",
+           "GOPROXY": "off" if engine == "hysteria" else "https://proxy.golang.org",
+           "GOSUMDB": "sum.golang.org", "GOEXPERIMENT": "", "GODEBUG": ""}
+    receipt = {"utcStarted": utc(), "stage": stage, "source": source_receipt,
+               "actualBuildMode": "OFFICIAL_GO_ARCHIVE_NO_DOCKER", "toolchain": toolchain,
+               "environment": env, "parallelism": jobs, "independentCaches": True,
+               "reproducibilityVerified": False}
+    write_json(work / "receipt.json", receipt)
+    run([go, "env", "-json"], work / "go-env.json", env, src)
+    arguments, target = flags(engine)
+    artifact = work / ENGINE_NAMES[engine]
+    receipt["releaseCommand"] = [str(go), "build"] + arguments + ["-o", str(artifact), target]
+    run(receipt["releaseCommand"], work / "build.log", env, src)
+    with artifact.open("rb") as stream:
+        header = stream.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != 62:
+        raise RuntimeError("Expected Linux amd64 little-endian ELF64")
+    receipt["artifact"] = {"file": str(artifact), "bytes": artifact.stat().st_size, "sha256": digest(artifact)}
+    key = "DEVOUR_AMNEZIAWG_GO_LINUX_AMD64" if engine == "awg" else "DEVOUR_" + engine.upper() + "_LINUX_AMD64"
+    if engine == "xray":
+        key += "_EXECUTABLE"
+    receipt["historicalPin"] = {"bytes": int(pins[key + "_BYTES"]), "sha256": pins[key + "_SHA256"]}
+    receipt["historicalPinMatches"] = all(receipt["artifact"][k] == receipt["historicalPin"][k] for k in ("bytes", "sha256"))
+    write_json(work / "receipt.json", receipt)
+    write_json(work / "pin-comparison.json", {
+        "expected": receipt["historicalPin"], "actual": receipt["artifact"],
+        "matches": receipt["historicalPinMatches"], "actualToolchain": toolchain,
+        "actualFlags": arguments, "source": source_receipt,
+        "cause": "MATCH" if receipt["historicalPinMatches"] else
+                 "NOT_YET_DIAGNOSED_COMPARE_RAW_GO_BUILD_METADATA_FLAGS_MODULE_SUMS_AND_SECOND_PASS",
+        "pinChanged": False})
+    run([go, "version", "-m", artifact], work / "go-version-m.txt", env, src)
+    build_metadata = (work / "go-version-m.txt").read_text()
+    if version not in build_metadata.splitlines()[0]:
+        raise RuntimeError("Embedded Go version differs from verified toolchain")
+    if engine == "hysteria":
+        for module, expected in (("github.com/klauspost/compress", pins["DEVOUR_HYSTERIA_COMPRESS_VERSION"]),
+                                 ("golang.org/x/crypto", pins["DEVOUR_HYSTERIA_WINDOWS_CRYPTO_VERSION"]),
+                                 ("golang.org/x/text", pins["DEVOUR_HYSTERIA_WINDOWS_TEXT_VERSION"])):
+            if not re.search(r"(?m)^\s*dep\s+" + re.escape(module) + r"\s+" + re.escape(expected) + r"\s", build_metadata):
+                raise RuntimeError("Embedded Hysteria dependency version differs: " + module)
+    run([go, "tool", "buildid", artifact], work / "go-buildid.txt", env, src)
+    if (work / "go-buildid.txt").read_text().strip():
+        raise RuntimeError("Expected empty Go build ID")
+    run(["readelf", "--wide", "-h", "-l", "-d", "--version-info", artifact], work / "elf.txt", env)
+    if "INTERP" in (work / "elf.txt").read_text():
+        raise RuntimeError("CGO-disabled engine unexpectedly has an ELF interpreter")
+    version_arg = "--version" if engine == "awg" else "version"
+    run([artifact, version_arg], work / "version.txt", env, allow_failure=False, timeout=20)
+    version_text = (work / "version.txt").read_text()
+    if engine == "hysteria" and ("v" + pins["DEVOUR_HYSTERIA_VERSION"] not in version_text or
+                                pins["DEVOUR_HYSTERIA_COMMIT"] not in version_text or
+                                version + " linux/amd64" not in version_text):
+        raise RuntimeError("Hysteria fixed version/commit/platform metadata mismatch")
+    if engine == "xray" and pins["DEVOUR_XRAY_VERSION"] not in version_text:
+        raise RuntimeError("Xray runtime version differs from source pin")
+    if engine != "hysteria":
+        run([go, "mod", "verify"], work / "module-verify.txt", env, src)
+        run([go, "list", "-mod=readonly", "-m", "-json", "all"], work / "modules.json-stream", env, src)
+    if number == "1":
+        audit_args, target = flags(engine, audit=True)
+        twin = work / "audit-twin"
+        receipt["auditCommand"] = [str(go), "build"] + audit_args + ["-o", str(twin), target]
+        run(receipt["auditCommand"], work / "audit-build.log", env, src)
+        run([go, "tool", "nm", twin], work / "audit-nm.txt", env)
+        if "golang.org/x/crypto/openpgp" in (work / "audit-nm.txt").read_text():
+            raise RuntimeError("Forbidden reachable openpgp symbol")
+        receipt["symbolAudit"] = {"result": "PASS", "goOpenPgpLinked": False,
+                                  "twinSha256": digest(twin), "nmSha256": digest(work / "audit-nm.txt")}
+        twin.unlink()  # Never package the audit twin; keep its hash and raw nm report.
+    else:
+        receipt["symbolAudit"] = {"result": "REFER_TO_IDENTICAL_SOURCE_PASS_1"}
+    after, _ = source_tree(src, EXCLUDED if engine == "hysteria" else ())
+    if after != source_receipt:
+        raise RuntimeError("Engine source/lock files changed during build")
+    receipt["sourceAfterBuild"] = after
+    receipt["utcFinished"] = utc()
+    receipt["status"] = "BUILT_AND_AUDITED" if number == "1" else "BUILT"
+    write_json(work / "receipt.json", receipt)
+    # Only this invocation's cache, whose absolute path was constructed below
+    # the owned root, is deleted. Artifacts and all diagnostic logs survive.
+    if cache.resolve().parent != (root / "caches").resolve():
+        raise RuntimeError("Cache cleanup escaped owned cache root")
+    for base, dirs, files in os.walk(str(cache)):
+        for name in files:
+            path = Path(base) / name
+            path.chmod(path.stat().st_mode | 0o200)  # Go module cache files are readonly.
+        for name in dirs:
+            path = Path(base) / name
+            path.chmod(path.stat().st_mode | 0o700)
+    shutil.rmtree(str(cache))
+    print(json.dumps({"stage": stage, "artifact": receipt["artifact"],
+                      "historicalPinMatches": receipt["historicalPinMatches"]}), flush=True)
+
+
+def common_manifest(pins, prefix, contract, artifact, version, toolchain):
+    return {"contract": contract, "version": pins[prefix + "_VERSION"], "tag": pins[prefix + "_TAG"],
+        "sourceRepository": pins[prefix + "_REPOSITORY"], "sourceCommit": pins[prefix + "_COMMIT"],
+        "sourceTree": pins[prefix + "_TREE"], "sourceArchive": pins[prefix + "_SOURCE_ARCHIVE"],
+        "sourceArchiveBytes": int(pins[prefix + "_SOURCE_ARCHIVE_BYTES"]),
+        "sourceArchiveSha256": pins[prefix + "_SOURCE_ARCHIVE_SHA256"],
+        "goVersion": version, "goImage": pins[prefix + "_IMAGE" if prefix.endswith("_GO") else prefix + "_GO_IMAGE"],
+        "goImageSha256": pins[prefix + "_IMAGE_SHA256" if prefix.endswith("_GO") else prefix + "_GO_IMAGE_SHA256"],
+        "goImageRole": "HISTORICAL_RECIPE_REFERENCE_NOT_EXECUTED", "dockerExecuted": False,
+        "actualBuildMode": "OFFICIAL_GO_ARCHIVE_NO_DOCKER", "actualToolchain": toolchain,
+        "goOpenPgpLinked": False, "reproducibilityVerified": True, "buildCount": 2,
+        "platform": "linux", "architecture": "amd64", "executable": Path(artifact["file"]).name,
+        "executableBytes": artifact["bytes"], "executableSha256": artifact["sha256"],
+        "processContainment": "SYSTEMD_CONTROL_GROUP_PDEATHSIG_PROCESS_GROUP",
+        "routingPolicy": "MARKED_SOCKET_NETLINK_RESOLVED_NFTABLES",
+        "acceptance": "ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED"}
+
+
+def finalize(source, root, pins):
+    prepared = json.loads((root / "receipts/prepare.json").read_text())
+    if digest(source / "cmake/ProtocolEnginePins.cmake") != prepared["pinsSha256"]:
+        raise RuntimeError("Finalize receipts before applying any proposed engine pin update")
+    summary = {"utc": utc(), "engines": {}, "status": "PASS"}
+    for engine in ("hysteria", "xray", "awg"):
+        first = json.loads((root / "runs" / (engine + "-1") / "receipt.json").read_text())
+        second = json.loads((root / "runs" / (engine + "-2") / "receipt.json").read_text())
+        for number, receipt in ((1, first), (2, second)):
+            if receipt.get("stage") != engine + "-" + str(number) or \
+               receipt.get("status") not in ("BUILT", "BUILT_AND_AUDITED") or \
+               receipt.get("sourceAfterBuild") != receipt["source"]:
+                raise RuntimeError("Incomplete or misbound build-pass receipt")
+            exact(receipt["artifact"]["file"], receipt["artifact"]["sha256"], receipt["artifact"]["bytes"])
+        if first["artifact"]["sha256"] != second["artifact"]["sha256"] or first["source"] != second["source"] or \
+           first["symbolAudit"].get("result") != "PASS":
+            raise RuntimeError("Reproducibility/symbol audit failed for " + engine)
+        entry = {"reproducibilityVerified": True, "artifact": first["artifact"],
+                 "historicalPinMatches": first["historicalPinMatches"]}
+        key = {"hysteria": "DEVOUR_HYSTERIA_LINUX_AMD64", "xray": "DEVOUR_XRAY_LINUX_AMD64_EXECUTABLE",
+               "awg": "DEVOUR_AMNEZIAWG_GO_LINUX_AMD64"}[engine]
+        entry["historicalPinMatches"] = first["artifact"]["sha256"] == pins[key + "_SHA256"] and \
+            first["artifact"]["bytes"] == int(pins[key + "_BYTES"])
+        summary["engines"][engine] = entry
+        if engine != "hysteria" and not entry["historicalPinMatches"]:
+            # Keep complete diagnostics but never repin AWG or silently accept
+            # an Xray mismatch. New pins require explicit review of receipts.
+            entry["status"] = "PIN_MISMATCH_REQUIRES_DIAGNOSIS"
+            summary["status"] = "PARTIAL"
+            continue
+        bundle = root / BUNDLE_DIRS[engine]
+        if bundle.exists():
+            raise RuntimeError("Refusing to overlay existing finalized bundle: " + str(bundle))
+        bundle.mkdir()
+        shutil.copy2(first["artifact"]["file"], bundle / ENGINE_NAMES[engine])
+        prefix = "DEVOUR_AMNEZIAWG_GO" if engine == "awg" else "DEVOUR_" + engine.upper()
+        version = pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"] if engine == "awg" else "go" + pins[prefix + "_GO_VERSION"]
+        contract = {"hysteria": "RHY2L003", "xray": "RXRL0002", "awg": "RAWGL001"}[engine]
+        manifest = common_manifest(pins, prefix, contract, first["artifact"], version, prepared["toolchains"][version])
+        manifest["reproducibilityReceipts"] = ["build-pass-1.json", "build-pass-2.json"]
+        for number, receipt in ((1, first), (2, second)):
+            write_json(bundle / ("build-pass-" + str(number) + ".json"), receipt)
+        shutil.copy2(root / "downloads" / pins[prefix + "_SOURCE_ARCHIVE"], bundle)
+        if engine == "awg":
+            manifest.update(signature="SOURCE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD",
+                buildFlags="CGO_ENABLED=0 GOOS=linux -mod=readonly -trimpath -buildvcs=false -ldflags=-buildid=",
+                configTransport="ROOT_OWNED_UNIX_UAPI_NO_SHELL", license="MIT", licenseFile="LICENSE")
+            for filename, suffix in (("LICENSE", "LICENSE"), ("go.mod", "MOD"), ("go.sum", "SUM")):
+                shutil.copy2(root / "sources/awg" / filename, bundle)
+                field = {"LICENSE": "license", "MOD": "goMod", "SUM": "goSum"}[suffix]
+                manifest[field + "Bytes"] = int(pins[prefix + "_" + suffix + "_BYTES"])
+                manifest[field + "Sha256"] = pins[prefix + "_" + suffix + "_SHA256"]
+                if field != "license":
+                    manifest[field] = filename
+        elif engine == "xray":
+            manifest.update(signature="SOURCE_OVERLAY_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD",
+                buildFlags="CGO_ENABLED=0 -mod=readonly -trimpath -buildvcs=false -gcflags=all=-l=4 -ldflags=-X_core.build_COMMIT_-s_-w_-buildid=",
+                configTransport="SEALED_MEMFD_PROC_FD_3", license=pins[prefix + "_LICENSE"], licenseFile="xray-license.txt",
+                upstreamGoModSha256=pins[prefix + "_UPSTREAM_GO_MOD_SHA256"], upstreamGoSumSha256=pins[prefix + "_UPSTREAM_GO_SUM_SHA256"])
+            shutil.copy2(root / "sources/xray/LICENSE", bundle / "xray-license.txt")
+            for filename, suffix, field in (("go.mod", "MOD", "goMod"), ("go.sum", "SUM", "goSum")):
+                shutil.copy2(root / "sources/xray" / filename, bundle)
+                manifest.update({field: filename, field + "Bytes": int(pins[prefix + "_OVERLAY_GO_" + suffix + "_BYTES"]),
+                                 field + "Sha256": pins[prefix + "_OVERLAY_GO_" + suffix + "_SHA256"]})
+            archive = pins[prefix + "_LINUX_AMD64_ARCHIVE"]
+            for filename in (archive, archive + ".dgst"):
+                shutil.copy2(root / "downloads" / filename, bundle)
+            for suffix, field, filename in (("ARCHIVE", "archive", archive), ("DIGEST", "digest", archive + ".dgst")):
+                manifest.update({field: filename, field + "Bytes": int(pins[prefix + "_LINUX_AMD64_" + suffix + "_BYTES"]),
+                                 field + "Sha256": pins[prefix + "_LINUX_AMD64_" + suffix + "_SHA256"]})
+        else:
+            manifest.update(signature="VENDORED_SOURCE_AND_OFFICIAL_GO_ARCHIVE_PINNED_REPRODUCIBLE_BUILD",
+                buildFlags="CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off -mod=vendor -trimpath -buildvcs=false -ldflags=PINNED_METADATA_-s_-w_-buildid=",
+                configTransport="SEALED_MEMFD_PROC_FD_3", license="MIT", licenseFile="hysteria-license.md",
+                sourceDirectory=pins[prefix + "_WINDOWS_SOURCE_DIRECTORY"],
+                sourceTreeDigest=prepared["hysteriaSource"]["sha256"], sourceTreeFiles=prepared["hysteriaSource"]["files"],
+                sourceTreeDigestScope=SOURCE_SCOPE, sourceTreeExcludedFiles=list(EXCLUDED),
+                snapshotInputManifest=prepared["hysteriaSource"]["snapshot"],
+                dependencyPatch=pins[prefix + "_WINDOWS_DEPENDENCY_PATCH"],
+                dependencyPatchBytes=int(pins[prefix + "_WINDOWS_DEPENDENCY_PATCH_BYTES"]),
+                dependencyPatchSha256=pins[prefix + "_WINDOWS_DEPENDENCY_PATCH_SHA256"],
+                dependencyCompressVersion=pins[prefix + "_COMPRESS_VERSION"],
+                dependencyCryptoVersion=pins[prefix + "_WINDOWS_CRYPTO_VERSION"],
+                dependencyTextVersion=pins[prefix + "_WINDOWS_TEXT_VERSION"])
+            shutil.copy2(source / pins[prefix + "_WINDOWS_SOURCE_DIRECTORY"] / "LICENSE.md", bundle / "hysteria-license.md")
+            shutil.copy2(prepared["hysteriaOverlay"]["file"], bundle)
+            shutil.copy2(root / "receipts/hysteria-source-tree.tsv", bundle)
+            write_json(root / "receipts/hysteria-proposed-pin.json", {
+                "contract": "RHY2L003", "reviewRequired": True,
+                "DEVOUR_HYSTERIA_LINUX_AMD64_BYTES": first["artifact"]["bytes"],
+                "DEVOUR_HYSTERIA_LINUX_AMD64_SHA256": first["artifact"]["sha256"],
+                "previousSha256": pins["DEVOUR_HYSTERIA_LINUX_AMD64_SHA256"],
+                "reason": "Current reviewed vendored source including deferred SNI and devourIPv4Only; two independent-cache builds"})
+        if engine != "awg":
+            manifest["licenseBytes"] = int(pins[prefix + "_LICENSE_BYTES"])
+            manifest["licenseSha256"] = pins[prefix + "_LICENSE_SHA256"]
+        name = "amneziawg-go.manifest.json" if engine == "awg" else engine + ".manifest.json"
+        write_json(bundle / name, manifest)
+        checksums = "".join(digest(path) + "  " + path.name + "\n" for path in sorted(bundle.iterdir()) if path.is_file())
+        (bundle / "SHA256SUMS").write_text(checksums, encoding="utf-8")
+        entry.update(status="BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED", bundle=str(bundle), contract=contract)
+    write_json(root / "receipts/finalize.json", summary)
+    if summary["status"] != "PASS":
+        raise RuntimeError("Engine pin mismatch; diagnostics retained; no pin changed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("prepare", "hysteria-1", "hysteria-2", "xray-1", "xray-2", "awg-1", "awg-2", "finalize"))
+    parser.add_argument("--source", default="/opt/devour-src")
+    parser.add_argument("--root", default="/opt/devour-l2/engines")
+    parser.add_argument("--snapshot-manifest", default="/opt/devour-l2/source-initial.sha256")
+    parser.add_argument("--jobs", type=int, choices=range(1, 7), default=6)
+    args = parser.parse_args()
+    source, root = Path(args.source).resolve(), Path(args.root).resolve()
+    if sys.platform != "linux" or not source.is_dir() or not str(root).startswith("/opt/devour-l2/"):
+        raise RuntimeError("Requires Linux, existing snapshot source, and an owned /opt/devour-l2 subdirectory")
+    if Path("/var/tmp/devour-pause").exists():
+        raise RuntimeError("Pause flag exists; stage not started (flag preserved)")
+    if args.stage not in ("prepare", "finalize") and datetime.datetime.now(datetime.timezone.utc).time() >= datetime.time(12, 15):
+        raise RuntimeError("No new heavy L2 stage after 12:15Z")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "receipts").mkdir(exist_ok=True)
+    with (root / ".stage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pins = pins_from(source / "cmake/ProtocolEnginePins.cmake")
+        if args.stage == "prepare":
+            prepare(source, root, pins, args.snapshot_manifest)
+        elif args.stage == "finalize":
+            finalize(source, root, pins)
+        else:
+            build(source, root, pins, args.stage, args.jobs)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print("ERROR: " + str(error), file=sys.stderr, flush=True)
+        sys.exit(1)

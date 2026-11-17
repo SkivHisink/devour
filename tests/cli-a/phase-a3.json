@@ -1,0 +1,17 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a3",
+  "label": "cli-a3",
+  "aggregateTarget": "devour_cli_a3_tests",
+  "runtimeTarget": "devour_client_runtime",
+  "prerequisite": "Fresh full actual registry/transitive source audit; host-PC uses injected leases and lazy counted composition only. Native process death, mutex ACL and multi-session execution remain A12. No daemon or production factory.",
+  "environment": "Windows desktop inherited release-derived pins; TEMP/TMP out/diag/tmp; CTest <=6; no GUI/helpers/network/services/install/MSI/elevation",
+  "tests": [
+    {"name":"cli-a3.owner-before-composition","target":"devour_runtime_admission_tests","command":["${BUILD_DIR}/devour_runtime_admission_tests.exe","before"],"safety":"inert","source":"tests/unit/RuntimeAdmissionTests.cpp","symbols":["RuntimeFactoryHost::create","beforeComposition","teardownAndFailure"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; counted accounts/factories/DPAPI/timers/renewal/composition/writers; refusal=zero extra effects, teardown retains lease, factory error releases"},
+    {"name":"cli-a3.owner-aliases","target":"devour_runtime_owner_tests","command":["${BUILD_DIR}/devour_runtime_owner_tests.exe","aliases"],"safety":"inert","source":"tests/unit/RuntimeOwnerLeaseTests.cpp","symbols":["runtimeOwnerNamespace","aliases"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; Global SID-only pure namespace, rejected invalid aliases, same-principal account/path/session matrix; OS sessions NOT_EXECUTED"},
+    {"name":"cli-a3.owner-race","target":"devour_runtime_owner_tests","command":["${BUILD_DIR}/devour_runtime_owner_tests.exe","race"],"safety":"inert","source":"tests/unit/RuntimeOwnerLeaseTests.cpp","symbols":["raceAndDeath","RuntimeOwnerLeaseProvider::acquire"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; 16 in-process threads, exactly one owner/writer, injected death/loss, old destructor cannot release successor; native death NOT_EXECUTED"},
+    {"name":"cli-a3.owner-revocation","target":"devour_runtime_admission_tests","command":["${BUILD_DIR}/devour_runtime_admission_tests.exe","revoke"],"safety":"inert","source":"tests/unit/RuntimeAdmissionTests.cpp","symbols":["RuntimeMutationTicket::run","RuntimeAdmission::revoke","lateAfterRevoke","revocation"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; Stop/cancel epoch, stale callback/store writes=0, fresh epoch explicit ticket, destruction and lease loss; durable Stop safety unchanged"},
+    {"name":"cli-a3.owner-mutation-control","target":"devour_runtime_owner_mutation_tests","command":["${BUILD_DIR}/devour_runtime_owner_mutation_tests.exe"],"safety":"inert","source":"tests/unit/RuntimeAdmissionTests.cpp","symbols":["beforeComposition","lateAfterRevoke"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; actual production source generated with owner and epoch admission removed, original writer-count and late-write assertions MUST fail with exact messages; no WILL_FAIL"},
+    {"name":"cli-a3.registry","command":["${PYTHON3}","${SOURCE_DIR}/tests/cli-a/check_a3_registry.py","--build","${BUILD_DIR}"],"safety":"pure","source":"tests/cli-a/check_a3_registry.py","symbols":["verify","main"],"evidence":"out/diag/cli-a3/ctest-after-a3-gates.xml; full read-only CTest registry, exact six bindings plus missing/renamed/command/disabled/label mutation controls; no product executable launch"}
+  ]
+}

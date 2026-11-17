@@ -1,0 +1,172 @@
+# Audited upstream embedding surfaces. Candidate-only Android and Apple build
+# targets consume these pins, while device/native/signing acceptance remains
+# repository-owned and fail closed below. Android uses a reviewed source
+# overlay in which exactly one VpnService owns TUN/engine/underlay lifecycle.
+# Apple uses one separately signed Network Extension and a one-use binary
+# Keychain handoff. ADRs 0016 and 0018 record those boundaries.
+set(
+    DEVOUR_WIREGUARD_ANDROID_TUNNEL_COORDINATE
+    "com.wireguard.android:tunnel:1.0.20260102"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_TUNNEL_LICENSE
+    "Apache-2.0"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_TUNNEL_AAR_SHA256
+    "2b9c16db026496123e4db695d26d03d1958a201096c7c4c89b21077dc70f3119"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_SOURCE_REPOSITORY
+    "https://git.zx2c4.com/wireguard-android"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_SOURCE_TAG
+    "1.0.20260102"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_SOURCE_COMMIT
+    "09b75c2bd37f749e2a8c85876394854113c74be7"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_SOURCE_TREE
+    "24002bc82418334f204991b08904a6f7f9b90e0e"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_BACKEND_SHA256
+    "a1d2fd0322b713627aeddefcdf0e5568e511a8f2a94622abeca9b4e4728beab0"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_JNI_SHA256
+    "0dcb6a520397a6fa804307ea300dac01a6ae280dcc1d003254e4716163676926"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_API_SHA256
+    "ba98f8a460a178ec28548181c947d03e16159b75906fdb297f7711161012707c"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_MAKEFILE_SHA256
+    "a81868e03e7bfe49b6d04b9e61e8a777832231da6125bbd056ece89684f13f81"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_MOD_SHA256
+    "25cc57583b5d137d276ee05b4a1296da6b6b91a6d4d49480d3872f7b69da75c7"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_SUM_SHA256
+    "01c6ea3eb2f592a662d468aa9e249d7a859c1ef74a94ab016f79aa6a3a825689"
+)
+set(
+    DEVOUR_WIREGUARD_ANDROID_GO_TOOLCHAIN_VERSION
+    "1.25.13"
+)
+set(
+    DEVOUR_WIREGUARD_GO_MODULE_REVISION
+    "f333402bd9cbe0f3eeb02507bd14e23d7d639280"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_REPOSITORY
+    "https://git.zx2c4.com/wireguard-apple"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_REVISION
+    "2fec12a6e1f6e3460b6ee483aa00ad29cddadab1"
+)
+set(DEVOUR_WIREGUARD_APPLE_TAG "1.0.16-27")
+set(
+    DEVOUR_WIREGUARD_APPLE_SOURCE_TREE
+    "ebaa103174a51e5738124bbf7dd064c33f3ad313"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_PACKAGE_SHA256
+    "c4c139ab51974baf54621d2df36f137cda21ac1cd0e9f84f890ec93228f02127"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_ADAPTER_SHA256
+    "a1703bd7c6482b7c5a29ea9cb60a18f6a011cdbbb79568be75f41221331f19fb"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_SETTINGS_GENERATOR_SHA256
+    "11e6736481fa0c6f1ae1235bb903219c853321bac18f5dc90288361bbb18b0c2"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_GO_MAKEFILE_SHA256
+    "85482d7a62676bc17a13c143cebab6eb1731955cfe28640372ee26d6597b875c"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_GO_API_SHA256
+    "5f6b21c5eac89b5561a512c4c9592b49bf840ba159f5956817b4322633781591"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_GO_MOD_SHA256
+    "f44db8f2dd431463f20041a5d4c35cf0fd07b3ad7ba0222a19243df3406620d8"
+)
+set(DEVOUR_WIREGUARD_APPLE_GO_TOOLCHAIN_VERSION "1.25.13")
+set(
+    DEVOUR_WIREGUARD_APPLE_WIREGUARD_GO_REVISION
+    "1e2c3e5a3c1463cb8c7ec92d74aa739587b6642f"
+)
+set(
+    DEVOUR_WIREGUARD_APPLE_WIREGUARD_GO_TREE
+    "96be843d6d801bb65454abcfd8143283b009ad20"
+)
+
+# RBWG0001 is the acceptance contract for the Android source fork. These
+# are repository-owned evidence gates, not user-overridable cache switches. A
+# production implementation must change them only together with the reviewed
+# source, build/link integration, native tests, notices, and target evidence.
+set(DEVOUR_ANDROID_WIREGUARD_FORK_CONTRACT_VERSION "RBWG0001")
+set(DEVOUR_ANDROID_WIREGUARD_BINARY_DEVICE_OVERLAY_PRESENT TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_FORK_PRESENT TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_RBMH_MUTABLE_INPUT TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_SINGLE_VPN_OWNER TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_SOCKET_ROUTE_BEFORE_PEERS TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_SECRET_WIPE TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_LOGGING_REVIEWED TRUE)
+set(DEVOUR_ANDROID_WIREGUARD_NATIVE_ABIS_ACCEPTED FALSE)
+set(DEVOUR_APPLE_WIREGUARD_CONTRACT_VERSION "RBWA0001")
+set(DEVOUR_APPLE_PACKET_TUNNEL_SOURCE_PRESENT TRUE)
+set(DEVOUR_APPLE_WIREGUARD_BINARY_KEYCHAIN_HANDOFF TRUE)
+set(DEVOUR_APPLE_WIREGUARD_SECRET_LOGGING_REVIEWED TRUE)
+set(DEVOUR_APPLE_WIREGUARD_NO_TEXT_SECRET_BRIDGE TRUE)
+set(DEVOUR_APPLE_WIREGUARD_NATIVE_ARCHIVES_ACCEPTED FALSE)
+set(DEVOUR_APPLE_WIREGUARD_SIGNED_EXTENSION_ACCEPTED FALSE)
+set(
+    DEVOUR_MOBILE_TUNNEL_BACKEND_INTEGRATED
+    FALSE
+)
+
+if(DEVOUR_MOBILE_TUNNEL_BACKEND_INTEGRATED)
+    if(ANDROID)
+        foreach(required_android_wireguard_gate IN ITEMS
+                DEVOUR_ANDROID_WIREGUARD_FORK_PRESENT
+                DEVOUR_ANDROID_WIREGUARD_RBMH_MUTABLE_INPUT
+                DEVOUR_ANDROID_WIREGUARD_SINGLE_VPN_OWNER
+                DEVOUR_ANDROID_WIREGUARD_SOCKET_ROUTE_BEFORE_PEERS
+                DEVOUR_ANDROID_WIREGUARD_SECRET_WIPE
+                DEVOUR_ANDROID_WIREGUARD_LOGGING_REVIEWED
+                DEVOUR_ANDROID_WIREGUARD_NATIVE_ABIS_ACCEPTED)
+            if(NOT ${required_android_wireguard_gate})
+                message(
+                    FATAL_ERROR
+                    "Android WireGuard backend cannot be integrated while ${required_android_wireguard_gate} is false"
+                )
+            endif()
+        endforeach()
+    elseif(APPLE)
+        foreach(required_apple_wireguard_gate IN ITEMS
+                DEVOUR_APPLE_PACKET_TUNNEL_SOURCE_PRESENT
+                DEVOUR_APPLE_WIREGUARD_BINARY_KEYCHAIN_HANDOFF
+                DEVOUR_APPLE_WIREGUARD_SECRET_LOGGING_REVIEWED
+                DEVOUR_APPLE_WIREGUARD_NO_TEXT_SECRET_BRIDGE
+                DEVOUR_APPLE_WIREGUARD_NATIVE_ARCHIVES_ACCEPTED
+                DEVOUR_APPLE_WIREGUARD_SIGNED_EXTENSION_ACCEPTED)
+            if(NOT ${required_apple_wireguard_gate})
+                message(
+                    FATAL_ERROR
+                    "Apple WireGuard backend cannot be integrated while ${required_apple_wireguard_gate} is false"
+                )
+            endif()
+        endforeach()
+    endif()
+endif()

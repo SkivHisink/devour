@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<node name="/app/devour/client/Agent1">
+  <interface name="app.devour.client.Agent1">
+    <!-- Bounded LocalAgentWire v5 CBOR. No plaintext WireGuard profile. -->
+    <method name="Exchange">
+      <arg name="request" type="ay" direction="in"/>
+      <arg name="response" type="ay" direction="out"/>
+    </method>
+    <!-- Commits the preceding response only after request-id validation. -->
+    <method name="Acknowledge">
+      <arg name="acknowledgement" type="ay" direction="in"/>
+      <arg name="receipt" type="ay" direction="out"/>
+    </method>
+  </interface>
+</node>

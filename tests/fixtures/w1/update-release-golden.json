@@ -1,0 +1,54 @@
+{
+  "kind": "devour-update-release",
+  "schema": 2,
+  "audience": "devour-windows-update",
+  "release_seq": 2,
+  "version": "0.3.47",
+  "channel": "stable",
+  "platform": "windows",
+  "arch": "x64",
+  "issued_at": "2026-10-09T00:00:00Z",
+  "expires_at": "2026-10-20T00:00:00Z",
+  "artifact": {
+    "type": "msi",
+    "filename": "Devour-0.3.47-x64.msi",
+    "size": 1048576,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "product_code": "11111111-2222-3333-4444-555555555555",
+    "upgrade_code": "3293ea6a-a489-504c-b448-46c35eb18fb8",
+    "product_version": "0.3.47"
+  },
+  "urls": [
+    "https://updates.example.com/Devour-0.3.47-x64.msi"
+  ],
+  "rollout": {
+    "namespace": "w1.fixture",
+    "pct": 100
+  },
+  "compatibility": {
+    "min_installed_version": "0.3.46",
+    "ipc": 6,
+    "protection_store": 2,
+    "session_journal": 1,
+    "awg_engine": 5,
+    "allowed_sids_store": 1,
+    "strict_pause_required": false,
+    "strict_protection_release_required": false,
+    "unsafe_cleanup_required": false
+  },
+  "notes": {
+    "ru": "Fixture release",
+    "en": "Fixture release"
+  },
+  "rollback": {
+    "allowed": false,
+    "target_version": null,
+    "reason": null
+  },
+  "signature": {
+    "alg": "ed25519",
+    "canonicalization": "devour-json-v1",
+    "key_id": "fixture.update",
+    "value": "SBZoZ4oNrRQ3B4j3bWQZJ8b9nJ2Ugeebfe1A6TPjLrxLd3ruQA6zbMGc1G/y3npTGj+C3PYogFMaZtkkAQJjBg=="
+  }
+}

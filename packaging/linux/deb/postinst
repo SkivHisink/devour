@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+unit='devour-vpn-agent.service'
+
+if [ "${1:-}" = 'configure' ]; then
+    # Match debhelper's idempotent systemd enable policy. was-enabled defaults
+    # to true on a first install, while an administrator's disabled choice is
+    # retained across upgrades.
+    deb-systemd-helper unmask "$unit" >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled "$unit"; then
+        deb-systemd-helper enable "$unit" >/dev/null || true
+    else
+        deb-systemd-helper update-state "$unit" >/dev/null || true
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "${2:-}" ]; then
+            deb-systemd-invoke restart "$unit" >/dev/null || true
+        else
+            deb-systemd-invoke start "$unit" >/dev/null || true
+        fi
+    fi
+fi
+
+exit 0

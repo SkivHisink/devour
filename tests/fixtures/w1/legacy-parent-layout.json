@@ -1,0 +1,230 @@
+{
+  "schema": 1,
+  "synthetic": true,
+  "legacyVersions": [
+    "0.3.45",
+    "0.3.46"
+  ],
+  "parent": {
+    "owner": "S-1-5-21-100-200-300-1001",
+    "protected": false,
+    "reparse": false,
+    "rules": [
+      {
+        "Sid": "S-1-5-18",
+        "Type": "Allow",
+        "Rights": 2032127,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": true
+      },
+      {
+        "Sid": "S-1-5-32-544",
+        "Type": "Allow",
+        "Rights": 2032127,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": true
+      },
+      {
+        "Sid": "S-1-5-21-100-200-300-1001",
+        "Type": "Allow",
+        "Rights": 2032127,
+        "InheritOnly": false,
+        "Inheritance": "None",
+        "Inherited": true
+      },
+      {
+        "Sid": "S-1-3-0",
+        "Type": "Allow",
+        "Rights": 268435456,
+        "InheritOnly": true,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": true
+      },
+      {
+        "Sid": "S-1-5-32-545",
+        "Type": "Allow",
+        "Rights": 1179817,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": true
+      },
+      {
+        "Sid": "S-1-5-32-545",
+        "Type": "Allow",
+        "Rights": 278,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit",
+        "Inherited": true
+      }
+    ]
+  },
+  "installRoot": {
+    "owner": "S-1-5-32-544",
+    "protected": true,
+    "reparse": false,
+    "rules": [
+      {
+        "Sid": "S-1-5-18",
+        "Type": "Allow",
+        "Rights": 2032127,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": false
+      },
+      {
+        "Sid": "S-1-5-32-544",
+        "Type": "Allow",
+        "Rights": 2032127,
+        "InheritOnly": false,
+        "Inheritance": "ContainerInherit, ObjectInherit",
+        "Inherited": false
+      }
+    ]
+  },
+  "layout": [
+    "Devour",
+    "Devour/VpnAgent",
+    "Devour/VpnAgent/identity"
+  ],
+  "legacyRootOnlyAcl": true,
+  "osAncestors": [
+    {
+      "role": "volume-root",
+      "owner": "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+      "protected": false,
+      "reparse": false,
+      "rules": [
+        {
+          "Sid": "S-1-5-11",
+          "Type": "Allow",
+          "Rights": 4,
+          "InheritOnly": false,
+          "Inheritance": "None",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-11",
+          "Type": "Allow",
+          "Rights": 3758161920,
+          "InheritOnly": true,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-18",
+          "Type": "Allow",
+          "Rights": 2032127,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-32-544",
+          "Type": "Allow",
+          "Rights": 2032127,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-32-545",
+          "Type": "Allow",
+          "Rights": 1179817,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-21-100-200-300-1101",
+          "Type": "Allow",
+          "Rights": 1245631,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-21-100-200-300-1102",
+          "Type": "Allow",
+          "Rights": 1245631,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-21-100-200-300-1103",
+          "Type": "Allow",
+          "Rights": 1245631,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-21-100-200-300-1104",
+          "Type": "Allow",
+          "Rights": 1245695,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176",
+          "Type": "Allow",
+          "Rights": 1048737,
+          "InheritOnly": false,
+          "Inheritance": "None",
+          "Inherited": false
+        }
+      ]
+    },
+    {
+      "role": "ProgramData",
+      "owner": "S-1-5-18",
+      "protected": true,
+      "reparse": false,
+      "rules": [
+        {
+          "Sid": "S-1-3-0",
+          "Type": "Allow",
+          "Rights": 268435456,
+          "InheritOnly": true,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-18",
+          "Type": "Allow",
+          "Rights": 2032127,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-32-544",
+          "Type": "Allow",
+          "Rights": 2032127,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-32-545",
+          "Type": "Allow",
+          "Rights": 1179817,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit, ObjectInherit",
+          "Inherited": false
+        },
+        {
+          "Sid": "S-1-5-32-545",
+          "Type": "Allow",
+          "Rights": 278,
+          "InheritOnly": false,
+          "Inheritance": "ContainerInherit",
+          "Inherited": false
+        }
+      ]
+    }
+  ]
+}

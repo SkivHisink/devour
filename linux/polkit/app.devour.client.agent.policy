@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Devour</vendor>
+  <vendor_url>https://devour.invalid</vendor_url>
+
+  <action id="app.devour.client.agent.stage-profile">
+    <description>Stage an encrypted Devour profile</description>
+    <message>Authentication is required to stage a Devour profile</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="app.devour.client.agent.connect">
+    <description>Connect the Devour tunnel</description>
+    <message>Authentication is required to connect the Devour tunnel</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="app.devour.client.agent.disconnect">
+    <description>Disconnect the Devour tunnel</description>
+    <message>Authentication is required to disconnect the Devour tunnel</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

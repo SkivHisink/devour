@@ -1,0 +1,176 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a11",
+  "label": "cli-a11",
+  "aggregateTarget": "devour_cli_a11_tests",
+  "classification": "source/inert; native acceptance is A12, GUI cutover A13",
+  "tests": [
+    {
+      "name": "cli-a11.layout",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "layout"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/TuiPresentationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiPresentationTests"
+      ],
+      "evidence": "FTXUI render bounds at 120x36,80x24,60x18; genuine RU/EN/CJK/wide/combining input; compact navigation and resize, monochrome/ascii/theme without synthetic runtime state.",
+      "a12NotExecuted": "ConPTY cell placement, actual fonts, Windows Terminal/conhost colors/mouse/resize are A12 NOT_EXECUTED."
+    },
+    {
+      "name": "cli-a11.commands",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "commands"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/TuiPresentationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiPresentationTests"
+      ],
+      "evidence": "Same current CommandCatalog and cli::parseConsoleLine for TUI input/completion; stable IDs, metadata-only bounded history, no completion autoexecution or shell/private argv.",
+      "a12NotExecuted": "Actual keyboard layouts and terminal paste delivery are A12 NOT_EXECUTED."
+    },
+    {
+      "name": "cli-a11.terminal-contract",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "terminal-contract"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/TuiPresentationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiPresentationTests"
+      ],
+      "evidence": "Pure terminal selection and bounded event/input contracts; private and multiline review, escape sanitization, Qt event fairness and detach without Stop.",
+      "a12NotExecuted": "Native ConPTY, stdout/console close, EOF/Ctrl+C/logoff/shutdown restoration and idle CPU/RSS are A12 NOT_EXECUTED."
+    },
+    {
+      "name": "cli-a11.runtime-bridge",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "runtime-bridge"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/TuiRuntimeTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiRuntimeTests"
+      ],
+      "evidence": "Actual A3 owner/A4 durable state/A5 framed server through in-process transport; two frontends, detach survival, independent Stop during delayed ordinary RPC and Qt timer fairness.",
+      "a12NotExecuted": "Installed mutually authenticated pipe, same-SID second session, native Stop latency and engine/network effects are A12 NOT_EXECUTED."
+    },
+    {
+      "name": "cli-a11.translations",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "translations"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/TuiTranslationTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiTranslationTests"
+      ],
+      "evidence": "Current shared seven compiled QM catalogs and process-local runtime language selection; GUI entries preserved. Independent current lupdate/lrelease extraction/byte freshness is captured in raw translation-tool log.",
+      "a12NotExecuted": "Actual GUI and console processes observing shared preference revision in an installed profile are A12 NOT_EXECUTED; GUI remote cutover is A13."
+    },
+    {
+      "name": "cli-a11.workflows",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "workflows"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/TuiRuntimeTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiRuntimeTests"
+      ],
+      "evidence": "Actual A10 shared settings persistence, rooms/diagnostic availability, lost sent mutation outcome_unknown and query without retry through real bridge. All panels dispatch the existing full A10 catalog; A10 workflow gates remain required.",
+      "a12NotExecuted": "Native DPAPI/profile, live account/providers, physical LAN/rooms/auxiliary engines, diagnostic probes and network/OS effects are A12 NOT_EXECUTED; A8b NOT_READY remains."
+    },
+    {
+      "name": "cli-a11.confirmations",
+      "target": "devour_tui_tests",
+      "command": [
+        "${BUILD_DIR}/devour_tui_tests.exe",
+        "confirmations"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/TuiRuntimeTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "runTuiRuntimeTests"
+      ],
+      "evidence": "Actual A10 same-channel owner review/one-use consume, no effect before review, replay/stale CAS rejection, real split Apply and Stop during modal.",
+      "a12NotExecuted": "Real private terminal/no-echo and installed peer/session adversaries are A12 NOT_EXECUTED."
+    },
+    {
+      "name": "cli-a11.ftxui-build-receipt",
+      "target": "devour",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/tests/scripts/test_tui_build.py",
+        "--source",
+        "${SOURCE_DIR}",
+        "--build",
+        "${BUILD_DIR}",
+        "--binary",
+        "${BUILD_DIR}/devour.exe",
+        "--receipt",
+        "${BUILD_DIR}/cli-a11-ftxui-build-receipt.json"
+      ],
+      "safety": "pure",
+      "source": "tests/scripts/test_tui_build.py",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "Pinned FTXUI7.0.3 source SHA512, fresh static CRT archives/object directives, console PE/link closure, MIT license/build receipt and negative graph mutations.",
+      "a12NotExecuted": "Physical terminal behavior and minimum-OS native checker remain A12 NOT_EXECUTED/NOT_BUILT."
+    },
+    {
+      "name": "cli-a11.no-demo-production",
+      "target": "devour",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/tests/scripts/test_tui_production.py",
+        "--source",
+        "${SOURCE_DIR}",
+        "--build",
+        "${BUILD_DIR}",
+        "--binary",
+        "${BUILD_DIR}/devour.exe"
+      ],
+      "safety": "pure",
+      "source": "tests/scripts/test_tui_production.py",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "check"
+      ],
+      "evidence": "Built single product console links actual TUI, production source/graph has no fake/demo path; redirected bare/--tui exits2 with no ANSI while stdin remains open; no runtime startup.",
+      "a12NotExecuted": "Actual bare tty launch, terminal lifecycle/colors/mouse are A12 NOT_EXECUTED; MSI/GUI cutover A13 not started."
+    }
+  ]
+}

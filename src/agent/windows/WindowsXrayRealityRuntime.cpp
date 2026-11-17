@@ -1,0 +1,1745 @@
+#include "agent/windows/WindowsXrayRealityRuntime.h"
+
+#ifdef _WIN32
+
+#include "agent/TrafficJournal.h"
+#include "agent/XrayRealityClientConfig.h"
+#include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUserspaceAdapterCleanup.h"
+#include "agent/windows/WindowsUserspaceConfigPipeIo.h"
+#include "agent/windows/WindowsUserspaceEngineExit.h"
+#include "agent/windows/WindowsUserspaceLogLines.h"
+#include "agent/windows/WindowsWintunCoexistence.h"
+
+#include <openssl/evp.h>
+
+#define NOMINMAX
+#include <windows.h>
+#include <sddl.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <ws2tcpip.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <ranges>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace devour::agent {
+namespace {
+
+constexpr std::size_t MaximumXrayConfigurationBytes = 1024U * 1024U;
+constexpr std::string_view XrayReadySignal = "Xray 26.3.27 started";
+
+// Keep startup diagnostics bounded and numeric: no profile, path or stderr
+// leaves this boundary. Record native errors before cleanup can replace them.
+void recordXrayStartFailure(const std::uint64_t stage,
+    const DWORD nativeError = ERROR_SUCCESS, const std::uint64_t detail = 0U) noexcept
+{
+    diagnostics::record(diagnostics::Event::RuntimeFailure, {
+        {diagnostics::Field::Protocol, static_cast<std::uint64_t>(ProtocolEngineKind::XrayReality) + 1U},
+        {diagnostics::Field::Operation, 113U},
+        {diagnostics::Field::ProbeStage, stage},
+        {diagnostics::Field::SystemError, nativeError},
+        {diagnostics::Field::Error, detail},
+    });
+}
+
+class UniqueHandle final {
+public:
+    UniqueHandle() noexcept = default;
+    explicit UniqueHandle(HANDLE handle) noexcept : handle_(handle) {}
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+    UniqueHandle(UniqueHandle&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)) {}
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+    ~UniqueHandle() { reset(); }
+    [[nodiscard]] HANDLE get() const noexcept { return handle_; }
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+    }
+    [[nodiscard]] HANDLE release() noexcept { return std::exchange(handle_, nullptr); }
+    void reset(HANDLE handle = nullptr) noexcept
+    {
+        if (valid()) {
+            CloseHandle(handle_);
+        }
+        handle_ = handle;
+    }
+
+private:
+    HANDLE handle_{nullptr};
+};
+
+struct AttributeList final {
+    AttributeList() = default;
+    AttributeList(const AttributeList&) = delete;
+    AttributeList& operator=(const AttributeList&) = delete;
+    ~AttributeList()
+    {
+        if (value != nullptr) {
+            DeleteProcThreadAttributeList(value);
+        }
+    }
+    std::vector<std::byte> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST value{nullptr};
+};
+
+[[nodiscard]] bool initializeHandleList(
+    AttributeList& attributes,
+    const std::array<HANDLE, 2U>& inheritedHandles)
+{
+    SIZE_T bytes = 0U;
+    InitializeProcThreadAttributeList(nullptr, 1U, 0U, &bytes);
+    if (bytes == 0U) {
+        recordXrayStartFailure(14U, GetLastError(), 1U);
+        return false;
+    }
+    attributes.storage.resize(bytes);
+    attributes.value = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+        attributes.storage.data());
+    if (!InitializeProcThreadAttributeList(
+            attributes.value, 1U, 0U, &bytes)) {
+        const auto error = GetLastError();
+        attributes.value = nullptr;
+        recordXrayStartFailure(14U, error, 2U);
+        return false;
+    }
+    const bool updated = UpdateProcThreadAttribute(
+               attributes.value, 0U,
+               PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+               const_cast<HANDLE*>(inheritedHandles.data()),
+                sizeof(inheritedHandles), nullptr, nullptr) != FALSE;
+    if (!updated) recordXrayStartFailure(14U, GetLastError(), 3U);
+    return updated;
+}
+
+[[nodiscard]] bool configureKillJob(const HANDLE job, const bool killOnClose = true) noexcept
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION information{};
+    information.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (killOnClose) information.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    information.BasicLimitInformation.ActiveProcessLimit = 1U;
+    return SetInformationJobObject(
+               job, JobObjectExtendedLimitInformation,
+               &information, sizeof(information)) != FALSE;
+}
+
+[[nodiscard]] bool processAlive(const HANDLE process) noexcept
+{
+    DWORD exitCode = 0U;
+    return GetExitCodeProcess(process, &exitCode) != FALSE &&
+        exitCode == STILL_ACTIVE;
+}
+
+[[nodiscard]] std::optional<std::uint64_t> interfaceLuid(
+    const std::wstring& alias) noexcept
+{
+    NET_LUID luid{};
+    return ConvertInterfaceAliasToLuid(alias.c_str(), &luid) == NO_ERROR &&
+            luid.Value != 0U
+        ? std::optional<std::uint64_t>{luid.Value}
+        : std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>>
+interfaceCounters(const std::uint64_t luidValue) noexcept
+{
+    MIB_IF_ROW2 row{};
+    row.InterfaceLuid.Value = luidValue;
+    if (GetIfEntry2(&row) != NO_ERROR) {
+        return std::nullopt;
+    }
+    return std::pair<std::uint64_t, std::uint64_t>{
+        row.InOctets, row.OutOctets};
+}
+
+[[nodiscard]] std::optional<std::string> utf8Alias(
+    const wchar_t* value) noexcept
+{
+    if (value == nullptr || *value == L'\0') {
+        return std::nullopt;
+    }
+    const int required = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value, -1,
+        nullptr, 0, nullptr, nullptr);
+    if (required <= 1 || required > 513) {
+        return std::nullopt;
+    }
+    std::string result(static_cast<std::size_t>(required), '\0');
+    if (WideCharToMultiByte(
+            CP_UTF8, WC_ERR_INVALID_CHARS, value, -1,
+            result.data(), required, nullptr, nullptr) != required) {
+        return std::nullopt;
+    }
+    result.resize(static_cast<std::size_t>(required - 1));
+    if (std::ranges::any_of(result, [](const unsigned char byte) {
+            return byte < 0x20U || byte == 0x7fU;
+        })) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+[[nodiscard]] SOCKADDR_INET socketAddress(
+    const WireGuardIpAddress& value) noexcept
+{
+    SOCKADDR_INET result{};
+    if (value.family == WireGuardAddressFamily::Ipv4) {
+        result.Ipv4.sin_family = AF_INET;
+        std::memcpy(&result.Ipv4.sin_addr, value.bytes.data(), 4U);
+    } else {
+        result.Ipv6.sin6_family = AF_INET6;
+        std::memcpy(&result.Ipv6.sin6_addr, value.bytes.data(), 16U);
+    }
+    return result;
+}
+
+[[nodiscard]] WireGuardIpAddress ipv4(
+    const std::array<std::uint8_t, 4U> bytes) noexcept
+{
+    WireGuardIpAddress result;
+    result.family = WireGuardAddressFamily::Ipv4;
+    std::ranges::copy(bytes, result.bytes.begin());
+    return result;
+}
+
+[[nodiscard]] WireGuardIpAddress ipv6(
+    const std::array<std::uint8_t, 16U> bytes) noexcept
+{
+    WireGuardIpAddress result;
+    result.family = WireGuardAddressFamily::Ipv6;
+    result.bytes = bytes;
+    return result;
+}
+
+[[nodiscard]] WireGuardConfiguration xrayNetworkConfiguration(
+    const WireGuardEndpoint& endpoint, const std::uint16_t mtu,
+    const WindowsUserspaceSlotIdentity& slot, const bool excludeLan)
+{
+    WireGuardConfiguration result;
+    result.interfaceConfiguration.addresses = {
+        slot.ipv4Address, slot.ipv6Address,
+    };
+    result.interfaceConfiguration.dnsServers = {
+        ipv4({1U, 1U, 1U, 1U}),
+        ipv6({0x26U, 0x06U, 0x47U, 0U, 0x47U, 0U, 0U, 0U,
+              0U, 0U, 0U, 0U, 0U, 0U, 0x11U, 0x11U}),
+    };
+    result.interfaceConfiguration.mtu = mtu;
+    result.peer.endpoint = endpoint;
+    result.peer.allowedNetworks = {
+        // Both halves outrank a physical default independently of its metric.
+        // The endpoint still uses the separately acquired physical host lease.
+        {.address = ipv4({0U, 0U, 0U, 0U}), .prefixLength = 1U},
+        {.address = ipv4({128U, 0U, 0U, 0U}), .prefixLength = 1U},
+        {.address = ipv6({}), .prefixLength = 1U},
+        {.address = ipv6({0x80U}), .prefixLength = 1U},
+    };
+    if (excludeLan) {
+        const auto routes = wireGuardLanAllowedNetworks();
+        result.peer.allowedNetworks.assign(routes.begin(), routes.end());
+    }
+    return result;
+}
+
+} // namespace
+
+bool detail::allowWindowsXrayManagedChildToFinish(void* const nativeJob) noexcept
+{ return nativeJob && configureKillJob(static_cast<HANDLE>(nativeJob), false); }
+
+WindowsXrayFatalCategory classifyWindowsXrayFatalLogLine(const std::string_view line) noexcept
+{
+    using Category = WindowsXrayFatalCategory;
+    if (line.size() > WindowsUserspaceLogLines::MaximumLineBytes ||
+        !line.starts_with("Failed to start: ")) return Category::None;
+    // Fixed prefixes and source labels from pinned main/run.go and proxy/tun.
+    // Variable tail text is inspected transiently and is never logged.
+    if (line.find("proxy/tun:") != std::string_view::npos) return Category::TunInitialization;
+    if (line.find("failed to listen") != std::string_view::npos ||
+        line.find("failed to bind") != std::string_view::npos) return Category::LocalListener;
+    if (line.find("failed to load config files:") != std::string_view::npos) return Category::ConfigurationLoad;
+    if (line.find("failed to create server") != std::string_view::npos) return Category::ServerCreation;
+    return Category::Startup;
+}
+
+WindowsXrayConnectLogEntry classifyWindowsXrayConnectLogLine(const std::string_view line) noexcept
+{
+    using Entry = WindowsXrayConnectLogEntry;
+    if (line.size() > WindowsUserspaceLogLines::MaximumLineBytes) return Entry::Other;
+    if (const auto entry = classifyWindowsXrayEntryLogLine(line)) {
+        switch (*entry) {
+        case EntryLiveness::Alive: return Entry::EntryTransportAlive;
+        case EntryLiveness::Dead: return Entry::EntryTransportDead;
+        case EntryLiveness::Unknown: return Entry::EntryTransportUnknown;
+        }
+    }
+    if (line.find("Failed to start:") != std::string_view::npos) return Entry::Fatal;
+    if (line.find("timeout") != std::string_view::npos || line.find("deadline exceeded") != std::string_view::npos)
+        return Entry::HandshakeTimeout;
+    if (line.find("certificate") != std::string_view::npos || line.find("x509:") != std::string_view::npos)
+        return Entry::Certificate;
+    if (line.find("invalid user") != std::string_view::npos || line.find("authentication") != std::string_view::npos)
+        return Entry::Authentication;
+    if (line.find("refused") != std::string_view::npos) return Entry::Refused;
+    if (line.find("unreachable") != std::string_view::npos) return Entry::NetworkUnreachable;
+    if (line.find("REALITY") != std::string_view::npos || line.find("reality:") != std::string_view::npos)
+        return Entry::RealityHandshake;
+    if (line.find("accepted") != std::string_view::npos) return Entry::Accepted;
+    if (line.find("dialing") != std::string_view::npos || line.find("opening connection") != std::string_view::npos)
+        return Entry::Dial;
+    if (line.find("started") != std::string_view::npos) return Entry::Started;
+    if (line.find("EOF") != std::string_view::npos) return Entry::Eof;
+    return Entry::Other;
+}
+
+std::optional<EntryLiveness> classifyWindowsXrayEntryLogLine(const std::string_view line) noexcept
+{
+    if (line == "DEVOUR_XRAY_ENTRY_TRANSPORT_ALIVE") return EntryLiveness::Alive;
+    if (line == "DEVOUR_XRAY_ENTRY_TRANSPORT_DEAD") return EntryLiveness::Dead;
+    if (line == "DEVOUR_XRAY_ENTRY_TRANSPORT_UNKNOWN") return EntryLiveness::Unknown;
+    return std::nullopt;
+}
+
+void WindowsXrayEntryObservation::observe(const std::string_view line) noexcept
+{
+    if (const auto entry = classifyWindowsXrayEntryLogLine(line)) {
+        if (*entry == EntryLiveness::Unknown && liveness_ == EntryLiveness::Dead) return;
+        liveness_ = *entry;
+        if (*entry == EntryLiveness::Alive) authenticated_ = true;
+        if (*entry == EntryLiveness::Dead) authenticated_ = false;
+    }
+}
+
+void WindowsXrayConnectLogRing::observe(const std::string_view line) noexcept
+{
+    const auto entry = classifyWindowsXrayConnectLogLine(line);
+    if (entry == WindowsXrayConnectLogEntry::Other) return;
+    entries_[next_] = entry;
+    next_ = (next_ + 1U) % Capacity;
+    size_ = (std::min)(size_ + 1U, Capacity);
+}
+
+std::vector<WindowsXrayConnectLogEntry> WindowsXrayConnectLogRing::snapshot() const
+{
+    std::vector<WindowsXrayConnectLogEntry> result;
+    result.reserve(size_);
+    const auto first = (next_ + Capacity - size_) % Capacity;
+    for (std::size_t index = 0U; index < size_; ++index)
+        result.push_back(entries_[(first + index) % Capacity]);
+    return result;
+}
+
+VpnAdapterError windowsXrayProbeFailureCode(const std::uint8_t stage) noexcept
+{
+    using Stage = WindowsUserspaceProxyProbeStage;
+    switch (static_cast<Stage>(stage)) {
+    case Stage::Connect: case Stage::OpenRequest: return VpnAdapterError::XrayProbeConnectFailure;
+    case Stage::Send: return VpnAdapterError::XrayProbeSendFailure;
+    case Stage::Receive: return VpnAdapterError::XrayProbeReceiveFailure;
+    case Stage::TlsOptions: return VpnAdapterError::XrayProbeTlsFailure;
+    case Stage::Ownership: case Stage::ProxyPeer: case Stage::Credentials:
+        return VpnAdapterError::XrayProbeProxyFailure;
+    case Stage::Status: case Stage::ExitHeader: return VpnAdapterError::XrayProbeInvalidResponse;
+    default: return VpnAdapterError::ConnectDeadlineExceeded;
+    }
+}
+
+struct WindowsSystemXrayProcessApi::State {
+    struct ProcessRecord {
+        std::uint64_t token{0U};
+        std::uint64_t interfaceLuid{0U};
+        std::array<std::uint8_t, 16U> adapterGuid{};
+        const WindowsUserspaceSlotIdentity* slotIdentity{nullptr};
+        bool exitReported{false};
+        UniqueHandle process;
+        UniqueHandle job;
+        UniqueHandle logRead;
+        UniqueHandle stopInput;
+        bool resumed{false};
+        std::atomic<bool> ready{false};
+        std::atomic<bool> fatalReported{false};
+        WindowsXrayEntryObservation entry;
+        std::mutex logMutex;
+        WindowsXrayConnectLogRing connectLog;
+        bool logAttached{false};
+        std::jthread logReader;
+        ~ProcessRecord() {
+            // EOF requests native close. A resumed child owns its PnP work
+            // even when this service is exiting; no kill-on-close remains.
+            stopInput.reset();
+            if (logReader.joinable()) {
+                logReader.request_stop();
+                static_cast<void>(CancelSynchronousIo(logReader.native_handle()));
+                logReader.join();
+            }
+        }
+    };
+
+    static void readLogs(ProcessRecord* const record,
+                         const std::stop_token token) noexcept
+    {
+        try {
+            WindowsUserspaceLogLines lines;
+            std::array<char, 1024U> buffer{};
+            while (!token.stop_requested()) {
+                DWORD available = 0U;
+                if (!PeekNamedPipe(record->logRead.get(), nullptr, 0U, nullptr, &available, nullptr)) break;
+                if (available == 0U) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    continue;
+                }
+                DWORD read = 0U;
+                if (!ReadFile(record->logRead.get(), buffer.data(),
+                              (std::min)(available, static_cast<DWORD>(buffer.size())), &read,
+                              nullptr) || read == 0U) {
+                    break;
+                }
+                lines.feed(std::string_view(buffer.data(), read), [record](const std::string_view line) {
+                    // Routing decisions for the owner's traffic journal; a
+                    // no-op unless the owner switched it on.
+                    TrafficJournal::instance().observeXrayLine(line, trafficJournalNowMilliseconds());
+                    {
+                        std::scoped_lock lock(record->logMutex);
+                        record->connectLog.observe(line);
+                        record->entry.observe(line);
+                    }
+                    if (line.find(XrayReadySignal) != std::string_view::npos) record->ready.store(true);
+                    const auto fatal = classifyWindowsXrayFatalLogLine(line);
+                    if (fatal != WindowsXrayFatalCategory::None && !record->fatalReported.exchange(true)) {
+                        diagnostics::record(diagnostics::Event::RuntimeFailure, {
+                            {diagnostics::Field::Protocol, static_cast<std::uint64_t>(ProtocolEngineKind::XrayReality) + 1U},
+                            {diagnostics::Field::Operation, 110U},
+                            {diagnostics::Field::Error, static_cast<std::uint64_t>(fatal)},
+                        });
+                    }
+                });
+            }
+        } catch (...) {
+            // A diagnostic allocation failure cannot terminate the agent.
+        }
+    }
+
+    static void attachConnectDiagnostics(ProcessRecord& record) noexcept
+    {
+        try {
+            std::scoped_lock lock(record.logMutex);
+            if (record.logAttached) return;
+            record.logAttached = true;
+            const auto entries = record.connectLog.snapshot();
+            for (std::size_t index = 0U; index < entries.size(); ++index) {
+                diagnostics::record(diagnostics::Event::RuntimeFailure, {
+                    {diagnostics::Field::Protocol, static_cast<std::uint64_t>(ProtocolEngineKind::XrayReality) + 1U},
+                    {diagnostics::Field::Operation, 121U},
+                    {diagnostics::Field::Count, index},
+                    {diagnostics::Field::Error, static_cast<std::uint64_t>(entries[index])},
+                });
+            }
+        } catch (...) { }
+    }
+
+    static bool terminate(ProcessRecord& record) noexcept
+    {
+        if (record.resumed) {
+            // The private config pipe remains open after its exact frame.
+            // Closing its sole parent write end requests managed shutdown.
+            record.stopInput.reset();
+            if (record.process.valid() &&
+                WaitForSingleObject(record.process.get(), 0U) != WAIT_OBJECT_0) return false;
+        } else if (record.process.valid()) {
+            if (record.job.valid()) static_cast<void>(TerminateJobObject(record.job.get(), 1U));
+            DWORD wait = WaitForSingleObject(record.process.get(), 0U);
+            if (wait != WAIT_OBJECT_0 && processAlive(record.process.get())) {
+                // This child has never entered Xray or native PnP.
+                if (!TerminateProcess(record.process.get(), 1U)) return false;
+                wait = WaitForSingleObject(record.process.get(), 5000U);
+            }
+            if (wait != WAIT_OBJECT_0 && processAlive(record.process.get())) return false;
+        }
+        // Retain the exact job/process ownership when termination could not be
+        // positively proved. A later retry must not mistake closed handles for
+        // an already stopped child while the endpoint lease is outstanding.
+        record.job.reset();
+        record.process.reset();
+        record.stopInput.reset();
+        // Drain the final bounded output after the held child is dead. There
+        // is no writer left: the parent duplicate was closed before this
+        // reader started and the job permits only the one child.
+        if (record.logReader.joinable()) {
+            record.logReader.join();
+        }
+        attachConnectDiagnostics(record);
+        record.logRead.reset();
+        // Keep this exact slot's cleanup debt until its asynchronous PnP
+        // removal is visible. A later stop/recover retries the same proof.
+        return record.slotIdentity &&
+            (waitForWindowsUserspaceSlotRetirement(*record.slotIdentity, std::chrono::milliseconds(250)) ||
+             retireWindowsUserspaceAdapterBounded(*record.slotIdentity));
+    }
+
+    std::mutex mutex;
+    std::unique_ptr<ProcessRecord> active;
+    std::uint64_t nextToken{1U};
+    std::optional<std::uint32_t> lastExitCode;
+    VpnAdapterError startError{VpnAdapterError::EngineStartFailure};
+    std::atomic<bool> connectCancelled{false};
+    bool retiring{false};
+    bool retirementDebt{false};
+    std::condition_variable retirementChanged;
+    std::function<bool()> stopCleanup;
+    std::jthread retirementWorker;
+
+    void beginRetirementLocked()
+    {
+        if (retiring || !active) return;
+        retiring = true;
+        try {
+            retirementWorker = std::jthread([this](const std::stop_token stop) {
+                bool finished = false;
+                const auto result = detail::runWindowsUserspaceRetirement([&] {
+                    // This exact record is retained while retiring=true. A
+                    // failed proof never clears the record or permits reuse.
+                    if (!finished) finished = terminate(*active);
+                    if (!finished) return active->process.valid()
+                        ? detail::WindowsUserspaceRetirementProgress::NativePending
+                        : detail::WindowsUserspaceRetirementProgress::AdapterPending;
+                    return detail::finishWindowsUserspaceRetirementCleanup(mutex, stopCleanup, [this] {
+                        active.reset();
+                        retiring = false;
+                        retirementDebt = false;
+                        retirementChanged.notify_all();
+                    }) ? detail::WindowsUserspaceRetirementProgress::Complete
+                       : detail::WindowsUserspaceRetirementProgress::EndpointPending;
+                }, [] { return std::chrono::steady_clock::now(); },
+                [](const auto delay) { std::this_thread::sleep_for(delay); },
+                [&] { return stop.stop_requested(); }, [this](const auto progress) {
+                    if (progress == detail::WindowsUserspaceRetirementProgress::TerminalDebt) {
+                        std::scoped_lock lock(mutex);
+                        retirementDebt = true;
+                        retirementChanged.notify_all();
+                    }
+                    diagnostics::record(diagnostics::Event::CleanupResult, {
+                        {diagnostics::Field::Operation, 124U},
+                        {diagnostics::Field::ProbeStage, static_cast<std::uint64_t>(progress)},
+                        {diagnostics::Field::AdapterError, static_cast<std::uint64_t>(
+                            progress == detail::WindowsUserspaceRetirementProgress::TerminalDebt
+                                ? VpnAdapterError::RetirementDebt
+                                : progress == detail::WindowsUserspaceRetirementProgress::Complete
+                                    ? VpnAdapterError::None : VpnAdapterError::CleanupFailure)},
+                    });
+                });
+                if (result != detail::WindowsUserspaceRetirementResult::Complete) {
+                    std::scoped_lock lock(mutex);
+                    // Keep retiring=true and all ownership/lease captures.
+                    // A terminal debt is recovered only after a later proven
+                    // recovery, never by pretending this slot became free.
+                    retirementChanged.notify_all();
+                }
+            });
+        } catch (...) {
+            retiring = false;
+            throw;
+        }
+    }
+};
+
+bool isValidWindowsXrayRealityRuntimeConfiguration(
+    const WindowsXrayRealityRuntimeConfiguration& configuration) noexcept
+{
+    try {
+        const auto& slot = windowsUserspaceSlotIdentity(
+            ProtocolEngineKind::XrayReality, configuration.slot);
+        const std::wstring expectedAlias(slot.tunName.begin(), slot.tunName.end());
+        if ((!configuration.recoveryOnly && (configuration.executablePath.filename() != L"xray.exe" ||
+            configuration.wintunPath.filename() != L"wintun.dll" ||
+            configuration.executablePath.parent_path() !=
+                configuration.wintunPath.parent_path())) ||
+            configuration.interfaceAlias != expectedAlias ||
+            configuration.startupTimeout < std::chrono::seconds(5) ||
+            configuration.startupTimeout > std::chrono::seconds(60) ||
+            (!configuration.recoveryOnly &&
+                (!isCanonicalSha256(configuration.expectedSha256) ||
+                 !isCanonicalSha256(configuration.expectedWintunSha256))) ||
+            configuration.excludedAdapterGuids.empty() ||
+            configuration.excludedAdapterGuids.size() >
+                MaximumWireGuardTunnelLegs) {
+            return false;
+        }
+        const auto ownGuid = windowsXrayRealityAdapterGuid(
+            slot.tunName);
+        if (!ownGuid.has_value() ||
+            std::ranges::find(configuration.excludedAdapterGuids, *ownGuid) ==
+                configuration.excludedAdapterGuids.end()) {
+            return false;
+        }
+        for (std::size_t index = 0U;
+             index < configuration.excludedAdapterGuids.size(); ++index) {
+            if (std::find(
+                    configuration.excludedAdapterGuids.begin() +
+                        static_cast<std::ptrdiff_t>(index + 1U),
+                    configuration.excludedAdapterGuids.end(),
+                    configuration.excludedAdapterGuids[index]) !=
+                configuration.excludedAdapterGuids.end()) {
+                return false;
+            }
+        }
+        if (configuration.recoveryOnly) {
+            return configuration.executablePath.empty() && configuration.wintunPath.empty() &&
+                configuration.expectedSha256.empty() && configuration.expectedWintunSha256.empty();
+        }
+        const auto executableHash = fileSha256(configuration.executablePath);
+        const auto wintunHash = fileSha256(configuration.wintunPath);
+        return executableHash.has_value() && wintunHash.has_value() &&
+            sha256Equals(*executableHash, configuration.expectedSha256) &&
+            sha256Equals(*wintunHash, configuration.expectedWintunSha256);
+    } catch (...) {
+        return false;
+    }
+}
+
+std::optional<std::array<std::uint8_t, 16U>>
+windowsXrayRealityAdapterGuid(const std::string_view interfaceName) noexcept
+{
+    if (interfaceName != "DevourXray" && interfaceName != "DevourXrayS1") {
+        return std::nullopt;
+    }
+    EVP_MD_CTX* const rawContext = EVP_MD_CTX_new();
+    if (rawContext == nullptr) {
+        return std::nullopt;
+    }
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+        rawContext, &EVP_MD_CTX_free);
+    std::array<std::uint8_t, 16U> digest{};
+    unsigned int digestBytes = 0U;
+    if (EVP_DigestInit_ex(context.get(), EVP_md5(), nullptr) != 1 ||
+        EVP_DigestUpdate(context.get(), interfaceName.data(),
+                         interfaceName.size()) != 1 ||
+        EVP_DigestFinal_ex(context.get(), digest.data(), &digestBytes) != 1 ||
+        digestBytes != digest.size()) {
+        return std::nullopt;
+    }
+    return digest;
+}
+
+std::optional<WindowsXrayUnderlay> WindowsSystemXrayUnderlayApi::resolve(
+    const WireGuardIpAddress& endpoint,
+    const std::span<const std::array<std::uint8_t, 16U>> excludedAdapterGuids)
+    noexcept
+{
+    try {
+        if (!isValidWireGuardEndpointAddress(endpoint) ||
+            excludedAdapterGuids.empty()) {
+            return std::nullopt;
+        }
+        const SOCKADDR_INET destination = socketAddress(endpoint);
+        MIB_IPFORWARD_ROW2 route{};
+        SOCKADDR_INET source{};
+        if (GetBestRoute2(nullptr, 0U, nullptr, &destination, 0U,
+                          &route, &source) != NO_ERROR ||
+            route.InterfaceLuid.Value == 0U || route.Loopback != FALSE) {
+            return std::nullopt;
+        }
+        GUID routeGuid{};
+        if (ConvertInterfaceLuidToGuid(
+                &route.InterfaceLuid, &routeGuid) != NO_ERROR) {
+            return std::nullopt;
+        }
+        std::array<std::uint8_t, 16U> rawGuid{};
+        static_assert(sizeof(routeGuid) == rawGuid.size());
+        std::memcpy(rawGuid.data(), &routeGuid, rawGuid.size());
+        if (std::ranges::find(excludedAdapterGuids, rawGuid) !=
+            excludedAdapterGuids.end()) {
+            return std::nullopt;
+        }
+        MIB_IF_ROW2 interfaceRow{};
+        interfaceRow.InterfaceLuid = route.InterfaceLuid;
+        if (GetIfEntry2(&interfaceRow) != NO_ERROR ||
+            !isWindowsRoutedUnderlayInterface(interfaceRow)) {
+            return std::nullopt;
+        }
+        std::array<wchar_t, IF_MAX_STRING_SIZE + 1U> alias{};
+        if (ConvertInterfaceLuidToAlias(
+                &route.InterfaceLuid, alias.data(), alias.size()) != NO_ERROR) {
+            return std::nullopt;
+        }
+        auto encodedAlias = utf8Alias(alias.data());
+        if (!encodedAlias.has_value() ||
+            *encodedAlias == "DevourXray" || *encodedAlias == "DevourXrayS1") {
+            return std::nullopt;
+        }
+        NET_LUID roundTrip{};
+        if (ConvertInterfaceAliasToLuid(alias.data(), &roundTrip) != NO_ERROR ||
+            roundTrip.Value != route.InterfaceLuid.Value) {
+            return std::nullopt;
+        }
+        return WindowsXrayUnderlay{
+            .interfaceLuid = route.InterfaceLuid.Value,
+            .interfaceAlias = std::move(*encodedAlias),
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+WindowsSystemXrayProcessApi::WindowsSystemXrayProcessApi()
+    : state_(std::make_unique<State>())
+{
+}
+
+WindowsSystemXrayProcessApi::~WindowsSystemXrayProcessApi()
+{
+    static_cast<void>(stopAll());
+}
+
+void WindowsSystemXrayProcessApi::resetConnectCancellation() noexcept
+{ state_->connectCancelled.store(false); }
+
+void WindowsSystemXrayProcessApi::requestConnectCancellation() noexcept
+{ state_->connectCancelled.store(true); }
+
+VpnAdapterError WindowsSystemXrayProcessApi::preflightAdapterCreation() noexcept
+{ return windowsWintunDriverCompatible() ? VpnAdapterError::None : VpnAdapterError::SharedDriverUpgradeRequired; }
+
+VpnAdapterError WindowsSystemXrayProcessApi::lastStartError() const noexcept
+{
+    try { std::scoped_lock lock(state_->mutex); return state_->startError; }
+    catch (...) { return VpnAdapterError::EngineStartFailure; }
+}
+
+void WindowsSystemXrayProcessApi::attachConnectDiagnostics() noexcept
+{
+    try { std::scoped_lock lock(state_->mutex);
+        if (state_->active) State::attachConnectDiagnostics(*state_->active);
+    } catch (...) { }
+}
+
+std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
+    const WindowsXrayRealityRuntimeConfiguration& configuration,
+    profile::SecretBytes jsonConfiguration)
+{
+    std::scoped_lock lock(state_->mutex);
+    if (state_->retirementDebt) {
+        state_->startError = VpnAdapterError::RetirementDebt;
+        return std::nullopt;
+    }
+    state_->startError = VpnAdapterError::EngineStartFailure;
+    if (state_->connectCancelled.load()) {
+        recordXrayStartFailure(32U, ERROR_CANCELLED);
+        return std::nullopt;
+    }
+    if (state_->active) {
+        recordXrayStartFailure(1U, ERROR_BUSY);
+        return std::nullopt;
+    }
+    if (configuration.recoveryOnly) {
+        recordXrayStartFailure(2U, ERROR_INVALID_STATE);
+        return std::nullopt;
+    }
+    if (!isValidWindowsXrayRealityRuntimeConfiguration(configuration)) {
+        recordXrayStartFailure(3U, ERROR_INVALID_DATA);
+        return std::nullopt;
+    }
+    if (jsonConfiguration.size() == 0U ||
+        jsonConfiguration.size() > MaximumXrayConfigurationBytes) {
+        recordXrayStartFailure(4U, ERROR_INVALID_DATA);
+        return std::nullopt;
+    }
+    state_->lastExitCode.reset();
+    // A prior child may have exited just before reconnect. Wait for the exact
+    // GUID, rather than refusing the first transient alias observation.
+    const auto& expectedSlot = windowsUserspaceSlotIdentity(
+        ProtocolEngineKind::XrayReality, configuration.slot);
+    if (!windowsNetworkAdapterCreationReady(expectedSlot, configuration.adapterReadyDeadline.value_or(
+            std::chrono::steady_clock::now() + std::chrono::seconds(10)))) {
+        recordXrayStartFailure(5U, GetLastError());
+        return std::nullopt;
+    }
+    const bool slotReady = waitForWindowsUserspaceSlotRetirement(expectedSlot, std::chrono::milliseconds(0));
+    if (!slotReady) {
+        const bool cancelled = state_->connectCancelled.load();
+        recordXrayStartFailure(cancelled ? 32U : 5U,
+            cancelled ? ERROR_CANCELLED : ERROR_BUSY);
+        return std::nullopt;
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+        (std::min)(configuration.startupTimeout, std::chrono::milliseconds(8000));
+
+    SECURITY_ATTRIBUTES inherited{
+        .nLength = sizeof(SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = nullptr,
+        .bInheritHandle = TRUE,
+    };
+    // The child still reads its inherited stdin handle. A private named pipe
+    // gives only the agent's write end valid overlapped/cancellable semantics;
+    // CreatePipe's synchronous write can block forever on a stalled reader.
+    GUID pipeId{};
+    std::array<wchar_t, 64U> pipeIdText{};
+    const auto pipeCreated = CoCreateGuid(&pipeId);
+    if (pipeCreated != S_OK) {
+        recordXrayStartFailure(6U, ERROR_SUCCESS, static_cast<std::uint32_t>(pipeCreated));
+        return std::nullopt;
+    }
+    if (StringFromGUID2(pipeId, pipeIdText.data(), static_cast<int>(pipeIdText.size())) <= 0) {
+        recordXrayStartFailure(7U, ERROR_INVALID_DATA);
+        return std::nullopt;
+    }
+    const std::wstring inputName =
+        std::wstring(L"\\\\.\\pipe\\ProtectedPrefix\\Administrators\\DevourXrayInput.") + pipeIdText.data();
+    PSECURITY_DESCRIPTOR pipeDescriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &pipeDescriptor, nullptr)) {
+        recordXrayStartFailure(8U, GetLastError());
+        return std::nullopt;
+    }
+    SECURITY_ATTRIBUTES privatePipe{sizeof(SECURITY_ATTRIBUTES), pipeDescriptor, FALSE};
+    UniqueHandle inputWrite(CreateNamedPipeW(inputName.c_str(),
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1U, 64U * 1024U, 0U, 0U, &privatePipe));
+    const auto pipeError = inputWrite.valid() ? ERROR_SUCCESS : GetLastError();
+    LocalFree(pipeDescriptor);
+    if (!inputWrite.valid()) {
+        recordXrayStartFailure(9U, pipeError);
+        return std::nullopt;
+    }
+    UniqueHandle inputRead(CreateFileW(inputName.c_str(), GENERIC_READ, 0U,
+        &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT |
+            SECURITY_IDENTIFICATION, nullptr));
+    if (!inputRead.valid()) {
+        recordXrayStartFailure(22U, GetLastError());
+        return std::nullopt;
+    }
+
+    HANDLE rawLogRead = nullptr;
+    HANDLE rawLogWrite = nullptr;
+    if (!CreatePipe(&rawLogRead, &rawLogWrite, &inherited, 64U * 1024U)) {
+        recordXrayStartFailure(10U, GetLastError());
+        return std::nullopt;
+    }
+    UniqueHandle logRead(rawLogRead);
+    UniqueHandle logWrite(rawLogWrite);
+    if (!SetHandleInformation(logRead.get(), HANDLE_FLAG_INHERIT, 0U)) {
+        recordXrayStartFailure(11U, GetLastError());
+        return std::nullopt;
+    }
+
+    UniqueHandle job(static_cast<HANDLE>(makeWindowsUserspaceSlotProcessJob(expectedSlot)));
+    if (!job.valid()) {
+        recordXrayStartFailure(12U, GetLastError());
+        return std::nullopt;
+    }
+    if (!configureKillJob(job.get())) {
+        recordXrayStartFailure(13U, GetLastError());
+        return std::nullopt;
+    }
+    const std::array inheritedHandles{inputRead.get(), logWrite.get()};
+    AttributeList attributes;
+    if (!initializeHandleList(attributes, inheritedHandles)) {
+        return std::nullopt;
+    }
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inputRead.get();
+    startup.StartupInfo.hStdOutput = logWrite.get();
+    startup.StartupInfo.hStdError = logWrite.get();
+    startup.lpAttributeList = attributes.value;
+
+    std::wstring commandLine = L"\"" + configuration.executablePath.native() +
+        L"\" run -config=managed-stdin: -format=json -managed-stop-stdin";
+    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back(L'\0');
+    PROCESS_INFORMATION processInformation{};
+    if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+        recordXrayStartFailure(state_->connectCancelled.load() ? 32U : 20U,
+            state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT);
+        return std::nullopt;
+    }
+    state_->startError = preflightAdapterCreation();
+    if (state_->startError != VpnAdapterError::None) {
+        recordXrayStartFailure(33U, ERROR_REVISION_MISMATCH);
+        return std::nullopt;
+    }
+    state_->startError = VpnAdapterError::EngineStartFailure;
+    if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+        recordXrayStartFailure(state_->connectCancelled.load() ? 32U : 20U,
+            state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT);
+        return std::nullopt;
+    }
+    const DWORD creationFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
+        CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    if (!CreateProcessW(
+            configuration.executablePath.c_str(), mutableCommand.data(),
+            nullptr, nullptr, TRUE, creationFlags, nullptr,
+            configuration.executablePath.parent_path().c_str(),
+            &startup.StartupInfo, &processInformation)) {
+        recordXrayStartFailure(15U, GetLastError());
+        return std::nullopt;
+    }
+    UniqueHandle process(processInformation.hProcess);
+    UniqueHandle primaryThread(processInformation.hThread);
+    auto record = std::make_unique<State::ProcessRecord>();
+    record->adapterGuid = expectedSlot.adapterGuid;
+    record->slotIdentity = &expectedSlot;
+    record->token = state_->nextToken++;
+    if (record->token == 0U) {
+        record->token = state_->nextToken++;
+    }
+    record->process = std::move(process);
+    record->job = std::move(job);
+    record->logRead = std::move(logRead);
+    record->stopInput = std::move(inputWrite);
+    const auto failedStart = [&]() -> std::optional<WindowsXrayProcessStart> {
+        state_->lastExitCode = detail::unexpectedWindowsUserspaceEngineExit(
+            record->process.get(), ProtocolEngineKind::XrayReality, record->exitReported, 1U);
+        if (!State::terminate(*record)) state_->active = std::move(record);
+        return std::nullopt;
+    };
+    if (!AssignProcessToJobObject(record->job.get(), record->process.get())) {
+        recordXrayStartFailure(16U, GetLastError());
+        return failedStart();
+    }
+    if (!detail::allowWindowsXrayManagedChildToFinish(record->job.get())) {
+        recordXrayStartFailure(13U, GetLastError(), 1U);
+        return failedStart();
+    }
+    if (ResumeThread(primaryThread.get()) == static_cast<DWORD>(-1)) {
+        recordXrayStartFailure(17U, GetLastError());
+        return failedStart();
+    }
+    record->resumed = true;
+    primaryThread.reset();
+    inputRead.reset();
+    logWrite.reset();
+    record->logReader = std::jthread(
+        [pointer = record.get()](const std::stop_token token) {
+            State::readLogs(pointer, token);
+        });
+
+    std::uint64_t configurationStep = 1U;
+    bool configured = detail::userspaceConfigPipeIo(record->stopInput.get(), {}, true,
+        deadline, &state_->connectCancelled);
+    if (configured) {
+        configurationStep = 7U;
+        const auto size = static_cast<std::uint32_t>(jsonConfiguration.size());
+        const std::array<std::uint8_t, 4U> frame{{static_cast<std::uint8_t>(size),
+            static_cast<std::uint8_t>(size >> 8U), static_cast<std::uint8_t>(size >> 16U),
+            static_cast<std::uint8_t>(size >> 24U)}};
+        configured = detail::userspaceConfigPipeIo(record->stopInput.get(), frame, false,
+            deadline, &state_->connectCancelled);
+    }
+    if (configured) {
+        configurationStep = 5U;
+        configured = detail::userspaceConfigPipeIo(record->stopInput.get(), jsonConfiguration.bytes(), false,
+            deadline, &state_->connectCancelled);
+    }
+    if (configured) {
+        configurationStep = 6U;
+        configured = detail::flushWindowsUserspaceConfigPipe(record->stopInput.get(), deadline,
+            &state_->connectCancelled);
+    }
+    if (!configured) recordXrayStartFailure(18U, GetLastError(), configurationStep);
+    if (!configured) {
+        return failedStart();
+    }
+
+    std::uint64_t readinessStep = 1U;
+    while (!state_->connectCancelled.load() && std::chrono::steady_clock::now() < deadline) {
+        if (!processAlive(record->process.get())) {
+            recordXrayStartFailure(19U);
+            return failedStart();
+        }
+        const auto luid = interfaceLuid(configuration.interfaceAlias);
+        const bool ready = [&] {
+            readinessStep = 1U;
+            if (!luid.has_value()) return false;
+            readinessStep = 2U;
+            if (!record->ready.load()) return false;
+            readinessStep = 3U;
+            if (!interfaceCounters(*luid).has_value()) return false;
+            readinessStep = 4U;
+            return windowsUserspaceAdapterLiveReady(expectedSlot, *luid);
+        }();
+        if (ready) {
+            NET_LUID nativeLuid{};
+            nativeLuid.Value = *luid;
+            GUID nativeGuid{};
+            const auto& slot = windowsUserspaceSlotIdentity(
+                ProtocolEngineKind::XrayReality, configuration.slot);
+            const auto converted = ConvertInterfaceLuidToGuid(&nativeLuid, &nativeGuid);
+            if (converted != NO_ERROR ||
+                std::memcmp(&nativeGuid, slot.adapterGuid.data(), sizeof(nativeGuid)) != 0) {
+                recordXrayStartFailure(23U, converted != NO_ERROR ? converted : ERROR_INVALID_DATA);
+                return failedStart();
+            }
+            auto witness = makeWindowsUserspaceProcessWitness(
+                record->process.get(), record->job.get(), record->token);
+            if (!witness || !witness->aliveInOwnedJob()) {
+                recordXrayStartFailure(21U);
+                return failedStart();
+            }
+            record->interfaceLuid = *luid;
+            const WindowsXrayProcessStart result{
+                .token = record->token,
+                .interfaceLuid = *luid,
+                .witness = std::move(witness),
+            };
+            state_->active = std::move(record);
+            return result;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    recordXrayStartFailure(state_->connectCancelled.load() ? 32U : 20U,
+        state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT, readinessStep);
+    return failedStart();
+}
+
+bool WindowsSystemXrayProcessApi::stop(const std::uint64_t token) noexcept
+{
+    try {
+        std::scoped_lock lock(state_->mutex);
+        if (!state_->active || state_->active->token != token) {
+            return true;
+        }
+        state_->beginRetirementLocked();
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool WindowsSystemXrayProcessApi::stopAll() noexcept
+{
+    try {
+        std::scoped_lock lock(state_->mutex);
+        if (!state_->active) {
+            return true;
+        }
+        state_->beginRetirementLocked();
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool WindowsSystemXrayProcessApi::stopAndCleanup(
+    const std::uint64_t token, std::function<bool()> cleanup) noexcept
+{
+    try {
+        std::unique_lock lock(state_->mutex);
+        if (!state_->active) {
+            lock.unlock();
+            return cleanup();
+        }
+        if (token != 0U && state_->active->token != token) return false;
+        if (!state_->stopCleanup) state_->stopCleanup = std::move(cleanup);
+        state_->beginRetirementLocked();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemXrayProcessApi::waitForStopCleanup(
+    const std::chrono::steady_clock::time_point deadline) noexcept
+{
+    try {
+        std::unique_lock lock(state_->mutex);
+        const bool woke = state_->retirementChanged.wait_until(lock, deadline, [this] {
+            return !state_->retiring || state_->retirementDebt;
+        });
+        return woke && !state_->retiring && !state_->active;
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemXrayProcessApi::stopCleanupPending() const noexcept
+{
+    try { std::scoped_lock lock(state_->mutex); return state_->retiring; }
+    catch (...) { return false; }
+}
+
+VpnAdapterError WindowsSystemXrayProcessApi::stopCleanupError() const noexcept
+{
+    try { std::scoped_lock lock(state_->mutex); return state_->retirementDebt
+        ? VpnAdapterError::RetirementDebt : VpnAdapterError::CleanupFailure; }
+    catch (...) { return VpnAdapterError::CleanupFailure; }
+}
+
+std::optional<std::uint32_t> WindowsSystemXrayProcessApi::lastUnexpectedExitCode() const noexcept
+{
+    try { std::scoped_lock lock(state_->mutex); return state_->lastExitCode; }
+    catch (...) { return std::nullopt; }
+}
+
+WindowsXrayProcessHealth WindowsSystemXrayProcessApi::health(
+    const std::uint64_t token,
+    const std::uint64_t interfaceLuidValue) noexcept
+{
+    try {
+        std::scoped_lock lock(state_->mutex);
+        if (state_->retiring || !state_->active || state_->active->token != token ||
+            state_->active->interfaceLuid != interfaceLuidValue) {
+            return {};
+        }
+        if (!processAlive(state_->active->process.get())) {
+            state_->lastExitCode = detail::unexpectedWindowsUserspaceEngineExit(
+                state_->active->process.get(), ProtocolEngineKind::XrayReality,
+                state_->active->exitReported, 2U);
+            return {.unexpectedExitCode = state_->lastExitCode};
+        }
+        const auto counters = interfaceCounters(interfaceLuidValue);
+        std::scoped_lock logLock(state_->active->logMutex);
+        return {
+            .alive = true,
+            .ready = state_->active->ready.load(),
+            .rxBytes = counters ? counters->first : 0U,
+            .txBytes = counters ? counters->second : 0U,
+            .entryLiveness = state_->active->entry.liveness(),
+            .nativeEntryAuthenticated = state_->active->entry.authenticated(),
+        };
+    } catch (...) {
+        return {};
+    }
+}
+
+WindowsXrayRealityRuntime::WindowsXrayRealityRuntime(
+    WindowsXrayRealityRuntimeConfiguration configuration,
+    std::shared_ptr<IWindowsWireGuardLeakGuard> leakGuard,
+    std::shared_ptr<IWindowsWireGuardNetworkPolicy> networkPolicy,
+    std::shared_ptr<IWindowsWireGuardEndpointResolver> endpointResolver,
+    std::shared_ptr<IWindowsXrayUnderlayApi> underlayApi,
+    std::shared_ptr<IWindowsXrayProcessApi> processApi,
+    std::shared_ptr<IWindowsUserspaceReserveProbe> reserveProbe,
+    std::shared_ptr<IWindowsXrayEndpointPermit> endpointPermit)
+    : configuration_(std::move(configuration)),
+      leakGuard_(std::move(leakGuard)),
+      networkPolicy_(std::move(networkPolicy)),
+      endpointResolver_(std::move(endpointResolver)),
+      underlayApi_(underlayApi ? std::move(underlayApi)
+          : std::make_shared<WindowsSystemXrayUnderlayApi>()),
+      processApi_(processApi ? std::move(processApi)
+          : std::make_shared<WindowsSystemXrayProcessApi>()),
+      reserveProbe_(std::move(reserveProbe)),
+      endpointPermit_(endpointPermit ? std::move(endpointPermit)
+          : std::make_shared<WindowsXrayEndpointPermit>())
+{
+    if (!isValidWindowsXrayRealityRuntimeConfiguration(configuration_) ||
+        !leakGuard_ || !networkPolicy_ || !endpointResolver_ ||
+        !underlayApi_ || !processApi_ || !endpointPermit_ || !networkPolicy_->journalHealthy()) {
+        throw std::invalid_argument("invalid Windows Xray/Reality runtime");
+    }
+}
+
+WindowsXrayRealityRuntime::~WindowsXrayRealityRuntime()
+{
+    retirementWorker_.request_stop();
+    if (retirementWorker_.joinable()) retirementWorker_.join();
+    std::scoped_lock lock(mutex_);
+    static_cast<void>(stopLocked());
+}
+
+const WindowsUserspaceSlotIdentity& WindowsXrayRealityRuntime::slotIdentity() const noexcept
+{
+    // The constructor validates this closed enum pair.
+    return windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, configuration_.slot);
+}
+
+bool WindowsXrayRealityRuntime::sharesProtectionWith(
+    const WindowsXrayRealityRuntime& other) const noexcept
+{
+    return networkPolicy_ == other.networkPolicy_ && leakGuard_ == other.leakGuard_ &&
+        configuration_.splitTunnel == other.configuration_.splitTunnel &&
+        configuration_.excludedAdapterGuids == other.configuration_.excludedAdapterGuids &&
+        processApi_ != other.processApi_ &&
+        (reserveProbe_ != other.reserveProbe_ ||
+         (configuration_.recoveryOnly && other.configuration_.recoveryOnly &&
+          !reserveProbe_ && !other.reserveProbe_));
+}
+
+std::size_t WindowsXrayRealityRuntime::capacity() const noexcept
+{
+    return configuration_.recoveryOnly ? 0U : 1U;
+}
+
+bool WindowsXrayRealityRuntime::supportsStandby() const noexcept
+{
+    return !configuration_.recoveryOnly && reserveProbe_ != nullptr;
+}
+
+bool WindowsXrayRealityRuntime::cleanupDebt() const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto pending = networkPolicy_->pendingInterfaceLuids();
+        return active_.has_value() || processToken_ != 0U || endpointLeaseHeld_ || endpointPermitHeld_ || payloadLegHeld_ ||
+            retirementPending_ || retirementDebt_ || processApi_->stopCleanupPending() ||
+            !networkPolicy_->journalHealthy() ||
+            std::ranges::find(pending, slotIdentity().endpointLeaseKey) != pending.end() ||
+            !networkPolicy_->userspaceEndpointLeaseInterfaceLuids(slotIdentity().endpointLeaseKey).empty();
+    } catch (...) { return true; }
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::start(
+    const std::string_view candidateIdValue, XrayRealityConfiguration configuration)
+{
+    return startInternal(candidateIdValue, std::move(configuration), false);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::startStandby(
+    const std::string_view candidateIdValue, XrayRealityConfiguration configuration)
+{
+    if (!supportsStandby()) return {.error = VpnAdapterError::BackendUnavailable};
+    return startInternal(candidateIdValue, std::move(configuration), true);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::failStartLocked(const VpnAdapterError error) noexcept
+{
+    diagnostics::record(diagnostics::Event::RuntimeFailure, {
+        {diagnostics::Field::Protocol, static_cast<std::uint64_t>(ProtocolEngineKind::XrayReality) + 1U},
+        {diagnostics::Field::Operation, 111U},
+        {diagnostics::Field::AdapterError, static_cast<std::uint64_t>(error)},
+    });
+    const auto retainedHandle = active_.has_value() ? active_->handle : InvalidVpnInstanceHandle;
+    const auto cleaned = stopLocked();
+    return cleaned.succeeded() ? VpnInstanceResult{.error = error}
+        : VpnInstanceResult{.handle = retainedHandle, .error = VpnAdapterError::CleanupFailure};
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
+    const std::string_view candidateIdValue, XrayRealityConfiguration configuration,
+    const bool standby)
+{
+    std::scoped_lock lock(mutex_);
+    configuration_.adapterReadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (retirementDebt_) return {.error = VpnAdapterError::RetirementDebt};
+    if (retirementPending_) return {.error = VpnAdapterError::CleanupFailure};
+    if (!processApi_->waitForStopCleanup(*configuration_.adapterReadyDeadline))
+        return {.error = processApi_->stopCleanupError()};
+    if (configuration_.recoveryOnly) return {.error = VpnAdapterError::BackendUnavailable};
+    if (active_.has_value()) return {.error = VpnAdapterError::AlreadyActive};
+    if (const auto preflight = processApi_->preflightAdapterCreation(); preflight != VpnAdapterError::None)
+        return {.error = preflight};
+    const auto& slot = slotIdentity();
+    const auto pending = networkPolicy_->pendingInterfaceLuids();
+    if (candidateIdValue.empty() || !networkPolicy_->journalHealthy() ||
+        networkPolicy_->recoveryRequired() || endpointLeaseHeld_ || endpointPermitHeld_ ||
+        std::ranges::find(pending, slot.endpointLeaseKey) != pending.end() ||
+        !networkPolicy_->userspaceEndpointLeaseInterfaceLuids(slot.endpointLeaseKey).empty()) {
+        return {.error = VpnAdapterError::CleanupFailure};
+    }
+    // Other live legs in the shared policy are expected. Only this fixed slot's
+    // recovered/failed obligations may block this child.
+    try {
+        if (configuration.endpoint.hostname.has_value()) {
+            const auto resolved = endpointResolver_->resolve(*configuration.endpoint.hostname);
+            if (!resolved) return {.error = VpnAdapterError::EndpointResolutionFailure};
+            configuration.endpoint.address.address = *resolved;
+            configuration.endpoint.hostname.reset();
+        }
+        if (!isValidWireGuardEndpointAddress(configuration.endpoint.address.address) ||
+            configuration.endpoint.address.port == 0U) {
+            return {.error = VpnAdapterError::InvalidConfiguration};
+        }
+        VpnInstanceHandle handle = nextHandle_++;
+        if (handle == InvalidVpnInstanceHandle) handle = nextHandle_++;
+        active_ = VpnInstanceDescriptor{handle, std::string(candidateIdValue), 0U};
+        role_ = Role::Starting;
+        nativeRealityAuthenticationAllowed_ = configuration.entryProtocol == XrayEntryProtocol::VlessReality;
+        networkConfiguration_ = xrayNetworkConfiguration(
+            configuration.endpoint.address, configuration.mtu, slot, configuration.excludeLan);
+        // Mark ownership before the call: a durable intent can survive a failed
+        // API invocation and must be reconciled instead of reused silently.
+        const auto splitTunnel = configuration_.splitTunnel
+            ? configuration_.splitTunnel->snapshot() : SplitTunnelPolicy{};
+        const bool applicationRouting = splitTunnel.applicationsMode != SplitTunnelMode::Off;
+        // Device routing rules may send any destination physical-direct, so the
+        // engine needs the same pinned broad direct permit as application Exclude.
+        const bool directRouting = applicationRouting || splitTunnel.routingRulesEnabled;
+        if (splitTunnel.applicationsMode == SplitTunnelMode::Include &&
+            (!configuration_.routingSnapshotPath.is_absolute() ||
+             configuration_.routingSnapshotPath.filename() != L"xray-routing-v1.json" ||
+             configuration_.routingSnapshotPath.parent_path().filename() != L"inverse-sites")) {
+            return failStartLocked(VpnAdapterError::InvalidConfiguration);
+        }
+        const bool nativeUdp = configuration.entryProtocol == XrayEntryProtocol::Shadowsocks;
+        endpointLeaseHeld_ = true;
+        if (!networkPolicy_->prepareUserspaceEndpointLease(
+                slot.endpointLeaseKey, configuration.endpoint.address, !nativeUdp,
+                configuration_.excludedAdapterGuids) ||
+            !networkPolicy_->observeCurrent(slot.endpointLeaseKey)) {
+            return failStartLocked(VpnAdapterError::NetworkGuardFailure);
+        }
+        // The exact endpoint host route now exists on the physical underlay.
+        const auto underlay = underlayApi_->resolve(configuration.endpoint.address.address,
+                                                    configuration_.excludedAdapterGuids);
+        if (!underlay || underlay->interfaceLuid == 0U || underlay->interfaceAlias.empty()) {
+            return failStartLocked(VpnAdapterError::EndpointResolutionFailure);
+        }
+        if (nativeUdp || directRouting) {
+            // The route lease, sockopt binding and both TCP/UDP WFP paths must
+            // agree on one physical interface before the child can execute.
+            if (networkPolicy_->userspaceEndpointLeaseUnderlayLuid(slot.endpointLeaseKey) !=
+                std::optional<std::uint64_t>{underlay->interfaceLuid}) {
+                return failStartLocked(VpnAdapterError::NetworkGuardFailure);
+            }
+            endpointPermitHeld_ = true;
+            if (!endpointPermit_->arm(configuration_.executablePath, configuration_.expectedSha256,
+                    configuration.endpoint.address, underlay->interfaceLuid,
+                    splitTunnel.routingRulesEnabled ? SplitTunnelMode::Exclude : splitTunnel.applicationsMode) ||
+                !endpointPermit_->observe()) {
+                return failStartLocked(VpnAdapterError::NetworkGuardFailure);
+            }
+        }
+        proxy_ = makeWindowsUserspaceProxyAccess();
+        if (!proxy_) {
+            recordXrayStartFailure(30U);
+            return failStartLocked(VpnAdapterError::ConfigurationFailure);
+        }
+        auto rendered = renderWindowsManagedXrayRealityClientJson(
+            configuration, slot, underlay->interfaceAlias, proxy_->renderView(), &splitTunnel,
+            [&] {
+                const auto encoded = configuration_.routingSnapshotPath.generic_u8string();
+                return std::string(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+            }(), directRouting ? underlay->interfaceLuid : 0U);
+        const auto started = processApi_->start(configuration_, std::move(rendered));
+        if (!started || !started->started()) {
+            return failStartLocked(processApi_->lastUnexpectedExitCode()
+                ? VpnAdapterError::EngineExited : processApi_->lastStartError());
+        }
+        processToken_ = started->token;
+        active_->interfaceLuid = started->interfaceLuid;
+        processWitness_ = started->witness;
+        if (!processWitness_ || !processWitness_->aliveInOwnedJob() ||
+            (endpointPermitHeld_ && !endpointPermit_->observe()) ||
+            processWitness_->identity().processToken != processToken_) {
+            recordXrayStartFailure(21U);
+            return failStartLocked(VpnAdapterError::ObservationFailure);
+        }
+        ++epoch_;
+        if (epoch_ == 0U) ++epoch_;
+        proofEntryProcess_.reset();
+        const auto livePolicy = networkPolicy_->pendingInterfaceLuids();
+        if (active_->interfaceLuid == slot.endpointLeaseKey ||
+            std::ranges::find(livePolicy, active_->interfaceLuid) != livePolicy.end()) {
+            return failStartLocked(VpnAdapterError::ObservationFailure);
+        }
+        payloadLegHeld_ = true;
+        if (!networkPolicy_->prepareUserspaceStandby(
+                active_->interfaceLuid, *networkConfiguration_, slot.endpointLeaseKey) ||
+            !networkPolicy_->observeCurrent(active_->interfaceLuid)) {
+            return failStartLocked(VpnAdapterError::NetworkGuardFailure);
+        }
+        role_ = Role::Standby;
+        if (!standby) {
+            // Cold active creation has no old payload owner. Promotion itself
+            // commits addresses/routes/DNS; a second commit would duplicate it.
+            if (!networkPolicy_->promoteStandby(active_->interfaceLuid, *networkConfiguration_) ||
+                !networkPolicy_->observeCurrent(active_->interfaceLuid)) {
+                return failStartLocked(VpnAdapterError::NetworkCommitFailure);
+            }
+            role_ = Role::Active;
+        }
+        return {.handle = handle};
+    } catch (...) {
+        recordXrayStartFailure(31U);
+        return active_.has_value() ? failStartLocked(VpnAdapterError::AdapterCreationFailure)
+            : VpnInstanceResult{.error = VpnAdapterError::AdapterCreationFailure};
+    }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::armStandbyReadiness(
+    const VpnInstanceHandle handle, const VpnStandbyProbeContext& context) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle ||
+            (role_ != Role::Standby && role_ != Role::Active) ||
+            !reserveProbe_ || !proxy_ || !processWitness_ ||
+            context.selection.candidateId != active_->candidateId) {
+            return {.error = VpnAdapterError::InvalidConfiguration};
+        }
+        if (!probeRequest_ || probeRequest_->context != context) proofEntryProcess_.reset();
+        reserveProbe_->stop();
+        probeRequest_.reset();
+        WindowsUserspaceReserveProbeRequest request{context, epoch_, processWitness_, proxy_,
+            ProtocolEngineKind::XrayReality, configuration_.slot};
+        if (!reserveProbe_->arm(request)) return {.error = VpnAdapterError::ObservationFailure};
+        probeRequest_ = std::move(request);
+        lastProbeSequence_ = 0U;
+        consecutiveProbeFailures_ = 0U;
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::ObservationFailure}; }
+}
+
+bool WindowsXrayRealityRuntime::standbyReadyLocked()
+{
+    return active_ && processWitness_ && vpnAdapterReady(healthLocked());
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::promoteStandby(const VpnInstanceHandle handle) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle || role_ != Role::Standby ||
+            !networkConfiguration_ || !standbyReadyLocked()) {
+            return {.error = VpnAdapterError::ObservationFailure};
+        }
+        if (!networkPolicy_->promoteStandby(active_->interfaceLuid, *networkConfiguration_)) {
+            return {.error = VpnAdapterError::NetworkCommitFailure};
+        }
+        // Read back native ownership and route/guard state after commitment.
+        // Public diagnostics cannot withdraw a successfully committed path.
+        if (!standbyReadyLocked()) {
+            const bool withdrawn = networkPolicy_->suspendActive(active_->interfaceLuid);
+            if (withdrawn) role_ = Role::Suspended;
+            return {.error = withdrawn ? VpnAdapterError::ObservationFailure
+                : VpnAdapterError::CleanupFailure};
+        }
+        role_ = Role::Active;
+        // Keep this exact child's independent diagnostic worker across handover.
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::suspendActive(const VpnInstanceHandle handle) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle || role_ != Role::Active ||
+            !networkConfiguration_) return {.error = VpnAdapterError::InvalidConfiguration};
+        // A failed/dead active child still needs its payload removed so that an
+        // already-established reserve can be promoted safely.
+        if (!networkPolicy_->suspendActive(active_->interfaceLuid)) {
+            return {.error = VpnAdapterError::NetworkCommitFailure};
+        }
+        role_ = Role::Suspended;
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::resumeActive(const VpnInstanceHandle handle) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle || role_ != Role::Suspended ||
+            !networkConfiguration_ || !processWitness_ || !processWitness_->aliveInOwnedJob() ||
+            (endpointPermitHeld_ && !endpointPermit_->observe())) {
+            return {.error = VpnAdapterError::ObservationFailure};
+        }
+        const auto process = processApi_->health(processToken_, active_->interfaceLuid);
+        if (!process.alive || !process.ready ||
+            !networkPolicy_->resumeActive(active_->interfaceLuid, *networkConfiguration_) ||
+            !networkPolicy_->observeCurrent(active_->interfaceLuid) ||
+            !networkPolicy_->observeCurrent(slotIdentity().endpointLeaseKey)) {
+            return {.error = VpnAdapterError::NetworkCommitFailure};
+        }
+        role_ = Role::Active;
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::stopLocked() noexcept
+{
+    try {
+        // The first successful handoff already detached every payload row.
+        // Only its retained worker may touch that slot/lease while native PnP
+        // completes; repeated Disconnect/Recover remains an accepted handoff.
+        if (!active_ && !payloadLegHeld_ && processToken_ == 0U && !endpointLeaseHeld_ && !endpointPermitHeld_ &&
+            processApi_->stopCleanupPending()) return {};
+        if (reserveProbe_) reserveProbe_->stop();
+        probeRequest_.reset();
+        lastProbeSequence_ = 0U;
+        consecutiveProbeFailures_ = 0U;
+        proofEntryProcess_.reset();
+        if (payloadLegHeld_ && active_ && active_->interfaceLuid != 0U) {
+            const auto luid = active_->interfaceLuid;
+            if (!networkPolicy_->rollback(luid) || !networkPolicy_->release(luid)) {
+                return {.error = VpnAdapterError::CleanupFailure};
+            }
+            payloadLegHeld_ = false;
+        }
+        // Payload is detached. The owned worker retains the endpoint escape
+        // until the exact child exits; pending retirement is a successful Stop.
+        if (!processApi_->stopAndCleanup(processToken_,
+                [policy = networkPolicy_, key = slotIdentity().endpointLeaseKey, held = endpointLeaseHeld_,
+                    permit = endpointPermit_, permitHeld = endpointPermitHeld_] {
+                    return (!permitHeld || permit->remove()) &&
+                        (!held || (policy->rollback(key) && policy->release(key)));
+                })) {
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        processToken_ = 0U;
+        processWitness_.reset();
+        proxy_.reset();
+        endpointLeaseHeld_ = false;
+        endpointPermitHeld_ = false;
+        active_.reset();
+        networkConfiguration_.reset();
+        role_ = Role::Starting;
+        nativeRealityAuthenticationAllowed_ = false;
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::CleanupFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::stop(const VpnInstanceHandle handle) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle) return {};
+        const auto result = stopLocked();
+        if (!result.succeeded()) queueRetirementLocked();
+        return result;
+    } catch (...) { return {.error = VpnAdapterError::CleanupFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::stopAll() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto result = stopLocked();
+        if (!result.succeeded()) queueRetirementLocked();
+        return result;
+    }
+    catch (...) { return {.error = VpnAdapterError::CleanupFailure}; }
+}
+
+bool WindowsXrayRealityRuntime::ownedRetirementPending() const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return !retirementDebt_ && processApi_->stopCleanupError() != VpnAdapterError::RetirementDebt &&
+            (retirementPending_ || processApi_->stopCleanupPending());
+    } catch (...) { return false; }
+}
+
+std::optional<std::uint64_t> WindowsXrayRealityRuntime::ownedRetirementLeaseKey() const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return retirementPending_ || retirementDebt_ || processApi_->stopCleanupPending()
+            ? std::optional<std::uint64_t>{slotIdentity().endpointLeaseKey} : std::nullopt;
+    } catch (...) { return std::nullopt; }
+}
+
+bool WindowsXrayRealityRuntime::retirementPayloadDetached() const noexcept
+{
+    try { std::scoped_lock lock(mutex_); return !active_ && !payloadLegHeld_ && processToken_ == 0U && !endpointLeaseHeld_ && !endpointPermitHeld_; }
+    catch (...) { return false; }
+}
+
+bool WindowsXrayRealityRuntime::retirementQuarantined() const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return retirementDebt_ || (processApi_->stopCleanupPending() &&
+            processApi_->stopCleanupError() == VpnAdapterError::RetirementDebt);
+    } catch (...) { return true; }
+}
+
+void WindowsXrayRealityRuntime::queueRetirementLocked()
+{
+    if (retirementPending_ || !processApi_->asynchronousRetirement()) return;
+    retirementPending_ = true;
+    try {
+        retirementWorker_ = std::jthread([this](const std::stop_token stop) {
+            const auto result = detail::runWindowsUserspaceRetirement([&] {
+                std::scoped_lock lock(mutex_);
+                if (stopLocked().succeeded()) {
+                    retirementPending_ = false;
+                    retirementDebt_ = false;
+                    return detail::WindowsUserspaceRetirementProgress::Complete;
+                }
+                return detail::WindowsUserspaceRetirementProgress::PayloadPending;
+            }, [] { return std::chrono::steady_clock::now(); },
+            [](const auto delay) { std::this_thread::sleep_for(delay); },
+            [&] { return stop.stop_requested(); }, [this](const auto progress) {
+                if (progress == detail::WindowsUserspaceRetirementProgress::TerminalDebt) {
+                    std::scoped_lock lock(mutex_);
+                    retirementDebt_ = true;
+                }
+                diagnostics::record(diagnostics::Event::CleanupResult, {
+                    {diagnostics::Field::Operation, 125U},
+                    {diagnostics::Field::ProbeStage, static_cast<std::uint64_t>(progress)},
+                    {diagnostics::Field::AdapterError, static_cast<std::uint64_t>(
+                        progress == detail::WindowsUserspaceRetirementProgress::TerminalDebt
+                            ? VpnAdapterError::RetirementDebt
+                            : progress == detail::WindowsUserspaceRetirementProgress::Complete
+                                ? VpnAdapterError::None : VpnAdapterError::CleanupFailure)},
+                });
+            });
+            if (result != detail::WindowsUserspaceRetirementResult::Complete) {
+                std::scoped_lock lock(mutex_);
+                // Cancellation keeps the exact outstanding debt; only a
+                // successful native/payload proof may make this slot reusable.
+                retirementPending_ = false;
+            }
+        });
+    } catch (...) {
+        retirementPending_ = false;
+        throw;
+    }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::recover() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!stopLocked().succeeded() || !networkPolicy_->journalHealthy()) {
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        // A detached owned retirement keeps its endpoint escape until the
+        // exact process and adapter are gone. It is not a global recovery veto.
+        if (processApi_->stopCleanupPending()) return {};
+        const auto key = slotIdentity().endpointLeaseKey;
+        // Narrow lease references bind vanished adapter debt to this fixed
+        // child. Never sweep another engine's live shared-policy entries.
+        for (const auto luid : networkPolicy_->userspaceEndpointLeaseInterfaceLuids(key)) {
+            if (!networkPolicy_->releaseMissingInterface(luid) &&
+                (!networkPolicy_->rollback(luid) || !networkPolicy_->release(luid))) {
+                return {.error = VpnAdapterError::CleanupFailure};
+            }
+        }
+        const auto pending = networkPolicy_->pendingInterfaceLuids();
+        if (std::ranges::find(pending, key) != pending.end() &&
+            (!networkPolicy_->rollback(key) || !networkPolicy_->release(key))) {
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::CleanupFailure}; }
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::releaseProtection() noexcept
+{
+    return cleanupDebt() ? VpnAdapterResult{.error = VpnAdapterError::CleanupFailure}
+        : VpnAdapterResult{};
+}
+
+std::vector<VpnInstanceDescriptor> WindowsXrayRealityRuntime::instances() const
+{
+    std::scoped_lock lock(mutex_);
+    return active_ ? std::vector<VpnInstanceDescriptor>{*active_}
+        : std::vector<VpnInstanceDescriptor>{};
+}
+
+std::optional<std::string> WindowsXrayRealityRuntime::candidateId(const VpnInstanceHandle handle) const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return active_ && active_->handle == handle ? std::optional<std::string>{active_->candidateId}
+            : std::nullopt;
+    } catch (...) { return std::nullopt; }
+}
+
+std::optional<std::uint64_t> WindowsXrayRealityRuntime::interfaceLuid(const VpnInstanceHandle handle) const noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return active_ && active_->handle == handle && active_->interfaceLuid != 0U
+            ? std::optional<std::uint64_t>{active_->interfaceLuid} : std::nullopt;
+    } catch (...) { return std::nullopt; }
+}
+
+VpnAdapterHealth WindowsXrayRealityRuntime::health(const VpnInstanceHandle handle) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || active_->handle != handle || !processWitness_) return {.hardFailure = true};
+        return healthLocked();
+    } catch (...) { return {.hardFailure = true}; }
+}
+
+VpnAdapterHealth WindowsXrayRealityRuntime::healthLocked()
+{
+    const auto process = processApi_->health(processToken_, active_->interfaceLuid);
+    const bool networkHealthy = (!endpointPermitHeld_ || endpointPermit_->observe()) &&
+        networkPolicy_->observeCurrent(active_->interfaceLuid) &&
+        networkPolicy_->observeCurrent(slotIdentity().endpointLeaseKey);
+    const bool owned = processWitness_->aliveInOwnedJob() &&
+        processWitness_->identity().processToken == processToken_;
+    const auto proof = probeRequest_ && reserveProbe_
+        ? reserveProbe_->sample(*probeRequest_) : WindowsUserspaceReserveProbeSnapshot{};
+    const bool proofMatches = proof.slotEpoch == epoch_ &&
+        proof.processIdentity == processWitness_->identity();
+    const auto proofNow = std::chrono::steady_clock::now();
+    const bool freshProof = probeRequest_ && proof.ready && proofMatches &&
+        proof.observedAt != std::chrono::steady_clock::time_point{} && proof.observedAt <= proofNow &&
+        proofNow - proof.observedAt <= std::chrono::seconds(45);
+    // sample() binds the full request and only publishes strict HTTPS/204
+    // through this private authenticated proxy, with no direct fallback.
+    const bool healthyProof = proof.healthy() && freshProof && proof.sequence != 0U &&
+        proxy_ && processWitness_->ownsExactIpv4LoopbackListener(proxy_->port);
+    const bool newCycle = proof.ready && proofMatches && proof.sequence != lastProbeSequence_;
+    if (healthyProof) {
+        lastProbeSequence_ = proof.sequence;
+        consecutiveProbeFailures_ = 0U;
+    } else if (proof.ready && proofMatches && proof.sequence > lastProbeSequence_) {
+        const auto completed = (std::min)(proof.sequence - lastProbeSequence_, std::uint64_t{2U});
+        lastProbeSequence_ = proof.sequence;
+        consecutiveProbeFailures_ = (std::min)({std::size_t{2U}, proof.consecutiveFailures,
+            consecutiveProbeFailures_ + static_cast<std::size_t>(completed)});
+    } else if (proof.ready && proofMatches && proof.sequence < lastProbeSequence_) {
+        lastProbeSequence_ = proof.sequence;
+        consecutiveProbeFailures_ = 0U;
+    }
+    if (newCycle && !healthyProof) {
+        diagnostics::record(diagnostics::Event::RuntimeFailure, {
+            {diagnostics::Field::Protocol, static_cast<std::uint64_t>(ProtocolEngineKind::XrayReality) + 1U},
+            {diagnostics::Field::Operation, 120U},
+            {diagnostics::Field::ProbeStage, proof.lastStage},
+            {diagnostics::Field::AdapterError, static_cast<std::uint64_t>(windowsXrayProbeFailureCode(proof.lastStage))},
+        });
+    }
+    const bool engineHealthy = process.alive && process.ready && owned && networkHealthy;
+    auto entry = !process.alive || !owned ? EntryLiveness::Dead : process.entryLiveness;
+    // Reject outer-TLS Alive even if an older/misbehaving child emits it. An
+    // authenticated REALITY response proves the configured entry accepted its
+    // key/short-id handshake; other proxy credentials need an owned response.
+    if (!nativeRealityAuthenticationAllowed_ && entry == EntryLiveness::Alive)
+        entry = EntryLiveness::Unknown;
+    if (entry == EntryLiveness::Dead || proofEntryProcess_ != processWitness_->identity())
+        proofEntryProcess_.reset();
+    if (entry != EntryLiveness::Dead && engineHealthy && healthyProof) {
+        proofEntryProcess_ = processWitness_->identity();
+        entry = EntryLiveness::Alive;
+    }
+    return {.engineHealthy = engineHealthy,
+            .nativeAuthenticated = (role_ == Role::Active || role_ == Role::Standby) &&
+                engineHealthy && ((nativeRealityAuthenticationAllowed_ && process.nativeEntryAuthenticated) ||
+                    proofEntryProcess_.has_value()) &&
+                entry != EntryLiveness::Dead,
+            .rxObserved = process.rxBytes > 0U,
+            .hardFailure = !engineHealthy || entry == EntryLiveness::Dead,
+            .rxBytes = process.rxBytes, .txBytes = process.txBytes,
+            .receiveRequired = false,
+            .error = process.unexpectedExitCode ? VpnAdapterError::EngineExited : VpnAdapterError::None,
+            .peerStatisticsAvailable = entry != EntryLiveness::Unknown,
+            .dnsHealthy = healthyProof && engineHealthy,
+            .egressProbeHealthy = healthyProof && engineHealthy,
+            .probeFresh = healthyProof && proof.sequence != 0U && engineHealthy,
+            .actualExitRegion = healthyProof ? proof.actualExitRegion : std::string{},
+            .confirmedEgressFailure = freshProof && consecutiveProbeFailures_ >= 2U && engineHealthy,
+            .entryLiveness = entry};
+}
+
+} // namespace devour::agent
+
+#endif

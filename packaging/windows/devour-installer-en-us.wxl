@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Overrides of WixUI_Minimal strings (all Overridable in WixToolset.UI
+     4.0.4). The first page is shared by a first install, an update of an
+     older version and a reinstall of the same version (a rebuilt package has
+     a new ProductCode, so Windows Installer treats it as a major upgrade, not
+     as maintenance). Its caption, heading and button therefore come from
+     properties that devour-desktop-shortcut.wxs sets in the UI sequence from
+     the installed version, instead of always saying "Install". Control texts
+     are formatted at run time, so [Property] references resolve there. -->
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US" Codepage="1252">
+    <String Id="WelcomeEulaDlg_Title" Value="[DEVOUR_SETUP_CAPTION]"/>
+    <String Id="WelcomeEulaDlgTitle" Value="{\WixUI_Font_Title}[DEVOUR_WELCOME_HEADING]"/>
+    <String Id="WelcomeEulaDlgInstall" Value="[DEVOUR_INSTALL_BUTTON]"/>
+
+    <!-- The same package run again on its own installation: Repair or Remove
+         (WixUI_Minimal's maintenance pages; Change stays disabled because the
+         product has no selectable features). -->
+    <String Id="MaintenanceWelcomeDlgTitle" Value="{\WixUI_Font_Bigger}[ProductName] [ProductVersion] is already installed"/>
+    <String Id="MaintenanceWelcomeDlgDescription" Value="Click Next to repair or remove [ProductName]. Click Cancel to leave it unchanged."/>
+    <String Id="MaintenanceTypeDlgTitle" Value="{\WixUI_Font_Title}Repair or remove [ProductName]"/>
+    <String Id="MaintenanceTypeDlgDescription" Value="Repair reinstalls version [ProductVersion]. Remove uninstalls it."/>
+</WixLocalization>

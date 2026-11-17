@@ -1,0 +1,157 @@
+{
+  "canonical_request_binding_json": "{\"idempotency_key\":\"diagnostic-fixture-c5-0001\",\"kind\":\"devour-diagnostics-request\",\"package\":{\"app_version\":\"0.3.47\",\"checks\":[{\"duration_ms\":20,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"dns\"},{\"duration_ms\":40,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"entry\"},{\"duration_ms\":3000,\"error\":\"timeout\",\"result\":\"timeout\",\"stage\":\"exit\"},{\"duration_ms\":0,\"error\":\"none\",\"result\":\"skipped\",\"stage\":\"connectivity\"},{\"duration_ms\":80,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"api\"}],\"consent\":true,\"counters\":{\"rx_bytes\":600,\"switches\":2,\"tx_bytes\":400},\"platform\":\"windows\",\"protocol\":\"wireguard\",\"schema\":1},\"version\":1}",
+  "canonical_request_json": "{\"app_version\":\"0.3.47\",\"checks\":[{\"duration_ms\":20,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"dns\"},{\"duration_ms\":40,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"entry\"},{\"duration_ms\":3000,\"error\":\"timeout\",\"result\":\"timeout\",\"stage\":\"exit\"},{\"duration_ms\":0,\"error\":\"none\",\"result\":\"skipped\",\"stage\":\"connectivity\"},{\"duration_ms\":80,\"error\":\"none\",\"result\":\"ok\",\"stage\":\"api\"}],\"consent\":true,\"counters\":{\"rx_bytes\":600,\"switches\":2,\"tx_bytes\":400},\"platform\":\"windows\",\"protocol\":\"wireguard\",\"schema\":1}",
+  "canonical_signed_sha256": "b5768fbb5ea5949f01853e2daecf1d18a523bc31d7eb667005a39c24995624cc",
+  "canonical_unsigned_json": "{\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"diagnostics\":{\"as_of\":\"2026-10-08T12:00:00Z\",\"expires_at\":\"2026-10-15T12:00:00Z\",\"request_sha256\":\"c1dcb47a7c870a6b76db3222ac819d291b5322770a0bd78e5378693fd3ecae21\",\"ticket\":\"RB-FIXTURE20261008C5\"},\"expires_at\":\"2026-10-08T12:05:00Z\",\"issued_at\":\"2026-10-08T12:00:00Z\",\"kind\":\"devour-diagnostics-ticket\",\"schema\":1,\"source_publication_version\":0,\"source_revision\":0,\"version\":46}",
+  "canonical_unsigned_sha256": "6df378e176f1bd2549acf72c73bba9517e3066c2e10f17fe798c0b07590008e6",
+  "diagnostics_request": {
+    "app_version": "0.3.47",
+    "checks": [
+      {
+        "duration_ms": 20,
+        "error": "none",
+        "result": "ok",
+        "stage": "dns"
+      },
+      {
+        "duration_ms": 40,
+        "error": "none",
+        "result": "ok",
+        "stage": "entry"
+      },
+      {
+        "duration_ms": 3000,
+        "error": "timeout",
+        "result": "timeout",
+        "stage": "exit"
+      },
+      {
+        "duration_ms": 0,
+        "error": "none",
+        "result": "skipped",
+        "stage": "connectivity"
+      },
+      {
+        "duration_ms": 80,
+        "error": "none",
+        "result": "ok",
+        "stage": "api"
+      }
+    ],
+    "consent": true,
+    "counters": {
+      "rx_bytes": 600,
+      "switches": 2,
+      "tx_bytes": 400
+    },
+    "platform": "windows",
+    "protocol": "wireguard",
+    "schema": 1
+  },
+  "expected_audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "expected_etag": "\"b5768fbb5ea5949f01853e2daecf1d18a523bc31d7eb667005a39c24995624cc\"",
+  "expected_kind": "devour-diagnostics-ticket",
+  "expected_request_sha256": "c1dcb47a7c870a6b76db3222ac819d291b5322770a0bd78e5378693fd3ecae21",
+  "expected_schema": 1,
+  "expected_ticket": "RB-FIXTURE20261008C5",
+  "expected_ticket_retention_deadline": "2026-10-15T12:00:00Z",
+  "expected_version": 46,
+  "fixture_file_sha256": "cdb9bac04eb19972f01360327240fdb8ab8824d0c7b8f6aa213373fdd0ec9d09",
+  "fixture_schema": 1,
+  "idempotency_key": "diagnostic-fixture-c5-0001",
+  "provenance": "Pure server Python contracts; RFC8032 section7.1 TEST1 public synthetic key",
+  "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "request_shape_negative_vectors": [
+    {
+      "name": "no-consent",
+      "op": "replace",
+      "path": "/consent",
+      "value": false
+    },
+    {
+      "name": "numeric-consent",
+      "op": "replace",
+      "path": "/consent",
+      "value": 1
+    },
+    {
+      "name": "unsupported-protocol",
+      "op": "replace",
+      "path": "/protocol",
+      "value": "vless"
+    },
+    {
+      "name": "arbitrary-stage",
+      "op": "replace",
+      "path": "/checks/0/stage",
+      "value": "route"
+    },
+    {
+      "name": "negative-duration",
+      "op": "replace",
+      "path": "/checks/0/duration_ms",
+      "value": -1
+    },
+    {
+      "name": "free-text",
+      "op": "add",
+      "path": "/logs",
+      "value": "fixture"
+    },
+    {
+      "name": "boolean-counter",
+      "op": "replace",
+      "path": "/counters/tx_bytes",
+      "value": true
+    }
+  ],
+  "response_etag_header_required": false,
+  "server_source_sha256": {
+    "client_api/contracts/client-diagnostics-request.schema.json": "7e8a2dd0603109474e3d226e3890ac49e118cb495b91fe06cd6cdbe2984e39bc",
+    "client_api/contracts/client-diagnostics-ticket.schema.json": "4a73515bd90a8e0cfb3b6ff8cbb0f4ba16d8751d037ce664a459cc4516390784",
+    "client_api/contracts/subscription-v2.schema.json": "85fecc9f782fa79785c449f2930e60cf583df38595f8ad41d802c38bc66d8d03",
+    "client_api/diagnostics_contract.py": "f21c491310f52ef4ef072fed5ff1ba315f62e749d32a1f36e810d1e5f7d88a7e",
+    "client_api/manifest_crypto.py": "d8e983fb800a34058b801f2bcfa4922aeea2ef780b95a3b571f205b8dc1c9da2",
+    "client_api/subscription_v2.py": "235a1cd6ac3bc72701718c3692124f86a3a4b26997967d1efcc5ef15ef68cf45"
+  },
+  "shape_negative_vectors": [
+    {
+      "name": "nonzero-source",
+      "op": "replace",
+      "path": "/source_revision",
+      "value": 1
+    },
+    {
+      "name": "bad-ticket",
+      "op": "replace",
+      "path": "/diagnostics/ticket",
+      "value": "RB-short"
+    },
+    {
+      "name": "bad-request-digest",
+      "op": "replace",
+      "path": "/diagnostics/request_sha256",
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "name": "retention-too-long",
+      "op": "replace",
+      "path": "/diagnostics/expires_at",
+      "value": "2026-10-16T12:00:00Z"
+    },
+    {
+      "name": "unknown-ticket-field",
+      "op": "add",
+      "path": "/diagnostics/logs",
+      "value": "fixture"
+    }
+  ],
+  "signing_key_id": "rfc8032-w1-c4-c5-test",
+  "source_refs": {
+    "binding": "client_api/diagnostics_contract.py:79",
+    "request": "client_api/diagnostics_contract.py:41",
+    "ticket": "client_api/diagnostics_contract.py:99"
+  },
+  "transport_status": 201,
+  "verification_time": "2026-10-08T12:01:00Z"
+}

@@ -1,0 +1,245 @@
+Devour
+Copyright (C) 2026 Devour contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE for the full text.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+
+THIRD-PARTY COMPONENTS
+======================
+
+Offline QR decoder metadata
+---------------------------
+The local key importer reuses QR version and error-correction metadata from
+rsc.io/qr/coding, already vendored with Hysteria. The decoder itself is local
+C++ code; no additional runtime library is required.
+
+Copyright (c) 2009 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+* Neither the name of Google Inc. nor the names of its contributors may be
+  used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+Qt
+--
+Used under the GNU Lesser General Public License version 3 (LGPLv3).
+
+Qt is linked dynamically. The LGPL requires that a recipient be able to replace
+the Qt libraries with their own modified versions, which dynamic linking makes
+possible: replacing the Qt DLLs shipped alongside the executable is sufficient,
+no relinking of this program is required.
+
+No Qt source is modified by this project. Qt sources for the exact version used
+are available from https://download.qt.io/, and the version this build links is
+recorded in the build configuration.
+
+Note for anyone repackaging: statically linking Qt into this program would
+change these obligations. Do not do it without reading the LGPLv3 first.
+
+WireGuardNT
+-----------
+Not distributed with this program.
+
+WireGuardNT is a Windows kernel driver from the WireGuard project. Its source
+is available under GPLv2 from https://git.zx2c4.com/wireguard-nt/, and the
+prebuilt binaries on the WireGuard download server are released under a more
+permissive licence intended for inclusion in other software.
+
+This project does not ship the driver. `scripts/provision-agent.ps1` downloads
+`wireguard.dll` from the official download server at install time and verifies
+it against a pinned SHA-256, which is what upstream asks integrators to do:
+Windows will not load a kernel driver that is not signed, so a self-built one
+is not usable on end-user machines.
+
+"WireGuard" and the WireGuard logo are registered trademarks of Jason A.
+Donenfeld. This project is not affiliated with or endorsed by the WireGuard
+project, and does not name its network adapters "WireGuard" precisely so they
+cannot be confused with official deployments.
+
+WireGuard mobile and userspace components
+-----------------------------------------
+The Android packet engine uses exact pinned wireguard-android source under the
+Apache License 2.0 and exact pinned wireguard-go source under the MIT License.
+The Apple packet-engine candidate uses exact pinned wireguard-apple and
+wireguard-go source under the MIT License. Devour's platform overlays and exact
+source identities are recorded in the build manifests.
+
+Upstream sources:
+https://git.zx2c4.com/wireguard-android
+https://git.zx2c4.com/wireguard-apple
+https://git.zx2c4.com/wireguard-go
+
+AmneziaWG
+---------
+The Windows tunnel engine and the Linux, Android, and Apple amneziawg-go
+engines use exact pinned AmneziaWG source and binaries under the MIT License.
+Desktop packages carry the upstream license beside the engine payload.
+https://github.com/amnezia-vpn/amneziawg-windows
+https://github.com/amnezia-vpn/amneziawg-go
+
+Wintun
+------
+Windows AmneziaWG and Xray packages include the exact pinned, upstream-signed
+Wintun 0.14.1 userspace driver library under the MIT License; it is the only
+prebuilt binary in those engine bundles. https://www.wintun.net/
+
+Hysteria 2
+----------
+Desktop Hysteria2 modes use the exact pinned upstream Hysteria 2 engine under
+the MIT License. The upstream license is installed beside the desktop engine.
+https://github.com/apernet/hysteria
+
+Xray-core
+---------
+Desktop Xray/Reality modes use the exact pinned Xray-core engine under the
+Mozilla Public License 2.0. The MPL-2.0 text is installed beside the engine.
+https://github.com/XTLS/Xray-core
+
+Vendored Windows engine sources (third_party/)
+----------------------------------------------
+The Windows AmneziaWG tunnel.dll, hysteria.exe and xray.exe are built offline
+by scripts/build-windows-engines-from-source.ps1 from complete sources carried
+in this repository, not from upstream prebuilt executables:
+
+  third_party/amneziawg-windows  amneziawg-windows v3.0.2 (MIT)
+  third_party/hysteria           Hysteria app/v2.12.1 (MIT)
+  third_party/xray-core          Xray-core v26.3.27 (MPL-2.0)
+
+Each directory holds the exact upstream tagged source, the reviewed
+dependency-security overlay recorded under packaging/, and a `vendor/` tree
+with every Go module dependency under that module's own license (`go mod
+vendor` keeps each module's license files beside its vendored packages). The source tree digests, file
+counts and resulting executable hashes are pinned in
+cmake/ProtocolEnginePins.cmake. These sources are the Corresponding Source of
+the shipped engines, including for the MPL-2.0 Xray-core files.
+
+OpenVPN 2
+---------
+Desktop OpenVPN modes use exact pinned OpenVPN 2.7.5 artifacts under the GNU
+General Public License version 2 with the upstream OpenSSL linking exception.
+Desktop packages carry the upstream license and, for the static Linux engine,
+the bundled runtime dependency notices. https://github.com/OpenVPN/openvpn
+
+OpenSSL
+-------
+Used under the Apache License 2.0 (OpenSSL 3.x).
+https://www.openssl.org/
+
+libssh2
+-------
+The self-hosted installer uses libssh2 1.11.1 under the BSD 3-Clause License,
+with the existing OpenSSL crypto backend. The pinned vcpkg baseline selects
+port revision 3; optional zlib compression is disabled.
+https://www.libssh2.org/
+
+Copyright (C) 2004-2007 Sara Golemon <sarag@libssh2.org>
+Copyright (C) 2005,2006 Mikhail Gusarov <dottedmag@dottedmag.net>
+Copyright (C) 2006-2007 The Written Word, Inc.
+Copyright (C) 2007 Eli Fant <elifantu@mail.ru>
+Copyright (C) 2009-2023 Daniel Stenberg
+Copyright (C) 2008, 2009 Simon Josefsson
+Copyright (C) 2000 Markus Friedl
+Copyright (C) 2015 Microsoft Corp.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+* Neither the name of the copyright holder nor the names of any other
+  contributors may be used to endorse or promote products derived from this
+  software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+nlohmann/json
+-------------
+Used under the MIT License.
+Copyright (c) 2013-2025 Niels Lohmann
+https://github.com/nlohmann/json
+
+sing-box
+--------
+The Android and Apple Xray/Reality and Hysteria2 packet engines use an exact
+pinned sing-box source release under GPL-3.0-or-later, with a small reviewed
+source overlay for binary typed-CBOR configuration and leaf-certificate DER
+pinning. Source identity and overlay digest are recorded in the candidate
+manifest. Upstream source: https://github.com/SagerNet/sing-box
+
+OpenVPN 3 Core
+--------------
+The Android and Apple OpenVPN packet engines compile the exact pinned
+OpenVPN 3 Core release/3.11.7 source under the Mozilla Public License 2.0.
+The unmodified MPL-2.0 license text is embedded in each mobile application as
+`/licenses/openvpn3/MPL-2.0.txt`. Upstream source:
+https://github.com/OpenVPN/openvpn3
+
+Asio and LZ4
+------------
+The mobile OpenVPN3 engine uses exact pinned Asio under the Boost Software
+License 1.0 and LZ4 under the BSD 2-Clause License.
+https://github.com/chriskohlhoff/asio
+https://github.com/lz4/lz4
+
+FTXUI
+-----
+The opt-in Windows product console uses FTXUI 7.0.3 at commit
+f921fad208912747c17d129a8ef75ec7624b6eec, under the MIT License.
+Copyright (c) 2019 Arthur Sonzogni. The unchanged license and pinned source
+package are in third_party/ftxui; the console build emits the same license
+and measured static-library receipts. Upstream source:
+https://github.com/ArthurSonzogni/FTXUI
+
+This notice and the machine-readable component inventory are distribution
+inputs, not a legal approval. Platform-specific license obligations and the
+complete transitive dependency inventory still require formal review before a
+production release.
+
+
+WHAT THIS PROGRAM DOES NOT PROMISE
+==================================
+
+This is network software that handles credentials and routes traffic. The
+licence disclaims warranty in legal terms; in plain ones: no part of this
+project has yet been accepted against leaks, and no third party has audited it.
+Do not rely on it for anything that matters until it has been audited.

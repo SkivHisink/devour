@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+ <Fragment>
+  <Property Id="DevourGuardDirectory" Value="$(var.DevourGuardDirectory)"/>
+  <Property Id="DevourGuardFile" Value="$(var.DevourGuardFile)"/>
+  <Property Id="DEVOUR_TARGET_USER_SID" Secure="yes"/>
+  <Property Id="DEVOUR_EXISTING_PROVISIONER">
+   <ComponentSearch Id="DevourProvisionerComponentSearch" Guid="$(var.DevourGuardComponentGuid)" Type="file">
+    <FileSearch Id="DevourProvisionerSignature" Name="$(var.DevourGuardFile)"/>
+   </ComponentSearch>
+  </Property>
+  <Binary Id="DevourMsiGuardBinary" SourceFile="$(var.DevourMsiGuardDll)"/>
+  <CustomAction Id="DevourValidateCanonicalRoot" BinaryRef="DevourMsiGuardBinary" DllEntry="DevourValidateCanonicalRoot" Execute="immediate" Return="check"/>
+  <CustomAction Id="DevourReportInstallFailure" BinaryRef="DevourMsiGuardBinary" DllEntry="DevourReportInstallFailure" Execute="immediate" Return="check"/>
+  <Launch Condition="DevourRootGuardPassed" Message="RB_ROOT_GUARD_REQUIRED: Canonical root verification is required."/>
+  <InstallUISequence>
+   <Custom Action="DevourValidateCanonicalRoot" Before="LaunchConditions"/>
+   <LaunchConditions Before="CostInitialize"/>
+  </InstallUISequence>
+  <InstallExecuteSequence>
+   <Custom Action="DevourValidateCanonicalRoot" Before="LaunchConditions"/>
+   <LaunchConditions Before="CostInitialize"/>
+   <Custom Action="DevourReportInstallFailure" OnExit="error"/>
+  </InstallExecuteSequence>
+ </Fragment>
+</Wix>

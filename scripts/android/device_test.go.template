@@ -1,0 +1,96 @@
+package device
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"@MODULE@/conn"
+	"@MODULE@/tun/tuntest"
+)
+
+// An in-memory transport accepts the real numeric StdNetEndpoint used by the
+// Android binary overlay. It does not open any host sockets or change routing.
+type devourA1CaptureBind struct {
+	mu sync.Mutex
+	closed chan struct{}
+	packets chan int
+}
+
+func newDevourA1CaptureBind() *devourA1CaptureBind {
+	return &devourA1CaptureBind{packets: make(chan int, 256)}
+}
+
+func (b *devourA1CaptureBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	b.closed = make(chan struct{})
+	closed := b.closed
+	b.mu.Unlock()
+	return []conn.ReceiveFunc{func(_ [][]byte, _ []int, _ []conn.Endpoint) (int, error) {
+		<-closed
+		return 0, net.ErrClosed
+	}}, port, nil
+}
+
+func (b *devourA1CaptureBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed != nil {
+		select { case <-b.closed: default: close(b.closed) }
+	}
+	return nil
+}
+func (b *devourA1CaptureBind) SetMark(uint32) error { return nil }
+func (b *devourA1CaptureBind) BatchSize() int { return 1 }
+func (b *devourA1CaptureBind) ParseEndpoint(string) (conn.Endpoint, error) {
+	return nil, errors.New("unused in binary configuration")
+}
+func (b *devourA1CaptureBind) Send(packets [][]byte, _ conn.Endpoint) error {
+	for _, packet := range packets {
+		select { case b.packets <- len(packet): default: }
+	}
+	return nil
+}
+
+func TestDevourA1ZeroKeepaliveStartsHandshakeOnlyAfterConfiguration(t *testing.T) {
+	transport := newDevourA1CaptureBind()
+	tun := tuntest.NewChannelTUN()
+	<-tun.TUN().Events()
+	device := NewDevice(tun.TUN(), transport, NewLogger(LogLevelSilent, ""))
+	t.Cleanup(device.Close)
+	if err := device.DevourSetListenPortBeforeUp(0); err != nil { t.Fatal(err) }
+	if err := device.Up(); err != nil { t.Fatal(err) }
+	select { case <-transport.packets: t.Fatal("empty device emitted before protected peer configuration"); default: }
+	if age := device.DevourHandshakeAgeSeconds(); age != -1 { t.Fatalf("empty device age = %d", age) }
+	config := validDevourBinaryConfig()
+	config.PersistentKeepalive = 0
+	if err := device.DevourlyBinaryConfigOnce(&config); err != nil { t.Fatal(err) }
+	select {
+	case count := <-transport.packets:
+		if count == 0 { t.Fatal("no initial handshake payload") }
+	case <-time.After(3 * time.Second):
+		t.Fatal("zero-periodic-keepalive configuration did not initiate a handshake")
+	}
+	if age := device.DevourHandshakeAgeSeconds(); age != -1 {
+		t.Fatalf("outbound initiation without authenticated response reported age=%d", age)
+	}
+}
+
+func TestDevourA1HandshakeAgeUsesNewestAuthenticatedTimestamp(t *testing.T) {
+	device := &Device{}
+	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
+	if device.DevourHandshakeAgeSeconds() != -1 { t.Fatal("missing peer reported handshake") }
+	first, second := &Peer{}, &Peer{}
+	device.peers.keyMap[NoisePublicKey{1}] = first
+	device.peers.keyMap[NoisePublicKey{2}] = second
+	if device.DevourHandshakeAgeSeconds() != -1 { t.Fatal("unhandshaken peer reported handshake") }
+	first.lastHandshakeNano.Store(time.Now().Add(-30 * time.Second).UnixNano())
+	second.lastHandshakeNano.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	if age := device.DevourHandshakeAgeSeconds(); age < 1 || age > 3 { t.Fatalf("newest handshake age=%d", age) }
+	second.lastHandshakeNano.Store(time.Now().Add(time.Hour).UnixNano())
+	if age := device.DevourHandshakeAgeSeconds(); age != 0 { t.Fatalf("clock rollback age=%d", age) }
+	delete(device.peers.keyMap, NoisePublicKey{2})
+	if age := device.DevourHandshakeAgeSeconds(); age < 29 || age > 31 { t.Fatalf("remaining handshake age=%d", age) }
+}

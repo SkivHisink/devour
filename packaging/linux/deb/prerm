@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+unit='devour-vpn-agent.service'
+
+# Keep the running daemon available while an upgrade replaces its files; the
+# new postinst reloads systemd and restarts it. A real removal is fail-closed:
+# the privileged process is stopped before its executable disappears.
+if [ "${1:-}" = 'remove' ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop "$unit" >/dev/null || true
+fi
+
+exit 0

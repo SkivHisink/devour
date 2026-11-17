@@ -1,0 +1,137 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a8",
+  "label": "cli-a8",
+  "aggregateTarget": "devour_cli_a8_tests",
+  "prerequisite": "A7 AFTER and fresh A8 BEFORE316 PASS/15 FAIL/65 NOT_EXECUTED of396; no waiver",
+  "environment": "A8a host PC source/inert only; three installed lab gates disabled; all native acceptance NOT_EXECUTED; build cli-a j2; protection j1",
+  "tests": [
+    {
+      "name": "cli-a8.agent-caller-roles",
+      "target": "devour_windows_client_runtime_trust_tests",
+      "command": [
+        "${BUILD_DIR}/devour_windows_client_runtime_trust_tests.exe",
+        "agent-caller-roles"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/WindowsClientRuntimeTrustTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "built behavioral RED then source/inert GREEN; no native authority claim"
+    },
+    {
+      "name": "cli-a8.trust-atomic-update",
+      "target": "devour_windows_client_runtime_trust_tests",
+      "command": [
+        "${BUILD_DIR}/devour_windows_client_runtime_trust_tests.exe",
+        "trust-atomic-update"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/WindowsClientRuntimeTrustTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "built behavioral RED then source/inert GREEN; no native authority claim"
+    },
+    {
+      "name": "cli-a8.frontend-cannot-call-agent",
+      "target": "devour_windows_client_runtime_trust_tests",
+      "command": [
+        "${BUILD_DIR}/devour_windows_client_runtime_trust_tests.exe",
+        "frontend-cannot-call-agent"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/WindowsClientRuntimeTrustTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "built behavioral RED then source/inert GREEN; no native authority claim"
+    },
+    {
+      "name": "cli-a8.trust-upgrade-restore",
+      "target": null,
+      "command": [
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoProfile",
+        "-File",
+        "${SOURCE_DIR}/scripts/cli-a/test-runtime-trust-lab.ps1",
+        "-Selector",
+        "cli-a8.trust-upgrade-restore"
+      ],
+      "safety": "installer",
+      "source": "scripts/cli-a/test-runtime-trust-lab.ps1",
+      "disabled": true,
+      "timeout": 45,
+      "symbols": [
+        "InvokeRecorded",
+        "AssertDualTrust"
+      ],
+      "evidence": "NOT_EXECUTED lab-only; LAB-RUNBOOK.md gate decision"
+    },
+    {
+      "name": "cli-a8.trust-rollback",
+      "target": null,
+      "command": [
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoProfile",
+        "-File",
+        "${SOURCE_DIR}/scripts/cli-a/test-runtime-trust-lab.ps1",
+        "-Selector",
+        "cli-a8.trust-rollback"
+      ],
+      "safety": "installer",
+      "source": "scripts/cli-a/test-runtime-trust-lab.ps1",
+      "disabled": true,
+      "timeout": 45,
+      "symbols": [
+        "InvokeRecorded",
+        "AssertDualTrust"
+      ],
+      "evidence": "NOT_EXECUTED lab-only; LAB-RUNBOOK.md gate decision"
+    },
+    {
+      "name": "cli-a8.old-new-client-binding",
+      "target": null,
+      "command": [
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoProfile",
+        "-File",
+        "${SOURCE_DIR}/scripts/cli-a/test-runtime-trust-lab.ps1",
+        "-Selector",
+        "cli-a8.old-new-client-binding"
+      ],
+      "safety": "installer",
+      "source": "scripts/cli-a/test-runtime-trust-lab.ps1",
+      "disabled": true,
+      "timeout": 45,
+      "symbols": [
+        "InvokeRecorded",
+        "AssertDualTrust"
+      ],
+      "evidence": "NOT_EXECUTED lab-only; LAB-RUNBOOK.md gate decision"
+    },
+    {
+      "name": "cli-a8.owner-stop-authority",
+      "target": "devour_runtime_trust_stop_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_trust_stop_tests.exe",
+        "owner-stop-authority"
+      ],
+      "safety": "inert",
+      "source": "tests/unit/RuntimeTrustStopTests.cpp",
+      "disabled": false,
+      "timeout": 45,
+      "symbols": [
+        "main"
+      ],
+      "evidence": "built behavioral RED then source/inert GREEN; no native authority claim"
+    }
+  ]
+}

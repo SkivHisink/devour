@@ -1,0 +1,537 @@
+package app.devour.client;
+
+import android.net.Network;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.net.VpnService;
+import android.content.Intent;
+import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
+import android.os.SystemClock;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/** Focused host contracts: real service lifecycle with deterministic native ports. */
+public final class DevourHotReserveServiceContractTests {
+    private DevourHotReserveServiceContractTests() { }
+
+    public static void main(String[] args) throws Exception {
+        differentEntryIsRequired();
+        onlyCompatibleNativeCandidatesAreAdmitted();
+        zeroOrMissingEntryIdentityIsRejected();
+        egressFreshnessIsBounded();
+        promotionRequiresProvenFailureAndAuthentication();
+        promotionRateIsSixtySeconds();
+        authenticatedButUnprobedReserveIsNotReady();
+        promotionPreservesTunForegroundIdentityAndCounters();
+        prePromotionOwnedStopStillStopsTheSameSession();
+        fullStopClosesBothPortsBeforeMuxAndFencesLateWork();
+        exitHintAloneKeepsConnected();
+        persistentExitHintCanSelectFreshReserveWithoutDisconnecting();
+        failedEntryEvidencePromotesFreshReserve();
+        reserveSharesTheExactSignedLeaseWithoutAcquiringIt();
+        reserveAdmissionExpiryDoesNotPoisonPrimaryContinuation();
+        nativeDeathWithoutReserveKeepsBlockedTun();
+        underlayLossAndResumeKeepTheSameTun();
+        deadReserveRetiresWithBoundedRetryBackoff();
+        foregroundHasNoLifetimeWakeLock();
+        operationWakeLockIsTimedAndReleased();
+        stopReleasesInFlightOperationWakeLock();
+        screenOffPausesAllMaintenanceAndKeepsPrimary();
+        dozePausesEvenWithInteractiveScreen();
+        screenOnResumesOnlyOutsideDoze();
+        sleepFencesAnInFlightProbe();
+        nativeDeathWhileAsleepTriggersRecoveryWithoutPolling();
+        sleepingHardDeathBypassesSpeculativeReserveBackoff();
+        hardDeathRecoveryDoesNotNeedAPollAfterCooldownOrSlowHandshake();
+        sleepingStopAndExpiryStillCloseTheTunnel();
+        clockChangeChecksValidityWhileAsleep();
+        forwardClockObservationShortensTheSingleSleepingAlarm();
+        destructionUnregistersPowerReceiver();
+        System.out.println("32/32 Java hot reserve service contract tests passed");
+    }
+
+    private static byte[] digest(int value) { byte[] bytes = new byte[32]; bytes[0] = (byte) value; return bytes; }
+    private static void differentEntryIsRequired() {
+        expect(DevourHotReservePolicy.admission(digest(1), digest(1), 1, true)
+                == DevourHotReservePolicy.DROP_SAME_ENTRY, "same entry accepted under another candidate identity");
+        expect(DevourHotReservePolicy.admission(digest(1), digest(2), 1, true) == 0, "different entry rejected");
+    }
+    private static void onlyCompatibleNativeCandidatesAreAdmitted() {
+        expect(DevourHotReservePolicy.admission(digest(1), digest(2), 2, true) == 0, "AWG reserve rejected");
+        expect(DevourHotReservePolicy.admission(digest(1), digest(2), 3, true)
+                == DevourHotReservePolicy.DROP_UNSUPPORTED, "non-native reserve accepted");
+        expect(DevourHotReservePolicy.admission(digest(1), digest(2), 1, false)
+                == DevourHotReservePolicy.DROP_TUN, "incompatible TUN accepted without NAT");
+    }
+    private static void zeroOrMissingEntryIdentityIsRejected() {
+        expect(DevourHotReservePolicy.admission(new byte[32], digest(2), 1, true)
+                == DevourHotReservePolicy.DROP_INVALID, "legacy entry metadata authorized hot reserve");
+        expect(DevourHotReservePolicy.admission(digest(1), null, 1, true)
+                == DevourHotReservePolicy.DROP_INVALID, "absent entry metadata authorized hot reserve");
+    }
+    private static void egressFreshnessIsBounded() {
+        expect(DevourHotReservePolicy.fresh(15_000L, 0L), "freshness boundary rejected");
+        expect(!DevourHotReservePolicy.fresh(15_001L, 0L)
+                && !DevourHotReservePolicy.fresh(100L, 101L)
+                && !DevourHotReservePolicy.fresh(100L, -1L), "stale/absent/future egress proof accepted");
+    }
+    private static void promotionRequiresProvenFailureAndAuthentication() {
+        expect(!DevourHotReservePolicy.mayPromote(100L, 90L, -1L, true, true, false), "healthy path promoted");
+        expect(!DevourHotReservePolicy.mayPromote(100L, 90L, -1L, false, true, true), "unauthenticated reserve promoted");
+        expect(!DevourHotReservePolicy.mayPromote(100L, 90L, -1L, true, false, true), "stale worker promoted");
+    }
+    private static void promotionRateIsSixtySeconds() {
+        expect(!DevourHotReservePolicy.mayPromote(60_099L, 60_090L, 100L, true, true, true), "promotion rate gate bypassed");
+        expect(DevourHotReservePolicy.mayPromote(60_100L, 60_090L, 100L, true, true, true), "sixty-second boundary rejected");
+    }
+
+    private static final class Bridge implements DevourNativePacketEngine.NativeBridge {
+        final String name;
+        final List<String> events;
+        final long rx, tx;
+        boolean closed, active, healthy = true;
+        int probe = 1, entry = 1;
+        int probes, entries;
+        Runnable onProbe;
+        final CountDownLatch waitEntered = new CountDownLatch(1);
+        final CountDownLatch stopped = new CountDownLatch(1);
+        Bridge(String name, List<String> events, long rx, long tx) {
+            this.name = name; this.events = events; this.rx = rx; this.tx = tx;
+        }
+        @Override public int openEmptyDevice(int fd, int port) { return 11; }
+        @Override public int socketV4(int handle) { return 21; }
+        @Override public int socketV6(int handle) { return 22; }
+        @Override public boolean applyBinaryConfiguration(int handle, byte[] bytes) { return true; }
+        @Override public boolean healthy(int handle) { return healthy && !closed; }
+        @Override public int handshakeAgeSeconds(int handle) { return closed ? -1 : 0; }
+        @Override public long[] trafficStatistics(int handle) { return new long[] {rx, tx}; }
+        @Override public boolean muxActivate(int handle) { events.add(name + ":activate"); active = true; return true; }
+        @Override public boolean muxIsActive(int handle) { return active; }
+        @Override public boolean setKeepalive(int handle, int seconds) { return true; }
+        @Override public int probe(int handle, byte[] address) {
+            probes++;
+            if (onProbe != null) onProbe.run();
+            return probe;
+        }
+        @Override public int probeEntry(int handle) { entries++; return entry; }
+        @Override public boolean awaitStopped(int handle) {
+            waitEntered.countDown();
+            try { stopped.await(); return true; }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
+        }
+        @Override public void close(int handle) {
+            if (!closed) events.add(name + ":close");
+            closed = true;
+            stopped.countDown();
+        }
+    }
+
+    private static final class Fixture implements AutoCloseable {
+        final List<String> events = new ArrayList<>();
+        final Bridge primary = new Bridge("primary", events, 100L, 200L);
+        final Bridge standby = new Bridge("standby", events, 10L, 20L);
+        final DevourVpnService service = new DevourVpnService();
+        final DevourVpnPlan plan;
+        final DevourTunnelMuxNativeBridge mux;
+        final DevourNativePacketEngine active, reserve;
+        final DevourMobileProtocolHandoff.Validity validity;
+        Fixture() throws Exception { this(false); }
+        Fixture(boolean observePower) throws Exception {
+            VpnService.setConsentRequiredForContract(false);
+            DevourVpnPreparedStartRegistry.clear();
+            DevourVpnServiceContract.markStopped(service);
+            if (observePower) service.onCreate();
+            byte[] signed = DevourProtocolHandoffTestFixture.withValidity(
+                    DevourProtocolHandoffTestFixture.wrapXrayReality(),
+                    System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime());
+            DevourMobileProtocolHandoff decoded = DevourMobileProtocolHandoff.parseOwned(signed.clone());
+            validity = decoded.validity(); decoded.close();
+            plan = DevourVpnPlan.validateOwned(new byte[][] {signed.clone(), signed.clone()},
+                    new byte[][] {digest(11), digest(22)}, new byte[][] {digest(1), digest(2)},
+                    new Network[] {new Network(), new Network()});
+            expect(plan != null, "signed plan fixture rejected");
+            mux = DevourTunnelMuxNativeBridge.openOwnedTunnel(new ParcelFileDescriptor(501),
+                    new DevourTunnelMuxNativeBridge.NativeBridge() {
+                        @Override public int open(int fd) { return 9; }
+                        @Override public void close(int id) { events.add("mux:close"); }
+                    });
+            active = engine(primary); reserve = engine(standby);
+            set(service, "ownedPlan", plan); set(service, "packetEngine", active);
+            set(service, "reserveEngine", reserve); set(service, "tunnelMux", mux);
+            set(service, "activeValidity", validity); set(service, "validityConnectionStarted", true);
+            set(service, "activationGeneration", 7L); set(service, "sessionEpoch", 123L);
+            set(service, "observedEngine", 1); set(service, "reserveEngineId", 2);
+            set(service, "reserveIndex", 1); set(service, "reserveState", 2); set(service, "reserveFlags", 3);
+            set(service, "reserveReason", 0); set(service, "reserveEgressAt", SystemClock.elapsedRealtime());
+            set(service, "failureEvidenceAt", SystemClock.elapsedRealtime());
+            // Deterministic fixture blocks unrelated next-reserve construction.
+            set(service, "reserveThread", new Thread());
+            expect((Boolean) call(service, "promoteToForeground", new Class<?>[0]), "foreground fixture failed");
+            DevourVpnServiceContract.markActiveTunnel();
+        }
+        DevourNativePacketEngine engine(Bridge bridge) throws Exception {
+            DevourNativePacketEngine engine = new DevourNativePacketEngine(bridge, (network, fd) -> true);
+            set(engine, "running", true); set(engine, "handle", 11); set(engine, "tunnelMux", mux);
+            set(engine, "localIpv4", new byte[] {10, 0, 0, 1}); set(engine, "keepaliveEnabled", true);
+            return engine;
+        }
+        @Override public void close() { service.stopFromOwner(); service.onDestroy(); }
+    }
+
+    private static PowerManager power(Fixture fixture) {
+        return fixture.service.getSystemService(PowerManager.class);
+    }
+    private static void sleep(Fixture fixture) {
+        power(fixture).interactive = false;
+        fixture.service.sendBroadcastForContract(Intent.ACTION_SCREEN_OFF);
+    }
+    private static void foregroundHasNoLifetimeWakeLock() throws Exception {
+        try (Fixture f = new Fixture()) {
+            expect(power(f).lastWakeLock == null, "foreground acquired a lifetime CPU wake lock");
+        }
+    }
+    private static void operationWakeLockIsTimedAndReleased() throws Exception {
+        try (Fixture f = new Fixture()) {
+            PowerManager.WakeLock wake = (PowerManager.WakeLock) call(f.service,
+                    "beginOperationLocked", new Class<?>[] {long.class}, 7L);
+            expect(wake.isHeld() && wake.timeoutMilliseconds == 60_000L, "operation lacks explicit bounded timeout");
+            call(f.service, "endOperationLocked", new Class<?>[] {PowerManager.WakeLock.class}, wake);
+            expect(!wake.isHeld() && wake.releases == 1, "completed operation retained its wake lock");
+        }
+    }
+    private static void stopReleasesInFlightOperationWakeLock() throws Exception {
+        try (Fixture f = new Fixture()) {
+            PowerManager.WakeLock wake = (PowerManager.WakeLock) call(f.service,
+                    "beginOperationLocked", new Class<?>[] {long.class}, 7L);
+            f.service.stopFromOwner();
+            call(f.service, "endOperationLocked", new Class<?>[] {PowerManager.WakeLock.class}, wake);
+            expect(!wake.isHeld() && wake.releases == 1, "Stop retained or double-released an operation lock");
+            expect(call(f.service, "beginOperationLocked", new Class<?>[] {long.class}, 7L) == null,
+                    "stale operation reacquired CPU after Stop");
+        }
+    }
+    private static void screenOffPausesAllMaintenanceAndKeepsPrimary() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            call(f.service, "updateMaintenanceLocked", new Class<?>[0]);
+            expect(get(f.service, "engineMonitor") != null && get(f.service, "heartbeatMonitor") != null
+                    && get(f.service, "probeMonitor") != null, "interactive monitors were not installed");
+            ScheduledExecutorService probes = (ScheduledExecutorService) get(f.service, "probeMonitor");
+            sleep(f);
+            expect(probes.awaitTermination(2L, TimeUnit.SECONDS), "in-flight probe did not finish after sleep");
+            expect(get(f.service, "engineMonitor") == null && get(f.service, "probeMonitor") == null
+                    && get(f.service, "heartbeatMonitor") == null, "sleep retained a periodic executor");
+            int before = f.primary.probes;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            call(f.service, "prepareReserveLocked", new Class<?>[] {long.class}, 7L);
+            expect(f.primary.probes == before && get(f.service, "reserveThread") == null,
+                    "sleep launched a probe or reserve selection");
+            expect(!f.primary.closed && f.standby.closed && f.mux.isOpen() && f.service.isForegroundForContract()
+                    && f.service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_ACTIVE,
+                    "sleep removed the active entry/TUN/Connected state or kept spare keepalives");
+        }
+    }
+    private static void dozePausesEvenWithInteractiveScreen() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            power(f).deviceIdle = true;
+            f.service.sendBroadcastForContract(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(get(f.service, "engineMonitor") == null && f.primary.probes == 0 && f.standby.closed,
+                    "Doze with screen on allowed maintenance");
+            expect(f.service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_ACTIVE, "Doze disconnected live entry");
+        }
+    }
+    private static void screenOnResumesOnlyOutsideDoze() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            power(f).deviceIdle = true;
+            power(f).interactive = true;
+            f.service.sendBroadcastForContract(Intent.ACTION_SCREEN_ON);
+            expect(get(f.service, "probeMonitor") == null, "screen-on bypassed Doze");
+            power(f).deviceIdle = false;
+            // Prevent real candidate construction in this deterministic fixture.
+            set(f.service, "reserveThread", new Thread());
+            f.service.sendBroadcastForContract(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            Object monitor = get(f.service, "probeMonitor");
+            expect(monitor != null && get(f.service, "engineMonitor") != null, "foreground did not resume maintenance");
+            f.service.sendBroadcastForContract(Intent.ACTION_SCREEN_ON);
+            expect(get(f.service, "probeMonitor") == monitor, "duplicate screen-on installed duplicate monitors");
+        }
+    }
+    private static void sleepFencesAnInFlightProbe() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            f.primary.probe = 0;
+            f.primary.onProbe = () -> sleep(f);
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(f.primary.probes == 1 && f.primary.entries == 0 && f.standby.probes == 0,
+                    "in-flight probe continued entry/spare probing after sleep");
+            expect(!(Boolean) get(f.service, "activeFailureEvidence") && !f.primary.closed,
+                    "late probe result selected a reserve after sleep");
+        }
+    }
+    private static void nativeDeathWhileAsleepTriggersRecoveryWithoutPolling() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            call(f.service, "observeEngineTerminationLocked",
+                    new Class<?>[] {DevourRunningPacketEngine.class, long.class}, f.active, 7L);
+            expect(f.primary.waitEntered.await(1L, TimeUnit.SECONDS), "native terminal watcher did not block");
+            f.primary.healthy = false;
+            f.primary.stopped.countDown();
+            // Barrier on the service lock through a bounded observation loop.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (f.service.ownedSessionSnapshot()[17] != DevourVpnServiceContract.STATE_STARTING
+                    && System.nanoTime() < deadline) Thread.yield();
+            expect(f.service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_STARTING
+                    && f.mux.isOpen() && get(f.service, "engineMonitor") == null,
+                    "real engine death needed polling or removed the blocked VPN route");
+        }
+    }
+    private static void sleepingStopAndExpiryStillCloseTheTunnel() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            f.service.onStartCommand(new Intent(DevourVpnService.ACTION_STOP), 0, 1);
+            expect(!f.mux.isOpen() && f.primary.closed && f.service.isStoppedForContract(), "sleep blocked Stop");
+        }
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            f.service.onStartCommand(new Intent("app.devour.client.action.EXPIRE.6"), 0, 1);
+            expect(f.mux.isOpen(), "stale deadline alarm stopped current session");
+            f.service.onStartCommand(new Intent("app.devour.client.action.EXPIRE.7"), 0, 2);
+            expect(!f.mux.isOpen() && f.primary.closed && f.service.isStoppedForContract(), "sleep bypassed signed expiry");
+        }
+    }
+    private static void sleepingHardDeathBypassesSpeculativeReserveBackoff() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            set(f.service, "nextReserveAttemptAt", SystemClock.elapsedRealtime() + 30_000L);
+            f.primary.healthy = false;
+            call(f.service, "checkPacketEngine", new Class<?>[] {long.class}, 7L);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (((Integer) get(f.service, "reserveReason")) != 2 && System.nanoTime() < deadline) {
+                f.service.ownedSessionSnapshot();
+                Thread.yield();
+            }
+            expect(((Integer) get(f.service, "reserveReason")) == 2 && f.mux.isOpen(),
+                    "sleeping hard death remained stuck behind speculative reserve backoff");
+        }
+    }
+    private static void hardDeathRecoveryDoesNotNeedAPollAfterCooldownOrSlowHandshake() throws Exception {
+        try (Fixture f = new Fixture()) {
+            power(f).interactive = false;
+            f.primary.healthy = false;
+            set(f.service, "recoveringMux", true);
+            set(f.service, "activeFailureEvidence", true);
+            set(f.service, "lastPromotionAt", SystemClock.elapsedRealtime());
+            set(f.service, "failureEvidenceAt", SystemClock.elapsedRealtime() - 25_000L);
+            expect((Boolean) call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L),
+                    "confirmed dead engine repair depended on a future poll/cooldown");
+            expect(f.standby.active && f.mux.isOpen() && f.service.ownedSessionSnapshot()[17]
+                    == DevourVpnServiceContract.STATE_ACTIVE, "hard repair lost Connected or TUN ownership");
+        }
+    }
+    private static void clockChangeChecksValidityWhileAsleep() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            long previous = SystemClock.contractOffsetMilliseconds;
+            try {
+                SystemClock.contractOffsetMilliseconds = previous + 300_000L;
+                f.service.sendBroadcastForContract(Intent.ACTION_TIME_CHANGED);
+                expect(!f.mux.isOpen() && f.service.isStoppedForContract(), "clock-change validity event was ignored during sleep");
+            } finally { SystemClock.contractOffsetMilliseconds = previous; }
+        }
+    }
+    private static void destructionUnregistersPowerReceiver() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            expect(f.service.receiverCountForContract() == 1, "missing system power observer");
+            f.service.onDestroy();
+            expect(f.service.receiverCountForContract() == 0, "destruction leaked system power observer");
+            f.service.sendBroadcastForContract(Intent.ACTION_SCREEN_ON);
+            expect(get(f.service, "engineMonitor") == null && get(f.service, "probeMonitor") == null,
+                    "power broadcast revived destroyed service");
+        }
+    }
+    private static void forwardClockObservationShortensTheSingleSleepingAlarm() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            sleep(f);
+            long original = f.validity.deadlineElapsedMilliseconds();
+            set(f.service, "expiryAlarms", new AlarmManager());
+            set(f.service, "expiryIntent", PendingIntent.getService(f.service, 1,
+                    new Intent("app.devour.client.action.EXPIRE.7"), PendingIntent.FLAG_IMMUTABLE));
+            set(f.service, "scheduledExpiryAt", original);
+            expect(f.validity.permits(System.currentTimeMillis() / 1000L + 60L,
+                    SystemClock.elapsedRealtime(), f.validity.bootId, false), "forward clock test expired too early");
+            expect((Boolean) call(f.service, "shortenExpiryLocked", new Class<?>[0])
+                    && AlarmManager.lastTrigger <= original - 59_000L,
+                    "sleep retained a later alarm after a forward wall-clock observation");
+            long shortened = AlarmManager.lastTrigger;
+            call(f.service, "shortenExpiryLocked", new Class<?>[0]);
+            expect(AlarmManager.lastTrigger == shortened && get(f.service, "engineMonitor") == null,
+                    "forward clock event extended deadline or resumed polling");
+        }
+    }
+
+    private static void authenticatedButUnprobedReserveIsNotReady() throws Exception {
+        try (Fixture f = new Fixture()) {
+            set(f.service, "reserveState", 1); set(f.service, "reserveFlags", 1); set(f.service, "reserveEgressAt", -1L);
+            set(f.service, "activeFailureEvidence", true);
+            expect(!(Boolean) call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L), "handshake-only reserve promoted");
+            expect(f.service.ownedSessionSnapshot()[158] == 1 && !f.primary.closed, "unprobed reserve claimed ready");
+        }
+    }
+    private static void promotionPreservesTunForegroundIdentityAndCounters() throws Exception {
+        try (Fixture f = new Fixture()) {
+            byte[] before = f.service.ownedSessionSnapshot();
+            set(f.service, "activeFailureEvidence", true);
+            expect((Boolean) call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L), "ready reserve did not promote");
+            expect(!f.primary.closed, "old port did not retain bounded late-reply drain ownership");
+            call(f.service, "finishRetiredLocked", new Class<?>[] {long.class}, 7L);
+            byte[] after = f.service.ownedSessionSnapshot();
+            expect(f.events.indexOf("standby:activate") < f.events.indexOf("primary:close"), "old port closed before atomic activation");
+            expect(f.mux.isOpen() && !f.events.contains("mux:close") && f.service.isForegroundForContract(), "promotion tore down TUN/foreground");
+            expect(after[100] == 22 && longAt(before, 132) == longAt(after, 132), "promotion lost active identity or epoch");
+            expect(longAt(before, 140) == 110L && longAt(after, 140) == 110L
+                    && longAt(after, 148) == 220L, "promotion duplicated/lost measured totals");
+        }
+    }
+    private static void prePromotionOwnedStopStillStopsTheSameSession() throws Exception {
+        try (Fixture f = new Fixture()) {
+            byte[] before = f.service.ownedSessionSnapshot();
+            set(f.service, "activeFailureEvidence", true);
+            call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L);
+            f.service.stopOwnedSession(before);
+            expect(f.standby.closed && !f.mux.isOpen(), "owned Stop rejected same epoch after invisible promotion");
+        }
+    }
+    private static void fullStopClosesBothPortsBeforeMuxAndFencesLateWork() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.service.stopFromOwner();
+            expect(f.primary.closed && f.standby.closed && !f.mux.isOpen(), "Stop leaked a port or sole TUN");
+            expect(f.events.indexOf("primary:close") < f.events.indexOf("mux:close")
+                    && f.events.indexOf("standby:close") < f.events.indexOf("mux:close"), "Stop closed mux before both engines");
+            call(f.service, "prepareReserve", new Class<?>[] {long.class}, 7L);
+            expect(!(Boolean) call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L)
+                    && !f.mux.isOpen(), "late worker revived stopped owner");
+        }
+    }
+    private static void exitHintAloneKeepsConnected() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.primary.probe = 0; f.primary.entry = 1; f.standby.probe = 0;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(!f.primary.closed && f.mux.isOpen() && f.service.ownedSessionSnapshot()[158] != 2,
+                    "single exit hint disconnected or claimed failed standby ready");
+        }
+    }
+    private static void persistentExitHintCanSelectFreshReserveWithoutDisconnecting() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.primary.probe = 0; f.primary.entry = 1;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(!f.primary.closed, "one exit hint prematurely promoted");
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(f.standby.active && f.mux.isOpen() && f.service.isForegroundForContract(), "persistent exit hint lost connected ownership");
+        }
+    }
+    private static void failedEntryEvidencePromotesFreshReserve() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.primary.probe = 0; f.primary.entry = 0;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(f.standby.active && f.mux.isOpen(), "failed authenticated entry liveness did not promote ready reserve");
+        }
+    }
+    private static void reserveSharesTheExactSignedLeaseWithoutAcquiringIt() throws Exception {
+        try (Fixture f = new Fixture()) {
+            expect((Boolean) call(f.service, "permitsReserve",
+                    new Class<?>[] {DevourMobileProtocolHandoff.Validity.class, boolean.class}, f.validity, true),
+                    "same signed lease could not admit reserve without second acquisition");
+            byte[] other = DevourProtocolHandoffTestFixture.withValidity(DevourProtocolHandoffTestFixture.wrapXrayReality(),
+                    System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime() - 1L);
+            DevourMobileProtocolHandoff decoded = DevourMobileProtocolHandoff.parseOwned(other);
+            try {
+                expect((Boolean) call(f.service, "permitsReserve",
+                        new Class<?>[] {DevourMobileProtocolHandoff.Validity.class, boolean.class}, decoded.validity(), true),
+                        "same signed family with independently sampled anchor rejected");
+                set(f.service, "activeValidity", decoded.validity());
+                expect(!(Boolean) call(f.service, "permitsReserve",
+                        new Class<?>[] {DevourMobileProtocolHandoff.Validity.class, boolean.class}, changedWindow(), true),
+                        "changed signed continuation window admitted reserve");
+            } finally { decoded.close(); }
+        }
+    }
+    private static DevourMobileProtocolHandoff.Validity changedWindow() {
+        byte[] bytes = DevourProtocolHandoffTestFixture.withValidity(DevourProtocolHandoffTestFixture.wrapXrayReality(),
+                System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime());
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putLong(40 + 4 * 8, buffer.getLong(40 + 4 * 8) + 1L);
+        DevourMobileProtocolHandoff decoded = DevourMobileProtocolHandoff.parseOwned(bytes);
+        DevourMobileProtocolHandoff.Validity validity = decoded.validity(); decoded.close(); return validity;
+    }
+    private static void reserveAdmissionExpiryDoesNotPoisonPrimaryContinuation() throws Exception {
+        try (Fixture f = new Fixture()) {
+            long oldOffset = SystemClock.contractOffsetMilliseconds;
+            try {
+                SystemClock.contractOffsetMilliseconds = oldOffset + 101_000L;
+                expect(!(Boolean) call(f.service, "permitsReserve",
+                        new Class<?>[] {DevourMobileProtocolHandoff.Validity.class, boolean.class}, f.validity, true),
+                        "offline admission expiry authorized new reserve");
+                expect(f.validity.permits(System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime(),
+                        f.validity.bootId, false), "reserve admission poisoned valid primary continuation");
+            } finally { SystemClock.contractOffsetMilliseconds = oldOffset; }
+        }
+    }
+    private static void nativeDeathWithoutReserveKeepsBlockedTun() throws Exception {
+        try (Fixture f = new Fixture()) {
+            call(f.service, "dropReserveLocked", new Class<?>[0]);
+            f.primary.healthy = false;
+            call(f.service, "checkPacketEngine", new Class<?>[] {long.class}, 7L);
+            byte[] snapshot = f.service.ownedSessionSnapshot();
+            expect(f.mux.isOpen() && f.service.isForegroundForContract() && !f.service.isStoppedForContract(),
+                    "dead main without ready reserve removed VPN route");
+            expect(snapshot[17] == DevourVpnServiceContract.STATE_STARTING && snapshot[18] == 7,
+                    "blocked TUN ownership was not reported as recovering");
+        }
+    }
+    private static void underlayLossAndResumeKeepTheSameTun() throws Exception {
+        try (Fixture f = new Fixture()) {
+            Network old = f.plan.networks[0];
+            set(f.service, "currentUnderlay", old);
+            call(f.service, "lostUnderlay", new Class<?>[] {Network.class}, old);
+            expect(f.primary.closed && f.standby.closed && f.mux.isOpen(), "underlay loss removed sole TUN or leaked old bound ports");
+            expect(f.service.ownedSessionSnapshot()[18] == 7, "underlay loss did not preserve truthful route ownership");
+            set(f.service, "reserveThread", new Thread());
+            Network successor = new Network();
+            call(f.service, "resumeOnUnderlayLocked", new Class<?>[] {Network.class}, successor);
+            expect(f.plan.networks[0] == successor && f.plan.networks[1] == successor && f.mux.isOpen(),
+                    "validated successor underlay did not reuse the existing TUN");
+        }
+    }
+    private static void deadReserveRetiresWithBoundedRetryBackoff() throws Exception {
+        try (Fixture f = new Fixture()) {
+            set(f.service, "reserveThread", null);
+            f.standby.healthy = false;
+            long before = SystemClock.elapsedRealtime();
+            call(f.service, "checkPacketEngine", new Class<?>[] {long.class}, 7L);
+            expect(f.standby.closed && f.mux.isOpen() && !f.primary.closed, "dead reserve was not independently retired");
+            Field next = DevourVpnService.class.getDeclaredField("nextReserveAttemptAt"); next.setAccessible(true);
+            expect(next.getLong(f.service) >= before + DevourHotReservePolicy.RETRY_INTERVAL_MS,
+                    "dead reserve immediately retried in a health polling loop");
+        }
+    }
+    private static long longAt(byte[] bytes, int offset) { return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getLong(offset); }
+    private static void set(Object target, String name, Object value) throws Exception {
+        Field field = target.getClass().getDeclaredField(name); field.setAccessible(true); field.set(target, value);
+    }
+    private static Object get(Object target, String name) throws Exception {
+        Field field = target.getClass().getDeclaredField(name); field.setAccessible(true); return field.get(target);
+    }
+    private static Object call(Object target, String name, Class<?>[] types, Object... values) throws Exception {
+        Method method = target.getClass().getDeclaredMethod(name, types); method.setAccessible(true); return method.invoke(target, values);
+    }
+    private static void expect(boolean value, String message) { if (!value) throw new AssertionError(message); }
+}

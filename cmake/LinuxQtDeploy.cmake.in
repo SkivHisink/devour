@@ -1,0 +1,21 @@
+# Install-time content passed to qt_generate_deploy_script. These variables
+# also control Qt's QML-plugin RPATH adjustments; explicit call arguments alone
+# do not override QT_DEPLOY_LIB_DIR inside qt_deploy_qml_imports in Qt 6.11.
+set(QT_DEPLOY_LIB_DIR "lib/devour")
+set(QT_DEPLOY_PLUGINS_DIR "lib/devour/plugins")
+set(QT_DEPLOY_QML_DIR "lib/devour/qml")
+qt_deploy_qml_imports(
+    TARGET "@DEVOUR_LINUX_DEPLOY_TARGET@"
+    QML_DIR "${QT_DEPLOY_QML_DIR}"
+    PLUGINS_DIR "${QT_DEPLOY_PLUGINS_DIR}"
+    PLUGINS_FOUND devour_qml_plugins)
+qt_deploy_runtime_dependencies(
+    EXECUTABLE "$<TARGET_FILE:@DEVOUR_LINUX_DEPLOY_TARGET@>"
+    ADDITIONAL_MODULES
+        ${devour_qml_plugins}
+        "$<TARGET_FILE:Qt6::QWaylandIntegrationPlugin>"
+    LIB_DIR "${QT_DEPLOY_LIB_DIR}"
+    PLUGINS_DIR "${QT_DEPLOY_PLUGINS_DIR}"
+    QML_DIR "${QT_DEPLOY_QML_DIR}"
+    NO_TRANSLATIONS)
+# Deliberately omit GENERATE_QT_CONF: the executables embed :/qt/etc/qt.conf.

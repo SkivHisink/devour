@@ -1,0 +1,45 @@
+[Unit]
+Description=Devour privileged agent
+After=dbus.service network-online.target systemd-resolved.service
+Requires=dbus.service
+Wants=network-online.target systemd-resolved.service
+
+[Service]
+Type=dbus
+BusName=app.devour.client.Agent1
+ExecStart=@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent
+User=root
+Group=root
+UMask=0077
+StateDirectory=devour-vpn
+StateDirectoryMode=0700
+RuntimeDirectory=amneziawg
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=control-group
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+# Userspace engines open /dev/net/tun directly. PrivateDevices=yes would hide
+# that node; the device cgroup keeps the exposed host device allowlisted.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/devour-vpn
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

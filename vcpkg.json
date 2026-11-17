@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "devour-app",
+  "version-semver": "0.1.0",
+  "builtin-baseline": "40f3c709db80acf154ac4b17a1f83c564ebd022e",
+  "dependencies": [
+    {
+      "name": "asio",
+      "version>=": "1.32.0"
+    },
+    {
+      "name": "lz4",
+      "version>=": "1.10.0"
+    },
+    {
+      "name": "libssh2",
+      "version>=": "1.11.1#3",
+      "default-features": false,
+      "features": [
+        "openssl"
+      ]
+    },
+    {
+      "name": "nlohmann-json",
+      "version>=": "3.12.0"
+    },
+    {
+      "name": "openssl",
+      "version>=": "3.6.3",
+      "default-features": false
+    }
+  ]
+}

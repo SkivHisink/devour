@@ -1,0 +1,83 @@
+#pragma once
+
+#include <string_view>
+
+namespace devour::app::bootstrap {
+
+inline constexpr std::string_view TargetPlatform =
+    "@DEVOUR_TARGET_PLATFORM@";
+inline constexpr bool MobileTarget = @DEVOUR_TARGET_MOBILE@ != 0;
+inline constexpr bool WindowsAllProtocolRuntimeConfigured =
+    @DEVOUR_WINDOWS_ALL_PROTOCOL_RUNTIME_CONFIGURED@ != 0;
+inline constexpr bool MobileAllProtocolRuntimeConfigured =
+    @DEVOUR_MOBILE_ALL_PROTOCOL_RUNTIME_CONFIGURED@ != 0;
+inline constexpr bool LinuxAllProtocolRuntimeConfigured =
+    @DEVOUR_LINUX_ALL_PROTOCOL_RUNTIME_CONFIGURED@ != 0;
+
+inline constexpr bool ClientLifecycleConfigured =
+    @DEVOUR_CLIENT_LIFECYCLE_CONFIGURED@ != 0;
+
+// Bootstrap addresses are supplied by the access key, never by this binary.
+inline constexpr std::string_view ClientApiDiscovery = "access-key-v2";
+inline constexpr bool ClientApiUdpOnly = @DEVOUR_CLIENT_API_UDP_CONFIGURED@ != 0;
+inline constexpr std::string_view ClientApiUdpHelperRelativePath =
+    "@DEVOUR_CLIENT_API_UDP_HELPER_RELATIVE_PATH@";
+inline constexpr std::string_view ClientApiUdpHelperSha256 =
+    "@DEVOUR_CLIENT_API_UDP_HELPER_SHA256@";
+inline constexpr std::string_view ClientApiTlsTrustMode =
+    "@DEVOUR_CLIENT_API_TLS_TRUST_MODE@";
+inline constexpr std::string_view ClientApiTlsLeafSha256 =
+    "@DEVOUR_CLIENT_API_TLS_LEAF_SHA256@";
+inline constexpr std::string_view ClientApiTlsSpkiSha256 =
+    "@DEVOUR_CLIENT_API_TLS_SPKI_SHA256@";
+
+// The only roots trusted for the Client API. Empty means the platform store is
+// used for a public hostname. Address-origin deployments deliberately require
+// explicit roots in CA mode. The independently configured HTTP/3 leaf-pin
+// mode has no CA bytes and never falls back to this trust store.
+inline constexpr std::string_view ClientApiTrustedCaPem =
+    R"devourpem(@DEVOUR_CLIENT_API_CA_PEM@)devourpem";
+inline constexpr std::string_view ManifestSigningKeyId =
+    "@DEVOUR_MANIFEST_SIGNING_KEY_ID@";
+inline constexpr std::string_view ManifestSigningPublicKeyHex =
+    "@DEVOUR_MANIFEST_SIGNING_PUBLIC_KEY_HEX@";
+// Optional overlap pin. It is trusted together with the current pin and is
+// never populated from network or imported profile content.
+inline constexpr std::string_view ManifestNextSigningKeyId =
+    "@DEVOUR_MANIFEST_NEXT_SIGNING_KEY_ID@";
+inline constexpr std::string_view ManifestNextSigningPublicKeyHex =
+    "@DEVOUR_MANIFEST_NEXT_SIGNING_PUBLIC_KEY_HEX@";
+inline constexpr std::string_view CatalogStateId =
+    "0bf705ee-7c2d-5b47-806a-abcff21107ff";
+inline constexpr std::string_view PackageIdentifier =
+    "@DEVOUR_PACKAGE_IDENTIFIER@";
+inline constexpr std::string_view AppleKeychainServiceNamespace =
+    "@DEVOUR_PACKAGE_IDENTIFIER@.secure-state.v1";
+inline constexpr std::string_view AppleKeychainAccessGroup =
+    "@DEVOUR_APPLE_KEYCHAIN_ACCESS_GROUP@";
+inline constexpr std::string_view LinuxSecretServiceNamespace =
+    "@DEVOUR_PACKAGE_IDENTIFIER@.secure-state.v1";
+inline constexpr std::string_view LinuxAgentServiceName =
+    "app.devour.client.Agent1";
+inline constexpr std::string_view LinuxAgentObjectPath =
+    "/app/devour/client/Agent1";
+inline constexpr std::string_view LinuxAgentInterfaceName =
+    "app.devour.client.Agent1";
+inline constexpr std::string_view LinuxAgentExpectedExecutablePath =
+    "@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent";
+inline constexpr std::string_view LinuxAgentExpectedSha256 =
+    "@DEVOUR_LINUX_AGENT_EXPECTED_SHA256@";
+inline constexpr std::string_view AndroidKeystoreNamespace =
+    "@DEVOUR_PACKAGE_IDENTIFIER@.secure-state.v1";
+inline constexpr bool WindowsAgentIpcConfigured =
+    @DEVOUR_WINDOWS_AGENT_IPC_CONFIGURED@ != 0;
+inline constexpr std::wstring_view WindowsAgentPipeName =
+    LR"devour(@DEVOUR_WINDOWS_AGENT_PIPE_NAME@)devour";
+inline constexpr std::wstring_view WindowsAgentExpectedSid =
+    LR"devour(@DEVOUR_WINDOWS_AGENT_EXPECTED_SID@)devour";
+inline constexpr std::string_view WindowsAgentExpectedSha256 =
+    "@DEVOUR_WINDOWS_AGENT_EXPECTED_SHA256@";
+inline constexpr std::string_view WindowsAgentAdapterGuid =
+    "@DEVOUR_WINDOWS_AGENT_ADAPTER_GUID@";
+
+} // namespace devour::app::bootstrap

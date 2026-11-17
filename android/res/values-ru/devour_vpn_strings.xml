@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="devour_vpn_channel_name">Подключение Devour</string>
+    <string name="devour_vpn_channel_description">Состояние активного подключения Devour</string>
+    <string name="devour_vpn_notification_title">Devour</string>
+    <string name="devour_vpn_notification_text">VPN-защита активна</string>
+    <string name="devour_vpn_disconnect">Отключить</string>
+    <string name="devour_vpn_profile_expired">VPN остановлен: срок профиля подключения истёк или профиль не прошёл проверку. Откройте Devour, чтобы обновить профиль и подключиться снова.</string>
+</resources>

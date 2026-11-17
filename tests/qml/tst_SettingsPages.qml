@@ -1,0 +1,292 @@
+import QtQuick
+import QtTest
+import Devour
+
+TestCase {
+    id: testCase
+    name: "SimpleSettingsPages"
+    when: windowShown
+    width: 440
+    height: 800
+    visible: true
+    property int currentPage: 0
+
+    // The offscreen QPA has no native Windows font database. Geometry checks
+    // must use the same actual UI font as the desktop and PNG harness.
+    FontLoader {
+        id: applicationUiFont
+        source: Qt.platform.os === "windows" ? "file:///C:/Windows/Fonts/segoeui.ttf" : ""
+    }
+
+    QtObject {
+        id: testPreferences
+        property bool launchAtSignInAvailable: true
+        property bool launchAtSignIn: false
+        property bool connectOnStart: false
+        property bool startInTray: false
+        property string language: ""
+        property string diagnosticsFolder: ""
+        function reset() {}
+    }
+
+    RouteSettings {
+        id: route
+        applicationController: testDriver.controller
+        connectionLocked: testDriver.controller.canDisconnect
+        catalogEnforced: testDriver.controller.clientLifecycleConfigured
+        catalogBusy: testDriver.controller.clientCatalogBusy
+        catalogReady: testDriver.controller.clientCatalogReady
+        catalogProtocols: testDriver.controller.clientCatalogProtocols
+    }
+
+    SettingsPage {
+        id: settings
+        anchors.fill: parent
+        visible: testCase.currentPage === 0
+        applicationController: testDriver.controller
+        routeSettings: route
+    }
+    ConnectionPage {
+        id: connection
+        anchors.fill: parent
+        visible: testCase.currentPage === 1
+        routeSettings: route
+    }
+    ApplicationSettingsPage {
+        id: application
+        anchors.fill: parent
+        visible: testCase.currentPage === 2
+        applicationController: testDriver.controller
+        preferences: testPreferences
+    }
+    ActivationPage {
+        id: keys
+        anchors.fill: parent
+        visible: testCase.currentPage === 3
+        applicationController: testDriver.controller
+    }
+
+    function init() {
+        // Activation/exit publications replace arrays reactively. A stale
+        // index must never produce an undefined label during these transitions.
+        failOnWarning(/RouteSettings.*(TypeError|undefined)/)
+        if (Qt.platform.os === "windows") {
+            tryCompare(applicationUiFont, "status", FontLoader.Ready)
+            application.font.family = applicationUiFont.name
+        }
+        currentPage = 0
+        testDriver.reset()
+        testDriver.startLifecycle()
+        tryCompare(testDriver.controller, "clientProfileReady", true)
+        tryCompare(testDriver.controller, "clientLifecycleBusy", false)
+        tryCompare(testDriver.controller, "clientPolicyBusy", false)
+        testDriver.setProtectionIdleFixture()
+        const control = testDriver.controller.protectionController
+        tryCompare(control, "available", true)
+        tryCompare(control, "phase", "idle_open")
+        tryCompare(control, "refreshing", false)
+        route.protocolPinned = false
+        route.protocolIndex = 0
+        route.acceptCurrentProtocolChoice()
+        keys.keyText = ""
+        keys.attempted = false
+    }
+
+    function cleanup() {
+        testDriver.releaseProtectionPoll()
+    }
+
+    function cleanupTestCase() { testDriver.shutdown() }
+
+    function visibleText(item) {
+        if (!item || item.visible === false) return ""
+        let text = item.text === undefined ? "" : String(item.text) + "\n"
+        if (item.placeholderText !== undefined) text += String(item.placeholderText) + "\n"
+        const children = item.children || []
+        for (let index = 0; index < children.length; ++index) text += visibleText(children[index])
+        return text
+    }
+
+    function checkNoWindowsAccounts() {
+        compare(findChild(application, "windowsUsersReloadButton"), null)
+        compare(findChild(application, "windowsUsersApplyButton"), null)
+        const text = visibleText(application)
+        verify(!/S-1-5-|Windows users|Пользователи Windows|C:\\Users\\/i.test(text))
+    }
+
+    function test_settingsAndKeysStaySimpleBeforeActivation() {
+        testDriver.setPairingUnenrolledFixture()
+        tryCompare(testDriver.controller, "clientNeedsAccessKey", true)
+        compare(findChild(settings, "activationSettingsRow"), null)
+        verify(findChild(settings, "applicationSettingsRow").visible)
+        verify(findChild(settings, "connectionSettingsRow").visible)
+        currentPage = 3
+        const text = visibleText(keys)
+        verify(!/\bbot\b|telegram|бот/i.test(text))
+        verify(findChild(keys, "accessKeyField").visible)
+        compare(findChild(keys, "accessKeyField").placeholderText, "Paste the access key")
+    }
+
+    function test_connectionBeforeAndAfterActivation() {
+        currentPage = 1
+        const protocol = findChild(connection, "tunnelProtocolSetting")
+        const choice = findChild(connection, "tunnelProtocolChoice")
+        verify(protocol !== null && protocol.visible)
+        route.protocolPinned = true
+        compare(choice.model.length, 5)
+        const expected = ["wireguard", "amneziawg", "xray", "hysteria2", "openvpn"]
+        for (let index = 0; index < expected.length; ++index) {
+            compare(choice.model[index].catalogCode, expected[index])
+        }
+        verify(choice.visible && choice.enabled)
+        testDriver.setPairingUnenrolledFixture()
+        tryCompare(testDriver.controller, "clientNeedsAccessKey", true)
+        verify(findChild(connection, "connectionActivationHint").visible)
+        for (const name of ["tunnelProtocolSetting", "adaptiveRoutingSetting", "openVpnLanSetting", "customServerSetting"]) {
+            compare(findChild(connection, name).visible, false)
+        }
+        const text = visibleText(connection)
+        verify(!/unavailable|failed|experienced users|catalog|ошиб/i.test(text))
+        compare(testDriver.agentEventCount(), 0)
+    }
+
+    function test_applicationNormalHasMarginsAndNoAccounts() {
+        currentPage = 2
+        const panel = findChild(application, "protectionPanel")
+        const status = findChild(application, "protectionStatusLabel")
+        const strict = findChild(application, "protectionMode_strict")
+        const recovery = findChild(application, "protectionRecoveryActions")
+        verify(panel !== null && status !== null && strict !== null && recovery !== null)
+        wait(0)
+        const point = panel.mapToItem(application, 0, 0)
+        verify(point.x >= 27, "Protection card must keep the page's left margin")
+        verify(point.x + panel.width <= application.width - 27, "Protection card must keep the right margin")
+        verify(status.text.length > 0)
+        compare(status.lineCount, 1)
+        compare(strict.selected, false)
+        compare(recovery.visible, false)
+        checkNoWindowsAccounts()
+        testDriver.setPairingUnenrolledFixture()
+        tryCompare(testDriver.controller, "clientNeedsAccessKey", true)
+        checkNoWindowsAccounts()
+    }
+
+    function test_protectionPollKeepsLayoutAndRecoveryNeedsActualState() {
+        currentPage = 2
+        const control = testDriver.controller.protectionController
+        const panel = findChild(application, "protectionPanel")
+        const status = findChild(application, "protectionStatusLabel")
+        const strict = findChild(application, "protectionMode_strict")
+        const recovery = findChild(application, "protectionRecoveryActions")
+        wait(0)
+        const text = status.text
+        const height = panel.height
+        const strictEnabled = strict.enabled
+        testDriver.holdNextProtectionPoll()
+        testDriver.controller.refreshProtectionStatus()
+        tryVerify(function() { return testDriver.protectionPollEntered() })
+        compare(control.refreshing, true)
+        compare(control.busy, false)
+        compare(control.available, true)
+        compare(status.text, text)
+        compare(panel.height, height)
+        compare(strict.enabled, strictEnabled)
+        compare(recovery.visible, false)
+        testDriver.releaseProtectionPoll()
+        tryCompare(control, "refreshing", false)
+        compare(status.text, text)
+        compare(testDriver.protectionMutationCount(), 0)
+        // An unavailable read alone must not invent recovery controls when
+        // the last authenticated observation was ordinary idle/open.
+        testDriver.setProtectionUnavailable()
+        tryCompare(control, "available", false)
+        tryCompare(control, "refreshing", false)
+        compare(recovery.visible, false)
+        testDriver.setProtectionRecoveryFixture()
+        tryCompare(control, "phase", "recovery_protected")
+        tryCompare(control, "refreshing", false)
+        verify(recovery.visible)
+        testDriver.setProtectionUnavailable()
+        tryCompare(control, "available", false)
+        tryCompare(control, "refreshing", false)
+        // A lost poll must also not hide a real recovery state already known
+        // from an authenticated reply.
+        compare(recovery.visible, true)
+    }
+
+    function test_threeProtectionModesApplyImmediatelyAndSurvivePolling() {
+        currentPage = 2
+        testDriver.setProtectionNoBlockingFixture()
+        const control = testDriver.controller.protectionController
+        tryCompare(control, "mode", "no_blocking")
+        tryCompare(control, "busy", false)
+        const none = findChild(application, "protectionMode_no_blocking")
+        const normal = findChild(application, "protectionMode_normal")
+        const strict = findChild(application, "protectionMode_strict")
+        const warning = findChild(application, "protectionModeExplanation_strict")
+        const coexistenceWarning = findChild(application, "strictModeCoexistenceWarning")
+        verify(none !== null && normal !== null && strict !== null && warning !== null
+               && coexistenceWarning !== null)
+        verify(none.selected && !normal.selected && !strict.selected)
+        verify(warning.text.length > 0 && warning.visible)
+        compare(findChild(application, "strictProtectionSwitch"), null)
+        const before = testDriver.protectionMutationCount()
+        normal.clicked()
+        tryCompare(control, "mode", "normal")
+        tryCompare(control, "busy", false)
+        compare(testDriver.protectionMutationCount(), before + 1)
+        strict.clicked()
+        const confirmation = findChild(application, "strictModeConfirmation")
+        verify(confirmation !== null)
+        tryCompare(confirmation, "opened", true)
+        compare(control.mode, "normal")
+        compare(testDriver.protectionMutationCount(), before + 1)
+        confirmation.reject()
+        tryCompare(confirmation, "opened", false)
+        compare(control.mode, "normal")
+        compare(testDriver.protectionMutationCount(), before + 1)
+        strict.clicked()
+        tryCompare(confirmation, "opened", true)
+        confirmation.accept()
+        tryCompare(control, "mode", "strict")
+        tryCompare(control, "busy", false)
+        verify(coexistenceWarning.visible)
+        compare(testDriver.protectionMutationCount(), before + 2)
+        none.clicked()
+        tryCompare(control, "mode", "no_blocking")
+        tryCompare(control, "busy", false)
+        compare(control.protectedObserved, false)
+        compare(testDriver.protectionMutationCount(), before + 3)
+        compare(coexistenceWarning.visible, false)
+        const modeChoice = findChild(application, "protectionModeChoice")
+        // Mode/busy publish before QtQuick.Layouts finishes hiding the Strict
+        // warning. Capture settled NoBlocking geometry, not the previous mode.
+        verify(waitForPolish(modeChoice), "NoBlocking layout must settle before polling")
+        const height = modeChoice.height
+        testDriver.holdNextProtectionPoll()
+        testDriver.controller.refreshProtectionStatus()
+        tryVerify(function() { return testDriver.protectionPollEntered() })
+        verify(none.selected && normal.enabled && strict.enabled)
+        compare(modeChoice.height, height)
+        testDriver.releaseProtectionPoll()
+        tryCompare(control, "refreshing", false)
+        verify(none.selected)
+        compare(testDriver.protectionMutationCount(), before + 3)
+    }
+
+    function test_disableBlockingRemainsAvailableDuringSlowConnect() {
+        currentPage = 2
+        const control = testDriver.controller.protectionController
+        const before = testDriver.protectionMutationCount()
+        // The driver uses the production runAgentCall nested event loop,
+        // advances the observation clock beyond freshness, and requires the
+        // authenticated fake runtime to receive NoBlocking before Connect
+        // returns. There is no native network or installed service involved.
+        verify(testDriver.disableBlockingDuringSimulatedSlowConnect())
+        tryCompare(control, "mode", "no_blocking")
+        tryCompare(control, "busy", false)
+        compare(control.protectedObserved, false)
+        compare(testDriver.protectionMutationCount(), before + 1)
+        verify(findChild(application, "protectionMode_no_blocking").selected)
+    }
+}

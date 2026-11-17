@@ -1,0 +1,934 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Devour local networks additive API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/local-networks": {
+      "get": {
+        "operationId": "localNetworkList",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "localNetworkCreate",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Create"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/join": {
+      "post": {
+        "operationId": "localNetworkJoin",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Join"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/{network_id}/leave": {
+      "post": {
+        "operationId": "localNetworkLeave",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/{network_id}/kick": {
+      "post": {
+        "operationId": "localNetworkKick",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Kick"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/{network_id}/rotate-invite": {
+      "post": {
+        "operationId": "localNetworkRotateInvite",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/{network_id}/close": {
+      "post": {
+        "operationId": "localNetworkClose",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/local-networks/{network_id}/activation": {
+      "post": {
+        "operationId": "localNetworkActivation",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Activation"
+              }
+            }
+          }
+        },
+        "description": "Submit only after supported_actions explicitly offers activation. HTTP 404 supplies no replacement roster or route authority."
+      }
+    },
+    "/v1/local-networks/{network_id}/rename": {
+      "post": {
+        "operationId": "localNetworkRename",
+        "security": [
+          {
+            "deviceDPoP": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "DPoP",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "in": "path",
+            "name": "network_id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current registry result; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical request"
+          },
+          "401": {
+            "description": "Invalid or replayed device DPoP proof"
+          },
+          "403": {
+            "description": "Premium or network ownership required"
+          },
+          "404": {
+            "description": "Feature disabled or network absent"
+          },
+          "409": {
+            "description": "Invitation, membership or capacity conflict"
+          },
+          "429": {
+            "description": "Rate limited"
+          },
+          "503": {
+            "description": "Fresh authority unavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rename"
+              }
+            }
+          }
+        },
+        "description": "Submit only after supported_actions explicitly offers rename. HTTP 404 supplies no replacement roster or route authority."
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "deviceDPoP": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "DPoP <device access token>; proof binds method/path/token."
+      }
+    },
+    "schemas": {
+      "Create": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entry_code",
+          "name"
+        ],
+        "properties": {
+          "entry_code": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      },
+      "Join": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "invite"
+        ],
+        "properties": {
+          "invite": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      },
+      "Kick": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Empty": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "Member": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "name",
+          "tunnel_addresses",
+          "eligible",
+          "available_on_entry",
+          "online"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tunnel_addresses": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "format": "ipv4"
+            }
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "available_on_entry": {
+            "type": "boolean"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "active": {
+            "type": "boolean",
+            "default": true
+          },
+          "online_known": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "Network": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "entry_code",
+          "owner_device_id",
+          "members"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "entry_code": {
+            "type": "string"
+          },
+          "owner_device_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "eligible": {
+            "type": "boolean"
+          },
+          "members": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            }
+          },
+          "active": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "Result": {
+        "type": "object",
+        "required": [
+          "schema",
+          "networks"
+        ],
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "networks": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "$ref": "#/components/schemas/Network"
+            }
+          },
+          "invite": {
+            "type": "string",
+            "description": "Returned only by create or rotate; never logged."
+          },
+          "invite_expires_at": {
+            "type": "integer"
+          },
+          "invite_uses_left": {
+            "type": "integer"
+          },
+          "network_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "closed": {
+            "type": "boolean"
+          },
+          "supported_actions": {
+            "type": "array",
+            "maxItems": 32,
+            "uniqueItems": true,
+            "description": "Per-operation endpoint offers; missing or empty disables activation and rename. Independent of schema and quota metadata. Unknown bounded tokens grant no known operation.",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[a-z0-9_-]+$"
+            }
+          }
+        }
+      },
+      "Activation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Rename": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      }
+    }
+  }
+}

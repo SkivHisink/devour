@@ -1,0 +1,788 @@
+#include "app/ApplicationVersion.h"
+#include "profile/ClientStoragePaths.h"
+#include "app/ApplicationController.h"
+#include "app/BackgroundMemoryGuard.h"
+#if defined(__ANDROID__)
+#include "app/AndroidDiagnostics.h"
+#include "app/AndroidRoutingRules.h"
+#include "app/RoutingRulesController.h"
+#include "app/AndroidProfileRenewal.h"
+#include <QQmlContext>
+#endif
+#include "app/WindowsUsersRuntime.h"
+#include "app/ClientLifecycleComposition.h"
+#include "app/KeyPoolController.h"
+#include "app/ClientAccounts.h"
+#include "app/SplitTunnelSettings.h"
+#include "client/UpdateProductionTrustConfiguration.h"
+#ifdef DEVOUR_DESKTOP_CLI
+#include "app/AppPreferences.h"
+#include "app/GuiInstanceIdentity.h"
+#include "app/GuiInstanceHealth.h"
+#include "app/OpenVpnComponentReport.h"
+#include "app/SplitTunnelController.h"
+#include "app/RoutingRulesController.h"
+#include "app/ResponsiveTunnelAgent.h"
+#include "app/CommandLine.h"
+#include "app/DesktopDiagnostics.h"
+#endif
+
+#include <QColor>
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QDir>
+#include <QGuiApplication>
+#include <QIcon>
+#include <QImage>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QPointer>
+#include <QElapsedTimer>
+#include <QThread>
+#include <QPalette>
+#include <QLocale>
+#include <QQmlApplicationEngine>
+#include <QScreen>
+#include <QTimer>
+#include <QTranslator>
+#include <QSettings>
+#include <QQmlPropertyMap>
+#include <QStandardPaths>
+#include <QVariant>
+#include <QWindow>
+
+#ifdef _WIN32
+#include "app/CrashCapture.h"
+#define NOMINMAX
+#include <windows.h>
+#include <dwmapi.h>
+#include <shobjidl.h>
+#endif
+
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace {
+
+// The dark theme, expressed once more in the terms the controls themselves
+// understand.
+//
+// Every control in this app draws its own background from Theme.qml but leaves
+// its foreground to the style, and the Basic style takes that from the palette.
+// The default palette is the light one, so unstyled text came out near-black on
+// the dark blue surfaces underneath - the access key was typed into a field
+// that showed nothing back. Setting the palette fixes the foreground everywhere
+// at once instead of per control, which is also why it cannot drift: a control
+// added later inherits it without anyone remembering to.
+//
+// Kept in step with qml/theme/Theme.qml by hand. There are only these few
+// values, and reading them out of QML would mean starting an engine before the
+// palette a window needs at creation time.
+[[nodiscard]] QPalette themedPalette()
+{
+    const QColor background(0x08, 0x0D, 0x16);
+    const QColor surface(0x11, 0x1A, 0x28);
+    const QColor surfaceElevated(0x19, 0x26, 0x3A);
+    const QColor surfaceInteractive(0x22, 0x32, 0x4A);
+    const QColor primary(0x55, 0xF6, 0xB3);
+    const QColor textPrimary(0xF3, 0xF7, 0xFC);
+    const QColor textSecondary(0x9A, 0xAB, 0xC2);
+    const QColor outline(0x2A, 0x3A, 0x52);
+
+    QPalette palette;
+    palette.setColor(QPalette::Window, background);
+    palette.setColor(QPalette::WindowText, textPrimary);
+    palette.setColor(QPalette::Base, surfaceElevated);
+    palette.setColor(QPalette::AlternateBase, surface);
+    palette.setColor(QPalette::Text, textPrimary);
+    palette.setColor(QPalette::PlaceholderText, textSecondary);
+    palette.setColor(QPalette::Button, surfaceElevated);
+    palette.setColor(QPalette::ButtonText, textPrimary);
+    palette.setColor(QPalette::Highlight, primary);
+    palette.setColor(QPalette::HighlightedText, background);
+    palette.setColor(QPalette::ToolTipBase, surface);
+    palette.setColor(QPalette::ToolTipText, textPrimary);
+    palette.setColor(QPalette::Mid, outline);
+    palette.setColor(QPalette::Dark, surfaceInteractive);
+
+    // Disabled has to stay legible: a control the user cannot use still has to
+    // say what it is, or the reason it is unavailable cannot be read either.
+    palette.setColor(
+        QPalette::Disabled, QPalette::Text, textSecondary);
+    palette.setColor(
+        QPalette::Disabled, QPalette::ButtonText, textSecondary);
+    palette.setColor(
+        QPalette::Disabled, QPalette::WindowText, textSecondary);
+    palette.setColor(QPalette::Disabled, QPalette::Button, surface);
+    palette.setColor(QPalette::Disabled, QPalette::Base, surface);
+    return palette;
+}
+
+#ifdef DEVOUR_DESKTOP_CLI
+#ifdef _WIN32
+// The window draws its own frame, which Windows 11 leaves square: a frameless
+// window gets neither the rounded corners nor the border every other window
+// has unless it asks for them. Older Windows ignores the attributes.
+void roundWindowCorners(QWindow* window)
+{
+    const auto handle = reinterpret_cast<HWND>(window->winId());
+    // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2).
+    const DWORD corners = 2;
+    DwmSetWindowAttribute(handle, 33, &corners, sizeof(corners));
+    // DWMWA_BORDER_COLOR (34): the theme's outline, as a COLORREF.
+    const COLORREF border = RGB(0x2A, 0x3A, 0x52);
+    DwmSetWindowAttribute(handle, 34, &border, sizeof(border));
+}
+
+// A pinned app's taskbar button keeps its shortcut's icon whatever the window
+// icon is; the overlay badge is how Windows shows a program's state there.
+// The shield-check while the VPN is connected, nothing otherwise.
+void setTaskbarOverlay(QWindow* window, const bool connected)
+{
+    static const HICON badge = [] {
+        const QImage image(QStringLiteral(":/devour/taskbar-connected-32.png"));
+        return image.isNull() ? HICON{} : image.toHICON();
+    }();
+    ITaskbarList3* taskbar = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&taskbar)))) {
+        return;
+    }
+    if (SUCCEEDED(taskbar->HrInit())) {
+        const auto description = QCoreApplication::translate("TaskbarOverlay", "VPN connected");
+        (void)taskbar->SetOverlayIcon(reinterpret_cast<HWND>(window->winId()),
+            connected ? badge : nullptr,
+            connected ? reinterpret_cast<LPCWSTR>(description.utf16()) : L"");
+    }
+    taskbar->Release();
+}
+
+// Every top-level window's taskbar button follows the VPN. A button exists
+// only while its window is shown (hiding to the tray removes it), so a window
+// shown again gets the current state once Explorer has created its button.
+void followVpnOnTaskbar(const QQmlApplicationEngine& engine,
+                        devour::app::ApplicationController& controller)
+{
+    for (QObject* root : engine.rootObjects()) {
+        auto* window = qobject_cast<QWindow*>(root);
+        if (window == nullptr) {
+            continue;
+        }
+        auto shown = std::make_shared<std::optional<bool>>();
+        const auto apply = [window, &controller, shown](const bool force) {
+            const bool online = controller.online();
+            if (!force && *shown == online) {
+                return;
+            }
+            *shown = online;
+            if (window->isVisible()) {
+                setTaskbarOverlay(window, online);
+            }
+        };
+        QObject::connect(&controller, &devour::app::ApplicationController::connectionChanged,
+            window, [apply] { apply(false); });
+        // Refresh the accessible description even if the VPN state is unchanged.
+        QObject::connect(&controller, &devour::app::ApplicationController::translationChanged,
+            window, [apply] { apply(true); });
+        QObject::connect(window, &QWindow::visibleChanged, window, [window, apply](const bool visible) {
+            if (visible) {
+                QTimer::singleShot(500, window, [apply] { apply(true); });
+            }
+        });
+        apply(true);
+    }
+}
+#endif
+
+// The fixed window height must fit the work area of the monitor the window
+// is on. QML's Screen only offers the whole virtual desktop's available
+// height, so publish the current monitor's own work-area height to the root
+// window (App.qml screenAvailableHeight) and keep it current.
+void followScreenWorkArea(const QQmlApplicationEngine& engine)
+{
+    for (QObject* root : engine.rootObjects()) {
+        auto* window = qobject_cast<QWindow*>(root);
+        if (window == nullptr) {
+            continue;
+        }
+        auto geometryConnection = std::make_shared<QMetaObject::Connection>();
+        const auto publish = [window] {
+            const QScreen* screen = window->screen();
+            window->setProperty("screenAvailableHeight",
+                screen != nullptr ? screen->availableGeometry().height() : 0);
+        };
+        const auto track = [window, geometryConnection, publish](QScreen* screen) {
+            QObject::disconnect(*geometryConnection);
+            if (screen != nullptr) {
+                *geometryConnection = QObject::connect(
+                    screen, &QScreen::availableGeometryChanged, window, publish);
+            }
+            publish();
+        };
+        QObject::connect(window, &QWindow::screenChanged, window, track);
+        track(window->screen());
+    }
+}
+
+void showWindows(const QQmlApplicationEngine& engine)
+{
+    for (QObject* root : engine.rootObjects()) {
+        auto* window = qobject_cast<QWindow*>(root);
+        if (window == nullptr) {
+            continue;
+        }
+        if (window->windowStates().testFlag(Qt::WindowMinimized) ||
+            !window->isVisible()) {
+            window->showNormal();
+        } else {
+            window->show();
+        }
+        window->raise();
+        window->requestActivate();
+    }
+}
+#endif
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+#if defined(__ANDROID__)
+    if (devour::app::isAndroidProfileRenewalInvocation(argc, argv))
+        return devour::app::runAndroidProfileRenewal(argc, argv);
+#endif
+    QGuiApplication app(argc, argv);
+#if defined(__ANDROID__)
+    // The VPN service owns tunnel lifetime. A UI close is never a Stop.
+    app.setQuitOnLastWindowClosed(false);
+#endif
+    QCoreApplication::setOrganizationName(QString::fromLatin1(devour::profile::storage::ClientOrganization.data()));
+    QCoreApplication::setApplicationName(QString::fromLatin1(devour::profile::storage::ClientApplication.data()));
+    // Display only (About, Settings); API requests carry version::String.
+    QCoreApplication::setApplicationVersion(
+        QString::fromLatin1(
+            devour::app::version::Display.data(),
+            static_cast<qsizetype>(
+                devour::app::version::Display.size())));
+
+    QGuiApplication::setPalette(themedPalette());
+#if defined(__ANDROID__)
+    devour::app::AndroidDiagnostics androidDiagnostics;
+#endif
+
+#ifdef DEVOUR_DESKTOP_CLI
+    // The frameless window has no title-bar icon of its own; the taskbar and
+    // Alt+Tab take this one (PNG: built into QtGui, no image plugin needed).
+    {
+        QIcon windowIcon;
+        for (const int size : {16, 24, 32, 48, 64, 256}) {
+            windowIcon.addFile(QStringLiteral(":/devour/app-icon-%1.png").arg(size), QSize(size, size));
+        }
+        QGuiApplication::setWindowIcon(windowIcon);
+    }
+    devour::app::DesktopDiagnostics diagnostics;
+#ifdef _WIN32
+    devour::app::installCrashCapture();
+#endif
+#endif
+#ifdef _WIN32
+    // Each access key on this device has its own directory; the lifecycle
+    // runs on the active one.
+    auto clientAccounts = devour::app::makeClientAccounts();
+    auto clientLifecycleFactory =
+        devour::app::makeClientLifecycleRuntimeFactory(clientAccounts);
+    // Sites that bypass the VPN: resolved by the app, applied by the service.
+    auto splitTunnelSettings = std::make_shared<devour::app::SplitTunnelSettings>();
+    auto vpnAgentFactory =
+        devour::app::makeLocalAgentVpnAgentFactory(splitTunnelSettings);
+#elif defined(__linux__) && !defined(__ANDROID__)
+    auto clientLifecycleFactory =
+        devour::app::makeClientLifecycleRuntimeFactory();
+    // Device routing rules (ROADMAP 19) ride every Connect; Linux has no
+    // other split mode.
+    auto splitTunnelSettings = std::make_shared<devour::app::SplitTunnelSettings>();
+    auto vpnAgentFactory =
+        devour::app::makeLocalAgentVpnAgentFactory(splitTunnelSettings);
+#else
+    auto clientLifecycleFactory =
+        devour::app::makeClientLifecycleRuntimeFactory();
+    auto vpnAgentFactory = devour::app::makeLocalAgentVpnAgentFactory();
+#endif
+    devour::app::ApplicationController applicationController(
+        std::move(clientLifecycleFactory),
+        std::move(vpnAgentFactory),
+        devour::app::makeFailoverPersistenceRuntimeFactory());
+    devour::app::BackgroundMemoryGuard memoryGuard([&applicationController] {
+        applicationController.suspendBackgroundWorkForMemoryLimit();
+    });
+#ifdef DEVOUR_DESKTOP_CLI
+    // The taskbar / Alt+Tab icon follows the VPN like the tray icon does: the
+    // same robot with the shield-check badge while connected.
+    {
+        const auto iconSet = [](const QString& stem) {
+            QIcon icon;
+            for (const int size : {16, 24, 32, 48, 64, 256}) {
+                icon.addFile(QStringLiteral(":/devour/%1-%2.png").arg(stem).arg(size), QSize(size, size));
+            }
+            return icon;
+        };
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged, &app,
+            [&applicationController, plain = iconSet(QStringLiteral("app-icon")),
+             connected = iconSet(QStringLiteral("app-icon-connected")), shownOnline = false]() mutable {
+                const bool online = applicationController.online();
+                if (online == shownOnline) {
+                    return;
+                }
+                shownOnline = online;
+                const QIcon& icon = online ? connected : plain;
+                QGuiApplication::setWindowIcon(icon);
+                for (QWindow* window : QGuiApplication::topLevelWindows()) {
+                    window->setIcon(icon);
+                }
+            });
+    }
+#endif
+    devour::app::ClientMetadataControllerOptions metadataOptions;
+    const auto metadataDirectory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (!metadataDirectory.isEmpty()) {
+        metadataOptions.dismissalSettingsPath = QDir(metadataDirectory).filePath(QStringLiteral("notice-dismissals.ini"));
+    }
+    metadataOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
+    applicationController.configureClientMetadata(std::move(metadataOptions));
+#ifdef _WIN32
+    devour::app::ClientUpdateDiscoveryOptions updateOptions;
+    if (!metadataDirectory.isEmpty() && QDir().mkpath(metadataDirectory)) {
+        updateOptions.settingsPath = QDir(metadataDirectory).filePath(QStringLiteral("update-discovery.ini"));
+    }
+    updateOptions.installedVersion = std::string(devour::client::compiledUpdateInstalledVersion());
+    updateOptions.expectedChannel = std::string(devour::client::compiledUpdateReleaseChannel());
+    updateOptions.trustedUpdateKeys = devour::client::compiledUpdateReleaseKeys();
+    updateOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
+    applicationController.configureUpdateDiscovery(std::move(updateOptions));
+#endif
+    devour::app::ClientSubscriptionControllerOptions subscriptionOptions;
+    subscriptionOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
+#ifdef _WIN32
+    subscriptionOptions.ledgerForScope = [accounts = clientAccounts](const devour::app::SubscriptionControllerScope& scope)
+        -> std::shared_ptr<devour::app::ISubscriptionNotificationLedger> {
+        if (!accounts || accounts->activeId() != scope.opaqueAccountScope) return {};
+        return std::make_shared<devour::app::SubscriptionNotificationLedger>(
+            devour::app::SubscriptionNotificationLedgerOptions{
+                .filePath = accounts->activeDirectory() / "subscription-notifications.json",
+            });
+    };
+#else
+    if (!metadataDirectory.isEmpty()) {
+        subscriptionOptions.ledgerForScope = [metadataDirectory](const devour::app::SubscriptionControllerScope& scope)
+            -> std::shared_ptr<devour::app::ISubscriptionNotificationLedger> {
+            if (!scope.opaqueAccountScope.empty()) return {};
+            return std::make_shared<devour::app::SubscriptionNotificationLedger>(
+                devour::app::SubscriptionNotificationLedgerOptions{
+                    .filePath = std::filesystem::path(QDir(metadataDirectory).filePath(QStringLiteral("subscription-notifications.json")).toStdString()),
+                });
+        };
+    }
+#endif
+    applicationController.configureClientSubscription(std::move(subscriptionOptions));
+    devour::app::DiagnosticsControllerOptions diagnosticsOptions;
+    diagnosticsOptions.copyTicket = [](const QString& ticket) {
+        auto* clipboard = QGuiApplication::clipboard();
+        if (!clipboard) return false;
+        clipboard->setText(ticket, QClipboard::Clipboard);
+        return true;
+    };
+    applicationController.configureDiagnosticsController(std::move(diagnosticsOptions));
+
+#ifdef _WIN32
+    applicationController.setClientAccounts(std::move(clientAccounts));
+    auto keyPool = std::make_unique<devour::app::KeyPoolController>(
+        devour::app::makeKeyPoolControllerOptions());
+    applicationController.setKeyPool(keyPool.get());
+    applicationController.configureWindowsUsers(devour::app::makeWindowsUsersRuntime());
+    // Resolved at each check: the OpenVPN component can add adapters later.
+    applicationController.setOwnedAdapterIdsSource(
+        &devour::app::windowsOwnedAdapterGuids);
+    applicationController.setOpenVpnLanClientFactory(
+        devour::app::makeOpenVpnLanClientFactory());
+#elif defined(__ANDROID__)
+    auto keyPool = std::make_unique<devour::app::KeyPoolController>(
+        devour::app::makeKeyPoolControllerOptions());
+    applicationController.setKeyPool(keyPool.get());
+#endif
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    applicationController.setSessionControlClientFactory(
+        devour::app::makeSessionControlClientFactory());
+#endif
+#if defined(__ANDROID__)
+    // Device routing rules + traffic journal (ROADMAP 18/19): the VPN process
+    // binds the published rules at every engine start.
+    auto androidRoutingRules = std::make_unique<devour::app::RoutingRulesController>(
+        devour::app::RoutingRulesController::Publisher(&devour::app::publishAndroidRoutingRules),
+        devour::app::makeAndroidTrafficJournalClientFactory(),
+        [&applicationController] { return applicationController.canDisconnect(); });
+    {
+        const auto updateRulesProtocol = [&applicationController, rules = androidRoutingRules.get()] {
+            const auto pin = applicationController.managedProtocolPin();
+            const auto active = applicationController.activeProtocol();
+            rules->setProtocol(applicationController.poolSourceActive() || (pin.isEmpty() && active.isEmpty())
+                ? applicationController.selectedPoolProtocol() : (pin.isEmpty() ? active : pin));
+            rules->connectionChanged();
+        };
+        updateRulesProtocol();
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+            androidRoutingRules.get(), updateRulesProtocol);
+        QObject::connect(&applicationController, &devour::app::ApplicationController::keyPoolChanged,
+            androidRoutingRules.get(), updateRulesProtocol);
+    }
+#endif
+
+#ifdef DEVOUR_DESKTOP_CLI
+    // Desktop packages expose a diagnostic CLI. Mobile launch arguments belong
+    // to the OS activity/application lifecycle and must never be interpreted as
+    // an activation command or mirrored into a transcript file.
+    const auto request =
+        devour::app::parseCommandLine(QCoreApplication::arguments());
+    // GUI and --connect share the same saved policy before either can start
+    // a tunnel. Observational/status commands do not start background DNS.
+    std::unique_ptr<devour::app::SplitTunnelController> splitTunnel;
+    std::unique_ptr<devour::app::RoutingRulesController> routingRules;
+    if (request.kind == devour::app::CommandLineRequest::Kind::None ||
+        request.kind == devour::app::CommandLineRequest::Kind::Connect) {
+#ifdef _WIN32
+        splitTunnel = std::make_unique<devour::app::SplitTunnelController>(splitTunnelSettings);
+        const auto updateApplicationProtocol = [&applicationController, controller = splitTunnel.get()] {
+            const auto pin = applicationController.managedProtocolPin();
+            const auto active = applicationController.activeProtocol();
+            const auto pool = applicationController.selectedPoolProtocol();
+            controller->setApplicationProtocol(applicationController.poolSourceActive() || (pin.isEmpty() && active.isEmpty())
+                ? pool : (pin.isEmpty() ? active : pin));
+        };
+        updateApplicationProtocol();
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+            splitTunnel.get(), updateApplicationProtocol);
+        QObject::connect(&applicationController, &devour::app::ApplicationController::keyPoolChanged,
+            splitTunnel.get(), updateApplicationProtocol);
+        splitTunnel->setPolicyAdmission(
+            [&applicationController, splitTunnelSettings,
+             admit = devour::app::makeSplitTunnelPolicyAdmission()](
+                const devour::agent::SplitTunnelPolicy& policy) mutable {
+                const auto& current = splitTunnelSettings->policy();
+                if ((policy.mode != current.mode || policy.applicationsMode != current.applicationsMode ||
+                     policy.executables != current.executables ||
+                     policy.routingRulesEnabled != current.routingRulesEnabled ||
+                     policy.routingFinal != current.routingFinal || policy.routingRules != current.routingRules) &&
+                    applicationController.canDisconnect()) return QStringLiteral("disconnect");
+                // Retained app protection is admitted before a candidate exists.
+                // Every candidate is checked for engine support before Connect/Prepare.
+                const auto result = devour::app::runAgentCall([&] { return admit(policy); });
+                if (result.succeeded()) return QString{};
+                return result.error == devour::agent::LocalAgentError::CapabilityUnavailable ||
+                    result.error == devour::agent::LocalAgentError::ProtocolVersionMismatch
+                    ? QStringLiteral("capability") : QStringLiteral("admission");
+            });
+        // Device routing rules + traffic journal (ROADMAP 18/19). Rules ride
+        // the split policy; the journal has its own authenticated transport.
+        routingRules = std::make_unique<devour::app::RoutingRulesController>(splitTunnel.get(),
+            devour::app::makeTrafficJournalClientFactory(),
+            [&applicationController] { return applicationController.canDisconnect(); });
+        const auto updateRulesProtocol = [&applicationController, rules = routingRules.get()] {
+            const auto pin = applicationController.managedProtocolPin();
+            const auto active = applicationController.activeProtocol();
+            rules->setProtocol(applicationController.poolSourceActive() || (pin.isEmpty() && active.isEmpty())
+                ? applicationController.selectedPoolProtocol() : (pin.isEmpty() ? active : pin));
+            rules->connectionChanged();
+        };
+        updateRulesProtocol();
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+            routingRules.get(), updateRulesProtocol);
+        QObject::connect(&applicationController, &devour::app::ApplicationController::keyPoolChanged,
+            routingRules.get(), updateRulesProtocol);
+#else
+        splitTunnel = std::make_unique<devour::app::SplitTunnelController>(nullptr);
+#if defined(__linux__) && !defined(__ANDROID__)
+        routingRules = std::make_unique<devour::app::RoutingRulesController>(splitTunnelSettings,
+            devour::app::makeTrafficJournalClientFactory(),
+            [&applicationController] { return applicationController.canDisconnect(); });
+        const auto updateRulesProtocol = [&applicationController, rules = routingRules.get()] {
+            const auto pin = applicationController.managedProtocolPin();
+            const auto active = applicationController.activeProtocol();
+            rules->setProtocol(pin.isEmpty() ? active : pin);
+            rules->connectionChanged();
+        };
+        updateRulesProtocol();
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+            routingRules.get(), updateRulesProtocol);
+#endif
+#endif
+        applicationController.setSplitTunnelRefreshCallback([controller=QPointer(splitTunnel.get())] {
+            if (controller) controller->refresh();
+        });
+        QObject::connect(splitTunnel.get(), &devour::app::SplitTunnelController::policyUpdated,
+            &applicationController, &devour::app::ApplicationController::splitTunnelPolicyUpdated);
+        applicationController.refreshSplitTunnelPolicy();
+    }
+    if (request.kind != devour::app::CommandLineRequest::Kind::None) {
+        return devour::app::runCommandLine(request, applicationController);
+    }
+
+    const auto instanceScope = devour::app::currentGuiInstanceScope();
+    QLocalServer instanceServer;
+    if (instanceScope.enabled()) {
+        // Windows includes the account SID and interactive SessionId, so a
+        // shortcut launch shows a tray window only in its own session.
+#ifdef _WIN32
+        AllowSetForegroundWindow(ASFW_ANY);
+#endif
+        auto handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName);
+        using Handoff = devour::app::GuiInstanceHandoff;
+        if (handoff == Handoff::Ready || handoff == Handoff::Starting) return EXIT_SUCCESS;
+        if (handoff == Handoff::Recovery)
+            handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName,
+                devour::app::GuiInstanceRequest::Restart);
+        if (handoff == Handoff::Closing) {
+            // The primary closes itself after its ACK; never kill another GUI
+            // or remove a live endpoint to manufacture a successful launch.
+            QElapsedTimer deadline; deadline.start();
+            do {
+                QThread::msleep(50);
+                handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName,
+                    devour::app::GuiInstanceRequest::Show, 100);
+            } while (handoff != Handoff::Missing && deadline.elapsed() < 3000);
+        }
+        if (handoff != Handoff::Missing) {
+            qWarning("single-instance handoff did not acknowledge a ready instance");
+            return EXIT_FAILURE;
+        }
+        instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+        if (!instanceServer.listen(instanceScope.serverName)) {
+            // Remove only an endpoint proven absent above. A concurrent/live
+            // listener is never displaced, including an unresponsive one.
+            if (devour::app::requestGuiInstanceHealth(instanceScope.serverName) != Handoff::Missing)
+                return EXIT_FAILURE;
+            QLocalServer::removeServer(instanceScope.serverName);
+            if (!instanceServer.listen(instanceScope.serverName)) {
+                qWarning("single-instance endpoint unavailable");
+                return EXIT_FAILURE;
+            }
+        }
+    } else {
+        // Fixed, bounded diagnostic: no account, SID or endpoint is logged.
+        qWarning("single-instance identity unavailable; opening local GUI without handoff");
+    }
+#endif
+
+    QQmlApplicationEngine engine;
+#if defined(__ANDROID__)
+    engine.rootContext()->setContextProperty(QStringLiteral("androidDiagnostics"), &androidDiagnostics);
+#endif
+#ifdef DEVOUR_DESKTOP_CLI
+    devour::app::AppPreferences preferences(
+        request.atSignIn && !instanceScope.requiresVisibleWindow());
+    // Before the window exists, so it opens in the chosen language.
+    preferences.attachEngine(&engine);
+    const auto synchronizeMetadataLocale = [&applicationController, &preferences] {
+        const auto selected = preferences.effectiveLanguage();
+        // Keep the deployed metadata API's locale contract unchanged. Hindi
+        // and Spanish UI text is local; operator content uses English.
+        const auto metadataLocale = selected == QStringLiteral("hi") || selected == QStringLiteral("es")
+            ? QStringLiteral("en") : selected;
+        qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(metadataLocale);
+        qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(metadataLocale);
+    };
+    synchronizeMetadataLocale();
+    QObject::connect(&preferences, &devour::app::AppPreferences::languageChanged,
+        &applicationController, synchronizeMetadataLocale);
+    QObject::connect(&preferences, &devour::app::AppPreferences::languageChanged,
+        &applicationController, &devour::app::ApplicationController::retranslate);
+    devour::app::OpenVpnComponentReport openVpnComponent;
+    QObject::connect(
+        &instanceServer,
+        &QLocalServer::newConnection,
+        &app,
+        [&instanceServer, &engine, &applicationController, &app] {
+            while (QLocalSocket* peer =
+                       instanceServer.nextPendingConnection()) {
+                devour::app::serveGuiInstanceHealth(peer,
+                    [peer, &engine, &applicationController, &app](devour::app::GuiInstanceRequest request) {
+                        using Health = devour::app::GuiInstanceHealth;
+                        const bool recovering = !applicationController.clientProfileReady() &&
+                            (applicationController.canResetLocalKeys() ||
+                             applicationController.clientLifecycleState() == QStringLiteral("recovery_required"));
+                        if (request == devour::app::GuiInstanceRequest::Restart && recovering &&
+                            !applicationController.canDisconnect() && !applicationController.busy() &&
+                            !applicationController.clientLifecycleBusy()) {
+                            QObject::connect(peer, &QLocalSocket::disconnected, &app,
+                                [] { QCoreApplication::quit(); });
+                            return Health::Closing;
+                        }
+                        showWindows(engine);
+                        if (applicationController.busy() || applicationController.clientLifecycleBusy())
+                            return Health::Starting;
+                        return recovering ? Health::Recovery : Health::Ready;
+                    });
+            }
+        });
+#endif
+    // Android has no desktop preferences object, only the language choice:
+    // empty follows the system display language. The same bundled catalogs
+    // are installed before the first QML window and again on every change,
+    // rather than translating only metadata returned by the API.
+#ifdef Q_OS_ANDROID
+    QTranslator androidTranslator;
+    bool androidTranslationInstalled = false;
+    QSettings androidSettings;
+    const auto androidSupportedLanguage = [](const QString& language) {
+        return language.isEmpty() || language == QStringLiteral("en")
+            || language == QStringLiteral("ru") || language == QStringLiteral("de")
+            || language == QStringLiteral("fr") || language == QStringLiteral("hi")
+            || language == QStringLiteral("zh") || language == QStringLiteral("es");
+    };
+    QString androidStoredLanguage = androidSettings.value(QStringLiteral("app/language")).toString();
+    if (!androidSupportedLanguage(androidStoredLanguage)) androidStoredLanguage.clear();
+    QQmlPropertyMap androidLanguagePreference;
+    androidLanguagePreference.insert(QStringLiteral("language"), androidStoredLanguage);
+    const auto applyAndroidLanguage = [&](const QString& selected) {
+        QString androidUiLanguage = selected;
+        if (androidUiLanguage.isEmpty()) {
+            const QStringList androidDisplayLanguages = QLocale::system().uiLanguages();
+            const QLocale androidDisplayLocale(androidDisplayLanguages.isEmpty()
+                ? QStringLiteral("ru") : androidDisplayLanguages.constFirst());
+            switch (androidDisplayLocale.language()) {
+            case QLocale::English: androidUiLanguage = QStringLiteral("en"); break;
+            case QLocale::German: androidUiLanguage = QStringLiteral("de"); break;
+            case QLocale::French: androidUiLanguage = QStringLiteral("fr"); break;
+            case QLocale::Hindi: androidUiLanguage = QStringLiteral("hi"); break;
+            case QLocale::Chinese: androidUiLanguage = QStringLiteral("zh"); break;
+            case QLocale::Spanish: androidUiLanguage = QStringLiteral("es"); break;
+            default: androidUiLanguage = QStringLiteral("ru"); break;
+            }
+        }
+        if (androidTranslationInstalled) {
+            QCoreApplication::removeTranslator(&androidTranslator);
+            androidTranslationInstalled = false;
+        }
+        QLocale::setDefault(QLocale(androidUiLanguage));
+        androidTranslationInstalled = androidTranslator.load(
+                QStringLiteral(":/devour/i18n/devour_%1.qm").arg(androidUiLanguage))
+            && QCoreApplication::installTranslator(&androidTranslator);
+        applicationController.retranslate();
+        engine.retranslate();
+        qInfo("DevourUi code=110 language=%s catalog=%d chosen=%d",
+            qPrintable(androidUiLanguage), androidTranslationInstalled ? 1 : 0,
+            selected.isEmpty() ? 0 : 1);
+        const QString androidMetadataLanguage = androidUiLanguage == QStringLiteral("hi")
+                || androidUiLanguage == QStringLiteral("es")
+            ? QStringLiteral("en") : androidUiLanguage;
+        qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(androidMetadataLanguage);
+        qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(androidMetadataLanguage);
+    };
+    applyAndroidLanguage(androidStoredLanguage);
+    // QML writes the property; unsupported values snap back to the stored one.
+    QObject::connect(&androidLanguagePreference, &QQmlPropertyMap::valueChanged, &app,
+        [&](const QString& key, const QVariant& value) {
+            if (key != QStringLiteral("language")) return;
+            const QString selected = value.toString();
+            if (!androidSupportedLanguage(selected)) {
+                androidLanguagePreference.insert(QStringLiteral("language"),
+                    androidSettings.value(QStringLiteral("app/language")).toString());
+                return;
+            }
+            androidSettings.setValue(QStringLiteral("app/language"), selected);
+            androidSettings.sync();
+            applyAndroidLanguage(selected);
+        });
+    engine.rootContext()->setContextProperty(
+        QStringLiteral("androidLanguagePreference"), &androidLanguagePreference);
+#elif !defined(DEVOUR_DESKTOP_CLI)
+    // Other platforms without desktop preferences retain their metadata policy.
+    qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(
+        QLocale::system().language() == QLocale::Russian ? QStringLiteral("ru") : QStringLiteral("en"));
+    qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(
+        QLocale::system().language() == QLocale::Russian ? QStringLiteral("ru") : QStringLiteral("en"));
+#endif
+    engine.setInitialProperties({
+        {QStringLiteral("suppressAutoConnect"),
+#ifdef DEVOUR_DESKTOP_CLI
+            request.afterInstall
+#else
+            false
+#endif
+        },
+        {
+            QStringLiteral("applicationController"),
+            QVariant::fromValue(static_cast<QObject*>(&applicationController)),
+        },
+#ifdef DEVOUR_DESKTOP_CLI
+        {
+            QStringLiteral("preferences"),
+            QVariant::fromValue(static_cast<QObject*>(&preferences)),
+        },
+        {
+            QStringLiteral("splitTunnel"),
+            QVariant::fromValue(static_cast<QObject*>(splitTunnel.get())),
+        },
+        {
+            QStringLiteral("routingRules"),
+            QVariant::fromValue(static_cast<QObject*>(routingRules.get())),
+        },
+        {
+            QStringLiteral("openVpnComponent"),
+            QVariant::fromValue(static_cast<QObject*>(&openVpnComponent)),
+        },
+#endif
+#if defined(__ANDROID__)
+        {
+            QStringLiteral("routingRules"),
+            QVariant::fromValue(static_cast<QObject*>(androidRoutingRules.get())),
+        },
+#endif
+    });
+    QObject::connect(
+        &engine,
+        &QQmlApplicationEngine::objectCreationFailed,
+        &app,
+        []() { QCoreApplication::exit(EXIT_FAILURE); },
+        Qt::QueuedConnection);
+#ifdef _WIN32
+    // All composition and locale wiring is complete. The lifecycle worker
+    // can validate/stage the cached profile while the GUI thread loads QML.
+    applicationController.startClientLifecycle();
+#endif
+    engine.loadFromModule(QStringLiteral("Devour"), QStringLiteral("App"));
+#ifdef DEVOUR_DESKTOP_CLI
+    followScreenWorkArea(engine);
+#endif
+#if defined(DEVOUR_DESKTOP_CLI) && defined(_WIN32)
+    for (QObject* root : engine.rootObjects()) {
+        if (auto* window = qobject_cast<QWindow*>(root)) {
+            roundWindowCorners(window);
+        }
+    }
+    followVpnOnTaskbar(engine, applicationController);
+#endif
+#ifndef _WIN32
+    QTimer::singleShot(0, &applicationController, [&applicationController] {
+        applicationController.startClientLifecycle();
+    });
+#endif
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged,
+        &applicationController, [&applicationController](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive)
+                applicationController.retryClientLifecycleInitialization();
+        });
+#ifdef Q_OS_ANDROID
+    const auto updateAndroidActivity = [&applicationController, &memoryGuard](const Qt::ApplicationState state) {
+        const bool active = state == Qt::ApplicationActive;
+        applicationController.setMobileApplicationActive(active);
+        memoryGuard.setApplicationActive(active);
+    };
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged,
+        &applicationController, updateAndroidActivity);
+    updateAndroidActivity(app.applicationState());
+#endif
+
+    return app.exec();
+}

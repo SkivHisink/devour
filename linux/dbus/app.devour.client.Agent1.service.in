@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=app.devour.client.Agent1
+Exec=@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent
+User=root
+SystemdService=devour-vpn-agent.service

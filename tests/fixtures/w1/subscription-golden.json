@@ -1,0 +1,40 @@
+{
+  "audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "expires_at": "2026-10-08T12:05:00Z",
+  "issued_at": "2026-10-08T12:00:00Z",
+  "kind": "devour-subscription",
+  "schema": 2,
+  "signature": {
+    "alg": "ed25519",
+    "canonicalization": "devour-json-v1",
+    "key_id": "rfc8032-w1-c4-c5-test",
+    "value": "XV5Zhi/DCIq0PCbArOVlnX/RjgRc8Jr0jL1BSQtfwqx844tK+6q7jKIbG92IG1WIA98zAY8jJYpirUqNMrKxDQ=="
+  },
+  "source_publication_version": 0,
+  "source_revision": 0,
+  "subscription": {
+    "as_of": "2026-10-08T12:00:00Z",
+    "auto_renew": true,
+    "device_limit": 3,
+    "entitlement_state": "active",
+    "expires_at": "2026-10-11T12:00:00Z",
+    "grace_until": "2026-10-12T12:00:00Z",
+    "plan": {
+      "title_b64": "0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==",
+      "titles_b64": {
+        "de": "VGVzdHRhcmlm",
+        "en": "Rml4dHVyZSBwbGFu",
+        "fr": "Rm9yZmFpdCBleGVtcGxl",
+        "ru": "0KPRh9C10LHQvdGL0Lkg0YLQsNGA0LjRhA==",
+        "zh": "5rWL6K+V5aWX6aSQ"
+      }
+    },
+    "renew_url": "https://t.me/fixture_bot?start=topup_fixture",
+    "traffic": {
+      "device_used_bytes": 268435456,
+      "limit_bytes": 10737418240,
+      "used_bytes": 1073741824
+    }
+  },
+  "version": 45
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "devour.release-security-pins.v1",
+  "syftVersion": "1.50.0",
+  "syftBinarySha256": "22f2b95baf524d45ad16b0ad5cdeb200c4b8a816493768cec50e4682b1f24b0e",
+  "grypeVersion": "0.117.0",
+  "grypeBinarySha256": "b0b47eded8a2a69eeea216c9f6b227d4c4969e2da9fae19eecfe8746979f5ea3",
+  "grypeDatabaseSchema": "v6.1.9",
+  "grypeDatabaseBuilt": "2026-09-22T06:30:41Z",
+  "grypeDatabaseSha256": "972de542534d3461cc3c3849a37a3f917b823de3b9c367e289db0d163519b42b",
+  "failSeverity": "high"
+}

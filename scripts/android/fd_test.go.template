@@ -1,0 +1,94 @@
+package fdtests
+
+import (
+	"errors"
+	"testing"
+)
+
+type Device interface{}
+type Event int
+type NativeTun struct {
+	tunFile *ownedFile
+	events chan Event
+	errors chan error
+	tcpGROTable, udpGROTable interface{}
+	toWrite []int
+}
+func newTCPGROTable() interface{} { return nil }
+func newUDPGROTable() interface{} { return nil }
+func (*NativeTun) Name() (string, error) { return "tun0", simulation.nameError }
+func (*NativeTun) initFromFlags(string) error { return simulation.flagsError }
+var conn = struct{ IdealBatchSize int }{128}
+
+type descriptorSlot struct { open bool; closes int }
+type ownedFile struct { finalizerPending bool }
+var simulation struct {
+	slot descriptorSlot
+	files []*ownedFile
+	newFileNil bool
+	nonblockError, nameError, flagsError error
+}
+
+func (file *ownedFile) Close() error {
+	// os.File.Close clears its finalizer. The model explicitly exercises fd
+	// recycling and a later finalizer sweep to catch raw-close ownership bugs.
+	file.finalizerPending = false
+	simulation.slot.open = false
+	simulation.slot.closes++
+	return nil
+}
+var os = struct {
+	ErrInvalid error
+	NewFile func(uintptr, string) *ownedFile
+}{errors.New("invalid fd"), func(uintptr, string) *ownedFile {
+	if simulation.newFileNil { return nil }
+	file := &ownedFile{finalizerPending: true}
+	simulation.files = append(simulation.files, file)
+	return file
+}}
+var unix = struct { SetNonblock func(int, bool) error }{
+	func(int, bool) error { return simulation.nonblockError },
+}
+
+@FACTORY@
+
+func TestFactoryErrorConsumesDescriptorAndCancelsFinalizer(t *testing.T) {
+	failure := errors.New("injected initialization failure")
+	for _, stage := range []string{"setnonblock", "name-ioctl", "flags-ioctl"} {
+		t.Run(stage, func(t *testing.T) {
+			simulation.slot = descriptorSlot{open: true}
+			simulation.files = nil
+			simulation.newFileNil = false
+			simulation.nonblockError, simulation.nameError, simulation.flagsError = nil, nil, nil
+			switch stage {
+			case "setnonblock": simulation.nonblockError = failure
+			case "name-ioctl": simulation.nameError = failure
+			case "flags-ioctl": simulation.flagsError = failure
+			}
+			device, name, err := CreateUnmonitoredTUNFromFD(19)
+			if device != nil || name != "" || err != failure { t.Fatal("failure was not preserved") }
+			if simulation.slot.open || simulation.slot.closes != 1 { t.Fatal("failed factory leaked fd or closed it twice") }
+			// Another resource now holds recycled fd 19. A deferred os.File
+			// finalizer from the failed factory must never close the new owner.
+			simulation.slot = descriptorSlot{open: true}
+			for _, file := range simulation.files {
+				if file.finalizerPending { _ = file.Close() }
+			}
+			if !simulation.slot.open || simulation.slot.closes != 0 { t.Fatal("late finalizer closed recycled descriptor") }
+		})
+	}
+}
+
+func TestFactoryInvalidDescriptorAndSuccessTransfer(t *testing.T) {
+	simulation.newFileNil = true
+	simulation.slot = descriptorSlot{}
+	device, name, err := CreateUnmonitoredTUNFromFD(-1)
+	if device != nil || name != "" || err != os.ErrInvalid || simulation.slot.closes != 0 { t.Fatal("invalid descriptor branch") }
+	simulation.newFileNil = false
+	simulation.nonblockError, simulation.nameError, simulation.flagsError = nil, nil, nil
+	simulation.slot = descriptorSlot{open: true}
+	device, name, err = CreateUnmonitoredTUNFromFD(19)
+	if err != nil || device == nil || name != "tun0" || !simulation.slot.open || simulation.slot.closes != 0 { t.Fatal("success did not transfer ownership") }
+	_ = device.(*NativeTun).tunFile.Close()
+	if simulation.slot.open || simulation.slot.closes != 1 { t.Fatal("TUN owner did not release descriptor exactly once") }
+}

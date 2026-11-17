@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <Property Id="DEVOUR_SETUP_LAUNCHES_APP" Value="0" Secure="yes"/>
+        <CustomActionRef Id="DevourValidateCanonicalRoot"/>
+        <CustomActionRef Id="DevourReportInstallFailure"/>
+        <!-- The shared query-only native guard recomputes directory authority
+             before costing in BOTH sequences. AppSearch results are not authority. -->
+        <InstallUISequence>
+            <Show Dialog="PrepareDlg" Before="FindRelatedProducts"/>
+            <CostInitialize Sequence="800"/>
+        </InstallUISequence>
+        <InstallExecuteSequence>
+            <CostInitialize Sequence="800"/>
+        </InstallExecuteSequence>
+        <StandardDirectory Id="DesktopFolder"/>
+        <StandardDirectory Id="ProgramMenuFolder"/>
+
+        <DirectoryRef Id="DesktopFolder">
+            <Component
+                Id="DevourDesktopShortcutComponent"
+                Guid="5C02332A-4EDF-5567-AC9F-AA64F4A7D813">
+                <Shortcut
+                    Id="DevourDesktopShortcut"
+                    Name="Devour"
+                    Description="Launch Devour"
+                    Target="[INSTALL_ROOT]bin\Devour.exe"
+                    WorkingDirectory="CM_DP_bin"
+                    Icon="ProductIcon.ico"
+                    IconIndex="0"/>
+                <RegistryValue
+                    Root="HKLM"
+                    Key="Software\Devour\Devour"
+                    Name="DesktopShortcut"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes"/>
+            </Component>
+        </DirectoryRef>
+
+        <!-- Start menu entry, so the app is found by Windows search and can be
+             pinned by the user (installers cannot pin to Start or the taskbar). -->
+        <DirectoryRef Id="ProgramMenuFolder">
+            <Component
+                Id="DevourStartMenuShortcutComponent"
+                Guid="3F40BAE3-0FA5-549A-A865-63E896D7EE67">
+                <Shortcut
+                    Id="DevourStartMenuShortcut"
+                    Name="Devour"
+                    Description="Launch Devour"
+                    Target="[INSTALL_ROOT]bin\Devour.exe"
+                    WorkingDirectory="CM_DP_bin"
+                    Icon="ProductIcon.ico"
+                    IconIndex="0"/>
+                <RegistryValue
+                    Root="HKLM"
+                    Key="Software\Devour\Devour"
+                    Name="StartMenuShortcut"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes"/>
+            </Component>
+        </DirectoryRef>
+
+        <!-- Related-product wording uses FindRelatedProducts only. The same
+             package still uses WixUI's normal Repair/Remove maintenance pages. -->
+        <Property Id="DEVOUR_SETUP_CAPTION" Value="!(bind.property.ProductName) Setup"/>
+        <Property Id="DEVOUR_WELCOME_HEADING" Value="Please read the !(bind.property.ProductName) License Agreement"/>
+        <Property Id="DEVOUR_INSTALL_BUTTON" Value="&amp;Install"/>
+        <SetProperty
+            Id="DEVOUR_SETUP_CAPTION"
+            Action="DevourCaptionUpdate"
+            Value="[ProductName] Update"
+            After="FindRelatedProducts"
+            Sequence="ui"
+            Condition="WIX_UPGRADE_DETECTED"/>
+        <SetProperty
+            Id="DEVOUR_WELCOME_HEADING"
+            Action="DevourHeadingUpdate"
+            Value="Update [ProductName] to version [ProductVersion]"
+            After="FindRelatedProducts"
+            Sequence="ui"
+            Condition="WIX_UPGRADE_DETECTED"/>
+        <SetProperty
+            Id="DEVOUR_INSTALL_BUTTON"
+            Action="DevourButtonUpdate"
+            Value="&amp;Update"
+            After="FindRelatedProducts"
+            Sequence="ui"
+            Condition="WIX_UPGRADE_DETECTED"/>
+
+        <!-- Optional "Launch Devour" checkbox on the final page. The action
+             runs from the UI sequence, i.e. as the unelevated installing user,
+             never from the elevated execute sequence. -->
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Devour"/>
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1"/>
+        <CustomAction
+            Id="DevourLaunchApplication"
+            Directory="CM_DP_bin"
+            ExeCommand="&quot;[INSTALL_ROOT]bin\Devour.exe&quot;"
+            Execute="immediate"
+            Impersonate="yes"
+            Return="asyncNoWait"/>
+        <UI>
+            <Publish
+                Dialog="ExitDialog"
+                Control="Finish"
+                Event="DoAction"
+                Value="DevourLaunchApplication"
+                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT REMOVE"/>
+        </UI>
+
+        <Property Id="DEVOUR_ENABLE_OPENVPN" Value="0" Secure="yes"/>
+        <Property Id="DEVOUR_OPENVPN_FAILURE_HEX" Secure="yes" Hidden="yes"/>
+        <Launch Condition="DEVOUR_ENABLE_OPENVPN = &quot;0&quot; OR DEVOUR_ENABLE_OPENVPN = &quot;1&quot;"
+            Message="RB_OPENVPN_SETUP_PROPERTY: DEVOUR_ENABLE_OPENVPN must be 0 or 1."/>
+
+        <!-- The privileged VPN service is part of the installation: installed
+             or reprovisioned (also on Repair) after the files are in place, as
+             LocalSystem, bound to the installing user. Setup.exe installs the
+             pinned OpenVPN MSI first; this MSI only uses that existing runtime.
+             Direct MSI updates retain the previously selected protocols. -->
+        <!-- WixQuietExec runs the command without a console window and copies
+             its output into the Windows Installer log. The command reaches the
+             deferred action as CustomActionData (property of the same Id). -->
+        <!-- Overwrite modified/unversioned scripts before cached old actions.
+             Force in execute sequence too, so a CLI override cannot retain old
+             script bytes. This also binds repair to the current package. -->
+        <Property Id="REINSTALLMODE" Value="amus"/>
+        <SetProperty Id="REINSTALLMODE" Action="DevourForceCurrentPayload"
+            Value="amus" Before="CostFinalize" Sequence="execute"
+            Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+        <!-- Register compensation before MSI file operations so it executes
+             after Windows Installer restores the previous GUI/scripts. The
+             first deferred stage durably retains the complete pinned bridge
+             and immutable first baseline before any private/SCM/network change.
+             An absent transaction means no private mutation ever began. -->
+        <SetProperty Id="DevourRollbackInstallerTransaction" Value="[DevourInstallAttempt]"
+            Before="DevourRollbackInstallerTransaction" Sequence="execute"
+            Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+        <CustomAction Id="DevourRollbackInstallerTransaction" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourRollbackInstallerTransaction" Execute="rollback"
+            Impersonate="no" Return="check"/>
+        <!-- Stage/cut over on upgrades before cached .46 removal. On failure
+             no old-tree rollback is executed. The protected bridge survives.
+             Cached .46 cleanup may then stop the new service; the final action
+             below reprovisions/restarts it after RemoveExistingProducts. -->
+        <!-- A protected directory alone does not prove an existing script leaf.
+             These query-only deferred guards run after InstallFiles actually
+             executes, before any SYSTEM script (also maintenance/uninstall).
+             CAData is a private value recreated by the execute root guard. -->
+        <SetProperty Id="DevourStageScriptGuard" Value="[DevourCanonicalGuiRoot]"
+            Before="DevourStageScriptGuard" Sequence="execute"
+            Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;"/>
+        <CustomAction Id="DevourStageScriptGuard" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourVerifyScriptLeaves" Execute="deferred" Impersonate="no" Return="check"/>
+        <SetProperty Id="DevourFinalScriptGuard" Value="[DevourCanonicalGuiRoot]"
+            Before="DevourFinalScriptGuard" Sequence="execute" Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+        <CustomAction Id="DevourFinalScriptGuard" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourVerifyScriptLeaves" Execute="deferred" Impersonate="no" Return="check"/>
+        <SetProperty Id="DevourPrepareScriptGuard" Value="[DevourCanonicalGuiRoot]"
+            Before="DevourPrepareScriptGuard" Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE"/>
+        <CustomAction Id="DevourPrepareScriptGuard" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourVerifyScriptLeaves" Execute="deferred" Impersonate="no" Return="check"/>
+        <SetProperty Id="DevourStageRelocation"
+            Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
+            Before="DevourStageRelocation" Sequence="execute"
+            Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;0&quot;"/>
+        <SetProperty Id="DevourStageRelocation" Action="DevourStageRelocationOpenVpn"
+            Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -EnableExistingOpenVpn -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
+            Before="DevourStageRelocation" Sequence="execute"
+            Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;1&quot;"/>
+        <CustomAction Id="DevourStageRelocation" BinaryRef="Wix4UtilCA_X64"
+            DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check"/>
+        <SetProperty
+            Id="DevourProvisionService"
+            Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
+            Before="DevourProvisionService"
+            Sequence="execute"
+            Condition="NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;0&quot;"/>
+        <SetProperty Id="DevourProvisionService" Action="DevourProvisionServiceOpenVpn"
+            Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -EnableExistingOpenVpn -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
+            Before="DevourProvisionService" Sequence="execute"
+            Condition="NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;1&quot;"/>
+        <CustomAction
+            Id="DevourProvisionService"
+            BinaryRef="Wix4UtilCA_X64"
+            DllEntry="WixQuietExec"
+            Execute="deferred"
+            Impersonate="no"
+            Return="check"/>
+        <!-- Commit script actions execute only when Windows Installer commits
+             the completed installation. Neither deferred provisioning stage
+             is allowed to freeze terminal success before this boundary. -->
+        <SetProperty Id="DevourCommitInstallSuccess"
+            Value="[DevourInstallAttempt]"
+            Before="DevourCommitInstallSuccess" Sequence="execute" Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+        <CustomAction Id="DevourCommitInstallSuccess" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourCommitInstallerTransaction" Execute="commit" Impersonate="no" Return="check"/>
+        <!-- The cached installed package must clean the new standby state before
+             an older major-upgrade package replaces its executable or scripts. -->
+        <SetProperty
+            Id="DevourPrepareRollbackState"
+            Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]provision-agent.ps1&quot; -PrepareRollbackStateOnly -InstallAttemptId [DevourInstallAttempt]"
+            Before="DevourPrepareRollbackState"
+            Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE"/>
+        <CustomAction
+            Id="DevourPrepareRollbackState"
+            BinaryRef="Wix4UtilCA_X64"
+            DllEntry="WixQuietExec"
+            Execute="deferred"
+            Impersonate="no"
+            Return="check"/>
+        <!-- Full uninstall prepares only a reversible stop before RemoveFiles.
+             A private pinned bridge and original SCM snapshot survive MSI file
+             removal. Its rollback restores the previous service/start state.
+             All irreversible owned cleanup runs only after MSI COMMIT. -->
+        <SetProperty Id="DevourRollbackUninstallTransaction" Value="[DevourInstallAttempt]"
+            Before="DevourRollbackUninstallTransaction" Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+        <CustomAction Id="DevourRollbackUninstallTransaction" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourRollbackUninstallTransaction" Execute="rollback" Impersonate="no" Return="check"/>
+        <SetProperty Id="DevourPrepareUninstallTransaction" Value="[DevourInstallAttempt]"
+            Before="DevourPrepareUninstallTransaction" Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+        <CustomAction Id="DevourPrepareUninstallTransaction" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourPrepareUninstallTransaction" Execute="deferred" Impersonate="no" Return="check"/>
+        <SetProperty
+            Id="DevourRemoveService"
+            Value="[DevourInstallAttempt]"
+            Before="DevourRemoveService"
+            Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+        <CustomAction
+            Id="DevourRemoveService"
+            BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourRemoveInstallerService"
+            Execute="commit"
+            Impersonate="no"
+            Return="ignore"/>
+        <!-- Reap only terminal, verified own transactions after uninstall
+             commits. Keep recovery authority if a later RemoveFiles rolls back. -->
+        <SetProperty Id="DevourCleanupUninstallTransactions" Value="[DevourInstallAttempt]"
+            Before="DevourCleanupUninstallTransactions" Sequence="execute"
+            Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+        <CustomAction Id="DevourCleanupUninstallTransactions" BinaryRef="DevourMsiGuardBinary"
+            DllEntry="DevourCleanupUninstallTransactions" Execute="commit" Impersonate="no" Return="ignore"/>
+        <!-- Devour.exe keeps running in the tray when its window is closed,
+             so the Restart Manager cannot close it and an update stopped with
+             "unable to automatically close all requested applications". The
+             tunnel lives in the service, not in the window: the app is ended
+             before the files are checked, and the finish page starts it again.
+             Nothing running is not an error. -->
+        <SetProperty
+            Id="WixQuietExecCmdLine"
+            Value="&quot;[System64Folder]taskkill.exe&quot; /F /T /IM Devour.exe"
+            Before="DevourCloseApplication"
+            Sequence="execute"/>
+        <CustomAction
+            Id="DevourCloseApplication"
+            BinaryRef="Wix4UtilCA_X64"
+            DllEntry="WixQuietExec"
+            Execute="immediate"
+            Return="ignore"/>
+        <InstallExecuteSequence>
+            <Custom Action="DevourCleanupUninstallTransactions" Before="InstallFinalize"
+                Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+            <Custom Action="DevourRollbackInstallerTransaction" Before="InstallFiles"
+                Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom Action="DevourStageScriptGuard" After="InstallFiles"
+                Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom Action="DevourFinalScriptGuard" Before="DevourProvisionService"
+                Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom Action="DevourPrepareScriptGuard" Before="DevourPrepareRollbackState"
+                Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE"/>
+            <Custom Action="DevourStageRelocation" After="DevourStageScriptGuard"
+                Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom
+                Action="DevourCloseApplication"
+                Before="InstallValidate"/>
+            <Custom
+                Action="DevourProvisionService"
+                Before="DevourCommitInstallSuccess"
+                Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom Action="DevourCommitInstallSuccess" Before="InstallFinalize"
+                Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+            <Custom
+                Action="DevourPrepareRollbackState"
+                Before="RemoveFiles"
+                Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE"/>
+            <Custom
+                Action="DevourRollbackUninstallTransaction"
+                Before="DevourPrepareUninstallTransaction"
+                Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+            <Custom
+                Action="DevourPrepareUninstallTransaction"
+                Before="RemoveFiles"
+                Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+            <Custom
+                Action="DevourRemoveService"
+                Before="DevourCleanupUninstallTransactions"
+                Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"/>
+        </InstallExecuteSequence>
+    </Fragment>
+
+</Wix>

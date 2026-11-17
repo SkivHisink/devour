@@ -1,0 +1,61 @@
+# github.com/amnezia-vpn/amneziawg-go/v3 v3.0.1
+## explicit; go 1.25.0
+github.com/amnezia-vpn/amneziawg-go/v3/conn
+github.com/amnezia-vpn/amneziawg-go/v3/conn/winrio
+github.com/amnezia-vpn/amneziawg-go/v3/device
+github.com/amnezia-vpn/amneziawg-go/v3/ipc
+github.com/amnezia-vpn/amneziawg-go/v3/ipc/namedpipe
+github.com/amnezia-vpn/amneziawg-go/v3/ratelimiter
+github.com/amnezia-vpn/amneziawg-go/v3/replay
+github.com/amnezia-vpn/amneziawg-go/v3/rwcancel
+github.com/amnezia-vpn/amneziawg-go/v3/tai64n
+github.com/amnezia-vpn/amneziawg-go/v3/tun
+# golang.org/x/crypto v0.56.0
+## explicit; go 1.26.0
+golang.org/x/crypto/blake2s
+golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
+golang.org/x/crypto/curve25519
+golang.org/x/crypto/internal/alias
+golang.org/x/crypto/internal/poly1305
+golang.org/x/crypto/poly1305
+# golang.org/x/net v0.57.0
+## explicit; go 1.25.0
+golang.org/x/net/bpf
+golang.org/x/net/internal/iana
+golang.org/x/net/internal/socket
+golang.org/x/net/ipv4
+golang.org/x/net/ipv6
+# golang.org/x/sys v0.47.0
+## explicit; go 1.25.0
+golang.org/x/sys/cpu
+golang.org/x/sys/unix
+golang.org/x/sys/windows
+golang.org/x/sys/windows/registry
+golang.org/x/sys/windows/svc
+golang.org/x/sys/windows/svc/mgr
+# golang.org/x/text v0.41.0
+## explicit; go 1.25.0
+golang.org/x/text/encoding
+golang.org/x/text/encoding/internal
+golang.org/x/text/encoding/internal/identifier
+golang.org/x/text/encoding/unicode
+golang.org/x/text/feature/plural
+golang.org/x/text/internal
+golang.org/x/text/internal/catmsg
+golang.org/x/text/internal/format
+golang.org/x/text/internal/language
+golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/number
+golang.org/x/text/internal/stringset
+golang.org/x/text/internal/tag
+golang.org/x/text/internal/utf8internal
+golang.org/x/text/language
+golang.org/x/text/message
+golang.org/x/text/message/catalog
+golang.org/x/text/runes
+golang.org/x/text/transform
+golang.org/x/text/unicode/norm
+# golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
+## explicit; go 1.17
+golang.zx2c4.com/wintun

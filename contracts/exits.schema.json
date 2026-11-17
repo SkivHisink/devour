@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/exits.schema.json",
+  "title": "Devour device exit choice",
+  "description": "Optional operator capability: the exits the authenticated device may switch to, and the one it uses now. current is empty when the operator cannot tell.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "current",
+    "choose_entry",
+    "choose_exit",
+    "options"
+  ],
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "current": {
+      "type": "string",
+      "pattern": "^([a-z0-9_]{2,16})?$"
+    },
+    "choose_entry": {
+      "type": "boolean",
+      "description": "false: the plan fixes the entry (automatic)"
+    },
+    "choose_exit": {
+      "type": "boolean",
+      "description": "false: the plan fixes the exit; options then holds only the current one"
+    },
+    "options": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "region",
+          "label"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{2,16}$"
+          },
+          "region": {
+            "type": "string",
+            "pattern": "^[a-z]{2}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+          }
+        }
+      }
+    }
+  }
+}

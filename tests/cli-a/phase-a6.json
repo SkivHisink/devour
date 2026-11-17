@@ -1,0 +1,135 @@
+{
+  "schema": "devour.cli-a.phase.v1",
+  "phase": "a6",
+  "label": "cli-a6",
+  "aggregateTarget": "devour_cli_a6_tests",
+  "runtimeTarget": "devour-clientd",
+  "prerequisite": "Canonical A5 AFTER and fresh full safe BEFORE 302 PASS /15 FAIL /64 NOT_EXECUTED of381; no waiver.",
+  "environment": "Windows host-PC: only pure/inert in-process dependencies and test-owned inert child; no daemon/native launch/task/GUI/agent/service/network/install. Build cli-a -j2; CTest<=6, protection cohorts -j1; TEMP/TMP diag/tmp; native checker NOT_BUILT.",
+  "tests": [
+    {
+      "name": "cli-a6.daemon-host",
+      "target": "devour_client_daemon_host_tests",
+      "command": [
+        "${BUILD_DIR}/devour_client_daemon_host_tests.exe",
+        "daemon-host"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/ClientDaemonHostTests.cpp",
+      "symbols": [
+        "ClientDaemonHost::create",
+        "ClientDaemonHost::pump"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.launcher-election",
+      "target": "devour_runtime_supervisor_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_supervisor_tests.exe",
+        "launcher-election"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/WindowsRuntimeSupervisorTests.cpp",
+      "symbols": [
+        "WindowsRuntimeLauncher::ensureRunning",
+        "WindowsRuntimeSupervisor::design"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.supervisor-policy",
+      "target": "devour_runtime_supervisor_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_supervisor_tests.exe",
+        "supervisor-policy"
+      ],
+      "safety": "pure",
+      "source": "tests/unit/WindowsRuntimeSupervisorTests.cpp",
+      "symbols": [
+        "WindowsRuntimeLauncher::ensureRunning",
+        "WindowsRuntimeSupervisor::design"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.detach-lifetime",
+      "target": "devour_client_daemon_host_tests",
+      "command": [
+        "${BUILD_DIR}/devour_client_daemon_host_tests.exe",
+        "detach-lifetime"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/ClientDaemonHostTests.cpp",
+      "symbols": [
+        "ClientDaemonHost::create",
+        "ClientDaemonHost::pump"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.crash-continuation",
+      "target": "devour_client_daemon_host_tests",
+      "command": [
+        "${BUILD_DIR}/devour_client_daemon_host_tests.exe",
+        "crash-continuation"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/ClientDaemonHostTests.cpp",
+      "symbols": [
+        "ClientDaemonHost::create",
+        "ClientDaemonHost::pump"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.upgrade-drain",
+      "target": "devour_runtime_maintenance_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_maintenance_tests.exe",
+        "upgrade-drain"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimeMaintenanceTests.cpp",
+      "symbols": [
+        "WindowsRuntimeMaintenance::beginDrain",
+        "OperationAdmission::freezeForMaintenance",
+        "ClientControlServer::dispatchOne"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.stop-during-drain",
+      "target": "devour_runtime_maintenance_tests",
+      "command": [
+        "${BUILD_DIR}/devour_runtime_maintenance_tests.exe",
+        "stop-during-drain"
+      ],
+      "safety": "inert",
+      "source": "tests/qt/RuntimeMaintenanceTests.cpp",
+      "symbols": [
+        "WindowsRuntimeMaintenance::beginDrain",
+        "OperationAdmission::freezeForMaintenance",
+        "ClientControlServer::dispatchOne"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    },
+    {
+      "name": "cli-a6.no-gui-launch",
+      "target": "devour-clientd",
+      "command": [
+        "${PYTHON3}",
+        "${SOURCE_DIR}/tests/cli-a/check_daemon_headless.py",
+        "--build",
+        "${BUILD_DIR}"
+      ],
+      "safety": "pure",
+      "source": "tests/cli-a/check_daemon_headless.py",
+      "symbols": [
+        "imports",
+        "main"
+      ],
+      "evidence": "out/diag/cli-a6/ctest-green-final-a6-gates.xml; actual bounded contract/inert execution; all native launch/logon/task/process identity acceptance A12 NOT_EXECUTED"
+    }
+  ]
+}

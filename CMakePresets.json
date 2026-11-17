@@ -1,0 +1,828 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug",
+        "DEVOUR_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "core",
+      "displayName": "Core and tests (no Qt required)",
+      "inherits": "base",
+      "cacheVariables": {
+        "DEVOUR_BUILD_GUI": "OFF"
+      }
+    },
+    {
+      "name": "desktop",
+      "displayName": "Qt desktop application and tests",
+      "inherits": "base",
+      "cacheVariables": {
+        "DEVOUR_BUILD_GUI": "ON"
+      }
+    },
+    {
+      "name": "pinned-desktop-release",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "installDir": "${sourceDir}/out/install/${presetName}",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "DEVOUR_EXPECTED_QT_VERSION": "6.11.0",
+        "DEVOUR_BUILD_GUI": "ON",
+        "DEVOUR_BUILD_TESTS": "ON",
+        "DEVOUR_ENABLE_RELEASE_SYMBOLS": "ON"
+      }
+    },
+    {
+      "name": "pinned-desktop-sanitizer",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "DEVOUR_BUILD_GUI": "OFF",
+        "DEVOUR_BUILD_TESTS": "ON",
+        "DEVOUR_ENABLE_DEMO_MODE": "OFF",
+        "DEVOUR_ENABLE_ASAN_UBSAN": "ON",
+        "VCPKG_MANIFEST_MODE": "ON"
+      }
+    },
+    {
+      "name": "linux-x64-asan-ubsan",
+      "displayName": "Pinned Linux x64 ASan+UBSan tests",
+      "inherits": "pinned-desktop-sanitizer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "linux",
+        "VCPKG_HOST_TRIPLET": "x64-linux",
+        "VCPKG_TARGET_TRIPLET": "x64-linux"
+      }
+    },
+    {
+      "name": "linux-arm64-asan-ubsan",
+      "displayName": "Pinned Linux arm64 ASan+UBSan tests",
+      "inherits": "pinned-desktop-sanitizer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "linux",
+        "VCPKG_HOST_TRIPLET": "arm64-linux",
+        "VCPKG_TARGET_TRIPLET": "arm64-linux"
+      }
+    },
+    {
+      "name": "macos-arm64-asan-ubsan",
+      "displayName": "Pinned macOS arm64 ASan+UBSan tests",
+      "inherits": "pinned-desktop-sanitizer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "macos",
+        "VCPKG_HOST_TRIPLET": "arm64-osx",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx"
+      }
+    },
+    {
+      "name": "macos-x64-asan-ubsan",
+      "displayName": "Pinned macOS x64 ASan+UBSan tests",
+      "inherits": "pinned-desktop-sanitizer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "macos",
+        "VCPKG_HOST_TRIPLET": "x64-osx",
+        "VCPKG_TARGET_TRIPLET": "x64-osx"
+      }
+    },
+    {
+      "name": "desktop-windows-release",
+      "displayName": "Pinned Windows x64 desktop Release",
+      "inherits": "pinned-desktop-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "windows",
+        "DEVOUR_WINDOWS_STATIC_QT": "ON",
+        "VCPKG_HOST_TRIPLET": "x64-windows",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static"
+      }
+    },
+    {
+      "name": "desktop-windows-no-demo-contract",
+      "displayName": "Windows x64 non-demo application contract (not production)",
+      "inherits": "desktop-windows-release",
+      "cacheVariables": {
+        "DEVOUR_BUILD_TESTS": "OFF",
+        "DEVOUR_ENABLE_DEMO_MODE": "OFF"
+      }
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "displayName": "Pinned Linux x64 desktop Release",
+      "inherits": "pinned-desktop-release",
+      "installDir": "/usr",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_INSTALL_LIBDIR": "lib",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "linux",
+        "VCPKG_HOST_TRIPLET": "x64-linux",
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "DEVOUR_LINUX_RELEASE_VCPKG_OVERLAY": "ON",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/vcpkg-triplets",
+        "VCPKG_OVERLAY_PORTS": "${sourceDir}/out/vcpkg-linux-release-overlay"
+      }
+    },
+    {
+      "name": "desktop-linux-arm64-release",
+      "displayName": "Pinned Linux arm64 desktop Release",
+      "inherits": "pinned-desktop-release",
+      "installDir": "/usr",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_INSTALL_LIBDIR": "lib",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "linux",
+        "VCPKG_HOST_TRIPLET": "arm64-linux",
+        "VCPKG_TARGET_TRIPLET": "arm64-linux"
+      }
+    },
+    {
+      "name": "desktop-macos-arm64-release",
+      "displayName": "Pinned macOS arm64 desktop Release",
+      "inherits": "pinned-desktop-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "macos",
+        "VCPKG_HOST_TRIPLET": "arm64-osx",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx"
+      }
+    },
+    {
+      "name": "desktop-macos-x64-release",
+      "displayName": "Pinned macOS x64 desktop Release",
+      "inherits": "pinned-desktop-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "macos",
+        "VCPKG_HOST_TRIPLET": "x64-osx",
+        "VCPKG_TARGET_TRIPLET": "x64-osx"
+      }
+    },
+    {
+      "name": "pinned-mobile-release",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "cacheVariables": {
+        "QT_HOST_PATH": "$env{QT_HOST_ROOT}",
+        "QT_USE_VCPKG": "ON",
+        "VCPKG_MANIFEST_MODE": "ON",
+        "DEVOUR_EXPECTED_QT_VERSION": "6.11.0",
+        "DEVOUR_BUILD_GUI": "ON",
+        "DEVOUR_BUILD_TESTS": "OFF",
+        "DEVOUR_ENABLE_DEMO_MODE": "OFF",
+        "DEVOUR_REPRODUCIBLE_RELEASE": "ON",
+        "DEVOUR_ENABLE_RELEASE_SYMBOLS": "ON"
+      }
+    },
+    {
+      "name": "pinned-android-release",
+      "hidden": true,
+      "inherits": "pinned-mobile-release",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDROID_SDK_ROOT": "$env{ANDROID_SDK_ROOT}",
+        "ANDROID_NDK_ROOT": "$env{ANDROID_NDK_ROOT}",
+        "ANDROID_PLATFORM": "android-28",
+        "ANDROID_STL": "c++_shared",
+        "QT_ANDROID_BUILD_ALL_ABIS": "OFF",
+        "QT_ANDROID_MIN_SDK_VERSION": "28",
+        "QT_ANDROID_COMPILE_SDK_VERSION": "36",
+        "QT_ANDROID_TARGET_SDK_VERSION": "36",
+        "DEVOUR_ANDROID_MIN_SDK_VERSION": "28",
+        "DEVOUR_ANDROID_TARGET_SDK_VERSION": "36",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "android"
+      }
+    },
+    {
+      "name": "android-arm64-release",
+      "displayName": "Pinned Android arm64-v8a unsigned Release",
+      "inherits": "pinned-android-release",
+      "cacheVariables": {
+        "ANDROID_ABI": "arm64-v8a",
+        "QT_ANDROID_ABIS": "arm64-v8a",
+        "DEVOUR_ANDROID_ABI": "arm64-v8a",
+        "VCPKG_HOST_TRIPLET": "x64-windows",
+        "VCPKG_TARGET_TRIPLET": "arm64-android"
+      }
+    },
+    {
+      "name": "android-x64-release",
+      "displayName": "Pinned Android x86_64 emulator unsigned Release",
+      "inherits": "pinned-android-release",
+      "cacheVariables": {
+        "ANDROID_ABI": "x86_64",
+        "QT_ANDROID_ABIS": "x86_64",
+        "DEVOUR_ANDROID_ABI": "x86_64",
+        "VCPKG_HOST_TRIPLET": "x64-windows",
+        "VCPKG_TARGET_TRIPLET": "x64-android"
+      }
+    },
+    {
+      "name": "ios-arm64-release",
+      "displayName": "Pinned iOS arm64 unsigned Release bundle",
+      "inherits": "pinned-mobile-release",
+      "generator": "Xcode",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+        "CMAKE_OSX_SYSROOT": "iphoneos",
+        "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED": "NO",
+        "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED": "NO",
+        "CMAKE_XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY": "1,2",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "ios",
+        "VCPKG_HOST_TRIPLET": "arm64-osx",
+        "VCPKG_TARGET_TRIPLET": "arm64-ios"
+      }
+    },
+    {
+      "name": "ios-simulator-x64-release",
+      "displayName": "Pinned iOS Simulator x86_64 unsigned Release bundle",
+      "inherits": "pinned-mobile-release",
+      "generator": "Xcode",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+        "CMAKE_OSX_SYSROOT": "iphonesimulator",
+        "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED": "NO",
+        "CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED": "NO",
+        "CMAKE_XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY": "1,2",
+        "DEVOUR_EXPECTED_TARGET_PLATFORM": "ios",
+        "VCPKG_HOST_TRIPLET": "x64-osx",
+        "VCPKG_TARGET_TRIPLET": "x64-ios"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "core-debug",
+      "configurePreset": "core",
+      "configuration": "Debug"
+    },
+    {
+      "name": "desktop-debug",
+      "configurePreset": "desktop",
+      "configuration": "Debug"
+    },
+    {
+      "name": "linux-x64-asan-ubsan",
+      "configurePreset": "linux-x64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-arm64-asan-ubsan",
+      "configurePreset": "linux-arm64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "macos-arm64-asan-ubsan",
+      "configurePreset": "macos-arm64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "macos-x64-asan-ubsan",
+      "configurePreset": "macos-x64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "desktop-windows-release",
+      "configurePreset": "desktop-windows-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "desktop-windows-no-demo-contract",
+      "configurePreset": "desktop-windows-no-demo-contract",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["Devour"]
+    },
+    {
+      "name": "desktop-windows-qmllint",
+      "configurePreset": "desktop-windows-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "targets": ["all_qmllint"]
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "configurePreset": "desktop-linux-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-linux-x64-qmllint",
+      "configurePreset": "desktop-linux-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "targets": ["all_qmllint"]
+    },
+    {
+      "name": "desktop-linux-arm64-release",
+      "configurePreset": "desktop-linux-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-linux-arm64-qmllint",
+      "configurePreset": "desktop-linux-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "targets": ["all_qmllint"]
+    },
+    {
+      "name": "desktop-macos-arm64-release",
+      "configurePreset": "desktop-macos-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "desktop-macos-arm64-qmllint",
+      "configurePreset": "desktop-macos-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "targets": ["all_qmllint"]
+    },
+    {
+      "name": "desktop-macos-x64-release",
+      "configurePreset": "desktop-macos-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "desktop-macos-x64-qmllint",
+      "configurePreset": "desktop-macos-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "targets": ["all_qmllint"]
+    },
+    {
+      "name": "android-arm64-release",
+      "configurePreset": "android-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["Devour"]
+    },
+    {
+      "name": "android-arm64-apk",
+      "configurePreset": "android-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["apk"]
+    },
+    {
+      "name": "android-arm64-aab",
+      "configurePreset": "android-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["aab"]
+    },
+    {
+      "name": "android-x64-release",
+      "configurePreset": "android-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["Devour"]
+    },
+    {
+      "name": "android-x64-apk",
+      "configurePreset": "android-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["apk"]
+    },
+    {
+      "name": "android-x64-aab",
+      "configurePreset": "android-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["aab"]
+    },
+    {
+      "name": "ios-arm64-release",
+      "configurePreset": "ios-arm64-release",
+      "configuration": "Release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["Devour"]
+    },
+    {
+      "name": "ios-simulator-x64-release",
+      "configurePreset": "ios-simulator-x64-release",
+      "configuration": "Release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "targets": ["Devour"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "core-debug",
+      "configurePreset": "core",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "desktop-debug",
+      "configurePreset": "desktop",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "pinned-desktop-sanitizer",
+      "hidden": true,
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:strict_string_checks=1",
+        "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64-asan-ubsan",
+      "inherits": "pinned-desktop-sanitizer",
+      "configurePreset": "linux-x64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-arm64-asan-ubsan",
+      "inherits": "pinned-desktop-sanitizer",
+      "configurePreset": "linux-arm64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "macos-arm64-asan-ubsan",
+      "inherits": "pinned-desktop-sanitizer",
+      "configurePreset": "macos-arm64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "macos-x64-asan-ubsan",
+      "inherits": "pinned-desktop-sanitizer",
+      "configurePreset": "macos-x64-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "pinned-desktop-release",
+      "hidden": true,
+      "environment": {
+        "QT_QPA_PLATFORM": "offscreen"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "desktop-windows-release",
+      "inherits": "pinned-desktop-release",
+      "configurePreset": "desktop-windows-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "inherits": "pinned-desktop-release",
+      "configurePreset": "desktop-linux-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-linux-arm64-release",
+      "inherits": "pinned-desktop-release",
+      "configurePreset": "desktop-linux-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-macos-arm64-release",
+      "inherits": "pinned-desktop-release",
+      "configurePreset": "desktop-macos-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "desktop-macos-x64-release",
+      "inherits": "pinned-desktop-release",
+      "configurePreset": "desktop-macos-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    }
+  ],
+  "packagePresets": [
+    {
+      "name": "desktop-windows-release",
+      "configurePreset": "desktop-windows-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "desktop-linux-x64-release",
+      "configurePreset": "desktop-linux-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-linux-arm64-release",
+      "configurePreset": "desktop-linux-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "desktop-macos-arm64-release",
+      "configurePreset": "desktop-macos-arm64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "desktop-macos-x64-release",
+      "configurePreset": "desktop-macos-x64-release",
+      "environment": {
+        "SOURCE_DATE_EPOCH": "1786233600"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "desktop-windows-verify",
+      "displayName": "Configure, build, lint, and test pinned Windows desktop",
+      "steps": [
+        { "type": "configure", "name": "desktop-windows-release" },
+        { "type": "build", "name": "desktop-windows-release" },
+        { "type": "build", "name": "desktop-windows-qmllint" },
+        { "type": "test", "name": "desktop-windows-release" }
+      ]
+    },
+    {
+      "name": "desktop-linux-x64-verify",
+      "displayName": "Configure, build, lint, and test pinned Linux x64 desktop",
+      "steps": [
+        { "type": "configure", "name": "desktop-linux-x64-release" },
+        { "type": "build", "name": "desktop-linux-x64-release" },
+        { "type": "build", "name": "desktop-linux-x64-qmllint" },
+        { "type": "test", "name": "desktop-linux-x64-release" }
+      ]
+    },
+    {
+      "name": "desktop-linux-arm64-verify",
+      "displayName": "Configure, build, lint, and test pinned Linux arm64 desktop",
+      "steps": [
+        { "type": "configure", "name": "desktop-linux-arm64-release" },
+        { "type": "build", "name": "desktop-linux-arm64-release" },
+        { "type": "build", "name": "desktop-linux-arm64-qmllint" },
+        { "type": "test", "name": "desktop-linux-arm64-release" }
+      ]
+    },
+    {
+      "name": "desktop-macos-arm64-verify",
+      "displayName": "Configure, build, lint, and test pinned macOS arm64 desktop",
+      "steps": [
+        { "type": "configure", "name": "desktop-macos-arm64-release" },
+        { "type": "build", "name": "desktop-macos-arm64-release" },
+        { "type": "build", "name": "desktop-macos-arm64-qmllint" },
+        { "type": "test", "name": "desktop-macos-arm64-release" }
+      ]
+    },
+    {
+      "name": "desktop-macos-x64-verify",
+      "displayName": "Configure, build, lint, and test pinned macOS x64 desktop",
+      "steps": [
+        { "type": "configure", "name": "desktop-macos-x64-release" },
+        { "type": "build", "name": "desktop-macos-x64-release" },
+        { "type": "build", "name": "desktop-macos-x64-qmllint" },
+        { "type": "test", "name": "desktop-macos-x64-release" }
+      ]
+    }
+  ]
+}
