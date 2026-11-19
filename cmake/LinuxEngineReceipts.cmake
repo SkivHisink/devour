@@ -3,8 +3,9 @@
 # never derives an accepted pin from a candidate and never edits a pin file.
 include_guard(GLOBAL)
 
+# 2026-11-18: digest of the Devour-named vendored Hysteria source (3292 files).
 set(_DEVOUR_L2_HYSTERIA_SOURCE_SHA256
-    "38f84429d560b902199f8da589ba49f6ed27b16bff475acda47aa39b9e9ccf69")
+    "c782fa606c80c228253239b06ef07c75202f445fef8059eec8251943ea618ea8")
 set(_DEVOUR_L2_HYSTERIA_SOURCE_SCOPE
     "BUILD_INPUTS_EXCLUDING_SECRET_TEST_FIXTURES_V2_SANITIZED_L2")
 
@@ -250,8 +251,9 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
         list(GET excluded ${index} name)
         _devour_l2_expect("${json}" "sourceTreeExcludedFiles.${index}" STRING "${name}")
     endforeach()
+    # 2026-11-18 sanitized Devour tree snapshot (/opt/devour-l2/source-initial.sha256).
     _devour_l2_expect("${json}" snapshotInputManifest.sha256 STRING
-        "2a646c7f372d98069e0317d53ca207fbf32c72ea91334dde3698bcff1f3ab99f")
+        "e31e2f2f93cb5b69881ebe41c2e7d269bf0cc6d50ddb6bd4b3434c325ce72a92")
     _devour_l2_expect("${json}" snapshotInputManifest.verifiedFiles NUMBER 3288)
     set(source_archive "${bundle}/hysteria-app-v2.12.1.tar.gz")
     set(patch "${bundle}/compress-v1.18.7-crypto-v0.56.0.patch")

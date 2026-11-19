@@ -170,8 +170,8 @@ void orderingProducesOneGoldenScope()
         "network enumeration order changed the scope");
     expect(
         first.scopeId ==
-            "24ef5b60221a4cb5a70a262a97e9c159"
-            "01a79a997fa831a0f479643346f844d4",
+            "1566602c02ceeea10d38f17328383d19"
+            "643d4621bee977cabc8b4762c9c88a87",
         "network-scope canonical encoding changed");
 }
 
@@ -496,7 +496,7 @@ void windowsWireGuardOwnedAdapterUsesNlmGuidIdentity()
                 pinnedNative, 0U));
     expect(
         ownedAdapter ==
-            guid("df167df3-aa9a-eb4a-aee1-059c0347ab20"),
+            guid("0db336e4-e028-4e5c-8420-d0383a726bf1"),
         "incident WireGuard adapter GUID was not converted to NLM identity");
 
     const auto physical = guid(

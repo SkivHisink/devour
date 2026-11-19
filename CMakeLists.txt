@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -4986,9 +4986,18 @@ if(DEVOUR_BUILD_GUI)
             list(APPEND DEVOUR_RELEASE_INSTALL_FILES
                 "${DEVOUR_WINDOWS_AGENT_BINDING_FILE}")
         endif()
+        # The install root is the application folder on Windows, but /usr on
+        # Linux: loose /usr/LICENSE and /usr/NOTICE collide with any other
+        # package doing the same (dpkg refuses to overwrite them). Linux keeps
+        # the release metadata together under the package's doc directory.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            set(DEVOUR_RELEASE_INSTALL_DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/devour")
+        else()
+            set(DEVOUR_RELEASE_INSTALL_DESTINATION .)
+        endif()
         install(
             FILES ${DEVOUR_RELEASE_INSTALL_FILES}
-            DESTINATION .
+            DESTINATION "${DEVOUR_RELEASE_INSTALL_DESTINATION}"
             COMPONENT Runtime
         )
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -5111,7 +5120,10 @@ if(DEVOUR_BUILD_GUI)
             install(
                 FILES
                     "${CMAKE_CURRENT_BINARY_DIR}/devour-vpn-agent.service"
-                DESTINATION "${CMAKE_INSTALL_LIBDIR}/systemd/system"
+                # systemd only reads <prefix>/lib/systemd/system; GNUInstallDirs'
+                # multiarch LIBDIR (lib/x86_64-linux-gnu on a fresh Debian/Ubuntu
+                # configure) would hide the unit from systemctl and the postinst.
+                DESTINATION "lib/systemd/system"
                 COMPONENT Runtime
             )
             install(

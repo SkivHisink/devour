@@ -237,9 +237,11 @@ set(DEVOUR_HYSTERIA_LINUX_AMD64_SHA256
 # These are repository-side candidate pins; live protocol acceptance is L3.
 # Keep RHY2L002 pins above for the legacy archive recipe. The manifest contract
 # selects one exact pinned identity; no arbitrary caller-supplied digest is used.
+# 2026-11-18: rebuilt from the Devour-named vendored source (two identical
+# isolated-cache passes, openpgp audit PASS); only the patch's symbol names differ.
 set(DEVOUR_HYSTERIA_LINUX_REVIEWED_AMD64_BYTES "23224446")
 set(DEVOUR_HYSTERIA_LINUX_REVIEWED_AMD64_SHA256
-    "4ed2e0ed10f7e6867af996825e4f800fa127a8488ba919ca5cd69b91cd97067a")
+    "ca27542a6d6533f4470ad65f487964f4f6778760b381c48f5690f94aceafd9bd")
 set(DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256
     "708effb774be8237570d0add163225abbdfaf4fca28b2611df167beba4feef89")
 set(DEVOUR_LINUX_GO_1266_GO_SHA256

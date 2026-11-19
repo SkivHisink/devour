@@ -4441,6 +4441,7 @@ public:
     bool duplicateProviderMutation{false};
     bool mismatchGuardProvider{false};
     bool mismatchGuardSubLayer{false};
+    bool shiftGuardSubLayerWeight{false};
     bool skipSubLayerPublication{false};
     unsigned metadataProviderAdds{0U};
     unsigned metadataSubLayerAdds{0U};
@@ -4582,7 +4583,9 @@ public:
             snapshot = found->second.subLayer.get();
         if (!snapshot || !same(key, snapshot->value.subLayerKey)) return static_cast<DWORD>(FWP_E_SUBLAYER_NOT_FOUND);
         auto actual = snapshot->value;
-        if (mismatchGuardSubLayer) ++actual.weight;
+        if (mismatchGuardSubLayer) actual.flags = 0U;
+        // BFE stores the nearest free weight when the requested one is taken.
+        if (shiftGuardSubLayerWeight) ++actual.weight;
         visitor(&actual); return ERROR_SUCCESS;
     }
     DWORD removeUnusedGuardMetadata()
@@ -4741,6 +4744,20 @@ void managedAwgNativeMetadataReadbackAndOwnershipFailClosed()
         const auto detail = devour::agent::windowsManagedAwgDiagnosticDetail();
         expect(static_cast<std::uint32_t>(detail.step) == 1036U && detail.status == 0U,
             "live metadata proof remains separate from exact filter proof");
+    }
+    {
+        // Another product's sublayer already held the requested weight, so BFE
+        // stored a neighbouring one. Key, provider, flags and marker still prove
+        // ownership; the stored weight must not make our sublayer foreign.
+        const auto native = std::make_shared<FakeAwgEndpointNative>();
+        devour::agent::WindowsManagedAwgEndpointPermit provision(native);
+        expect(provision.arm(helper.path, helper.hash, ipv4Endpoint(), 1U, helper.operation) && provision.remove(),
+            "shifted sublayer weight fixture");
+        native->shiftGuardSubLayerWeight = true;
+        devour::agent::WindowsManagedAwgEndpointPermit permit(native);
+        expect(permit.arm(helper.path, helper.hash, ipv4Endpoint(), 2U, helper.operation) && permit.observe(),
+            "a BFE-reassigned sublayer weight still arms and observes our own sublayer");
+        expect(permit.remove(), "shifted sublayer weight permit removal");
     }
 }
 

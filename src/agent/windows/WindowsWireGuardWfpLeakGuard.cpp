@@ -43,6 +43,10 @@ inline constexpr std::uint16_t DhcpV4ServerPort = 67U;
 inline constexpr std::uint16_t DhcpV6ClientPort = 546U;
 inline constexpr std::uint16_t DhcpV6ServerPort = 547U;
 inline constexpr std::uint16_t DnsPort = 53U;
+// Requested weight only. BFE keeps sublayer weights unique: when another
+// sublayer already holds this weight, FwpmSubLayerAdd0 succeeds and silently
+// stores the nearest free weight instead (observed 0x6001 next to another
+// product's 0x6000). Ownership checks must therefore never compare it.
 inline constexpr std::uint16_t GuardSubLayerWeight = 0x6000U;
 inline constexpr std::size_t MaximumNativeGuardConditions = 10U;
 [[nodiscard]] bool isRegisteredManagedAwgDynamicFilter(const FWPM_FILTER0&) noexcept;
@@ -129,8 +133,11 @@ inline constexpr std::array<std::uint8_t, 8>
     ProviderMarker{{'R', 'B', 'W', 'G', 'P', 1U, 0U, 0U}};
 inline constexpr std::array<std::uint8_t, 8>
     SubLayerMarker{{'R', 'B', 'W', 'G', 'S', 1U, 0U, 0U}};
+// Transition objects have random keys, so this marker alone identifies them
+// during sweeps. It must differ from every other product built from this
+// tree; a shared marker lets one product's sweep delete another's barrier.
 inline constexpr std::array<std::uint8_t, 8>
-    TransitionMarker{{'R', 'B', 'W', 'G', 'T', 'R', 0U, 1U}};
+    TransitionMarker{{'D', 'V', 'W', 'G', 'T', 'R', 0U, 1U}};
 
 enum class WindowsWfpGuardDiagnosticOperation : std::uint64_t {
     DeleteFilter = 101U,
@@ -2416,8 +2423,7 @@ private:
             GuardProviderKey) &&
         sameBlob(
             subLayer.get()->providerData,
-            SubLayerMarker) &&
-        subLayer.get()->weight == GuardSubLayerWeight) || awgNativeFailure(2021U);
+            SubLayerMarker)) || awgNativeFailure(2021U);
 }
 
 [[nodiscard]] bool filterMatches(
@@ -2998,6 +3004,8 @@ struct WindowsSystemWfpNativeApi::State {
         ~LeaseOwner() { state.leaseOwner.store(0U, std::memory_order_release); }
     };
     std::shared_ptr<IWindowsWfpOwnedBlockProof> isolatedProof;
+    // Numeric reason of the last refused reconcile(); diagnostics only.
+    std::uint32_t reconcileRefusal{0U};
     EngineHandle dynamicEngine;
     bool persistent{false};
     bool requestedPersistent{false};
@@ -3439,6 +3447,27 @@ struct WindowsSystemWfpNativeApi::State {
         }
     }
 
+    // origin: 1 authorized selector publication, 2 ordinary reconcile.
+    // count = refusal reason (see reconcile), api/system = first native step.
+    void reportReconcileRefusal(const std::uint32_t origin,
+        const WindowsManagedAwgDiagnosticDetail& native) noexcept
+    {
+        diagnostics::record(diagnostics::Event::RuntimeFailure, {
+            {diagnostics::Field::Operation, 107U}, {diagnostics::Field::NativeSubstep, 28U},
+            {diagnostics::Field::Configured, origin}, {diagnostics::Field::Count, reconcileRefusal},
+            {diagnostics::Field::ApiError, static_cast<std::uint64_t>(native.step)},
+            {diagnostics::Field::SystemError, native.status},
+            {diagnostics::Field::Ready, (persistent ? 1U : 0U) | (requestedPersistent ? 2U : 0U) |
+                (protectionRequested ? 4U : 0U) | (lastDesired ? 8U : 0U) |
+                (dynamicEngine.get() != nullptr ? 16U : 0U) | (retainedLifetimeTransition ? 32U : 0U)},
+            {diagnostics::Field::Busy, static_cast<std::uint64_t>(coexistenceError)},
+            {diagnostics::Field::Success, 0U},
+            {diagnostics::Field::Command, diagnostics::currentRequestTrace.command},
+            {diagnostics::Field::RequestCorrelation, diagnostics::currentRequestTrace.correlation},
+            {diagnostics::Field::RequestCorrelationHigh, diagnostics::currentRequestTrace.correlationHigh},
+        });
+    }
+
     [[nodiscard]] bool refreshAndProjectCoexistence()
     {
         if (blockingInterrupted.load(std::memory_order_acquire))
@@ -3466,14 +3495,21 @@ struct WindowsSystemWfpNativeApi::State {
         const bool createIfAbsent, const bool requestedPersistentMode,
         const bool authorizedSelectorReplacement = false)
     {
+        // Every refusal below is otherwise silent; the caller reports this
+        // numeric reason together with the first failing native step.
+        reconcileRefusal = 0U;
+        const auto refuse = [this](const std::uint32_t reason) noexcept {
+            reconcileRefusal = reason;
+            return false;
+        };
         if (blockingInterrupted.load(std::memory_order_acquire)) {
             (void)removeInterruptedOwnedBlocks();
-            return false;
+            return refuse(1U);
         }
-        if (!isCanonicalDesiredState(requested)) return false;
+        if (!isCanonicalDesiredState(requested)) return refuse(2U);
         protectionRequested = protectionRequested || windowsWfpGuardNeedsLifetimeBarrier(requested);
         EngineHandle ordinary;
-        if (!ordinary.open()) return false;
+        if (!ordinary.open()) return refuse(3U);
         bool replacingRetainedSelectors = false;
         if (!requested.inverseMode) {
             // A missing/corrupt accepted-policy file grants no authority to
@@ -3481,7 +3517,8 @@ struct WindowsSystemWfpNativeApi::State {
             // Only the per-call authenticated selector-publication seam may
             // replace Q atomically with the new global/open projection.
             const auto inversePresent = readInversePolicyPresent(ordinary.get());
-            if (!inversePresent || (*inversePresent && !authorizedSelectorReplacement)) return false;
+            if (!inversePresent) return refuse(4U);
+            if (*inversePresent && !authorizedSelectorReplacement) return refuse(5U);
             replacingRetainedSelectors = *inversePresent;
         }
         {
@@ -3491,13 +3528,15 @@ struct WindowsSystemWfpNativeApi::State {
             // an unknown tag and never delete another provider's filters.
             Transaction recovery(ordinary.get());
             std::vector<GUID> obsolete;
-            if (!recovery.begin() || !collectExactlyOwnedBlocks(ordinary.get(), obsolete, true, true, {}, true) ||
-                !deleteFilters(ordinary.get(), obsolete) || !recovery.commit()) return false;
+            if (!recovery.begin()) return refuse(6U);
+            if (!collectExactlyOwnedBlocks(ordinary.get(), obsolete, true, true, {}, true)) return refuse(7U);
+            if (!deleteFilters(ordinary.get(), obsolete)) return refuse(8U);
+            if (!recovery.commit()) return refuse(9U);
         }
         const auto desired = readMergedDesired(ordinary.get(), requested);
         if (!desired) {
             if (protectionRequested) reportMissingCanonicalPolicy(6381U);
-            return false;
+            return refuse(10U);
         }
         if (providerStatus(ordinary.get()) == WindowsWfpGuardProviderStatus::DisabledOwned) {
             // A disabled old provider must be recreated before supplemental
@@ -3505,16 +3544,16 @@ struct WindowsSystemWfpNativeApi::State {
             // references would make the old container impossible to remove.
             SecurityDescriptor security;
             if (!closeCoexistence() || !security.create() ||
-                !eraseFiltersAndPrepareMetadata(ordinary.get(), true, security.get())) return false;
+                !eraseFiltersAndPrepareMetadata(ordinary.get(), true, security.get())) return refuse(11U);
         }
         if (!refreshCoexistence(*desired)) {
             if (windowsWfpCoexistenceFailureRequiresOpen(coexistenceError)) releaseBlocksAfterCoexistenceFailure();
-            return false;
+            return refuse(12U);
         }
         const bool targetPersistent = desired->inverseMode || windowsWfpGuardPersistentLifetime(
             requestedPersistentMode, coexistence.filters());
         if (!createIfAbsent && providerStatus(ordinary.get()) == WindowsWfpGuardProviderStatus::Absent) {
-            return desired->filters.empty() && desired->tunnels.empty();
+            return (desired->filters.empty() && desired->tunnels.empty()) || refuse(13U);
         }
 
         const bool switchingToDynamic = !targetPersistent && dynamicEngine.get() == nullptr;
@@ -3553,26 +3592,28 @@ struct WindowsSystemWfpNativeApi::State {
             // Publishing empty open metadata is also used by NoBlocking. It
             // must never briefly arm the handoff barrier itself.
             if (windowsWfpGuardNeedsLifetimeBarrier(*desired) &&
-                !transition->arm(*desired, coexistence.filters(), &blockingInterrupted)) return false;
+                !transition->arm(*desired, coexistence.filters(), &blockingInterrupted)) return refuse(14U);
             SecurityDescriptor security;
-            if (!security.create()) return false;
+            if (!security.create()) return refuse(15U);
             const HANDLE oldEngine = switchingToPersistent
                 ? dynamicEngine.get() : ordinary.get();
             if (!eraseFiltersAndPrepareMetadata(oldEngine, switchingToDynamic, security.get(),
                     replacingRetainedSelectors && switchingToDynamic ? &rollback : nullptr))
-                return false;
+                return refuse(16U);
             if (switchingToDynamic && !dynamicEngine.open(true)) {
                 retainFailedHandoff();
-                return false;
+                return refuse(17U);
             }
         }
 
         bool ok = false;
+        bool transactionOpened = false;
         {
             WindowsWfpReconciliationTransaction transaction(
                 targetPersistent ? nullptr : dynamicEngine.get(), !targetPersistent,
                 false, &blockingInterrupted);
-            ok = transaction.open() &&
+            transactionOpened = transaction.open();
+            ok = transactionOpened &&
                 reconcileWindowsWfpGuardPolicyTransaction(transaction, *desired, createIfAbsent);
         }
         if (!ok) {
@@ -3581,12 +3622,13 @@ struct WindowsSystemWfpNativeApi::State {
             // the previous policy before removing the temporary deny barrier.
             if (switchingToDynamic) (void)dynamicEngine.close();
             if (switchingToDynamic || switchingToPersistent) retainFailedHandoff();
-            return false;
+            // 18/19 dynamic or persistent target: 18 open, 19 diff/commit.
+            return refuse((transactionOpened ? 19U : 18U) + (targetPersistent ? 100U : 0U));
         }
-        if (switchingToPersistent && !dynamicEngine.close()) return false;
+        if (switchingToPersistent && !dynamicEngine.close()) return refuse(20U);
         if (blockingInterrupted.load(std::memory_order_acquire)) {
             (void)removeInterruptedOwnedBlocks();
-            return false;
+            return refuse(21U);
         }
         persistent = targetPersistent;
         requestedPersistent = requestedPersistentMode;
@@ -3596,6 +3638,30 @@ struct WindowsSystemWfpNativeApi::State {
         return true;
     }
 };
+
+namespace {
+
+// Runs one reconcile with native failure capture and reports a refusal. The
+// first failing native step is propagated to an enclosing diagnostic scope,
+// exactly as it was recorded before this scope existed.
+template <class NativeState, class Reconcile>
+[[nodiscard]] bool reconcileReported(NativeState& state, const std::uint32_t origin, Reconcile&& reconcile)
+{
+    WindowsManagedAwgDiagnosticDetail native;
+    bool ok = false;
+    {
+        WindowsManagedAwgDiagnosticScope scope;
+        ok = reconcile();
+        if (!ok) native = windowsManagedAwgDiagnosticDetail();
+    }
+    if (ok) return true;
+    if (native.step != WindowsManagedAwgDiagnosticStep::None)
+        (void)windowsManagedAwgDiagnosticFailure(native.step, native.status);
+    state.reportReconcileRefusal(origin, native);
+    return false;
+}
+
+} // namespace
 
 std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::applicationIdForExecutable(
     const std::string_view executable) noexcept
@@ -4096,7 +4162,7 @@ public:
         matches = actual && sameGuid(actual->subLayerKey, GuardSubLayerKey) &&
             actual->flags == FWPM_SUBLAYER_FLAG_PERSISTENT && actual->providerKey &&
             sameGuid(*actual->providerKey, GuardProviderKey) &&
-            sameBlob(actual->providerData, SubLayerMarker) && actual->weight == GuardSubLayerWeight;
+            sameBlob(actual->providerData, SubLayerMarker);
     });
     if (result == static_cast<DWORD>(FWP_E_SUBLAYER_NOT_FOUND) && createIfAbsent) {
         const auto expected = makeGuardSubLayer();
@@ -5616,7 +5682,9 @@ bool WindowsSystemWfpNativeApi::reconcileAtomically(
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
-        return state_->reconcile(requested, createIfAbsent, state_->requestedPersistent);
+        return reconcileReported(*state_, 2U, [&] {
+            return state_->reconcile(requested, createIfAbsent, state_->requestedPersistent);
+        });
     } catch (...) { return false; }
 }
 
@@ -5664,7 +5732,7 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
         }
         if (!subLayer.get() || subLayer.get()->flags != FWPM_SUBLAYER_FLAG_PERSISTENT ||
             !subLayer.get()->providerKey || !sameGuid(*subLayer.get()->providerKey, GuardProviderKey) ||
-            !sameBlob(subLayer.get()->providerData, SubLayerMarker) || subLayer.get()->weight != GuardSubLayerWeight)
+            !sameBlob(subLayer.get()->providerData, SubLayerMarker))
             { (void)awgNativeFailure(2021U); return Observation::Mismatch; }
 
         Transaction transaction(engine.get());
@@ -5855,7 +5923,9 @@ bool WindowsSystemWfpNativeApi::reconcileAuthorizedSelectorPolicyAtomically(
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
-        return state_->reconcile(requested, createIfAbsent, state_->requestedPersistent, true);
+        return reconcileReported(*state_, 1U, [&] {
+            return state_->reconcile(requested, createIfAbsent, state_->requestedPersistent, true);
+        });
     } catch (...) { return false; }
 }
 
