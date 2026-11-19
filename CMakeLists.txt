@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )

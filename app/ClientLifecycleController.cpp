@@ -1852,6 +1852,41 @@ bool ClientLifecycleController::profileReady() const noexcept
     return profileReady_;
 }
 
+bool ClientLifecycleController::profileAcquisitionPending() const noexcept
+{
+    if (profileReady_ || localSourceActive_ || policyRestricted() || deferredProvisioningFailure(error_))
+        return false;
+    // A timer further away than this is a schedule, not an answer the caller
+    // can usefully wait for (e.g. a server Retry-After or the 15 min deferral).
+    constexpr int horizonMs = 60000;
+    const auto soon = [](const QTimer& timer) {
+        return timer.isActive() && timer.remainingTime() <= horizonMs;
+    };
+    return busy_ || catalogBusy_ || catalogProfileInFlight_ || profileRetryBusy_ ||
+        cachedProfileRetryBusy_ || cachedProfileRetryPending_ ||
+        soon(profileRetryTimer_) || soon(cachedProfileRetryTimer_) ||
+        (!catalogRetryPending_ && soon(catalogRefreshTimer_));
+}
+
+ClientLifecycleController::ProfileExpedite ClientLifecycleController::expediteProfileAcquisition()
+{
+    if (profileReady_ || localSourceActive_ || policyRestricted() || deferredProvisioningFailure(error_))
+        return ProfileExpedite::Unavailable;
+    // A profile request already on its way is the answer; asking again after
+    // it fails would skip that attempt's backoff.
+    if (catalogProfileInFlight_ || profileRetryBusy_ || cachedProfileRetryBusy_ || cachedProfileRetryPending_)
+        return ProfileExpedite::Started;
+    // Never supersede other work in flight: requestProfileRetry() would cancel
+    // an optional catalog/exits/policy refresh the command may need.
+    if (busy_ || catalogBusy_ || policyBusy_ || metadataBusy_ || signedSubscriptionBusy_ || exitsRefreshBusy_)
+        return ProfileExpedite::Deferred;
+    // The server's Retry-After, account/enrolment guards and the backoff of a
+    // failed attempt all still apply inside requestProfileRetry().
+    requestProfileRetry();
+    return profileRetryBusy_ || profileRetryTimer_.isActive()
+        ? ProfileExpedite::Started : ProfileExpedite::Unavailable;
+}
+
 bool ClientLifecycleController::serviceStarting() const noexcept
 {
     return !localSourceActive_ && !profileReady_ &&

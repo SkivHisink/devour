@@ -247,6 +247,12 @@ public:
     Q_INVOKABLE void reportConnectionButtonPress();
 
     [[nodiscard]] bool clientProfileReady() const noexcept;
+    // Command line: whether the device profile is still on its way, and a
+    // one-shot foreground request for it (see ClientLifecycleController).
+    [[nodiscard]] bool clientProfileAcquisitionPending() const noexcept;
+    // 0 = requested or already on its way, 1 = deferred (other refresh work in
+    // flight, ask again), 2 = nothing to request.
+    [[nodiscard]] int expediteClientProfile();
     [[nodiscard]] bool clientCanImportProfile() const noexcept;
     [[nodiscard]] QString clientProfileImportState() const;
     [[nodiscard]] QString clientProfileImportError() const;

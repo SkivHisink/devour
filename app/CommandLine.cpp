@@ -229,6 +229,54 @@ void reportConnection(const ApplicationController& controller, const QElapsedTim
     return !timedOut;
 }
 
+// The device profile of a fresh (or freshly refused) enrolment arrives from
+// background work the GUI simply outlives: the jittered startup catalog refresh
+// and the 5 s..60 s profile retry. A one-shot command asks for it once, as a
+// foreground action, and waits only while one is genuinely on its way; a
+// refusal (revoked, plan, a server Retry-After) ends the wait at once.
+constexpr int ProfileWaitTimeoutMs = 90000;
+
+void waitForClientProfile(ApplicationController& controller)
+{
+    // recovery_required is included: the same agent refusal of a stale or
+    // not-yet-trusted profile can land there, and a retry recovers it. An
+    // interrupted enrolment reports nothing pending and ends the wait at once.
+    const auto settled = [&] {
+        const QString state = controller.clientLifecycleState();
+        return controller.clientProfileReady() || controller.clientPolicyRestricted() ||
+            (!state.startsWith(QStringLiteral("enrolled")) && state != QStringLiteral("recovery_required"));
+    };
+    if (settled()) return;
+    bool asked = false;
+    const auto ask = [&] {
+        // 1 = other refresh work in flight: ask again on a later tick.
+        if (!asked && controller.expediteClientProfile() != 1) asked = true;
+    };
+    const auto done = [&] {
+        return settled() || (asked && !controller.clientProfileAcquisitionPending());
+    };
+    ask();
+    if (done()) return;
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QTimer tick;
+    QObject::connect(&tick, &QTimer::timeout, &loop, [&] {
+        ask();
+        if (done()) loop.quit();
+    });
+    const auto lifecycle = QObject::connect(&controller, &ApplicationController::clientLifecycleChanged,
+        &loop, [&] { if (done()) loop.quit(); });
+    const auto profile = QObject::connect(&controller, &ApplicationController::clientProfileReadyChanged,
+        &loop, [&] { if (done()) loop.quit(); });
+    deadline.start(ProfileWaitTimeoutMs);
+    tick.start(500);
+    loop.exec();
+    QObject::disconnect(lifecycle);
+    QObject::disconnect(profile);
+}
+
 // Runs the event loop for at most `timeoutMs`, printing every connection
 // state change, until `done` is true. Returns false on timeout.
 [[nodiscard]] bool watchConnection(
@@ -343,6 +391,7 @@ void printExits(const ApplicationController& controller)
         return selectExit(controller, request.exitCode) ? 0 : 1;
     }
     if (request.kind == CommandLineRequest::Kind::Protocols) {
+        waitForClientProfile(controller);
         (void)waitFor(controller, [&] {
             return controller.clientCatalogReady() || !controller.clientCatalogBusy();
         });
@@ -358,6 +407,7 @@ void printExits(const ApplicationController& controller)
     }
 
     // --connect
+    waitForClientProfile(controller);
     const bool onlineAtAdmission = controller.online();
     if (!controller.clientProfileReady() || controller.clientPolicyRestricted() ||
         (!onlineAtAdmission && !controller.canStart())) {
@@ -834,6 +884,9 @@ int runCommandLine(
         return 3;
     }
 
+    // Leave a usable device: the next --connect is a new process, and only a
+    // profile accepted (and cached) here spares it the same wait.
+    waitForClientProfile(controller);
     report(controller);
     // Enrolled is the only outcome that means the device can be used; anything
     // else is a failure however encouraging the state name sounds.

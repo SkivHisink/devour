@@ -8163,6 +8163,92 @@ void nativeProfileFailureReobservesOnceAndRequiresHigherSignedRevision()
         "native profile recovery bypassed bounded retry or missed the explicit floor before a retry");
 }
 
+struct CommandLineProfileObservation {
+    std::atomic<int> refreshes{0};
+    std::atomic<int> refusals{0};
+};
+
+// A fresh enrolment whose first profile the agent refused (its clock anchor is
+// not established yet): enrolled, nothing connectable until a retry succeeds.
+class CommandLineProfileRuntime final : public IClientLifecycleRuntime {
+public:
+    explicit CommandLineProfileRuntime(std::shared_ptr<CommandLineProfileObservation> observation)
+        : observation_(std::move(observation)) {}
+    ClientLifecycleSnapshot bootstrap() override { return refused(); }
+    bool profileRefreshEnabled() const noexcept override { return true; }
+    ClientLifecycleSnapshot refreshProfile() override
+    {
+        const int call = ++observation_->refreshes;
+        return call <= observation_->refusals ? refused() : applicationRefreshProfile(43U);
+    }
+private:
+    [[nodiscard]] static ClientLifecycleSnapshot refused()
+    {
+        return {.state = EnrollmentState::EnrolledOffline,
+            .activationError = devour::client::ProfileActivationError::AgentRejected,
+            .agentError = devour::agent::LocalAgentError::ClockUntrusted};
+    }
+    std::shared_ptr<CommandLineProfileObservation> observation_;
+};
+
+[[nodiscard]] ClientLifecycleController::ProfileExpedite expediteWhenIdle(ClientLifecycleController& controller)
+{
+    auto result = ClientLifecycleController::ProfileExpedite::Deferred;
+    waitUntilCondition([&] {
+        result = controller.expediteProfileAcquisition();
+        return result != ClientLifecycleController::ProfileExpedite::Deferred;
+    }, "profile expedite stayed deferred behind unrelated refresh work");
+    return result;
+}
+
+void commandLineExpeditesTheProfileWithoutWaitingForTheBackoff()
+{
+    auto observation = std::make_shared<CommandLineProfileObservation>();
+    ClientLifecycleController controller([observation] {
+        return std::make_unique<CommandLineProfileRuntime>(observation);
+    });
+    // Far beyond the test deadline: only the explicit request can fetch now.
+    controller.setProfileRetrySchedule(std::chrono::seconds(30), std::chrono::seconds(60));
+    controller.start();
+    waitUntilFinished(controller);
+    expect(!controller.profileReady() && controller.error() == QStringLiteral("profile_refresh_required") &&
+            observation->refreshes == 0,
+        "fixture did not start as a refused profile awaiting refresh: state=" +
+            controller.state().toStdString() + " error=" + controller.error().toStdString());
+    expect(expediteWhenIdle(controller) == ClientLifecycleController::ProfileExpedite::Started,
+        "a one-shot command could not request the missing profile");
+    waitUntilCondition([&] { return controller.profileReady(); },
+        "expedited profile request did not make the device connectable");
+    expect(observation->refreshes == 1, "expedite issued more than one profile request");
+    expect(!controller.profileAcquisitionPending() &&
+        controller.expediteProfileAcquisition() == ClientLifecycleController::ProfileExpedite::Unavailable,
+        "a ready profile still reported a pending acquisition or accepted another request");
+}
+
+void commandLineKeepsWaitingThroughARefusedProfileRetry()
+{
+    auto observation = std::make_shared<CommandLineProfileObservation>();
+    observation->refusals = 1;
+    ClientLifecycleController controller([observation] {
+        return std::make_unique<CommandLineProfileRuntime>(observation);
+    });
+    controller.setProfileRetrySchedule(std::chrono::milliseconds(300), std::chrono::milliseconds(600));
+    controller.start();
+    waitUntilFinished(controller);
+    const auto result = expediteWhenIdle(controller);
+    expect(result == ClientLifecycleController::ProfileExpedite::Started,
+        "a one-shot command could not request the missing profile");
+    waitUntilCondition([&] { return observation->refreshes >= 1 && !controller.profileReady(); },
+        "the refused first profile request did not complete");
+    // Between the refusal and its retry the command must keep waiting: the
+    // backoff timer is the answer on its way, not a reason to give up.
+    expect(controller.profileReady() || controller.profileAcquisitionPending(),
+        "a refused profile with a scheduled retry was reported as not pending");
+    waitUntilCondition([&] { return controller.profileReady(); },
+        "the scheduled retry after a refused profile did not recover readiness", 5000);
+    expect(observation->refreshes == 2, "the refused profile was retried more than once");
+}
+
 void nativeProfileRenewalPreservesOriginalConnectAndResumesOnce()
 {
     auto renewal = std::make_shared<ConnectionFailureRenewalObservation>();
@@ -9358,6 +9444,8 @@ int main(int argc, char* argv[])
             {"policy absolute deadline overrides queued freshness", policyExpiredAbsoluteDeadlineOverridesFreshWallAndRelativeLease},
             {"policy immutable deadline survives repeated responses", policyRepeatedImmutableDeadlineCannotRestartAuthority},
             {"native profile failure coalesces and requires higher revision", nativeProfileFailureReobservesOnceAndRequiresHigherSignedRevision},
+            {"command line expedites a missing profile once", commandLineExpeditesTheProfileWithoutWaitingForTheBackoff},
+            {"command line waits through a refused profile retry", commandLineKeepsWaitingThroughARefusedProfileRetry},
             {"Stop during native profile renewal prevents reconnect", stopDuringNativeProfileRenewalDoesNotReconnect},
             {"native profile renewal resumes original Connect once", nativeProfileRenewalPreservesOriginalConnectAndResumesOnce},
         };

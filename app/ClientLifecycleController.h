@@ -594,6 +594,14 @@ public:
     [[nodiscard]] QString state() const;
     [[nodiscard]] QString error() const;
     [[nodiscard]] bool profileReady() const noexcept;
+    // A one-shot command line request has no window that outlives the jittered
+    // startup catalog or the profile retry backoff. It may ask for the device
+    // profile once (a foreground action, like a fresh activation) and wait
+    // only while one is genuinely on its way.
+    [[nodiscard]] bool profileAcquisitionPending() const noexcept;
+    enum class ProfileExpedite { Started, Deferred, Unavailable };
+    // Deferred: other refresh work is in flight; ask again once it settles.
+    [[nodiscard]] ProfileExpedite expediteProfileAcquisition();
     [[nodiscard]] bool serviceStarting() const noexcept;
     [[nodiscard]] const std::vector<failover::Candidate>& cachedConnectionCandidates() const noexcept;
     [[nodiscard]] const std::string& cachedConnectionExitRegion() const noexcept;

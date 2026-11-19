@@ -2184,6 +2184,22 @@ bool ClientOrchestrator::clientProfileReady() const noexcept
     return poolSourceActive_ ? !awaitingConfiguredAgent_ : clientLifecycle_->profileReady();
 }
 
+bool ClientOrchestrator::clientProfileAcquisitionPending() const noexcept
+{
+    return !poolSourceActive_ && clientLifecycle_->profileAcquisitionPending();
+}
+
+int ClientOrchestrator::expediteClientProfile()
+{
+    if (poolSourceActive_) return 2;
+    switch (clientLifecycle_->expediteProfileAcquisition()) {
+    case ClientLifecycleController::ProfileExpedite::Started: return 0;
+    case ClientLifecycleController::ProfileExpedite::Deferred: return 1;
+    case ClientLifecycleController::ProfileExpedite::Unavailable: break;
+    }
+    return 2;
+}
+
 bool ClientOrchestrator::clientCanImportProfile() const noexcept
 {
     return !applicationResetBusy_ && clientLifecycle_->canImportProfile();
