@@ -71,8 +71,8 @@ function(devour_validate_android_openvpn3_candidate)
         "licenseBytes|17100"
         "licenseSha256|9303ea1cfbf049945652668089d753fb1a7e1f2e52c680615c3d2cea7515c118"
         "library|libdevour-openvpn3.so"
-        "bytes|48028792"
-        "sha256|a4cc94ab6e8270f064983afb157beda8ccd45502518318c9bb7fd8ee6835072b"
+        "bytes|47973752"
+        "sha256|3a13009e3deeef85379e0599e0647e9559c414a7c4eb623c61874fbb0dc2864b"
         "cxxRuntime|libc++_shared.so"
         "cxxRuntimeBytes|1794776"
         "cxxRuntimeSha256|f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970"
@@ -89,13 +89,15 @@ function(devour_validate_android_openvpn3_candidate)
     # Bind the complete measured build receipt as well as the native payload.
     # Keep field-specific identity diagnostics above; this additionally rejects
     # older provenance even after a byte-identical fresh rebuild.
+    # 0.5.5-android-0.1.0: rebuilt by build-android-openvpn3-fork.ps1 from the
+    # exact release/3.11.7 checkout (historical candidate no longer exists).
     file(SHA256 "${DEVOUR_ANDROID_OPENVPN3_CANDIDATE_MANIFEST}" _manifest_sha256)
     if(NOT _manifest_sha256 STREQUAL
-            "22907afe7171cc1faf3063c31aa0fa77bea0b8a791b679cc15921fd71d86e6ab")
+            "6b2703af58f55b3b1cc53048952224999db3db20a4900269d81b514786318303")
         message(FATAL_ERROR "OpenVPN3 candidate manifest receipt SHA-256 mismatch")
     endif()
     foreach(_entry IN ITEMS
-            "${DEVOUR_ANDROID_OPENVPN3_CANDIDATE_LIBRARY}|48028792|a4cc94ab6e8270f064983afb157beda8ccd45502518318c9bb7fd8ee6835072b"
+            "${DEVOUR_ANDROID_OPENVPN3_CANDIDATE_LIBRARY}|47973752|3a13009e3deeef85379e0599e0647e9559c414a7c4eb623c61874fbb0dc2864b"
             "${_candidate_dir}/openvpn3-mpl-2.0.txt|17100|9303ea1cfbf049945652668089d753fb1a7e1f2e52c680615c3d2cea7515c118"
             "${_candidate_dir}/libc++_shared.so|1794776|f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970")
         string(REPLACE "|" ";" _parts "${_entry}")

@@ -12,6 +12,7 @@ fi
 
 case "${1:-}" in
     remove|purge)
+        rm -f -- /var/lib/polkit-1/localauthority/10-vendor.d/app.devour.client.agent.pkla
         if [ -d /run/systemd/system ]; then
             systemctl --system daemon-reload >/dev/null || true
         fi

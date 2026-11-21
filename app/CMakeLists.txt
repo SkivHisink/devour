@@ -98,4 +98,32 @@ if(NOT DEVOUR_TARGET_MOBILE)
         PRIVATE
             DEVOUR_DESKTOP_CLI=1
     )
+    # devour-cli: the terminal front end of this application. No Qt and no
+    # VPN state of its own; it runs the Devour binary next to it in command
+    # mode (the binary the agent already trusts) and shows its output here.
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(
+            devour-cli
+            "${CMAKE_CURRENT_LIST_DIR}/cli-launcher/DevourCliMain.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/cli-launcher/DevourCliArguments.h"
+        )
+        target_compile_features(devour-cli PRIVATE cxx_std_20)
+        target_compile_definitions(devour-cli PRIVATE DEVOUR_CLI_VERSION="${PROJECT_VERSION}")
+        set_target_properties(
+            devour-cli
+            PROPERTIES
+                WIN32_EXECUTABLE FALSE
+                AUTOMOC OFF
+                AUTOUIC OFF
+                AUTORCC OFF
+        )
+        if(WIN32)
+            target_link_libraries(devour-cli PRIVATE shell32)
+            if(MSVC)
+                target_compile_options(devour-cli PRIVATE /utf-8)
+            endif()
+        endif()
+        devour_enable_warnings(devour-cli)
+        add_dependencies(Devour devour-cli)
+    endif()
 endif()

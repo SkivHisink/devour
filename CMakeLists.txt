@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.4.0
+    VERSION 0.5.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -3069,7 +3069,7 @@ configure_file(
     @ONLY
 )
 # Keep the API core version independent from the Android interface version.
-set(DEVOUR_ANDROID_UI_VERSION "0.2.4" CACHE STRING
+set(DEVOUR_ANDROID_UI_VERSION "0.1.0" CACHE STRING
     "Android interface version, major.minor.patch with major/minor <= 9 and patch <= 99")
 if(NOT DEVOUR_ANDROID_UI_VERSION MATCHES "^([0-9])\\.([0-9])\\.([0-9]?[0-9])$")
     message(FATAL_ERROR
@@ -4085,6 +4085,8 @@ if(DEVOUR_BUILD_GUI OR DEVOUR_BUILD_CLIENT_RUNTIME)
             STATIC
                 src/client/linux/LinuxSecretServiceRecordStore.cpp
                 src/client/linux/LinuxSecretServiceRecordStore.h
+                src/client/linux/LinuxFileRecordStore.cpp
+                src/client/linux/LinuxFileRecordStore.h
                 src/client/linux/LinuxSecretServiceLifecycleStores.cpp
                 src/client/linux/LinuxSecretServiceLifecycleStores.h
         )
@@ -4964,6 +4966,14 @@ if(DEVOUR_BUILD_GUI)
             RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
             COMPONENT Runtime
         )
+        # Beside Devour: devour-cli starts the binary in its own directory.
+        if(TARGET devour-cli)
+            install(
+                TARGETS devour-cli
+                RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                COMPONENT Runtime
+            )
+        endif()
         if(DEVOUR_CLIENT_API_UDP_CONFIGURED)
             install(PROGRAMS "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}"
                 DESTINATION "${CMAKE_INSTALL_BINDIR}/engines/client-api-udp"
@@ -5142,6 +5152,21 @@ if(DEVOUR_BUILD_GUI)
                 FILES
                     linux/polkit/app.devour.client.agent.policy
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/polkit-1/actions"
+                COMPONENT Runtime
+            )
+            # Administrators control the tunnel from any session (SSH, console,
+            # sudo). polkit >= 0.106 reads the vendor rule directly; for 0.105
+            # the postinst copies the .pkla into its vendor directory.
+            install(
+                FILES
+                    linux/polkit/50-app.devour.client.agent.rules
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/polkit-1/rules.d"
+                COMPONENT Runtime
+            )
+            install(
+                FILES
+                    linux/polkit/app.devour.client.agent.pkla
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/devour/polkit"
                 COMPONENT Runtime
             )
             install(
@@ -6758,6 +6783,19 @@ if(DEVOUR_BUILD_TESTS)
     target_compile_features(devour_access_key_tests PRIVATE cxx_std_20)
     devour_enable_warnings(devour_access_key_tests)
     add_test(NAME access-key COMMAND devour_access_key_tests)
+
+    add_executable(devour_invoking_user_tests tests/unit/InvokingUserTests.cpp)
+    target_include_directories(devour_invoking_user_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(devour_invoking_user_tests PRIVATE cxx_std_20)
+    devour_enable_warnings(devour_invoking_user_tests)
+    add_test(NAME linux-invoking-user COMMAND devour_invoking_user_tests)
+
+    add_executable(devour_cli_launcher_arguments_tests tests/unit/DevourCliArgumentsTests.cpp)
+    set_target_properties(devour_cli_launcher_arguments_tests devour_invoking_user_tests
+        PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_compile_features(devour_cli_launcher_arguments_tests PRIVATE cxx_std_20)
+    devour_enable_warnings(devour_cli_launcher_arguments_tests)
+    add_test(NAME devour-cli-arguments COMMAND devour_cli_launcher_arguments_tests)
 
     add_executable(devour_service_owned_session_refresh_tests
         tests/unit/ServiceOwnedSessionRefreshTests.cpp)

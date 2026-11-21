@@ -4,6 +4,14 @@ set -e
 unit='devour-vpn-agent.service'
 
 if [ "${1:-}" = 'configure' ]; then
+    # polkit 0.105 (e.g. Ubuntu 22.04) has no JavaScript rules: give it the same
+    # administrator grant as /usr/share/polkit-1/rules.d through its vendor .pkla.
+    if [ -d /var/lib/polkit-1/localauthority ]; then
+        install -d -m 0755 /var/lib/polkit-1/localauthority/10-vendor.d
+        install -m 0644 /usr/share/devour/polkit/app.devour.client.agent.pkla \
+            /var/lib/polkit-1/localauthority/10-vendor.d/app.devour.client.agent.pkla
+    fi
+
     # Match debhelper's idempotent systemd enable policy. was-enabled defaults
     # to true on a first install, while an administrator's disabled choice is
     # retained across upgrades.

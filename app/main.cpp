@@ -51,6 +51,9 @@
 #include <QVariant>
 #include <QWindow>
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "client/linux/InvokingUser.h"
+#endif
 #ifdef _WIN32
 #include "app/CrashCapture.h"
 #define NOMINMAX
@@ -60,6 +63,7 @@
 #endif
 
 #include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -245,6 +249,24 @@ void showWindows(const QQmlApplicationEngine& engine)
 }
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(DEVOUR_DESKTOP_CLI)
+// Mirrors the command words of parseCommandLine(), which needs a Qt
+// application object; this runs before one exists.
+[[nodiscard]] bool isLinuxCommandInvocation(int argc, char* argv[])
+{
+    static constexpr std::string_view commands[] = {"--help", "-h", "--status", "--recover", "--activate",
+        "--diagnostics", "--connect", "--disconnect", "--exits", "--protocols", "--select-exit"};
+    for (int index = 1; index < argc; ++index) {
+        for (const auto command : commands) {
+            if (argv[index] != nullptr && command == argv[index]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -252,6 +274,19 @@ int main(int argc, char* argv[])
 #if defined(__ANDROID__)
     if (devour::app::isAndroidProfileRenewalInvocation(argc, argv))
         return devour::app::runAndroidProfileRenewal(argc, argv);
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    // `sudo Devour ...` is the invoking user's Devour, not a root profile.
+    if (!devour::client::linux_desktop::adoptInvokingUser("Devour"))
+        return 77;
+#ifdef DEVOUR_DESKTOP_CLI
+    // A command over SSH or from a console has no display. Commands never show
+    // a window, so they run on the bundled offscreen platform instead of
+    // failing to open one. An explicit QT_QPA_PLATFORM is kept.
+    if (isLinuxCommandInvocation(argc, argv) && std::getenv("DISPLAY") == nullptr &&
+        std::getenv("WAYLAND_DISPLAY") == nullptr && std::getenv("QT_QPA_PLATFORM") == nullptr)
+        ::setenv("QT_QPA_PLATFORM", "offscreen", 1);
+#endif
 #endif
     QGuiApplication app(argc, argv);
 #if defined(__ANDROID__)

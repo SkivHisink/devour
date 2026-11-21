@@ -1,3 +1,4 @@
+#include "client/linux/InvokingUser.h"
 #include "client_runtime/PlatformCompositionLinux.h"
 #include "control/ControlProtocol.h"
 
@@ -15,6 +16,9 @@
 
 int main(int argc, char** argv)
 {
+    if (!devour::client::linux_desktop::adoptInvokingUser("devour-clientd")) {
+        return 77;
+    }
     QCoreApplication application(argc, argv);
     QCoreApplication::setApplicationName("devour-clientd");
     if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--supervised" &&

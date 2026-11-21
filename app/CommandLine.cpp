@@ -20,11 +20,101 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <ranges>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <thread>
+#else
+#include <csignal>
+#endif
+
 namespace devour::app {
 namespace {
+
+// --connect --until-stopped ends on a stop request instead of a timer.
+std::atomic_bool stopRequested{false};
+std::atomic_int stopSignals{0};
+static_assert(std::atomic_bool::is_always_lock_free && std::atomic_int::is_always_lock_free,
+    "stop requests are set from a signal handler");
+
+#ifndef _WIN32
+void onStopSignal(int)
+{
+    // The first signal asks for the normal clean disconnect; a second one
+    // means the user insists, so leave at once (the agent still owns cleanup).
+    if (stopSignals.fetch_add(1) >= 1) {
+        std::_Exit(130);
+    }
+    stopRequested.store(true);
+}
+#endif
+
+void armStopRequests()
+{
+#ifdef _WIN32
+    // Devour.exe has no console, so Ctrl+C reaches only the devour-cli
+    // launcher. It keeps this process's stdin pipe open while the connection
+    // should stay and closes it to ask for the disconnect. Without a pipe
+    // (started from a shortcut or a script) nothing here can be asked to stop;
+    // `Devour --disconnect` from another process still stops the service.
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (input == nullptr || input == INVALID_HANDLE_VALUE || GetFileType(input) != FILE_TYPE_PIPE) {
+        return;
+    }
+    std::thread([input] {
+        char buffer[64];
+        DWORD read = 0;
+        while (ReadFile(input, buffer, sizeof buffer, &read, nullptr) && read > 0) {
+        }
+        stopRequested.store(true);
+    }).detach();
+#else
+    struct sigaction action {};
+    action.sa_handler = onStopSignal;
+    sigemptyset(&action.sa_mask);
+    for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+        sigaction(signal, &action, nullptr);
+    }
+#endif
+}
+
+// One line, at most 4 KiB, read straight from the standard input handle (a
+// GUI-subsystem process cannot rely on the C runtime having wired it).
+[[nodiscard]] QString accessKeyFromStandardInput()
+{
+    QByteArray line;
+#ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (input == nullptr || input == INVALID_HANDLE_VALUE) return {};
+    char character = 0;
+    DWORD read = 0;
+    while (line.size() < 4096 && ReadFile(input, &character, 1, &read, nullptr) && read == 1) {
+        if (character == '\n') break;
+        line.append(character);
+    }
+#else
+    int character = 0;
+    while (line.size() < 4096 && (character = std::fgetc(stdin)) != EOF && character != '\n') {
+        line.append(static_cast<char>(character));
+    }
+#endif
+    return QString::fromUtf8(line).trimmed();
+}
+
+// A runtime that is Disconnected and not recovering for this long has given
+// up (revoked key, plan ended); a held command must not wait forever on it.
+constexpr qint64 UntilStoppedDisconnectedGraceMs = 120000;
 
 // Long enough for a slow entry server to provision a peer, short enough that a
 // script does not hang forever on a service that will never answer.
@@ -407,6 +497,9 @@ void printExits(const ApplicationController& controller)
     }
 
     // --connect
+    if (request.holdUntilStopped) {
+        armStopRequests();
+    }
     waitForClientProfile(controller);
     const bool onlineAtAdmission = controller.online();
     if (!controller.clientProfileReady() || controller.clientPolicyRestricted() ||
@@ -512,6 +605,9 @@ void printExits(const ApplicationController& controller)
         return controller.connectionState() == QStringLiteral("Online");
     };
     const bool settled = !setupSucceeded || watchConnection(controller, request.connectTimeoutSeconds * 1000, [&] {
+        if (request.holdUntilStopped && stopRequested.load()) {
+            return true;
+        }
         const QString state = controller.connectionState();
         left = left || state != QStringLiteral("Disconnected");
         return state == QStringLiteral("Online") ||
@@ -546,7 +642,38 @@ void printExits(const ApplicationController& controller)
         out() << "time to online ms: " << QString::number(connectionElapsed.elapsed()) << '\n';
         reportConnection(controller, &connectionElapsed);
     }
-    if (heldOnline && request.holdSeconds > 0) {
+    if (heldOnline && request.holdUntilStopped) {
+        out() << "connected; press Ctrl+C to disconnect\n";
+        out().flush();
+        // Unlike the bounded hold, a reconnect or failover by the runtime is
+        // part of normal life here: only a stop request, a protocol that is no
+        // longer the requested one, or a runtime that stays Disconnected
+        // without recovering ends the hold.
+        QElapsedTimer disconnectedFor;
+        bool ended = false;
+        while (!ended) {
+            ended = watchConnection(controller, 3600 * 1000, [&] {
+                if (stopRequested.load()) return true;
+                if (online()) {
+                    disconnectedFor.invalidate();
+                    return !requestedProtocolStillActive();
+                }
+                if (controller.connectionState() == QStringLiteral("Disconnected") &&
+                    !controller.serviceConnectionRecoveryPending()) {
+                    if (!disconnectedFor.isValid()) disconnectedFor.start();
+                    return disconnectedFor.elapsed() >= UntilStoppedDisconnectedGraceMs;
+                }
+                disconnectedFor.invalidate();
+                return false;
+            }, &connectionElapsed);
+        }
+        heldOnline = stopRequested.load() && !protocolMismatch;
+        reportConnection(controller, &connectionElapsed);
+        if (!stopRequested.load() && !protocolMismatch) {
+            out() << "the connection was lost and did not come back\n";
+            out().flush();
+        }
+    } else if (heldOnline && request.holdSeconds > 0) {
         out() << "holding the connection for " << QString::number(request.holdSeconds)
               << " s\n";
         out().flush();
@@ -590,6 +717,9 @@ void printExits(const ApplicationController& controller)
         out().flush();
         return 3;
     }
+    if (request.holdUntilStopped && stopRequested.load() && !connected) {
+        return 130; // stopped by the user before the connection came up
+    }
     return connected && heldOnline && released && restoredProtocol ? 0 : 1;
 }
 
@@ -607,6 +737,7 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
 {
     CommandLineRequest request;
     bool connectTimeoutSpecified = false;
+    bool holdSpecified = false;
     for (int index = 1; index < arguments.size(); ++index) {
         const QString& argument = arguments.at(index);
         if (argument == QStringLiteral("--help") ||
@@ -676,6 +807,10 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
             request.exitCode = arguments.at(++index);
             continue;
         }
+        if (argument == QStringLiteral("--until-stopped")) {
+            request.holdUntilStopped = true;
+            continue;
+        }
         if (argument == QStringLiteral("--hold")) {
             bool ok = false;
             const int seconds = index + 1 < arguments.size()
@@ -686,6 +821,7 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
                 return request;
             }
             request.holdSeconds = seconds;
+            holdSpecified = true;
             ++index;
             continue;
         }
@@ -742,6 +878,13 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
         request.error = QStringLiteral("--protocol and --connect-timeout require --connect");
         return request;
     }
+    if (request.holdUntilStopped &&
+        (request.kind != CommandLineRequest::Kind::Connect || holdSpecified)) {
+        request.kind = CommandLineRequest::Kind::Help;
+        request.accessKey.clear();
+        request.error = QStringLiteral("--until-stopped requires --connect and replaces --hold");
+        return request;
+    }
     if (request.afterInstall && (request.kind != CommandLineRequest::Kind::None || request.atSignIn)) {
         request.kind = CommandLineRequest::Kind::Help;
         request.accessKey.clear();
@@ -755,13 +898,14 @@ void printCommandLineHelp()
     out()
         << "Devour [--status | --activate <access-key> | --recover | --diagnostics\n"
         << "           | --exits | --protocols | --select-exit <code>\n"
-        << "           | --connect [--exit <code>] [--hold <s>]\n"
+        << "           | --connect [--exit <code>] [--hold <s> | --until-stopped]\n"
         << "             [--protocol <code>] [--connect-timeout <s>]\n"
         << "           | --disconnect]\n"
         << "\n"
         << "  --status               print local enrolment state and cached protocol codes\n"
         << "  --diagnostics          print safe log location/status; no activation or HTTP\n"
         << "  --activate <key>       enrol this device with an access key\n"
+        << "                         (`-` reads the key from standard input)\n"
         << "  --recover              finish an interrupted enrolment, or clear\n"
         << "                         one that can no longer be finished\n"
         << "  --exits                list the locations offered to this device\n"
@@ -774,6 +918,8 @@ void printCommandLineHelp()
         << "  --protocol <code>      use an offered wireguard/amneziawg/xray/hysteria2/openvpn\n"
         << "                         protocol for this connection; restore the previous pin.\n"
         << "  --connect-timeout <s>  wait 1..120 seconds for Online (default 90).\n"
+        << "  --until-stopped        with --connect: stay connected until Ctrl+C\n"
+        << "                         (SIGINT/SIGTERM/SIGHUP), then disconnect.\n"
         << "  --disconnect           disconnect and release the leak guard\n"
         << "\n"
         << "Close the app window first: the window and the command line would be two\n"
@@ -872,7 +1018,16 @@ int runCommandLine(
         }
         controller.recoverClient();
     } else {
-        controller.activateWithAccessKey(request.accessKey);
+        // `--activate -`: the key comes on stdin (devour-cli prompts for it
+        // without echo), so it never appears in a process list or history.
+        const QString accessKey = request.accessKey == QStringLiteral("-")
+            ? accessKeyFromStandardInput() : request.accessKey;
+        if (accessKey.isEmpty()) {
+            out() << "no access key on standard input\n";
+            out().flush();
+            return 2;
+        }
+        controller.activateWithAccessKey(accessKey);
     }
     if (!waitFor(controller, [&] {
             return !controller.clientLifecycleBusy() &&

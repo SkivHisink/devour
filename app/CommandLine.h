@@ -46,6 +46,11 @@ struct CommandLineRequest {
     // command disconnects by itself. Bounded so a script can never leave the
     // computer behind the leak guard.
     int holdSeconds{60};
+    // --connect --until-stopped: stay connected (the full client runtime keeps
+    // renewing and failing over, as in the window) until SIGINT/SIGTERM/SIGHUP
+    // or, on Windows, until the stdin pipe of the devour-cli launcher closes.
+    // The same always-disconnect cleanup then releases the leak guard.
+    bool holdUntilStopped{false};
     QString error;
     // Started by the sign-in entry the "Launch at sign-in" setting writes,
     // not by the user; the interface may then start hidden in the tray.

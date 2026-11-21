@@ -10,5 +10,13 @@
             <ComponentRef Id="DevourDesktopShortcutComponent"/>
             <ComponentRef Id="DevourStartMenuShortcutComponent"/>
         </Feature>
+        <Feature
+            Id="DevourCliPathFeature"
+            Title="Command line"
+            Description="devour-cli in the terminal (adds Devour to PATH)."
+            Level="1"
+            AllowAdvertise="no">
+            <ComponentRef Id="DevourCliPathComponent"/>
+        </Feature>
     </CPackWiXFragment>
 </CPackWiXPatch>

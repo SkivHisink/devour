@@ -3,6 +3,7 @@
 #include "cli/PlainConsole.h"
 #include "cli/TuiConsole.h"
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "client/linux/InvokingUser.h"
 #include "client_runtime/PlatformCompositionLinux.h"
 #endif
 #include <QCoreApplication>
@@ -36,6 +37,10 @@ bool writeBytes(const QByteArray& bytes, FILE* stream)
 }
 int main(int argc, char** argv)
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // `sudo devour ...` acts for the invoking user, never a separate root profile.
+    if (!devour::client::linux_desktop::adoptInvokingUser("devour")) return 77;
+#endif
     QCoreApplication core(argc, argv);
     QCoreApplication::setApplicationName("devour");
     auto arguments = core.arguments().mid(1);

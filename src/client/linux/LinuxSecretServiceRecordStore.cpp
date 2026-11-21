@@ -1,4 +1,8 @@
 #include "client/linux/LinuxSecretServiceRecordStore.h"
+#if defined(__linux__) && !defined(DEVOUR_LINUX_STORAGE_HOST_CONTRACT)
+#include "client/linux/LinuxFileRecordStore.h"
+#define DEVOUR_LINUX_FILE_RECORD_FALLBACK 1
+#endif
 
 #if defined(__linux__) || \
     defined(DEVOUR_LINUX_STORAGE_HOST_CONTRACT)
@@ -9,6 +13,7 @@
 #include <QByteArray>
 #include <QDBusArgument>
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusError>
 #include <QDBusInterface>
 #include <QDBusMessage>
@@ -699,6 +704,29 @@ void dismissPrompt(const QDBusObjectPath& promptPath)
 
 } // namespace
 
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+// A Secret Service exists when the session bus is up and the name is either
+// owned now or activatable on demand. Without it (a server, a console login)
+// the owner-approved private file store keeps the record instead.
+[[nodiscard]] bool secretServiceReachable()
+{
+    const auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || bus.interface() == nullptr) {
+        return false;
+    }
+    const auto name = QString::fromLatin1(ServiceBusName);
+    const auto registered = bus.interface()->isServiceRegistered(name);
+    if (registered.isValid() && registered.value()) {
+        return true;
+    }
+    const auto reply = bus.call(QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("ListActivatableNames")));
+    return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty() &&
+        reply.arguments().constFirst().toStringList().contains(name);
+}
+#endif
+
 class LinuxSecretServiceRecordStore::Impl final {
 public:
     Impl(
@@ -708,6 +736,10 @@ public:
         : service_(std::move(service)),
           account_(std::move(account)),
           maximumRecordSize_(maximumRecordSize)
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+          ,
+          file_(service_, account_, maximumRecordSize)
+#endif
     {
         registerDbusTypes();
         if (!isValidConfigurationValue(service_) ||
@@ -725,6 +757,9 @@ public:
         const std::span<const std::uint8_t> record,
         const std::span<const std::uint8_t> binding) const
     {
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.save(record, binding);
+#endif
         return write(record, binding, {}, false, false);
     }
 
@@ -732,6 +767,9 @@ public:
         const std::span<const std::uint8_t> record,
         const std::span<const std::uint8_t> binding) const
     {
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.addIfAbsent(record, binding);
+#endif
         return write(record, binding, {}, true, false);
     }
 
@@ -740,6 +778,9 @@ public:
         const std::span<const std::uint8_t> expectedBinding,
         const std::span<const std::uint8_t> replacementBinding) const
     {
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.replaceIfBindingMatches(record, expectedBinding, replacementBinding);
+#endif
         return write(
             record,
             replacementBinding,
@@ -750,6 +791,9 @@ public:
 
     [[nodiscard]] LinuxSecretServiceRecordLoad load() const
     {
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.load();
+#endif
         try {
             auto lock = acquireProcessLock();
             if (!lock) {
@@ -779,6 +823,9 @@ public:
 
     [[nodiscard]] RecordError remove() const
     {
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.remove();
+#endif
         return removeWithBinding({});
     }
 
@@ -789,6 +836,9 @@ public:
             binding.size() > secret_service::MaximumBindingSize) {
             return RecordError::InvalidRecord;
         }
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+        if (useFile()) return file_.removeIfBindingMatches(binding);
+#endif
         return removeWithBinding(binding);
     }
 
@@ -890,9 +940,25 @@ private:
         }
     }
 
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+    // A record already in the file stays there; otherwise the file is used
+    // only while no Secret Service can be reached.
+    [[nodiscard]] bool useFile() const
+    {
+        try {
+            return file_.exists() || !secretServiceReachable();
+        } catch (...) {
+            return false;
+        }
+    }
+#endif
+
     std::string service_;
     std::string account_;
     std::size_t maximumRecordSize_;
+#if defined(DEVOUR_LINUX_FILE_RECORD_FALLBACK)
+    LinuxFileRecordStore file_;
+#endif
 };
 
 LinuxSecretServiceRecordStore::LinuxSecretServiceRecordStore(

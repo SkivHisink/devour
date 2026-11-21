@@ -63,6 +63,31 @@
             </Component>
         </DirectoryRef>
 
+        <!-- devour-cli for every user's terminal (per-machine install): the
+             bin directory is appended to the system PATH and removed again on
+             uninstall. devour-cli.exe never resolves Devour.exe through PATH. -->
+        <DirectoryRef Id="CM_DP_bin">
+            <Component
+                Id="DevourCliPathComponent"
+                Guid="ECBE691E-26A8-5138-80A4-7073E8D841DA">
+                <Environment
+                    Id="DevourCliPath"
+                    Name="PATH"
+                    Value="[CM_DP_bin]"
+                    Action="set"
+                    Part="last"
+                    Permanent="no"
+                    System="yes"/>
+                <RegistryValue
+                    Root="HKLM"
+                    Key="Software\Devour\Devour"
+                    Name="CliOnPath"
+                    Type="integer"
+                    Value="1"
+                    KeyPath="yes"/>
+            </Component>
+        </DirectoryRef>
+
         <!-- Related-product wording uses FindRelatedProducts only. The same
              package still uses WixUI's normal Repair/Remove maintenance pages. -->
         <Property Id="DEVOUR_SETUP_CAPTION" Value="!(bind.property.ProductName) Setup"/>

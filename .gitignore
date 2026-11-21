@@ -16,6 +16,8 @@ compile_commands.json
 /*.obj
 /aqtinstall.log
 *.stackdump
+__pycache__/
+*.pyc
 /chk.txt
 /--version
 /.exe

@@ -51,16 +51,18 @@ $expectedPatchSha256 = `
     '410c6a384480f0a53055ef304e0c7a950f5d3fd07d24620c125b954197ffd5d6'
 $expectedPlatformProtectPatchSha256 = `
     '73353a3f4af94fa53d5653ee5d4ffc3671fe78f9649b16e829c280e4182fcd31'
+$expectedDeferredSniPatchSha256 = `
+    '7af404bdb8d131e434a3004ec7221ad50a89c48515fc0259437662a26adbf5c4'
 $expectedConfigurationSha256 = `
-    '3d556ef5ab938ea68b378ed427b45dd3d9ed51ca82095eadfceae40a0f3f5213'
+    '000a452e2cebdbf5d96504c67b784c1fa8b5aebfca444da5827c9e3056046eb3'
 $expectedEngineSha256 = `
-    '28b3d0a12ba6f1459430041d6f3fd6ede908f30775fd356b2d10a377c1ffeeea'
+    'a4972613f43f2e1b94abb62a9826fbf7ad1924aeb7bb565d8d8f7eaccfa21881'
 $expectedBridgeSha256 = `
-    '0ed040745cfd00c2ad0bc2bb69067794dd6562db27420bc3174a5509805d2ad3'
+    '956ebf0d95fa85347c7ad76a3e61755fe8ed929e8a7e1c084f9b2a8742854d89'
 $expectedMainSha256 = `
     '55a60bb97151b2b4b680462447ce60ec34511b14fa10d77440c97b9777101566'
 $expectedJniSha256 = `
-    'c070ed3406b4cf90590b411e9226082d290c1e0e11aa6db1617552c796b3937e'
+    'f44f2affe0ccb07a91eea009b15d86d52984f84b3c505d220134ab4e07121104'
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
 foreach ($entry in @(
@@ -110,6 +112,7 @@ if ($env:OS -ne 'Windows_NT') {
 $overlays = [ordered]@{
     (Join-Path $repositoryRoot 'mobile\sing-box-fork\patches\devour-certificate-sha256.patch') = $expectedPatchSha256
     (Join-Path $repositoryRoot 'mobile\sing-box-fork\patches\devour-android-platform-protect.patch') = $expectedPlatformProtectPatchSha256
+    (Join-Path $repositoryRoot 'mobile\sing-box-fork\patches\devour-hysteria2-deferred-sni.patch') = $expectedDeferredSniPatchSha256
     (Join-Path $repositoryRoot 'mobile\sing-box-fork\devourmobile\configuration.go') = $expectedConfigurationSha256
     (Join-Path $repositoryRoot 'mobile\sing-box-fork\devourmobile\engine.go') = $expectedEngineSha256
     (Join-Path $repositoryRoot 'mobile\sing-box-fork\bridge\api.go') = $expectedBridgeSha256
@@ -173,7 +176,8 @@ $licenseOutput = Join-Path $outputRoot 'sing-box-license.txt'
 try {
     foreach ($sourcePatch in @(
             'mobile\sing-box-fork\patches\devour-certificate-sha256.patch',
-            'mobile\sing-box-fork\patches\devour-android-platform-protect.patch')) {
+            'mobile\sing-box-fork\patches\devour-android-platform-protect.patch',
+            'mobile\sing-box-fork\patches\devour-hysteria2-deferred-sni.patch')) {
         & $gitPath -C $stagingRoot apply `
             (Join-Path $repositoryRoot $sourcePatch)
         if ($LASTEXITCODE -ne 0) {
