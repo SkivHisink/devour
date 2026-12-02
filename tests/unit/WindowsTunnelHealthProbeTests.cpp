@@ -464,8 +464,7 @@ void failingChecksCarryDiagnosticDetailOnly()
         .binding = static_cast<std::uint8_t>(
             static_cast<std::uint8_t>(
                 devour::agent::WindowsTunnelProbeBinding::ViaLocalProxy) + 1U),
-        .proofResolvers = 2U,
-        .proofResults = {10060U, 10060U, 0U, 0U},
+        .udpProofResult = devour::agent::WindowsDiagnosticNativeReason::DnsUnanswered,
     };
     expect(!(dnsTimeout == proxied) && proxied == proxied,
         "probe detail is not a comparable value");
@@ -1042,7 +1041,9 @@ struct CompatibilityState {
     unsigned routes{0U};
     unsigned httpWrites{0U};
     bool certificateValid{true};
+    bool certificateIntercepted{false};
     bool handshakeClosed{false};
+    std::uint32_t handshakeError{0U};
     bool validated{false};
     bool sourceOwned{true};
     bool changeGuid{false};
@@ -1060,6 +1061,8 @@ public:
     devour::agent::WindowsDiagnosticTlsTransfer handshake(std::span<const std::uint8_t>,
         std::vector<std::uint8_t>& output) noexcept override {
         output.clear();
+        if (state_->handshakeError)
+            return {devour::agent::WindowsDiagnosticTlsStatus::Failed, 0U, state_->handshakeError};
         return {state_->handshakeClosed ? devour::agent::WindowsDiagnosticTlsStatus::Closed
                                         : devour::agent::WindowsDiagnosticTlsStatus::Complete, 0U};
     }
@@ -1068,6 +1071,7 @@ public:
             !endpoint.publicSpkiSha256.has_value();
         return state_->validated;
     }
+    bool peerIntercepted() noexcept override { return state_->certificateIntercepted; }
     bool encrypt(std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& output) noexcept override {
         if (!state_->validated) return false;
         state_->request.assign(reinterpret_cast<const char*>(plaintext.data()), plaintext.size());
@@ -1180,8 +1184,13 @@ void windows1809DispatchUsesNumericSourceBoundOriginalHostTls()
         "fallback waited for more TCP bytes instead of decrypting coalesced TLS records with split headers");
     const auto badCertificate = makeState(); badCertificate->certificateValid = false;
     const auto refused = invoke(badCertificate);
-    expect(!refused.healthy && badCertificate->httpWrites == 0U,
+    expect(!refused.healthy && !refused.intercepted && badCertificate->httpWrites == 0U,
         "fallback sent origin HTTP before strict hostname/chain certificate validation");
+    const auto intercepted = makeState();
+    intercepted->certificateValid = false;
+    intercepted->certificateIntercepted = true;
+    expect(invoke(intercepted).intercepted && intercepted->httpWrites == 0U,
+        "a local interception chain was not distinguished from general TLS failure");
     constexpr std::uint64_t PeerValidationStage = static_cast<std::uint64_t>(
         WindowsTunnelProbeCompatibilityTlsStage::PeerValidation) << 32U;
     expect(refused.error == 12175U && refused.secureFailureFlags ==
@@ -1196,6 +1205,12 @@ void windows1809DispatchUsesNumericSourceBoundOriginalHostTls()
         "fallback handshake closed by the peer did not record the handshake stage and its last status");
     const auto healthy = makeState();
     expect(invoke(healthy).secureFailureFlags == 0U, "a healthy fallback reported TLS failure flags");
+    const auto nativeFailure = makeState();
+    nativeFailure->handshakeError = 0x80090331U;
+    const auto failed = invoke(nativeFailure);
+    expect(!failed.healthy && failed.error == 12175U && failed.nativeTlsError == nativeFailure->handshakeError &&
+            nativeFailure->httpWrites == 0U,
+        "Schannel status was lost or the probe sent HTTP after the failed handshake");
     const auto foreignPeer = makeState(); foreignPeer->peer = WindowsTunnelProbeBinding::Escaped;
     expect(invoke(foreignPeer).hardFailure && foreignPeer->httpWrites == 0U,
         "fallback accepted a nonlocal escaped peer as AV redirection");
@@ -1226,6 +1241,8 @@ public:
         std::stop_token) noexcept override {
         bound = luid == expectedLuid && dns.size() == 1U && dns[0].bytes[0] == 1U;
         ++standbyCalls;
+        if (udpOnly) return {.dnsHealthy = true, .detail = {.tlsIntercepted = true},
+            .proofKind = devour::agent::EgressProofKind::BoundUdpDns};
         return {.dnsHealthy = true, .httpsHealthy = true};
     }
     devour::agent::WindowsOperatorEgressObservation probeOperatorEgress(
@@ -1244,6 +1261,7 @@ public:
     std::atomic<unsigned> standbyCalls{0U};
     std::atomic<bool> bound{false};
     std::uint64_t expectedLuid{0U};
+    bool udpOnly{false};
 };
 
 void standbyProbeNeverUsesTheActiveDefaultRoute()
@@ -1261,6 +1279,21 @@ void standbyProbeNeverUsesTheActiveDefaultRoute()
     expect(observed.egressHealthy && observed.sequence != 0U && native->bound &&
         native->standbyCalls > 0U && native->defaultCalls == 0U,
         "standby proof used active route, lost profile DNS, or lost exact interface");
+    expect(observed.probeAgeMilliseconds && *observed.probeAgeMilliseconds < 1000U,
+        "the bound HTTPS cycle did not publish its proof age");
+    expect(observed.proofKind == devour::agent::EgressProofKind::Https,
+        "a bound HTTPS proof lost its kind");
+    expect(observed.lastProofError == 0U, "a successful reserve proof reported an error");
+    const auto refreshDeadline = std::chrono::steady_clock::now() + 3s;
+    // Refresh while the worker is waiting on its 35 s periodic tick.
+    probe.refresh(value);
+    auto refreshed = probe.sample(value);
+    while (refreshed.sequence == observed.sequence && std::chrono::steady_clock::now() < refreshDeadline) {
+        std::this_thread::sleep_for(10ms);
+        refreshed = probe.sample(value);
+    }
+    expect(refreshed.sequence > observed.sequence && refreshed.egressHealthy &&
+        native->defaultCalls == 0U, "standby refresh did not run a new bound HTTPS cycle");
     auto other = value; ++other.interfaceLuid;
     expect(probe.sample(other).hardFailure, "standby sample accepted another interface");
     other = value; other.dnsServers[0].bytes[0] = 8U;
@@ -1273,8 +1306,37 @@ void standbyProbeNeverUsesTheActiveDefaultRoute()
     WindowsTunnelHealthProbe unsupported(configuration(), oldApi);
     expect(unsupported.arm(value), "unsupported standby fixture did not arm");
     const auto unknown = waitForReady(unsupported, value);
-    expect(!unknown.egressHealthy && oldApi->calls().empty(),
+    expect(!unknown.egressHealthy && !unknown.probeAgeMilliseconds && unknown.lastProofError &&
+        oldApi->calls().empty(),
         "unsupported native standby backend fell back to a successful default route");
+
+    const auto udpNative = std::make_shared<StandbyNativeApi>();
+    udpNative->udpOnly = true;
+    udpNative->expectedLuid = value.interfaceLuid;
+    value.policy = AgentHealthProbePolicy::TunnelNativeHttps204ConnectivityOnly;
+    WindowsTunnelHealthProbe udpProbe(configuration(), udpNative);
+    expect(udpProbe.arm(value), "corroborated UDP fixture did not arm");
+    const auto udp = waitForReady(udpProbe, value);
+    expect(udp.egressHealthy && udp.proofKind == devour::agent::EgressProofKind::BoundUdpDns &&
+        udp.probeAgeMilliseconds && !udp.lastProofError && udpNative->bound && udpNative->defaultCalls == 0U,
+        "a bound UDP proof after interception did not publish proof kind and age");
+    value.policy = AgentHealthProbePolicy::TunnelNativeHttps204;
+    expect(udpProbe.arm(value), "region-asserting fixture did not arm");
+    const auto requiredRegion = waitForReady(udpProbe, value);
+    expect(!requiredRegion.egressHealthy && !requiredRegion.probeAgeMilliseconds,
+        "a UDP proof was allowed to satisfy an exit-region assertion");
+}
+
+void systemSchannelProducesAnOfflineClientHello()
+{
+    using namespace devour::agent;
+    auto tls = makeWindowsTunnelProbeSystemTls("probe.example");
+    expect(tls != nullptr, "the system refused the tunnel TLS credentials");
+    std::vector<std::uint8_t> token;
+    const auto step = tls->handshake({}, token);
+    expect(step.status == WindowsDiagnosticTlsStatus::Continue && !step.systemError &&
+            token.size() > 5U && token.front() == 22U,
+        "Schannel did not generate a TLS ClientHello token");
 }
 
 void operatorCountryCannotDelayOrCrossIndependentProofGeneration()
@@ -1348,20 +1410,38 @@ void firstBoundOriginPublishesWithoutJoiningSlowLoser()
     }
 }
 
+void policyValidationUsesAFreshProbeCycle()
+{
+    const auto native = std::make_shared<FakeNativeApi>();
+    const auto healthy = WindowsTunnelProbeEndpointObservation{.dnsHealthy = true, .httpsHealthy = true};
+    native->setObservations(healthy, healthy);
+    WindowsTunnelHealthProbe probe(configuration(), native);
+    auto value = request();
+    value.fastOutageDetection = true;
+    expect(probe.arm(value) && waitForReady(probe, value).egressHealthy, "initial health proof failed");
+    native->setObservations({}, {});
+    expect(!probe.validatePolicyChange(value) && !probe.sample(value).egressHealthy,
+        "policy validation reused the pre-change success");
+    native->setObservations(healthy, healthy);
+    expect(probe.validatePolicyChange(value) && probe.sample(value).egressHealthy &&
+        probe.sample(value).consecutiveFailures == 0U, "restored path reused speculative failure");
+}
+
 void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
 {
     const auto native = std::make_shared<FakeNativeApi>();
     native->setObservations({.dnsHealthy = true, .httpsHealthy = true},
         {.dnsHealthy = true, .httpsHealthy = true});
     WindowsTunnelHealthProbe probe(configuration(), native);
-    const auto value = request();
+    auto value = request();
+    value.fastOutageDetection = true;
     expect(probe.arm(value), "post-Online worker could not arm");
     const auto initial = waitForReady(probe, value);
     const auto diedAt = std::chrono::steady_clock::now();
     native->setObservations({}, {});
     WindowsTunnelHealthProbeSnapshot first;
     WindowsTunnelHealthProbeSnapshot second;
-    const auto deadline = diedAt + 16s;
+    const auto deadline = diedAt + 6s;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto current = probe.sample(value);
         if (current.sequence == initial.sequence + 1U) first = current;
@@ -1370,8 +1450,8 @@ void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
     }
     expect(first.ready && first.consecutiveFailures == 1U && !first.egressHealthy &&
         second.ready && second.consecutiveFailures == 2U && second.sequence == first.sequence + 1U &&
-        std::chrono::steady_clock::now() - diedAt < 16s,
-        "dead path did not publish two attributable five-second cycles within the 20-second bound");
+        std::chrono::steady_clock::now() - diedAt < 6s,
+        "active worker did not publish two attributable failed cycles within six seconds");
     expect(probe.sample(value).sequence == second.sequence,
         "re-reading one worker failure invented a new cycle");
 }
@@ -1404,6 +1484,7 @@ int main()
         std::function<void()>>> tests{
         {"operator country is asynchronous and generation bound", operatorCountryCannotDelayOrCrossIndependentProofGeneration},
         {"standby proof cannot use active default route", standbyProbeNeverUsesTheActiveDefaultRoute},
+        {"offline system Schannel ClientHello", systemSchannelProducesAnOfflineClientHello},
         {"foreign split /13 origin is skipped and alternative is tried", foreignSplitOriginIsSkippedWithoutInventingFailureOrSuccess},
         {"first native DNS family wins and cancels pending query", dnsUsesFirstSuccessfulCarriedFamilyAndCancelsPendingFamily},
         {"actual carried families and AV route identity proof", actualTunnelRoutesDetermineFamiliesAndAvAcceptance},
@@ -1411,6 +1492,7 @@ int main()
         {"Windows 1809 numeric original-host strict TLS fallback dispatch", windows1809DispatchUsesNumericSourceBoundOriginalHostTls},
         {"first bound origin does not join slow losing request", firstBoundOriginPublishesWithoutJoiningSlowLoser},
         {"post-Online worker publishes two bounded distinct failures", workerPublishesTwoDistinctFailuresWithinPostOnlineBudget},
+        {"live policy validates its own fresh probe cycle", policyValidationUsesAFreshProbeCycle},
         {"public 204 optional region and async submission", realPublic204DoesNotRequirePrivateRegionHeader},
         {"userspace TCP gate rejects local proxy DNS substitution", tcpGateDoesNotUseLocalProxyUdpDnsSubstitution},
         {"async request absolute deadline and cancellation", asyncRequestWaitUsesOneAbsoluteDeadlineAndCancellation},

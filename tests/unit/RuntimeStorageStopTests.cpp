@@ -140,9 +140,10 @@ void retainedReplaySurvivesUnknownBloomCollision()
     RuntimeStateSnapshot failedIds;
     fixture.runtime.state.storage->failWrite=true;
     // These synthetic IDs collectively cover all four SHA-256 Bloom positions
-    // of collision-retained-stop (30505,37267,52062,16036). No exact ID matches.
-    for (const char* id:{"collision-failed-stop-12465","collision-failed-stop-14218",
-            "collision-failed-stop-6463","collision-failed-stop-37958"}) {
+    // of collision-retained-stop in the Devour namespace (62545,59495,64802,29941).
+    // No exact ID matches.
+    for (const char* id:{"collision-failed-stop-10452","collision-failed-stop-4565",
+            "collision-failed-stop-1623","collision-failed-stop-95"}) {
         expect(rememberRuntimeOperation(failedIds,id),"cannot construct synthetic history collision");
         errorIs(stop(fixture,id,fixture.runtime.snapshot().revision),"store_locked",
             "collision fixture failed to retain a refused Stop ID");

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strconv"
+	"sync"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -29,6 +30,7 @@ type netBind struct {
 	workers   int
 	readQueue chan *netReadInfo
 	closedCh  chan struct{}
+	closeOnce sync.Once
 }
 
 // SetMark implements conn.Bind
@@ -77,6 +79,8 @@ func (bind *netBind) BatchSize() int {
 // Open implements conn.Bind
 func (bind *netBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 	bind.closedCh = make(chan struct{})
+	bind.closeOnce = sync.Once{}
+	closed := bind.closedCh
 	errors.LogDebug(context.Background(), "bind opened")
 
 	fun := func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
@@ -84,7 +88,7 @@ func (bind *netBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 		case r := <-bind.readQueue:
 			sizes[0], eps[0] = copy(bufs[0], r.buff), r.endpoint
 			return 1, nil
-		case <-bind.closedCh:
+		case <-closed:
 			errors.LogDebug(context.Background(), "recv func closed")
 			return 0, gonet.ErrClosed
 		}
@@ -108,7 +112,7 @@ func (bind *netBind) Open(uport uint16) ([]conn.ReceiveFunc, uint16, error) {
 func (bind *netBind) Close() error {
 	errors.LogDebug(context.Background(), "bind closed")
 	if bind.closedCh != nil {
-		close(bind.closedCh)
+		bind.closeOnce.Do(func() { close(bind.closedCh) })
 	}
 	return nil
 }
@@ -119,6 +123,7 @@ type netBindClient struct {
 	ctx      context.Context
 	dialer   internet.Dialer
 	reserved []byte
+	amnezia  bool
 }
 
 func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
@@ -127,6 +132,7 @@ func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
 		return err
 	}
 	endpoint.conn = c
+	closed := bind.closedCh
 
 	go func() {
 		for {
@@ -139,18 +145,14 @@ func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
 				return
 			}
 
-			if n > 3 {
-				buff[1] = 0
-				buff[2] = 0
-				buff[3] = 0
-			}
+			bind.normalizeReply(buff[:n])
 
 			select {
 			case bind.readQueue <- &netReadInfo{
 				buff:     buff[:n],
 				endpoint: endpoint,
 			}:
-			case <-bind.closedCh:
+			case <-closed:
 				endpoint.conn = nil
 				c.Close()
 				return
@@ -159,6 +161,12 @@ func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
 	}()
 
 	return nil
+}
+
+func (bind *netBindClient) normalizeReply(packet []byte) {
+	if !bind.amnezia && len(packet) >= 4 {
+		clear(packet[1:4])
+	}
 }
 
 func (bind *netBindClient) Send(buff [][]byte, endpoint conn.Endpoint) error {

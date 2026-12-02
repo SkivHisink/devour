@@ -284,17 +284,17 @@ $LegacyHysteria2EngineFiles = @(
     'compress-v1.18.7.patch',
     'compress-v1.18.7-crypto-v0.56.0.patch')
 $PinnedXraySha256 =
-    'd50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd'
-$PinnedXrayBytes = 35804672
+    '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35'
+$PinnedXrayBytes = 36254720
 $PinnedXraySourceTreeDigest =
-    '2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
-$PinnedXraySourceTreeFiles = 3730
+    'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3'
+$PinnedXraySourceTreeFiles = 3815
 $PinnedXrayGoModSha256 =
-    '41fe9d8813caefc68dd7abebd4a1a6ae54283c96943d650ccc418c1ed5c9a07a'
-$PinnedXrayGoModBytes = 2026
+    '1539aee97266902f76407439a8e5ba04bd9a012f4e96bfe3f180606b53f75ef3'
+$PinnedXrayGoModBytes = 2073
 $PinnedXrayGoSumSha256 =
-    '725284cd11ee35039dbec59b4a86f595a6441aec1d3cfadde11e509641822284'
-$PinnedXrayGoSumBytes = 14167
+    '4342f460b89baf4148e183025dc08282b4f9b0865b434a30aff697787a54e04c'
+$PinnedXrayGoSumBytes = 14362
 # RXRY0002 shipped these beside xray.exe. Xray-windows-64.zip contains the
 # upstream prebuilt xray.exe and must not survive an upgrade.
 $LegacyXrayEngineFiles = @(
@@ -408,16 +408,17 @@ function Assert-DevourNonLegacyInput {
 function Invoke-DevourUninstallProtectionCleanup {
     param([scriptblock]$ValidatedCleanup,[scriptblock]$IndependentOwnedCleanup,
           [switch]$RetainPendingCleanup)
-    try { & $ValidatedCleanup }
+    try { $null = & $ValidatedCleanup; return $true }
     catch {
         # R11 PRIMARY handler: original operations stay in this scope.
         $r11Caught3=(Initialize-DevourPrimaryFailure -Failure $_)
         try {
         Write-Warning 'Validated journals unavailable. Removing only exactly owned live product guards; retained state/floors are not imported/reset. Native network restoration remains pending.'
-        & $IndependentOwnedCleanup
+        $null = & $IndependentOwnedCleanup
         if($RetainPendingCleanup -or (Get-DevourPrimaryOrigin $r11Caught3).Data['DevourReserveCleanupPending'] -eq $true){
             throw (New-DevourInstallException -SourceFailure $r11Caught3 -SecondaryResult 'RollbackFailed' -ContextMessage 'Reserve maintenance cleanup remains pending. Owned guard cleanup succeeded; installed services, files and ownership records are retained for retry.')
         }
+        return $false
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught3 -Secondary $_ -Result 'HandlingFailed'}
     }
 }
@@ -819,15 +820,21 @@ function New-DevourRestrictedRegistryKey {
     # is no New-Item -> Set-Acl interruption window for an OpenVPN partial key.
     $security=[Security.AccessControl.RegistrySecurity]::new()
     $security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)')
-    $machine=Open-DevourMachineRegistry
-    $key=$machine.CreateSubKey('SOFTWARE\Devour\VpnAgent',[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,$security)
-    if(-not$key){throw 'Restricted Devour registry creation failed'}
+    $key=$null
+    $r11Final90062=$null
     try {
+        $machine=Open-DevourMachineRegistry
+        $key=$machine.CreateSubKey('SOFTWARE\Devour\VpnAgent',[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,$security)
+        if(-not$key){throw 'Restricted Devour registry creation failed'}
         $readback=$key.GetAccessControl()
         Assert-DevourPartialRegistryAcl $readback
         $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
         if($readback.GetSecurityDescriptorSddlForm($sections) -cne $security.GetSecurityDescriptorSddlForm($sections)){throw 'Restricted registry creation owner/DACL readback refused'}
-    }finally{$key.Dispose()}
+    }catch {$r11Final90062=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {if($key){$key.Dispose()}}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Final90062 -Secondary $_ -Result 'FinalizerFailed'}
+    }
 }
 
 function Copy-FileIfDifferent {
@@ -958,6 +965,7 @@ function Read-DevourNativeOperationDebt {
     $path=Get-DevourNativeOperationDebtPath
     if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
     $held=Hold-DevourPrivilegedFile $path
+    $r11Final90063=$null
     try {
         if((Get-Item -LiteralPath $path).Length -gt 768){throw 'Native operation debt exceeds bound'}
         $text=[IO.File]::ReadAllText($path,[Text.Encoding]::ASCII)
@@ -975,7 +983,11 @@ function Read-DevourNativeOperationDebt {
         if($text -cne $canonical){throw 'Native operation debt is not canonical'}
         return [pscustomobject]@{State=$match.Groups[1].Value;Attempt=$match.Groups[2].Value;Mutated=($match.Groups[3].Value -ceq 'true');Exit=$exit;
             OwnerKnown=$match.Groups[4].Success;Boot=$boot.ToString('D');Owner=$owner;Birth=$birth;Lease=$lease.ToString('D');Identity=[DevourPrivilegedPathNative]::ObjectIdentity($path,$false)}
-    }finally {$held.Dispose()}
+    }catch {$r11Final90063=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {$held.Dispose()}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Final90063 -Secondary $_ -Result 'FinalizerFailed'}
+    }
 }
 
 function Assert-DevourLegacyNativeProcessInventory {
@@ -1114,6 +1126,7 @@ function Complete-DevourNativeOperation {
 function Resolve-DevourOrphanedNativeOperation {
     param([Parameter(Mandatory)]$Debt,[switch]$Legacy,[switch]$KnownOwnerQuiescent)
     $lease=$null;$msiLease=$null
+    $r11Final90064=$null
     try {
         if($KnownOwnerQuiescent -and ($Legacy -or -not$Debt.PSObject.Properties['OwnerKnown'] -or -not$Debt.OwnerKnown)){throw 'Native recovery quiescence proof requires a modern owner identity'}
         Set-DevourInstallFailureStep 'NativeRecovery.MutationLease'
@@ -1140,7 +1153,18 @@ function Resolve-DevourOrphanedNativeOperation {
         Set-DevourInstallFailureStep 'NativeRecovery.RetireDebt'
         Remove-DevourNativeOperationDebt $Debt
         $Script:DevourNativeOperationPending=$false
-    }finally{try{if($msiLease){$msiLease.Dispose()}}finally{if($lease){$lease.Dispose()}}}
+    }catch {$r11Final90064=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {
+            $r11Final90065=$null
+            try {if($msiLease){$msiLease.Dispose()}}
+            catch {$r11Final90065=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+            finally {
+                try {if($lease){$lease.Dispose()}}
+                catch {Throw-DevourPrimaryFailure -Primary $r11Final90065 -Secondary $_ -Result 'FinalizerFailed'}
+            }
+        }catch {Throw-DevourPrimaryFailure -Primary $r11Final90064 -Secondary $_ -Result 'FinalizerFailed'}
+    }
 }
 
 function Wait-DevourPendingNativeCommands {
@@ -1603,6 +1627,7 @@ function Get-DevourRetainedMaintenanceAdapterBinding {
     $path=Get-DevourPreparedPath
     if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
     $hold=Hold-DevourPrivilegedFile $path
+    $r11Final90066=$null
     try{
         if((Get-Item -LiteralPath $path -ErrorAction Stop).Length -gt 131072){throw 'Prepared maintenance authority exceeds bound'}
         $text=[IO.File]::ReadAllText($path,[Text.UTF8Encoding]::new($false,$true))
@@ -1622,8 +1647,18 @@ function Get-DevourRetainedMaintenanceAdapterBinding {
         $pin=$doc.agent_sha256
         if($hash -cne $pin -and $doc.magic -ceq 'RBPREP2' -and $doc.phase -ceq 'Prepared' -and $doc.previous_agent_sha256 -cmatch '^[a-f0-9]{64}$'){$pin=$doc.previous_agent_sha256}
         $agentHold=Assert-DevourPrivilegedExecutable -Path $doc.agent -ExpectedSha256 $pin
-        try{return @{Kind='Binary';Value=$binding}}finally{$agentHold.Dispose()}
-    }finally{$hold.Dispose()}
+        $r11Final90067=$null
+        try {return @{Kind='Binary';Value=$binding}}
+        catch {$r11Final90067=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+        finally {
+            try {$agentHold.Dispose()}
+            catch {Throw-DevourPrimaryFailure -Primary $r11Final90067 -Secondary $_ -Result 'FinalizerFailed'}
+        }
+    }catch {$r11Final90066=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {$hold.Dispose()}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Final90066 -Secondary $_ -Result 'FinalizerFailed'}
+    }
 }
 
 function Read-DevourMsiTransaction {
@@ -1840,6 +1875,7 @@ function Undo-DevourMsiTransaction {
     $Script:LiveTransaction=$null
     $restoreProblems=[Collections.Generic.List[object]]::new()
     Set-DevourInstallFailureStep -Step 'RollbackPrivateFiles'
+    $r11Final90068=$null
     try {
     for($index=$transaction.Files.Count-1;$index -ge 0;$index--){
         $record=$transaction.Files[$index]
@@ -1849,18 +1885,27 @@ function Undo-DevourMsiTransaction {
             $acl=Get-Acl -LiteralPath $record.Path;$acl.SetSecurityDescriptorSddlForm($record.Sddl);Set-Acl -LiteralPath $record.Path -AclObject $acl
         }elseif(Test-Path -LiteralPath $record.Path -PathType Leaf){Remove-Item -LiteralPath $record.Path -Force -ErrorAction Stop}
         }catch {
-            $restoreFailure=(Initialize-DevourPrimaryFailure -Failure $_)
-            $restoreProblems.Add($restoreFailure)
+            $r11Caught90069=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {$restoreProblems.Add($r11Caught90069)}
+            catch {Throw-DevourPrimaryFailure -Primary $r11Caught90069 -Secondary $_ -Result 'HandlingFailed'}
         }
     }
     # An independent WFP failure or a locked file cannot skip restoration of
     # the remaining private authority. The stop barrier still gates writes.
     Set-DevourInstallFailureStep -Step 'RollbackRegistry'
     try {Restore-RegistrySnapshot $transaction.Registry}
-    catch {$restoreFailure=(Initialize-DevourPrimaryFailure -Failure $_);$restoreProblems.Add($restoreFailure)}
+    catch {
+        $r11Caught90070=(Initialize-DevourPrimaryFailure -Failure $_)
+        try {$restoreProblems.Add($r11Caught90070)}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Caught90070 -Secondary $_ -Result 'HandlingFailed'}
+    }
     Set-DevourInstallFailureStep -Step 'RollbackProtectionState'
     try {Restore-DevourProtectionSnapshot $transaction}
-    catch {$restoreFailure=(Initialize-DevourPrimaryFailure -Failure $_);$restoreProblems.Add($restoreFailure)}
+    catch {
+        $r11Caught90071=(Initialize-DevourPrimaryFailure -Failure $_)
+        try {$restoreProblems.Add($r11Caught90071)}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Caught90071 -Secondary $_ -Result 'HandlingFailed'}
+    }
     if(-not$restoreProblems.Count -and $transaction.PSObject.Properties['ProtectionSnapshot'] -and $null -ne $transaction.ProtectionSnapshot -and
        $transaction.PreviousServices.PSObject.Properties['AgentExisted'] -and $transaction.PreviousServices.AgentExisted){
         # Restoring exact old bytes can also restore an interrupted protected
@@ -1868,15 +1913,24 @@ function Undo-DevourMsiTransaction {
         # incoming helper BEFORE asking whether the old service may restart.
         Set-DevourInstallFailureStep -Step 'RollbackRestoredBaselineMaintenance'
         try {Invoke-DevourRestoredBaselineMaintenance}
-        catch {$restoreFailure=(Initialize-DevourPrimaryFailure -Failure $_);$restoreProblems.Add($restoreFailure)}
+        catch {
+            $r11Caught90072=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {$restoreProblems.Add($r11Caught90072)}
+            catch {Throw-DevourPrimaryFailure -Primary $r11Caught90072 -Secondary $_ -Result 'HandlingFailed'}
+        }
     }
-    }finally {
-        # Always use the pinned incoming bridge, even when restoring an old
-        # executable/receipt/registry failed. Never trust the restored tuple to
-        # choose a cleanup binary, and never gate this on restoration success.
-        Set-DevourInstallFailureStep -Step 'RollbackOwnedGuardVerification'
-        try {Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $candidate -ExpectedSha256 $transaction.IncomingAgentSha256 -RecoverableProbe}
-        catch {$restoreFailure=(Initialize-DevourPrimaryFailure -Failure $_);$restoreProblems.Add($restoreFailure)}
+    }catch {$r11Final90068=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {
+            # Use the pinned incoming bridge even after an unsuccessful restore.
+            Set-DevourInstallFailureStep -Step 'RollbackOwnedGuardVerification'
+            try {Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -PreparedExecutable $candidate -ExpectedSha256 $transaction.IncomingAgentSha256 -RecoverableProbe}
+            catch {
+                $r11Caught90073=(Initialize-DevourPrimaryFailure -Failure $_)
+                try {$restoreProblems.Add($r11Caught90073)}
+                catch {Throw-DevourPrimaryFailure -Primary $r11Caught90073 -Secondary $_ -Result 'HandlingFailed'}
+            }
+        }catch {Throw-DevourPrimaryFailure -Primary $r11Final90068 -Secondary $_ -Result 'FinalizerFailed'}
     }
     if($restoreProblems.Count){throw (New-DevourInstallException -SourceFailure $restoreProblems[0] -RollbackResult 'Incomplete' -SecondaryResult 'RollbackFailed' -ContextMessage 'MSI rollback attempted every private file, registry and protection restore, and independently attempted Devour-owned guard removal. Protected backups are retained for repair.')}
     # Restore private authority even if MSI could not put back its public GUI.
@@ -2373,7 +2427,8 @@ function Write-DevourOwnedAdapterRetirementDebt {
             # The exact bounded record was already written to the MSI log.
             # An auxiliary diagnostic failure cannot turn safe owned debt into
             # another failed upgrade or skip restoration of the old service.
-            Write-Warning 'Owned adapter retirement debt is retained in its authenticated journal and MSI log; the auxiliary protected-log append failed.' -WarningAction Continue
+            try {Write-Warning 'Owned adapter retirement debt is retained in its authenticated journal and MSI log; the auxiliary protected-log append failed.' -WarningAction Continue}
+            catch {}
         }
     }
 }
@@ -2386,11 +2441,11 @@ function Invoke-DevourRestoredBaselineMaintenance {
     $candidate=Get-Variable FailureCleanupCandidate -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if(-not$candidate){throw 'Restored baseline recovery has no admitted incoming executable'}
     $hold=Assert-DevourPrivilegedExecutable $candidate.Executable $candidate.Sha256
-    $normalizationFailure=$null;$guardsRemoved=$false
+    $r11Final90074=$null;$guardsRemoved=$false
     try {
         $result=Invoke-DevourBoundedCommand $candidate.Executable @('--prepare-internal-replacement-state') 60
         if($result.ExitCode -eq 0){return}
-        Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe
+        Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe
         $guardsRemoved=$true
         if($result.ExitCode -eq 24){
             $inspection=Invoke-DevourBaselineInspection $candidate.Executable
@@ -2400,15 +2455,18 @@ function Invoke-DevourRestoredBaselineMaintenance {
             if($detail){throw ('Restored baseline maintenance refused (exit 24); '+$detail+'; owned guards released; journals retained')}
         }
         throw ('Restored baseline maintenance refused (exit '+$result.ExitCode+'); owned guards released; journals retained')
-    }catch {$normalizationFailure=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    }catch {$r11Final90074=(Initialize-DevourPrimaryFailure -Failure $_);throw}
     finally {
         try {
-            if(-not$guardsRemoved){Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe}
-        }catch {Throw-DevourPrimaryFailure -Primary $normalizationFailure -Secondary $_ -Result 'HandlingFailed'}
-        finally {
-            try {$hold.Dispose()}
-            catch {Throw-DevourPrimaryFailure -Primary $normalizationFailure -Secondary $_ -Result 'FinalizerFailed'}
-        }
+            $r11Final90075=$null
+            try {
+                if(-not$guardsRemoved){Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe}
+            }catch {$r11Final90075=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+            finally {
+                try {$hold.Dispose()}
+                catch {Throw-DevourPrimaryFailure -Primary $r11Final90075 -Secondary $_ -Result 'FinalizerFailed'}
+            }
+        }catch {Throw-DevourPrimaryFailure -Primary $r11Final90074 -Secondary $_ -Result 'FinalizerFailed'}
     }
 }
 
@@ -2424,10 +2482,10 @@ function Assert-DevourRestoredBaselineReady {
         if($current.AllowedClientSha256 -cnotmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $gui).Hash.ToLowerInvariant() -cne $current.AllowedClientSha256){throw 'The restored client does not match the previous protected registry pin'}
         $oldImage=Join-Path $InstallRoot 'DevourVpnAgent.exe'
         $oldHold=Assert-DevourPrivilegedExecutable $oldImage $PreviousServices.AgentSha256
-        $oldVersionFailure=$null
+        $r11Final90076=$null
         try {$oldVersion=Get-InstalledAgentVersion -Executable $oldImage}
-        catch {$oldVersionFailure=(Initialize-DevourPrimaryFailure -Failure $_);throw}
-        finally {try {$oldHold.Dispose()}catch {Throw-DevourPrimaryFailure -Primary $oldVersionFailure -Secondary $_ -Result 'FinalizerFailed'}}
+        catch {$r11Final90076=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+        finally {try {$oldHold.Dispose()}catch {Throw-DevourPrimaryFailure -Primary $r11Final90076 -Secondary $_ -Result 'FinalizerFailed'}}
         $candidate=Get-Variable FailureCleanupCandidate -Scope Script -ValueOnly -ErrorAction SilentlyContinue
         if(-not$candidate){throw 'The admitted incoming recovery executable is unavailable'}
         $hold=Assert-DevourPrivilegedExecutable $candidate.Executable $candidate.Sha256
@@ -3273,35 +3331,32 @@ function Install-Hysteria2Engine {
 }
 
 function Test-DevourXrayBuildEvidence {
-    param($Manifest,[switch]$AllowOwnerSingleEngineBuild)
-    if($null -eq $Manifest -or -not $AllowOwnerSingleEngineBuild){return $false}
-    # RXRY0004 has only a single-owner receipt. An old RXRY0003 audit cannot
-    # certify the new framed-stdin/EOF-close source or its rebuilt executable.
-    $expected=[ordered]@{
-        contract='RXRY0004';sourceDirectory='third_party/xray-core'
-        sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
-        signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD'
-        authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
-        symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';buildPriority='Idle'
-        goBuildCache='REUSED_EXISTING_CACHE_NOT_CLEANED'
-        goArchive='go1.26.6.windows-amd64.zip'
-        goArchiveSha256='5b6c5b556525810463b5c897b50dc7a82d6a3dc0bfaf55d990a7e9f31d6b2318'
-        configTransport='INHERITED_LENGTH_FRAMED_STDIN_PIPE'
-        processContainment='JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE';applicationRouting='XRAY_PROCESS_SPLIT_V1'
+    param($Manifest)
+    if ($null -eq $Manifest) { return $false }
+    $expected = [ordered]@{
+        contract = 'RXRY0004'
+        sourceDirectory = 'third_party/xray-core'
+        sourceTreeDigest = 'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3'
+        dependencyAmneziawgGoVersion = 'v3.0.1'
+        amneziawgGoSourceTreeDigest = '4a8a48648896df71c2200dbc8da1d29e08f543a5f7b3239071a7d7f911e7cded'
+        signature = 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD'
+        authenticode = 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD'
+        configTransport = 'INHERITED_LENGTH_FRAMED_STDIN_PIPE'
+        processContainment = 'JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE'
+        applicationRouting = 'XRAY_PROCESS_SPLIT_V1'
     }
-    foreach($entry in $expected.GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or $property.Value -isnot [string] -or $property.Value -cne $entry.Value){return $false}
+    foreach ($entry in $expected.GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or $property.Value -isnot [string] -or $property.Value -cne $entry.Value) { return $false }
     }
-    $openPgp=$Manifest.PSObject.Properties['goOpenPgpLinked']
-    if(-not $openPgp -or $null -ne $openPgp.Value){return $false}
-    foreach($entry in ([ordered]@{ownerBuildCount=1;buildParallelism=1;sourceTreeFiles=3730;goArchiveBytes=74954710}).GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or ($property.Value -isnot [int] -and $property.Value -isnot [long]) -or $property.Value -ne $entry.Value){return $false}
+    foreach ($entry in ([ordered]@{sourceTreeFiles=3815;amneziawgGoSourceTreeFiles=79}).GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or ($property.Value -isnot [int] -and $property.Value -isnot [long]) -or
+            $property.Value -ne $entry.Value) { return $false }
     }
-    foreach($entry in ([ordered]@{reproducibilityVerified=$false;ownerCpuLimitMax2=$true}).GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or $property.Value -isnot [bool] -or $property.Value -ne $entry.Value){return $false}
+    foreach ($entry in ([ordered]@{goOpenPgpLinked=$false;reproducibilityVerified=$true}).GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or $property.Value -isnot [bool] -or $property.Value -ne $entry.Value) { return $false }
     }
     return $true
 }
@@ -3431,8 +3486,8 @@ function Test-XrayRealityBundle {
             throw "Xray RXRY0004 manifest field '$($entry.Key)' is missing or does not match the compiled contract."
         }
     }
-    if(-not (Test-DevourXrayBuildEvidence -Manifest $manifest -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild)){
-        throw 'Xray RXRY0004 owner build evidence requires explicit -AllowOwnerSingleEngineBuild and its exact single-build audit declarations.'
+    if(-not (Test-DevourXrayBuildEvidence -Manifest $manifest)){
+        throw 'Xray RXRY0004 reproducibility or vendored AmneziaWG-Go evidence failed verification.'
     }
     return @{ Files = $bundle; Manifest = $LocalManifestPath }
 }
@@ -3642,7 +3697,7 @@ function Read-DevourUninstalledOpenVpnOwnership {
     if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return ,$result}
     Assert-DevourProtectedNamespace -Root $InstallRoot
     $held=Hold-DevourPrivilegedFile $path
-    $readFailure=$null
+        $r11Final90077=$null
     try {
         if((Get-Item -LiteralPath $path).Length -gt 4096){throw 'Uninstalled adapter ownership exceeds bound'}
         $text=[IO.File]::ReadAllText($path,[Text.UTF8Encoding]::new($false,$true))
@@ -3660,8 +3715,8 @@ function Read-DevourUninstalledOpenVpnOwnership {
                $entry.Value -cne $guid.ToString('B').ToUpperInvariant()){throw 'Invalid uninstalled adapter GUID evidence'}
             $result[$entry.Name]=$entry.Value
         }
-    }catch {$readFailure=(Initialize-DevourPrimaryFailure -Failure $_);throw}
-    finally {try {$held.Dispose()}catch {Throw-DevourPrimaryFailure -Primary $readFailure -Secondary $_ -Result 'FinalizerFailed'}}
+        }catch {$r11Final90077=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+        finally {try {$held.Dispose()}catch {Throw-DevourPrimaryFailure -Primary $r11Final90077 -Secondary $_ -Result 'FinalizerFailed'}}
     return ,$result
 }
 
@@ -4214,9 +4269,9 @@ function Set-AgentServiceRecovery {
             Invoke-DevourScCommand @arguments | Out-Null
             if($LASTEXITCODE -ne 0){throw ('SCM recovery configuration refused; Win32='+$LASTEXITCODE)}
         } catch {
-            $recoveryFailure=(Initialize-DevourPrimaryFailure -Failure $_)
+            $r11Caught90078=(Initialize-DevourPrimaryFailure -Failure $_)
             try {Write-Warning 'Не удалось настроить автоматический перезапуск службы Devour. Установка продолжится. Если служба остановится, запустите Devour вручную.' -WarningAction Continue}
-            catch {Throw-DevourPrimaryFailure -Primary $recoveryFailure -Secondary $_ -Result 'HandlingFailed'}
+            catch {Throw-DevourPrimaryFailure -Primary $r11Caught90078 -Secondary $_ -Result 'HandlingFailed'}
         }
     }
     # Network policy providers may become ready after an ordinary error stop.
@@ -4408,8 +4463,8 @@ function Invoke-InstalledProtectionUninstallCommand {
     }
 }
 function Invoke-WfpCleanupAgentCommand {
-    param([Parameter(Mandatory = $true)][string] $Executable,[switch]$LegacyNamespace)
-    $argument=if($LegacyNamespace){'--remove-legacy-owned-wfp-policy'}else{'--remove-owned-wfp-policy'}
+    param([Parameter(Mandatory = $true)][string] $Executable,[switch]$LegacyNamespace,[switch]$IncludeNrpt)
+    $argument=if($IncludeNrpt){'--remove-owned-network-policy'}elseif($LegacyNamespace){'--remove-legacy-owned-wfp-policy'}else{'--remove-owned-wfp-policy'}
     $previousCommand=Get-Variable -Name DevourInstallNativeCommand -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     # Fixed maintenance verb only: never retain arbitrary argv or native output.
     # The bounded runner may freeze a timeout/census failure before returning.
@@ -4419,7 +4474,8 @@ function Invoke-WfpCleanupAgentCommand {
     try {
         $result=Invoke-DevourBoundedCommand $Executable @($argument) 30
         if ($result.ExitCode -ne 0) {
-            $failure=[IO.IOException]::new("Devour WFP cleanup failed (exit $($result.ExitCode)). Services and ownership records are retained for retry; use the corrected agent if the installed version lacks this command.")
+            $scope=if($IncludeNrpt){'network policy (WFP and NRPT)'}else{'WFP'}
+            $failure=[IO.IOException]::new("Devour $scope cleanup failed (exit $($result.ExitCode)). Services and ownership records are retained for retry; use the corrected agent if the installed version lacks this command.")
             $failure.Data['DevourNativeCommand']=$argument
             $failure.Data['DevourNativeCommandExit']=[int]$result.ExitCode
             $failure.Data['DevourNativeIoPath']=$Executable
@@ -4437,7 +4493,7 @@ function Invoke-WfpCleanupAgentCommand {
 }
 
 function Invoke-OwnedWfpCleanup {
-    param([switch]$LegacyNamespace,[string]$PreparedExecutable,[string]$ExpectedSha256,[switch]$RecoverableProbe)
+    param([switch]$LegacyNamespace,[string]$PreparedExecutable,[string]$ExpectedSha256,[switch]$RecoverableProbe,[switch]$IncludeNrpt)
     Set-DevourInstallFailureStep 'OwnedWfpCleanup.SelectAgent'
     $candidate = if($PreparedExecutable){$PreparedExecutable}else{$CleanupAgentExecutable}
     if (-not $candidate) {
@@ -4478,7 +4534,7 @@ function Invoke-OwnedWfpCleanup {
     if(-not $ExpectedSha256){$ExpectedSha256=(Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()}
     $executableHandle = Assert-DevourPrivilegedExecutable -Path $executable -ExpectedSha256 $ExpectedSha256
     $r11Final40=$null
-    try { Invoke-WfpCleanupAgentCommand -Executable $executable -LegacyNamespace:$LegacyNamespace 
+    try { Invoke-WfpCleanupAgentCommand -Executable $executable -LegacyNamespace:$LegacyNamespace -IncludeNrpt:$IncludeNrpt
     }catch {$r11Final40=(Initialize-DevourPrimaryFailure -Failure $_ -Primary:(-not $RecoverableProbe));throw}
     finally {
         # R11 PRIMARY finalizer: cleanup still runs; its failure is separate.
@@ -4486,7 +4542,8 @@ function Invoke-OwnedWfpCleanup {
         }catch {Throw-DevourPrimaryFailure -Primary $r11Final40 -Secondary $_ -Result 'FinalizerFailed'}
     }
     Set-DevourInstallFailureStep 'OwnedWfpCleanup.Verified'
-    Write-Host 'Verified removal of the Devour-owned WFP policy.'
+    if($IncludeNrpt){Write-Host 'Verified removal of the Devour-owned WFP and NRPT policies.'}
+    else{Write-Host 'Verified removal of the Devour-owned WFP policy.'}
     $Script:LastVerifiedOwnedCleanupAgent=[pscustomobject]@{Executable=$executable;Sha256=$ExpectedSha256}
 }
 
@@ -4566,7 +4623,7 @@ try {$cleanupFailure=$_
         if(-not $candidate -or $candidate.Sha256 -cnotmatch '^[a-f0-9]{64}$'){
             throw 'No admitted incoming package agent is available for failed-install Devour-owned WFP cleanup.'
         }
-        Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe
+        Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -PreparedExecutable $candidate.Executable -ExpectedSha256 $candidate.Sha256 -RecoverableProbe
         $succeeded=$true
     } catch {
 $r11Caught90029=(Initialize-DevourPrimaryFailure -Failure $_)
@@ -4681,9 +4738,9 @@ function Invoke-DevourOptionalEngineAction {
     $r11Final90031=$null;try {
         try {return [pscustomobject]@{Succeeded=$true;Value=(& $Action)}}
         catch {
-            if(Get-Variable DevourNativeOperationPending -Scope Script -ValueOnly -ErrorAction SilentlyContinue){throw}
 $r11Caught90032=(Initialize-DevourPrimaryFailure -Failure $_)
 try {
+            if(Get-Variable DevourNativeOperationPending -Scope Script -ValueOnly -ErrorAction SilentlyContinue){throw}
             switch($Component){
                 'AmneziaWG' {$Script:EnableAmneziaWireGuard=[Management.Automation.SwitchParameter]::new($false)}
                 'Hysteria2' {$Script:EnableHysteria2=[Management.Automation.SwitchParameter]::new($false)}
@@ -4767,9 +4824,9 @@ function Invoke-DevourOptionalOpenVpnAction {
             $value=& $Action
             return [pscustomobject]@{Succeeded=$true;Value=$value}
         }catch {
-            if(Get-Variable DevourNativeOperationPending -Scope Script -ValueOnly -ErrorAction SilentlyContinue){throw}
             $r11Caught590=(Initialize-DevourPrimaryFailure -Failure $_)
             try {
+                if(Get-Variable DevourNativeOperationPending -Scope Script -ValueOnly -ErrorAction SilentlyContinue){throw}
                 $Script:EnableOpenVpn=[Management.Automation.SwitchParameter]::new($false)
                 Set-DevourOptionalOpenVpnFailure -Failure $r11Caught590 -Stage $Stage
                 return [pscustomobject]@{Succeeded=$false;Value=$null}
@@ -5099,9 +5156,11 @@ function Remove-DevourStaleRecoveryRecords {
                 $doc=$text|ConvertFrom-Json -ErrorAction Stop
                 $unreadable=$null -eq $doc
             }catch {
-                $parseFailure=(Initialize-DevourPrimaryFailure -Failure $_)
-                if($spec[1] -cne 'Receipt'){throw $parseFailure}
-                $unreadable=$true
+                $r11Caught90079=(Initialize-DevourPrimaryFailure -Failure $_)
+                try {
+                    if($spec[1] -cne 'Receipt'){throw}
+                    $unreadable=$true
+                }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90079 -Secondary $_ -Result 'HandlingFailed'}
             }
             if($unreadable){
                 # A parse failure is not executable/restart authority. The
@@ -6309,7 +6368,7 @@ try {
         # The SCM read is supplemental context for this exact start failure.
         # Capture it before the details snapshot; it never sets BootstrapReason
         # or the immutable first code/reason pair.
-        $startError=$_
+        $startError=$r11Caught101
         $observed=$null;$readFailed=$false;$detail=$null
         try {$observed=Get-DevourServiceBootstrapReason}
         catch {
@@ -6447,7 +6506,13 @@ function Get-DevourUninstallDeletionPlan {
     if($Configuration -and $Configuration.PSObject.Properties['IdentityDirectory'] -and $Configuration.IdentityDirectory){
         if([IO.Path]::GetFullPath($Configuration.IdentityDirectory).TrimEnd('\') -ine (Join-Path $InstallRoot 'identity')){throw 'Ambiguous identity path; retain all recovery records'}
     }
-    # Identity/session/floor state is retained; deletion targets are engines only.
+    # Retain identity, session and enrollment state in the protected namespace.
+    $agentFile=Join-Path $InstallRoot 'DevourVpnAgent.exe'
+    if(Test-Path -LiteralPath $agentFile){
+        $held=Hold-DevourPrivilegedFile $agentFile
+        $held.Dispose()
+        $files+=$agentFile
+    }
     $specs=@(
         @{Property='WireGuardDllPath';Directory='';Executable='wireguard.dll';Files=@('wireguard.dll','wintun.dll')},
         @{Property='AmneziaWireGuardDllPath';Directory='engines\amneziawg';Executable='tunnel.dll';Files=@('tunnel.dll','wintun-license.txt')},
@@ -6511,48 +6576,127 @@ function Remove-DevourUninstalledRecoveryRecords {
     }
 }
 
+function Get-DevourUninstallServiceRegistration {
+    param([string]$Name)
+    Initialize-DevourServiceStatusReadOnly
+    return [DevourServiceStatusReadOnly]::ReadRegistration($Name)
+}
+
 function Invoke-DevourCommittedUninstallCleanup {
-    param([object[]]$Services,[string[]]$DeletionFiles,[switch]$DeletionRefused,[switch]$Legacy)
+    param([object[]]$Services,[string[]]$DeletionFiles,[switch]$DeletionRefused,[switch]$Legacy,
+          [switch]$NetworkCleanupPending,[switch]$NrptCleanupPending)
     # No deletion occurs before this protected, flushed debt record. After it,
     # every independent step is forward cleanup: never ask MSI to recreate an
     # already deleted service/key. This document is diagnostic, not authority
     # to adopt files, services, adapters, identities or another user's records.
     $path=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'DevourInstallLogs\NativeOperations\uninstall-cleanup-debt-v1.json'
     Assert-DevourPrivilegedPathChain -Path ([IO.Path]::GetDirectoryName($path)) -CreateDirectory
+    $serviceNames=@($AmneziaWireGuardServiceName,$AmneziaWireGuardReserveServiceName,$ServiceName)
     $debt=[ordered]@{magic='RBUNINSTALLDEBT1';state='PENDING';attempt=([Guid]$InstallAttemptId).ToString('D');
-        services_remaining=@($Services|Where-Object {$_}|ForEach-Object {$_.Name});registry_remaining=$true;
-        files_pending=[bool]$DeletionRefused;recovery_pending=$false;
+        services_remaining=$serviceNames;registry_remaining=$true;
+        files_pending=[bool]$DeletionRefused;recovery_pending=[bool]$DeletionRefused;
+        network_pending=[bool]$NetworkCleanupPending;nrpt_pending=[bool]$NrptCleanupPending;
         sign_in_pending=[bool](Get-Variable DevourSignInCleanupPending -Scope Script -ValueOnly -ErrorAction SilentlyContinue);
         sign_in_detail=[string](Get-Variable DevourSignInCleanupDetail -Scope Script -ValueOnly -ErrorAction SilentlyContinue)}
     Write-DevourPrivateBytes $path ([Text.UTF8Encoding]::new($false).GetBytes(($debt|ConvertTo-Json -Depth 4 -Compress)))
-    if(-not$DeletionRefused){foreach($engineFile in $DeletionFiles){
-        try {Remove-DevourCanonicalUninstallFile $engineFile}
-        catch {$debt.files_pending=$true;Write-Warning 'Неактивный файл Devour пока занят. Он сохранён для повторной очистки доверенным установщиком; удаление остальных компонентов продолжается.' -WarningAction Continue}
-    }}
-    if(-not$Legacy){
-        try {Remove-DevourUninstalledRecoveryRecords}
-        catch {$debt.recovery_pending=$true;Write-Warning 'Защищённые записи восстановления Devour сохранены для повторной очистки. Удаление остальных компонентов продолжается.' -WarningAction Continue}
+    $deferredAgentFile=$null
+    if(-not$DeletionRefused -and $DeletionFiles){
+        $agentFile=if(-not$Legacy){Join-Path $InstallRoot 'DevourVpnAgent.exe'}
+        foreach($file in $DeletionFiles){
+            if($file -ieq $agentFile){$deferredAgentFile=$file;continue}
+            try {Remove-DevourCanonicalUninstallFile $file}
+            catch {
+                $r11Caught90046=(Initialize-DevourPrimaryFailure -Failure $_)
+                try {
+                    $debt.files_pending=$true
+                    Write-Warning 'Неактивный файл Devour пока занят. Он сохранён для повторной очистки доверенным установщиком; удаление остальных компонентов продолжается.' -WarningAction Continue
+                }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90046 -Secondary $_ -Result 'HandlingFailed'}
+            }
+        }
     }
-    $remaining=[Collections.Generic.List[string]]::new()
+    if(-not$Legacy -and -not$DeletionRefused){
+        try {Remove-DevourUninstalledRecoveryRecords}
+        catch {
+            $r11Caught90047=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {
+                $debt.recovery_pending=$true
+                Write-Warning 'Защищённые записи восстановления Devour сохранены для повторной очистки. Удаление остальных компонентов продолжается.' -WarningAction Continue
+            }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90047 -Secondary $_ -Result 'HandlingFailed'}
+        }
+    }
     foreach($stoppedService in $Services){if($stoppedService){
+        $name=$stoppedService.Name
         try {
-            Invoke-DevourScCommand delete $stoppedService.Name|Out-Null
-            if($LASTEXITCODE -ne 0){throw [ComponentModel.Win32Exception]::new($LASTEXITCODE)}
-            $absent=$false
-            try {$absent=-not[bool](Get-Service -Name $stoppedService.Name -ErrorAction Stop)}
-            catch {if($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName,*'){$absent=$true}else{throw}}
-            if($absent){Write-Host "Removed service $($stoppedService.Name)"}
-            else {$remaining.Add($stoppedService.Name)}
-        }catch {$remaining.Add($stoppedService.Name);Write-Warning 'Регистрация остановленной службы Devour пока не удалена. Повторите очистку доверенным установщиком; удалённые компоненты восстанавливаться не будут.' -WarningAction Continue}
+            if($stoppedService -is [IDisposable]){$stoppedService.Dispose()}
+            Invoke-DevourScCommand delete $name|Out-Null
+            if($LASTEXITCODE -notin @(0,1060,1072)){throw [ComponentModel.Win32Exception]::new($LASTEXITCODE)}
+        }catch {
+            $r11Caught90048=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {Write-Warning "SCM delete request for $name failed. Checking its registration before retiring the service image." -WarningAction Continue
+            }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90048 -Secondary $_ -Result 'HandlingFailed'}
+        }
     }}
+    # Match the native cleanup lane: one 15-second monotonic wait for all
+    # registrations. Only OpenService returning Win32 1060 proves absence.
+    $remaining=[Collections.Generic.List[string]]::new()
+    $wait=[Diagnostics.Stopwatch]::StartNew()
+    foreach($name in $serviceNames){
+        try {
+            do {
+                $status=Get-DevourUninstallServiceRegistration $name
+                if($status -eq 1060){break}
+                if($status -notin @(0,1072)){throw [ComponentModel.Win32Exception]::new($status)}
+                $timeLeft=15000-$wait.ElapsedMilliseconds
+                if($timeLeft -le 0){break}
+                Start-Sleep -Milliseconds ([int][Math]::Min(100,$timeLeft))
+            }while($true)
+            if($status -eq 1060){Write-Host "Verified service absent: $name"}
+            else{$remaining.Add($name)}
+        }catch {
+            $r11Caught90049=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {
+                $remaining.Add($name)
+                Write-Warning "Could not verify service absence: $name. Retaining the maintenance image." -WarningAction Continue
+            }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90049 -Secondary $_ -Result 'HandlingFailed'}
+        }
+    }
     $debt.services_remaining=$remaining.ToArray()
-    try {
-        if(Test-Path -LiteralPath $RegistryPath -ErrorAction Stop){Remove-Item -LiteralPath $RegistryPath -Recurse -Force -ErrorAction Stop}
-        $debt.registry_remaining=[bool](Test-Path -LiteralPath $RegistryPath -ErrorAction Stop)
-    }catch {$debt.registry_remaining=$true;Write-Warning 'Ключ конфигурации Devour пока не удалён. Защищённая запись незавершённой очистки сохранена; повторите очистку доверенным установщиком.' -WarningAction Continue}
-    if(-not$debt.registry_remaining -and $remaining.Count -eq 0 -and -not$debt.files_pending -and -not$debt.recovery_pending -and -not$debt.sign_in_pending){$debt.state='COMPLETE'}
+    if(-not$DeletionRefused){
+        try {
+            if(Test-Path -LiteralPath $RegistryPath -ErrorAction Stop){Remove-Item -LiteralPath $RegistryPath -Recurse -Force -ErrorAction Stop}
+            $debt.registry_remaining=[bool](Test-Path -LiteralPath $RegistryPath -ErrorAction Stop)
+        }catch {
+            $r11Caught90050=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {
+                $debt.registry_remaining=$true
+                Write-Warning 'Ключ конфигурации Devour пока не удалён. Защищённая запись незавершённой очистки сохранена; повторите очистку доверенным установщиком.' -WarningAction Continue
+            }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90050 -Secondary $_ -Result 'HandlingFailed'}
+        }
+    }
+    $complete=-not$debt.registry_remaining -and $remaining.Count -eq 0 -and -not$debt.files_pending -and -not$debt.recovery_pending -and
+        -not$debt.sign_in_pending -and -not$debt.network_pending -and -not$debt.nrpt_pending
+    if($deferredAgentFile){
+        # Retain the installed maintenance tool until all earlier cleanup has
+        # succeeded, including confirming the stopped services are absent.
+        if($complete){
+            try {Remove-DevourCanonicalUninstallFile $deferredAgentFile}
+            catch {
+                $r11Caught90051=(Initialize-DevourPrimaryFailure -Failure $_)
+                try {$complete=$false
+                }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90051 -Secondary $_ -Result 'HandlingFailed'}
+            }
+        }
+        if(-not$complete){$debt.files_pending=$true}
+    }
+    if($complete){$debt.state='COMPLETE'}
     try {Write-DevourPrivateBytes $path ([Text.UTF8Encoding]::new($false).GetBytes(($debt|ConvertTo-Json -Depth 4 -Compress)))}
-    catch {$debt.state='PENDING';Write-Warning 'Не удалось обновить итог очистки Devour. Исходная защищённая запись незавершённой очистки сохранена; повторите очистку доверенным установщиком.' -WarningAction Continue}
+    catch {
+        $r11Caught90052=(Initialize-DevourPrimaryFailure -Failure $_)
+        try {
+            $debt.state='PENDING'
+            Write-Warning 'Не удалось обновить итог очистки Devour. Исходная защищённая запись незавершённой очистки сохранена; повторите очистку доверенным установщиком.' -WarningAction Continue
+        }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90052 -Secondary $_ -Result 'HandlingFailed'}
+    }
     if($debt.state -ceq 'PENDING'){Write-Warning 'Удаление Devour завершено с незавершённой очисткой. Оставшиеся остановленные службы, ключи или неактивные файлы записаны для повторной очистки; удалённые компоненты не восстанавливаются.' -WarningAction Continue}
     else {Write-Host 'Службы и ключ конфигурации Devour удалены. Защищённая запись подтверждает завершение очистки.'}
 }
@@ -6567,29 +6711,35 @@ function Invoke-Uninstall {
         $reserveCleanupRequired = [bool](Get-Service -Name $AmneziaWireGuardReserveServiceName -ErrorAction SilentlyContinue) -or
             (Test-Path -LiteralPath (Join-Path $InstallRoot 'identity\awg-reserve'))
         Stop-DevourServicesAndWait -Root $Script:NamespacePlan.LegacyRoot
-        Invoke-OwnedWfpCleanup -LegacyNamespace
+        Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt
         Invoke-DevourLegacyFirewallCleanup
         if($reserveCleanupRequired){throw 'Reserve maintenance cleanup remains pending. Owned guards removed; legacy services, files and ownership records retained for current protected recovery.'}
         $legacyServices=@($AmneziaWireGuardServiceName,$AmneziaWireGuardReserveServiceName,$ServiceName|ForEach-Object {Get-Service -Name $_ -ErrorAction SilentlyContinue})
         try {Remove-DevourOwnedSignInValues}catch {
-            $Script:DevourSignInCleanupPending=$true;$Script:DevourSignInCleanupDetail=Protect-DevourInstallFailureText $_.Exception.Message 768
-            Write-Warning ('Очистка точного автозапуска Devour в профиле Windows не завершена: '+$Script:DevourSignInCleanupDetail) -WarningAction Continue
+            $r11Caught90053=(Initialize-DevourPrimaryFailure -Failure $_)
+            try {
+                $Script:DevourSignInCleanupPending=$true;$Script:DevourSignInCleanupDetail=Protect-DevourInstallFailureText $_.Exception.Message 768
+                Write-Warning ('Очистка точного автозапуска Devour в профиле Windows не завершена: '+$Script:DevourSignInCleanupDetail) -WarningAction Continue
+            }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90053 -Secondary $_ -Result 'HandlingFailed'}
         }
-        Invoke-DevourCommittedUninstallCleanup -Services $legacyServices -DeletionFiles @() -Legacy
+        Invoke-DevourCommittedUninstallCleanup -Services $legacyServices -DeletionFiles @() -Legacy -NetworkCleanupPending
         Write-Host 'Legacy tree retained unchanged; re-enrollment required.'
         return
     }
     if(Test-Path -LiteralPath $InstallRoot){Assert-DevourProtectedNamespace -Root $InstallRoot}
     if (Test-Path -LiteralPath $InstallRoot) { Assert-DevourPrivilegedPathChain -Path $InstallRoot }
     $marker=Join-Path $InstallRoot '.devour-agent-namespace-v1'
+    $deletionRefused=$false;$deletionFiles=@()
     $configuration=if(Test-Path -LiteralPath $RegistryPath){try {Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop}catch{
         # R11 PRIMARY handler: original operations stay in this scope.
         $r11Caught59=(Initialize-DevourPrimaryFailure -Failure $_)
-        try {$null
+        try {
+            $deletionRefused=$true
+            Write-Warning 'Could not read the uninstall configuration. Retaining recovery records and files.'
+            $null
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught59 -Secondary $_ -Result 'HandlingFailed'}
     }}else{$null}
-    $deletionRefused=$false;$deletionFiles=@()
-    try {$deletionFiles=Get-DevourUninstallDeletionPlan $configuration}catch{
+    if(-not$deletionRefused){try {$deletionFiles=Get-DevourUninstallDeletionPlan $configuration}catch{
         # R11 PRIMARY handler: original operations stay in this scope.
         $r11Caught60=(Initialize-DevourPrimaryFailure -Failure $_)
         try {
@@ -6597,7 +6747,7 @@ function Invoke-Uninstall {
         Write-Warning 'Uninstall file targets ambiguous/unprotected; retain records/files. Owned guards are still removed below.'
     
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught60 -Secondary $_ -Result 'HandlingFailed'}
-    }
+    }}
     if((Test-Path -LiteralPath $InstallRoot) -and -not (Test-Path -LiteralPath $marker -PathType Leaf)){
         throw 'Namespace marker missing: interrupted or foreign creation. Do not adopt/reset its ACL; use trusted administrative inspection/recovery on a protected Windows root.'
     }
@@ -6616,7 +6766,7 @@ function Invoke-Uninstall {
         # R11 PRIMARY handler: original operations stay in this scope.
         $r11Caught61=(Initialize-DevourPrimaryFailure -Failure $_)
         try {
-        try {Invoke-OwnedWfpCleanup -LegacyNamespace -RecoverableProbe}
+        try {Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -RecoverableProbe}
         catch {
 $r11Caught90039=(Initialize-DevourPrimaryFailure -Failure $_)
 try {Write-Warning ('Independent owned-guard cleanup refused after stop-barrier failure: '+$_.Exception.Message)
@@ -6628,10 +6778,10 @@ try {Write-Warning ('Independent owned-guard cleanup refused after stop-barrier 
     }
     # Persistent filters outlive the service process. Cleanup must succeed and
     # verify absence before deleting either service or forgetting ownership.
-    Invoke-DevourUninstallProtectionCleanup {
+    $networkClean=Invoke-DevourUninstallProtectionCleanup {
         Invoke-InstalledStandbyCleanup -Root $InstallRoot -ForUninstall
-        Invoke-OwnedWfpCleanup -RecoverableProbe
-    } { Invoke-OwnedWfpCleanup -LegacyNamespace -RecoverableProbe } -RetainPendingCleanup:$reserveCleanupRequired
+        Invoke-OwnedWfpCleanup -IncludeNrpt -RecoverableProbe
+    } { Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -RecoverableProbe } -RetainPendingCleanup:$reserveCleanupRequired
     Invoke-DevourLegacyFirewallCleanup
     # Persist only exact, protected adapter GUID debt before optional PnP work.
     # A remaining adapter must not retain the HKLM desktop-user principal.
@@ -6641,6 +6791,7 @@ try {Write-Warning ('Independent owned-guard cleanup refused after stop-barrier 
         # R11 PRIMARY handler: original operations stay in this scope.
         $r11Caught62=(Initialize-DevourPrimaryFailure -Failure $_)
         try {
+            $networkClean=$false
             Write-Warning 'Не удалось полностью удалить сетевые адаптеры Devour. Их точные идентификаторы сохранены в защищённой записи для повторной очистки. Привязка удалённой установки к пользователю Windows будет удалена. Повторите очистку доверенным установщиком.' -WarningAction Continue
         
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught62 -Secondary $_ -Result 'HandlingFailed'}
@@ -6658,7 +6809,7 @@ try {
     Write-Warning ('Очистка точного автозапуска Devour в профиле Windows не завершена: '+$Script:DevourSignInCleanupDetail) -WarningAction Continue
 }catch {Throw-DevourPrimaryFailure -Primary $r11Caught90040 -Secondary $_ -Result 'HandlingFailed'}
 }
-    Invoke-DevourCommittedUninstallCleanup -Services @($awgService,$awgReserveService,$agentService) -DeletionFiles $deletionFiles -DeletionRefused:$deletionRefused
+    Invoke-DevourCommittedUninstallCleanup -Services @($awgService,$awgReserveService,$agentService) -DeletionFiles $deletionFiles -DeletionRefused:$deletionRefused -NetworkCleanupPending:($networkClean -eq $false)
     Write-Host "Left the identity directory in place on purpose: deleting it"
     Write-Host "discards the agent key that staged credentials were sealed to."
 }

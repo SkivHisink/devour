@@ -15,6 +15,14 @@ ProtocolConfigurationResult validateProtocolConfiguration(
     const AgentProfileCandidate& candidate,
     const profile::SecretBytes& plaintext) noexcept
 {
+    return validateProtocolConfiguration(candidate, plaintext, WireGuardReservedPolicy::Refuse);
+}
+
+ProtocolConfigurationResult validateProtocolConfiguration(
+    const AgentProfileCandidate& candidate,
+    const profile::SecretBytes& plaintext,
+    const WireGuardReservedPolicy reservedPolicy) noexcept
+{
     const ProtocolDescriptor* const descriptor =
         findProtocolDescriptor(candidate.protocol);
     if (!descriptor) {
@@ -49,7 +57,7 @@ ProtocolConfigurationResult validateProtocolConfiguration(
 
     switch (descriptor->engine) {
     case ProtocolEngineKind::WireGuard: {
-        auto parsed = parseWireGuardConfiguration(plaintext);
+        auto parsed = parseWireGuardConfiguration(plaintext, reservedPolicy);
         if (!parsed.parsed()) {
             return {
                 .error = ProtocolConfigurationError::InvalidConfiguration,

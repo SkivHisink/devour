@@ -434,6 +434,8 @@ public:
 
 class FakePayloadPolicy final : public IWindowsWireGuardNetworkPolicy {
 public:
+    bool nativePayloadPolicySupported() const noexcept override { return true; }
+
     bool registerAgentManagedEndpoint(std::uint64_t luid, const WireGuardEndpoint& endpoint) override {
         ++registerCalls;
         auto [it, inserted] = registrations.emplace(luid, endpoint);
@@ -449,7 +451,7 @@ public:
     bool prepare(std::uint64_t luid, const WireGuardConfiguration& configuration) override { ++prepareCalls; plans[luid] = makeWindowsWireGuardNetworkPlan(configuration); roles[luid] = WindowsWireGuardNetworkPlanRole::Active; if (!prepareResult && nativeStatus) windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(3901), nativeStatus); return prepareResult; }
     bool prepareStandby(std::uint64_t luid, const WireGuardConfiguration& configuration,
         const std::vector<std::array<std::uint8_t, 16U>>& excluded) override {
-        ++standbyCalls; plans[luid] = makeWindowsWireGuardProbeStandbyPlan(configuration); lastExcluded = excluded; roles[luid] = WindowsWireGuardNetworkPlanRole::Standby; if (!prepareResult && nativeStatus) windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(3901), nativeStatus); return prepareResult;
+        ++standbyCalls; plans[luid] = makeWindowsWireGuardNetworkPlan(configuration); lastExcluded = excluded; roles[luid] = WindowsWireGuardNetworkPlanRole::Standby; if (!prepareResult && nativeStatus) windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(3901), nativeStatus); return prepareResult;
     }
     bool promoteStandby(std::uint64_t luid, const WireGuardConfiguration&) override {
         ++promoteCalls; if (!promoteResult) return false; roles[luid] = WindowsWireGuardNetworkPlanRole::Active; return true;
@@ -469,12 +471,9 @@ public:
     std::shared_ptr<const WindowsWireGuardNetworkPlan> currentPayloadPlan(std::uint64_t luid) const noexcept override {
         if (!roles.contains(luid) || !plans.contains(luid) || !planAvailable) return {};
         auto plan = plans.at(luid);
-        plan.role = roles.at(luid) == WindowsWireGuardNetworkPlanRole::Standby
-            ? WindowsWireGuardNetworkPlanRole::ProbeStandby : roles.at(luid);
+        plan.role = roles.at(luid);
         if (inverse) { plan.inverseMode = true; plan.routes = inverseRoutes; }
-        if (roles.at(luid) == WindowsWireGuardNetworkPlanRole::SuspendedActive) {
-            plan.endpointOnly = true; plan.role = WindowsWireGuardNetworkPlanRole::SuspendedActive;
-        }
+        plan.endpointOnly = plan.role != WindowsWireGuardNetworkPlanRole::Active;
         return std::make_shared<const WindowsWireGuardNetworkPlan>(std::move(plan));
     }
     bool rollback(std::uint64_t luid) noexcept override { rolledBack.push_back(luid); return onRollback ? onRollback() : cleanupResult; }
@@ -916,6 +915,32 @@ void durableBoundaryFailuresNeverPublishOrRelease()
     return std::make_shared<WindowsAgentManagedAwgRuntime>(std::move(cfg), h.inner, guard,
         h.endpoint, h.network, h.journal, [&h] { ++h.capabilityChecks; return h.capabilityResult; });
 }
+void executablePolicyRefusesManagedStartBeforeMutation()
+{
+    Harness h;
+    auto store = std::make_shared<SplitTunnelPolicyStore>();
+    auto journal = std::make_shared<RestartNetworkJournal>();
+    auto network = std::make_shared<RestartNetworkApi>(h.guard);
+    auto config = h.configuration();
+    config.networkPolicy = std::make_shared<WindowsWireGuardNetworkPolicy>(network, journal, store);
+    WindowsAgentManagedAwgRuntime runtime(config, h.inner, h.guard, h.endpoint, h.network, h.journal,
+        [] { return true; });
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        store->set({.mode = mode, .applicationsMode = mode, .executables = {R"(C:\Apps\qbittorrent.exe)"}});
+        expect(runtime.startManaged(candidate(), wireGuard(), payloadQuick()).error == VpnAdapterError::BackendUnavailable &&
+            runtime.startManagedStandby(candidate(), wireGuard(), payloadQuick()).error ==
+                VpnAdapterError::BackendUnavailable &&
+            h.ownerCalls == 0U && h.journal->prepareCalls == 0U && h.runtimeApi->startCalls == 0U &&
+            h.endpoint->armCalls == 0U && h.native->reconcileCalls == 0U && journal->records.empty(),
+            "executable selection reached managed AWG startup, filters or route journal");
+    }
+    store->set({});
+    const auto active = runtime.startManaged(candidate(), wireGuard(), payloadQuick());
+    h.runtimeApi->onStop = [&] { network->live = false; };
+    expect(active.created() && runtime.stop(active.handle).succeeded(),
+        "refused executable policy consumed the managed AWG slot");
+}
+
 void capabilitySnapshotVerifiesEachUniqueRuntimeOnceAndActivationRechecksPins()
 {
     Harness primary;
@@ -989,10 +1014,17 @@ void restartedManagedAwgFirstStopPaysTransientNetworkDebt()
         // helper, without an in-memory native instance handle. All cleanup below
         // runs through new production runtime/policy objects and exact receipts.
         auto restartedInner = std::make_shared<WindowsAmneziaWireGuardRuntime>(h.innerConfiguration(), h.runtimeStore, h.runtimeApi);
-        auto recoveredPolicy = std::make_shared<WindowsWireGuardNetworkPolicy>(nativeNetwork, networkJournal);
+        const auto restoredPolicy = std::make_shared<SplitTunnelPolicyStore>();
+        const auto mode = blocking ? SplitTunnelMode::Include : SplitTunnelMode::Exclude;
+        restoredPolicy->set({.mode = mode, .applicationsMode = mode, .executables = {R"(C:\Apps\qbittorrent.exe)"}});
+        auto recoveredPolicy = std::make_shared<WindowsWireGuardNetworkPolicy>(nativeNetwork, networkJournal, restoredPolicy);
         cfg.networkPolicy = recoveredPolicy;
         WindowsAgentManagedAwgRuntime restored(cfg, restartedInner, h.guard, h.endpoint, h.network, h.journal, [] { return true; });
         expect(recoveredPolicy->recoveryRequired() && !restored.debtClean(), "restart lost durable live-session debt");
+        const auto startsBefore = h.runtimeApi->startCalls;
+        expect(restored.startManaged(candidate(), wireGuard(), payloadQuick()).error == VpnAdapterError::BackendUnavailable &&
+            h.runtimeApi->startCalls == startsBefore && recoveredPolicy->recoveryRequired(),
+            "restored executable policy started a helper or discarded the recovered native debt");
         VpnInstanceHandle stopHandle = started.handle;
         if (reconnectAfterRecovery) {
             // Production startup first retires the old helper/journals, then the
@@ -1010,6 +1042,9 @@ void restartedManagedAwgFirstStopPaysTransientNetworkDebt()
             expect(restored.recover().succeeded() && restored.debtClean() &&
                 h.network->adapterExistsCalls >= absenceReadsBefore + 2U && h.network->adapterExistsSequence.empty(),
                 "restarted agent did not retry unknown adapter absence and reconcile its old AWG generation");
+            expect(!recoveredPolicy->nativePayloadPolicySupported(),
+                "retiring recovered AWG debt discarded the executable policy");
+            restoredPolicy->set({});
             nativeNetwork->live = true;
             h.runtimeApi->helperLife = std::make_shared<Lifetime>();
             h.runtimeApi->observation = h.nativeObservation(true, true, true);
@@ -1197,12 +1232,12 @@ void separateHelpersStayNeutralUntilAuthenticatedPromotion()
         reserveQuick.find("Table = off") != std::string::npos && reserveQuick.find("PersistentKeepalive = 1\n") != std::string::npos &&
         reserveQuick.find("AllowedIPs = 0.0.0.0/0") != std::string::npos,
         "standby quick installed payload or lost native peer probe configuration");
-    auto diagnosticPlan = makeWindowsWireGuardProbeStandbyPlan(wireGuard());
-    diagnosticPlan.dnsServers.clear();
     expect(policy->standbyCalls == 1U && policy->commitCalls == 1U &&
-        reserve.network->lastPlan == diagnosticPlan &&
+        reserve.network->lastPlan.role == WindowsWireGuardNetworkPlanRole::Standby &&
+        reserve.network->lastPlan.interfaceAddresses.empty() && reserve.network->lastPlan.routes.empty() &&
+        reserve.network->lastPlan.dnsServers.empty() &&
         !reserve.journal->record->observation->payloadActive && reserve.journal->record->networkReceipt->tunnelPermitReceipts.empty() &&
-        reserve.journal->record->networkReceipt->dnsPermitReceipts.empty(), "reserve diagnostic plan or inactive native payload receipts were incorrect");
+        reserve.journal->record->networkReceipt->dnsPermitReceipts.empty(), "reserve installed payload or published active receipts");
     expect(pool.promoteStandby(standby.handle).error == VpnAdapterError::ObservationFailure && policy->promoteCalls == 0U,
         "reserve installed payload before real native handshake/RX proof");
     reserve.runtimeApi->observation = reserve.nativeObservation(true, true, true);
@@ -1319,7 +1354,8 @@ void inversePayloadProofTracksCommittedRoutesDnsAndPromotion()
     const auto assertCommitted = [&](const Harness& harness) {
         const auto& record = *harness.journal->record;
         expect(record.request.expectedAllowedRoutes == wireGuard().peer.allowedNetworks &&
-            harness.network->lastPlan.inverseMode && harness.network->lastPlan.routes == policy->inverseRoutes &&
+            harness.network->lastPlan.inverseMode && (record.observation->payloadActive
+                ? harness.network->lastPlan.routes == policy->inverseRoutes : harness.network->lastPlan.routes.empty()) &&
             harness.network->lastPlan.dnsServers.empty(), "native proof used peer AllowedIPs or unpublished DNS");
         if (record.observation->payloadActive)
             expect(record.observation->network.ownedRoutes == policy->inverseRoutes &&
@@ -1467,6 +1503,7 @@ int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"prepare before start", startPreparesAndPersistsBeforeNativeStart},
+        {"executable policy refuses managed AWG start before mutation", executablePolicyRefusesManagedStartBeforeMutation},
         {"interface host CIDR before helper", managedStartAcceptsInterfaceHostCidrButRejectsNoncanonicalRouteBeforeHelper},
         {"capability before seal", missingCapabilityFailsBeforeSecretSeal},
         {"owner authority", ownerContextFencesPreparedAuthority},

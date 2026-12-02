@@ -91,6 +91,8 @@ std::string_view clientSignedResourcePath(
         return "/v1/devices";
     case ClientSignedResource::Subscription:
         return "/v1/subscription";
+    case ClientSignedResource::Locations:
+        return "/v1/locations";
     }
     return {};
 }

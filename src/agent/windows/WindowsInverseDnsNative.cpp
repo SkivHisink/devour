@@ -1,4 +1,6 @@
 #include "agent/windows/WindowsInverseDns.h"
+#include "agent/windows/WindowsLanDns.h"
+#include "diagnostics/DiagnosticLog.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -8,6 +10,7 @@
 #include <windns.h>
 #include <iphlpapi.h>
 #include <ktmw32.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <array>
@@ -16,6 +19,7 @@
 #include <cwchar>
 #include <mutex>
 #include <set>
+#include <system_error>
 #include <thread>
 
 namespace devour::agent {
@@ -25,6 +29,8 @@ constexpr wchar_t LocalNrpt[] = L"SYSTEM\\CurrentControlSet\\Services\\Dnscache\
 constexpr wchar_t GroupNrpt[] = L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\DnsPolicyConfig";
 constexpr wchar_t OwnerValue[] = L"DevourInverseDnsOwner";
 constexpr wchar_t Owner[] = L"DevourInverseDnsV1";
+constexpr std::string_view RootNamespace = ".";
+using StartStage = WindowsInverseDnsStartStage;
 WindowsInverseDnsReloadFence nrptReload;
 struct Key { HKEY value{nullptr}; ~Key() { if (value) RegCloseKey(value); } };
 struct Socket {
@@ -134,8 +140,10 @@ bool updateNrpt(const std::vector<std::string>& domains, const bool forceReload 
     const auto group = children(GroupNrpt), local = children(LocalNrpt);
     // Any managed policy can supersede the local table. Do not claim admission.
     if (!group || !local || (!domains.empty() && !group->empty())) return false;
+    const bool catchAll = domains.size() == 1U && domains.front() == RootNamespace;
     std::set<std::wstring> namespaces;
-    for (const auto& domain : domains) {
+    if (catchAll) namespaces.insert(L".");
+    else for (const auto& domain : domains) {
         const std::wstring name(domain.begin(), domain.end()); namespaces.insert(name); namespaces.insert(L"." + name);
     }
     std::vector<std::wstring> ourKeys;
@@ -143,6 +151,9 @@ bool updateNrpt(const std::vector<std::string>& domains, const bool forceReload 
         Key key; const auto path = std::wstring(LocalNrpt) + L"\\" + child;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0U, KEY_READ | KEY_WOW64_64KEY, &key.value) != ERROR_SUCCESS) return false;
         if (owned(key.value)) { ourKeys.push_back(child); continue; }
+        // A more-specific foreign rule would evade root steering. Keep the
+        // foreign rule and refuse activation of the catch-all policy.
+        if (catchAll) return false;
         if (namespaces.empty()) continue;
         const auto names = multi(key.value, L"Name");
         if (!names) return false;
@@ -233,6 +244,7 @@ bool bindingValid(const WindowsInverseDnsNetwork& network, const WireGuardIpAddr
         interfaceRow.InterfaceIndex != network.interfaceIndex) return false;
     MIB_UNICASTIPADDRESS_ROW address{}; InitializeUnicastIpAddressEntry(&address);
     address.InterfaceLuid = current; address.Address = nativeAddress(source);
+    if (windowsLanDnsLinkLocal(source)) address.Address.Ipv6.sin6_scope_id = network.interfaceIndex;
     if (GetUnicastIpAddressEntry(&address) != NO_ERROR || !address.ValidLifetime || address.DadState != IpDadStatePreferred || address.SkipAsSource) return false;
     WireGuardIpAddress observed{.family = address.Address.si_family == AF_INET ? WireGuardAddressFamily::Ipv4 : WireGuardAddressFamily::Ipv6};
     if (address.Address.si_family == AF_INET) std::memcpy(observed.bytes.data(), &address.Address.Ipv4.sin_addr, 4U);
@@ -244,15 +256,16 @@ class NativeBackend final : public IWindowsInverseDnsBackend {
 public:
     std::atomic<bool> stop{false};
     WindowsInverseDnsExchangeStatus status;
+    Clock::time_point queryDeadline;
+    void beginQuery() noexcept override { queryDeadline = Clock::now() + std::chrono::milliseconds(1500); }
     WindowsInverseDnsExchangeStatus lastExchangeStatus() const noexcept override { return status; }
     std::vector<std::uint8_t> exchange(const WindowsInverseDnsNetwork& network, std::span<const std::uint8_t> query, bool tcp) override
     {
         status = {.tcp = tcp};
-        const auto totalDeadline = Clock::now() + std::chrono::milliseconds(1500);
         for (const auto& dns : network.dnsServers) {
             ++status.resolver;
-            if (stop.load() || Clock::now() >= totalDeadline) break;
-            const auto deadline = std::min(totalDeadline, Clock::now() + std::chrono::milliseconds(350));
+            if (stop.load() || Clock::now() >= queryDeadline) break;
+            const auto deadline = std::min(queryDeadline, Clock::now() + std::chrono::milliseconds(350));
             const bool v6 = dns.family == WireGuardAddressFamily::Ipv6;
             const auto source = std::find_if(network.sourceAddresses.begin(), network.sourceAddresses.end(), [&](const auto& address) {
                 return address.family == dns.family && bindingValid(network, address);
@@ -263,7 +276,8 @@ public:
             const DWORD index = v6 ? network.interfaceIndex : htonl(network.interfaceIndex);
             if (setsockopt(socket.value, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_UNICAST_IF : IP_UNICAST_IF,
                 reinterpret_cast<const char*>(&index), sizeof(index)) != 0) { status.stage = 3U; status.error = WSAGetLastError(); continue; }
-            const auto local = nativeAddress(*source);
+            auto local = nativeAddress(*source);
+            if (windowsLanDnsLinkLocal(*source)) local.Ipv6.sin6_scope_id = network.interfaceIndex;
             if (bind(socket.value, reinterpret_cast<const sockaddr*>(&local), static_cast<int>(v6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in))) != 0) {
                 status.stage = 4U; status.error = WSAGetLastError(); continue;
             }
@@ -272,6 +286,7 @@ public:
             if (v6) {
                 auto& value = reinterpret_cast<sockaddr_in6&>(address); value.sin6_family = AF_INET6; value.sin6_port = htons(53U);
                 std::memcpy(&value.sin6_addr, dns.bytes.data(), 16U); length = sizeof(value);
+                if (windowsLanDnsLinkLocal(dns)) value.sin6_scope_id = network.interfaceIndex;
             } else {
                 auto& value = reinterpret_cast<sockaddr_in&>(address); value.sin_family = AF_INET; value.sin_port = htons(53U);
                 std::memcpy(&value.sin_addr, dns.bytes.data(), 4U); length = sizeof(value);
@@ -280,7 +295,7 @@ public:
             if (connected != 0) {
                 const auto connectError = WSAGetLastError();
                 if (connectError != WSAEWOULDBLOCK || !ready(socket.value, true, deadline, stop)) {
-                    status.stage = 5U; status.error = connectError == WSAEWOULDBLOCK ? WSAETIMEDOUT : connectError; continue;
+                    status.stage = 5U; status.error = connectError == WSAEWOULDBLOCK ? WSAGetLastError() : connectError; continue;
                 }
                 int error = 0, size = sizeof(error);
                 if (getsockopt(socket.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0 || error) {
@@ -317,19 +332,56 @@ public:
             return response;
         }
         if (stop.load()) { status.stage = 9U; status.error = WSA_OPERATION_ABORTED; }
+        else if (!status.error) { status.stage = 9U; status.error = WSAETIMEDOUT; }
         return {};
     }
 };
-bool bindLoopback(Socket& socket, int type)
+WindowsInverseDnsStartResult bindLoopback(Socket& socket, int type)
 {
-    socket.value = ::socket(AF_INET, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP);
-    if (socket.value == INVALID_SOCKET) return false;
+    const bool tcp = type == SOCK_STREAM;
+    const auto protocol = static_cast<std::uint32_t>(tcp ? IPPROTO_TCP : IPPROTO_UDP);
+    const auto failure = [protocol](StartStage stage) {
+        return WindowsInverseDnsStartResult{stage, static_cast<std::uint32_t>(WSAGetLastError()), protocol};
+    };
+    socket.value = ::socket(AF_INET, type, static_cast<int>(protocol));
+    if (socket.value == INVALID_SOCKET) return failure(StartStage::Socket);
     const BOOL exclusive = TRUE;
-    if (setsockopt(socket.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive))) return false;
+    if (setsockopt(socket.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)))
+        return failure(StartStage::Exclusive);
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); address.sin_port = htons(53U);
-    return bind(socket.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 && nonblocking(socket.value) &&
-        (type != SOCK_STREAM || listen(socket.value, 16) == 0);
+    if (bind(socket.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address))) return failure(StartStage::Bind);
+    if (!nonblocking(socket.value)) return failure(StartStage::Nonblocking);
+    if (tcp && listen(socket.value, 16)) return failure(StartStage::Listen);
+    if (!tcp) {
+        // One former client can close its UDP port before our answer. ICMP
+        // resets belong to that datagram and must never stop future receives.
+        BOOL reportReset = FALSE;
+        DWORD returned{};
+        if (WSAIoctl(socket.value, SIO_UDP_CONNRESET, &reportReset, sizeof(reportReset), nullptr, 0,
+                &returned, nullptr, nullptr) == SOCKET_ERROR) return failure(StartStage::UdpReset);
+    }
+    return {};
 }
+
+void finishLoopbackClient(const SOCKET client, const std::atomic<bool>& stop)
+{
+    // An accepted TCP socket can keep the exclusive listener address busy
+    // after close. Send FIN and drain the peer's FIN before returning it.
+    if (shutdown(client, SD_SEND) == 0) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(150);
+        std::array<char, 512U> discarded{};
+        while (ready(client, false, deadline, stop)) {
+            const auto count = recv(client, discarded.data(), static_cast<int>(discarded.size()), 0);
+            if (count == 0) return;
+            if (count == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) break;
+        }
+    }
+    // A peer that never completes shutdown cannot retain our port. A
+    // cancelled or non-cooperating loopback connection is retired promptly.
+    constexpr linger reset{1U, 0U};
+    (void)setsockopt(client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
+}
+
 std::vector<std::uint8_t> truncatedReply(std::span<const std::uint8_t> query)
 {
     if (query.size() < 12U) return {};
@@ -347,36 +399,95 @@ std::vector<std::uint8_t> truncatedReply(std::span<const std::uint8_t> query)
 }
 } // namespace
 
+bool WindowsRoutingDnsWatchdog::restore(const Operations& operations)
+{
+    restorePending_ = !operations.restoreProfile();
+    if (restorePending_) return false;
+    active_ = false;
+    operations.retire();
+    nextProbe_ = WindowsInverseDnsTime::min();
+    return true;
+}
+
+void WindowsRoutingDnsWatchdog::poll(const WindowsInverseDnsTime now, const Operations& operations)
+{
+    if (now < nextProbe_) return;
+    if (restorePending_ && !restore(operations)) return;
+    if (active_ ? operations.probe() : operations.start() && operations.probe() && operations.publishLoopback()) {
+        active_ = true;
+    } else {
+        (void)restore(operations);
+        active_ = false;
+    }
+    nextProbe_ = now + std::chrono::seconds(3);
+}
+
 struct WindowsInverseDnsService::State {
     std::shared_ptr<NativeBackend> backend{std::make_shared<NativeBackend>()};
     WindowsInverseDnsController controller;
     std::mutex mutex;
+    std::mutex lifecycle;
     Socket udp, tcp;
     std::thread worker;
+    std::atomic<bool> workerAlive{false};
+    std::atomic<std::uint32_t> routingPublicationError{0U};
     bool winsock{false};
     bool ipv4Only{false};
+    bool routingRules{false};
     bool injected{false};
+    bool listenerOnly{false};
     // Even: this admitted generation may start; odd: explicitly interrupted.
     std::atomic<std::uint64_t> answerEpoch{0U};
     WindowsInverseDnsService::Operations operations{.updateRules = [](const auto& domains) { return updateNrpt(domains); }};
-    explicit State(WindowsInverseDnsController::Protect protect) : controller(backend, std::move(protect)) { }
+    explicit State(WindowsInverseDnsController::Protect protect, WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers)
+        : controller(backend, std::move(protect), {}, std::move(publishRoutingAnswers)) { }
+    State(WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers,
+        WindowsInverseDnsController::BlockRoutingName blockRoutingName)
+        : controller(backend, {}, {}, std::move(publishRoutingAnswers), std::move(blockRoutingName)),
+          listenerOnly(true) { }
     State(std::shared_ptr<IWindowsInverseDnsBackend> transport, WindowsInverseDnsController::Protect protect,
-        WindowsInverseDnsService::Operations hooks) : controller(std::move(transport), std::move(protect)),
+        WindowsInverseDnsService::Operations hooks, WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers)
+        : controller(std::move(transport), std::move(protect), {}, std::move(publishRoutingAnswers)),
         injected(true), operations(std::move(hooks)) { }
     ~State() { stopWorker(); udp.close(); tcp.close(); if (winsock) WSACleanup(); }
     void stopWorker() { backend->stop.store(true); if (worker.joinable()) worker.join(); }
+    void workerFailed(const unsigned stage, const unsigned error) noexcept
+    {
+        backend->stop.store(true);
+        diagnostics::record(diagnostics::Event::RuntimeFailure, {
+            {diagnostics::Field::Operation, 121U}, {diagnostics::Field::NativeSubstep, stage},
+            {diagnostics::Field::SystemError, error}});
+    }
+    std::vector<std::uint8_t> answer(std::span<const std::uint8_t> query, bool tcpClient)
+    {
+        const std::scoped_lock lock(mutex);
+        auto response = controller.answer(query, Clock::now(), tcpClient);
+        const auto& diagnostic = controller.lastDiagnostic();
+        if (routingRules && diagnostic.reason == WindowsInverseDnsReason::PublicationFailure) {
+            // A lost route/guard publication is a resolver health fault. A
+            // transient SERVFAIL would outlive the switch back to profile DNS.
+            routingPublicationError.store(diagnostic.publicationError ? diagnostic.publicationError : ERROR_NOT_READY);
+            return {};
+        }
+        return response;
+    }
     void run()
     {
         while (!backend->stop.load()) {
             fd_set set; FD_ZERO(&set); FD_SET(udp.value, &set); FD_SET(tcp.value, &set); timeval timeout{0L, 100000L};
-            if (select(0, &set, nullptr, nullptr, &timeout) == SOCKET_ERROR) break;
+            if (select(0, &set, nullptr, nullptr, &timeout) == SOCKET_ERROR) {
+                const auto error = WSAGetLastError();
+                if (error == WSAEINTR) continue;
+                workerFailed(1U, error);
+                return;
+            }
             if (FD_ISSET(udp.value, &set)) {
                 std::vector<std::uint8_t> query(4096U); sockaddr_in peer{}; int size = sizeof(peer);
                 const auto count = recvfrom(udp.value, reinterpret_cast<char*>(query.data()), static_cast<int>(query.size()), 0,
                     reinterpret_cast<sockaddr*>(&peer), &size);
                 if (count > 0 && ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK) {
-                    query.resize(static_cast<std::size_t>(count)); std::vector<std::uint8_t> response;
-                    { std::scoped_lock lock(mutex); response = controller.answer(query, Clock::now()); }
+                    query.resize(static_cast<std::size_t>(count));
+                    auto response = answer(query, false);
                     if (response.size() > 512U) response = truncatedReply(query);
                     if (!backend->stop.load() && !response.empty()) (void)sendto(udp.value, reinterpret_cast<const char*>(response.data()), static_cast<int>(response.size()), 0,
                         reinterpret_cast<const sockaddr*>(&peer), size);
@@ -385,13 +496,12 @@ struct WindowsInverseDnsService::State {
             if (FD_ISSET(tcp.value, &set)) {
                 sockaddr_in peer{}; int size = sizeof(peer); Socket client(accept(tcp.value, reinterpret_cast<sockaddr*>(&peer), &size));
                 if (client.value != INVALID_SOCKET && ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK && nonblocking(client.value)) {
-                    const auto deadline = Clock::now() + std::chrono::seconds(2);
+                    const auto deadline = Clock::now() + std::chrono::milliseconds(500);
                     std::array<std::uint8_t, 2U> length{};
                     if (transfer(client.value, length, false, deadline, backend->stop)) {
                         std::vector<std::uint8_t> query((static_cast<unsigned>(length[0]) << 8U) | length[1]);
                         if (query.size() >= 12U && query.size() <= 4096U && transfer(client.value, query, false, deadline, backend->stop)) {
-                            std::vector<std::uint8_t> response;
-                            { std::scoped_lock lock(mutex); response = controller.answer(query, Clock::now()); }
+                            const auto response = answer(query, true);
                             if (!backend->stop.load() && !response.empty()) {
                                 std::vector<std::uint8_t> framed{static_cast<std::uint8_t>(response.size() >> 8U), static_cast<std::uint8_t>(response.size())};
                                 framed.insert(framed.end(), response.begin(), response.end());
@@ -399,6 +509,7 @@ struct WindowsInverseDnsService::State {
                             }
                         }
                     }
+                    finishLoopbackClient(client.value, backend->stop);
                 }
             }
             { std::scoped_lock lock(mutex); controller.refresh(Clock::now()); }
@@ -406,69 +517,162 @@ struct WindowsInverseDnsService::State {
         backend->stop.store(true);
     }
 };
-WindowsInverseDnsService::WindowsInverseDnsService(WindowsInverseDnsController::Protect protect) : state_(std::make_unique<State>(std::move(protect))) { }
+WindowsInverseDnsService::WindowsInverseDnsService(WindowsInverseDnsController::Protect protect,
+    WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers)
+    : state_(std::make_unique<State>(std::move(protect), std::move(publishRoutingAnswers))) { }
+WindowsInverseDnsService::WindowsInverseDnsService(WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers,
+    WindowsInverseDnsController::BlockRoutingName blockRoutingName)
+    : state_(std::make_unique<State>(std::move(publishRoutingAnswers), std::move(blockRoutingName))) { }
 WindowsInverseDnsService::WindowsInverseDnsService(std::shared_ptr<IWindowsInverseDnsBackend> backend,
-    WindowsInverseDnsController::Protect protect, Operations operations)
-    : state_(std::make_unique<State>(std::move(backend), std::move(protect), std::move(operations))) { }
+    WindowsInverseDnsController::Protect protect, Operations operations,
+    WindowsInverseDnsController::PublishRoutingAnswers publishRoutingAnswers)
+    : state_(std::make_unique<State>(std::move(backend), std::move(protect), std::move(operations),
+          std::move(publishRoutingAnswers))) { }
 WindowsInverseDnsService::~WindowsInverseDnsService()
-{ try { (void)stopAndDisarm(); } catch (...) { state_->stopWorker(); } }
+{ try { (void)stopImpl(!state_->listenerOnly); } catch (...) { state_->stopWorker(); } }
 bool WindowsInverseDnsService::start(const std::vector<std::string>& domains, const bool ipv4Only)
 {
-    if (domains.empty()) return stopAndDisarm();
+    return domains.empty() ? stopAndDisarm() : static_cast<bool>(startImpl(domains, ipv4Only, false));
+}
+WindowsInverseDnsStartResult WindowsInverseDnsService::startRoutingRules()
+{
+    try { return startImpl({}, false, true); }
+    catch (const std::bad_alloc&) { return {StartStage::Configure, ERROR_NOT_ENOUGH_MEMORY}; }
+    catch (...) { return {StartStage::Configure, ERROR_UNHANDLED_EXCEPTION}; }
+}
+WindowsInverseDnsProbeResult WindowsInverseDnsService::probeRoutingRules(const std::string_view name,
+    const bool expectLocalBlock) const
+{
+    const auto& stop = state_->backend->stop;
+    if (stop.load()) return {1U, ERROR_NOT_READY, 0U};
+    if (const auto error = state_->routingPublicationError.exchange(0U); error) return {8U, error, 0U};
+    static std::atomic<std::uint16_t> nextId{1U};
+    for (const bool tcp : {false, true}) {
+        const auto protocol = static_cast<std::uint32_t>(tcp ? IPPROTO_TCP : IPPROTO_UDP);
+        const auto failure = [protocol](unsigned stage) {
+            return WindowsInverseDnsProbeResult{stage, static_cast<std::uint32_t>(WSAGetLastError()), protocol};
+        };
+        Socket socket(::socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, static_cast<int>(protocol)));
+        if (socket.value == INVALID_SOCKET || !nonblocking(socket.value)) return failure(2U);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(53U);
+        const auto deadline = Clock::now() + std::chrono::milliseconds(1400);
+        if (connect(socket.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address))) {
+            if (WSAGetLastError() != WSAEWOULDBLOCK || !ready(socket.value, true, deadline, stop)) return failure(3U);
+            int error = 0, length = sizeof(error);
+            if (getsockopt(socket.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length)) return failure(3U);
+            if (error) return {3U, static_cast<std::uint32_t>(error), protocol};
+        }
+        const auto query = windowsInverseDnsHealthQuery(nextId.fetch_add(1U), name);
+        std::vector<std::uint8_t> response(512U);
+        if (tcp) {
+            std::vector<std::uint8_t> request{0U, static_cast<std::uint8_t>(query.size())};
+            request.insert(request.end(), query.begin(), query.end());
+            std::array<std::uint8_t, 2U> length{};
+            if (!transfer(socket.value, request, true, deadline, stop) ||
+                !transfer(socket.value, length, false, deadline, stop)) return failure(4U);
+            response.resize((static_cast<unsigned>(length[0]) << 8U) | length[1]);
+            if (!transfer(socket.value, response, false, deadline, stop)) return failure(5U);
+        } else {
+            if (send(socket.value, reinterpret_cast<const char*>(query.data()), static_cast<int>(query.size()), 0) !=
+                static_cast<int>(query.size()) || !ready(socket.value, false, deadline, stop)) return failure(4U);
+            const auto count = recv(socket.value, reinterpret_cast<char*>(response.data()), static_cast<int>(response.size()), 0);
+            if (count == SOCKET_ERROR) return failure(5U);
+            response.resize(static_cast<std::size_t>(count));
+        }
+        if (!windowsInverseDnsHealthAnswer(query, response, expectLocalBlock)) return {6U, ERROR_INVALID_DATA, protocol};
+    }
+    return {};
+}
+WindowsInverseDnsStartResult WindowsInverseDnsService::startImpl(const std::vector<std::string>& domains,
+    const bool ipv4Only, const bool routingRules)
+{
+    std::scoped_lock lifecycle(state_->lifecycle);
     const auto epoch = state_->answerEpoch.load();
-    if ((epoch & 1U) != 0U) return false;
+    const WindowsInverseDnsStartResult interrupted{StartStage::Interrupted, ERROR_OPERATION_ABORTED};
+    if ((epoch & 1U) != 0U) return interrupted;
     if (state_->backend->stop.load() && state_->worker.joinable()) state_->worker.join();
     std::scoped_lock lock(state_->mutex);
     const auto cancelled = [&] { return state_->answerEpoch.load() != epoch; };
     const auto abortCancelledStart = [&] {
         state_->backend->stop.store(true);
-        (void)state_->operations.updateRules(std::vector<std::string>{});
-        state_->controller.resetAfterDisarm(); state_->ipv4Only = false;
+        if (!routingRules && state_->operations.updateRules) (void)state_->operations.updateRules({});
+        state_->controller.resetAfterDisarm(); state_->ipv4Only = false; state_->routingRules = false;
         // A live edit may have an existing worker outside this mutex in
         // select/recv. Its sockets close only after serialized stop joins it.
         if (!state_->worker.joinable()) { state_->udp.close(); state_->tcp.close(); }
+        return interrupted;
+    };
+    if (cancelled()) return interrupted;
+    const auto old = state_->controller.domains();
+    const WindowsInverseDnsStartResult configFailure{StartStage::Configure, ERROR_INVALID_DATA};
+    if (routingRules && !state_->controller.networkAvailable()) return {StartStage::Configure, ERROR_NOT_READY};
+    if (!(routingRules ? state_->controller.setRoutingRules() : state_->controller.setDomains(domains, ipv4Only))) return configFailure;
+    const auto updateRules = [&] {
+        if (routingRules) return true;
+        if (state_->operations.updateRules && state_->operations.updateRules(domains)) return true;
+        if (state_->routingRules) (void)state_->controller.setRoutingRules();
+        else (void)state_->controller.setDomains(old, state_->ipv4Only);
         return false;
     };
-    if (cancelled()) return false;
-    const auto old = state_->controller.domains();
-    if (!state_->controller.setDomains(domains, ipv4Only)) return false;
     if (state_->injected) {
-        if (!state_->operations.updateRules || !state_->operations.updateRules(domains)) {
-            (void)state_->controller.setDomains(old, state_->ipv4Only); return false;
-        }
+        if (!updateRules()) return configFailure;
         state_->ipv4Only = ipv4Only;
+        state_->routingRules = routingRules;
         state_->backend->stop.store(false);
         if (cancelled()) return abortCancelledStart();
-        return true;
+        return {};
     }
+    const auto cleanupNewSockets = [&](WindowsInverseDnsStartResult failure) {
+        if (!state_->worker.joinable()) {
+            state_->udp.close(); state_->tcp.close();
+            state_->controller.resetAfterDisarm();
+            state_->ipv4Only = false; state_->routingRules = false;
+        }
+        return failure;
+    };
     if (!state_->winsock) {
         WSADATA data{};
-        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+        if (const auto error = WSAStartup(MAKEWORD(2, 2), &data); error != 0)
+            return cleanupNewSockets({StartStage::Winsock, static_cast<std::uint32_t>(error)});
         state_->winsock = true;
     }
-    if (state_->udp.value == INVALID_SOCKET && !bindLoopback(state_->udp, SOCK_DGRAM)) {
-        if (state_->udp.value != INVALID_SOCKET) closesocket(state_->udp.value);
-        state_->udp.value = INVALID_SOCKET; return false;
+    if (state_->udp.value == INVALID_SOCKET) {
+        if (const auto bound = bindLoopback(state_->udp, SOCK_DGRAM); !bound) return cleanupNewSockets(bound);
     }
-    if (state_->tcp.value == INVALID_SOCKET && !bindLoopback(state_->tcp, SOCK_STREAM)) {
-        if (state_->tcp.value != INVALID_SOCKET) closesocket(state_->tcp.value);
-        state_->tcp.value = INVALID_SOCKET; return false;
+    if (state_->tcp.value == INVALID_SOCKET) {
+        if (const auto bound = bindLoopback(state_->tcp, SOCK_STREAM); !bound) return cleanupNewSockets(bound);
     }
-    if (!state_->operations.updateRules(domains)) { (void)state_->controller.setDomains(old, state_->ipv4Only); return false; }
+    if (!updateRules()) return cleanupNewSockets(configFailure);
     if (cancelled()) return abortCancelledStart();
     state_->ipv4Only = ipv4Only;
+    state_->routingRules = routingRules;
     state_->controller.primeDomains(Clock::now());
     if (!state_->worker.joinable()) {
         state_->backend->stop.store(false);
         if (cancelled()) return abortCancelledStart();
-        state_->worker = std::thread([state = state_.get()] {
-        try { state->run(); } catch (...) { state->backend->stop.store(true); }
-        });
+        state_->workerAlive.store(true);
+        try {
+            state_->worker = std::thread([state = state_.get()] {
+                try { state->run(); } catch (...) { state->workerFailed(2U, ERROR_UNHANDLED_EXCEPTION); }
+                state->workerAlive.store(false);
+            });
+        } catch (const std::system_error& error) {
+            state_->workerAlive.store(false);
+            state_->backend->stop.store(true);
+            if (!routingRules && state_->operations.updateRules) (void)state_->operations.updateRules({});
+            const auto code = error.code().category() == std::system_category() ? error.code().value() : ERROR_NOT_ENOUGH_MEMORY;
+            return cleanupNewSockets({StartStage::Worker, static_cast<std::uint32_t>(code)});
+        }
     }
-    return true;
+    return {};
 }
 void WindowsInverseDnsService::setNetwork(std::optional<WindowsInverseDnsNetwork> network)
 { std::scoped_lock lock(state_->mutex); state_->controller.setNetwork(std::move(network)); state_->controller.primeDomains(Clock::now()); }
+void WindowsInverseDnsService::setLanNamespace(std::optional<WindowsInverseDnsLanNamespace> lan)
+{ std::scoped_lock lock(state_->mutex); state_->controller.setLanNamespace(std::move(lan)); }
 std::uint64_t WindowsInverseDnsService::authorizationEpoch() const noexcept
 { return state_->answerEpoch.load(); }
 bool WindowsInverseDnsService::authorizeAnswers(std::uint64_t expectedEpoch) noexcept
@@ -480,13 +684,25 @@ void WindowsInverseDnsService::interruptAnswers() noexcept
     state_->backend->stop.store(true);
 }
 bool WindowsInverseDnsService::stopAndDisarm()
+{ return stopImpl(true); }
+void WindowsInverseDnsService::interruptRoutingProbe() noexcept
+{ state_->backend->stop.store(true); }
+bool WindowsInverseDnsService::stopRoutingRules(const bool waitForWorker)
+{
+    interruptRoutingProbe();
+    if (!waitForWorker && state_->workerAlive.load()) return false;
+    return stopImpl(false);
+}
+bool WindowsInverseDnsService::stopImpl(const bool withdrawLegacy)
 {
     // Stop cancellation and close the answer path even when registry reload
     // fails. The failure still blocks a successful lifecycle acknowledgement.
+    std::scoped_lock lifecycle(state_->lifecycle);
     state_->stopWorker();
     std::scoped_lock lock(state_->mutex);
-    const bool removed = state_->operations.updateRules && state_->operations.updateRules({});
-    state_->controller.resetAfterDisarm(); state_->udp.close(); state_->tcp.close(); state_->ipv4Only = false;
+    const bool removed = !withdrawLegacy || (state_->operations.updateRules && state_->operations.updateRules({}));
+    state_->controller.resetAfterDisarm(); state_->udp.close(); state_->tcp.close(); state_->ipv4Only = false; state_->routingRules = false;
+    state_->routingPublicationError.store(0U);
     return removed;
 }
 bool WindowsInverseDnsService::cleanupOwnedRules()
@@ -504,7 +720,7 @@ std::optional<std::vector<std::string>> WindowsInverseDnsService::recoverDomains
         if (!owned(key.value)) continue;
         const auto names = multi(key.value, L"Name"); const auto servers = readValue(key.value, L"GenericDNSServers", REG_SZ);
         if (!names || names->size() != 1U || !servers || std::wstring(servers->data()) != L"127.0.0.1") return {};
-        auto name = names->front(); if (name.starts_with(L".")) name.erase(0U, 1U);
+        auto name = names->front(); if (name != L"." && name.starts_with(L".")) name.erase(0U, 1U);
         if (name.empty() || std::any_of(name.begin(), name.end(), [](wchar_t c) { return c > 127; })) return {};
         std::string ascii; ascii.reserve(name.size());
         for (const auto c : name) ascii.push_back(static_cast<char>(c));

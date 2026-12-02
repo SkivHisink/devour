@@ -3,9 +3,15 @@
 #include "app/ResponsiveTunnelAgent.h"
 #include "app/SplitTunnelController.h"
 #include "app/SplitTunnelSettings.h"
+#include "agent/ProtocolDescriptor.h"
 
 #include <QDateTime>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 
 #include <algorithm>
 
@@ -21,6 +27,7 @@ namespace devour::app {
 namespace {
 
 constexpr int JournalPollMilliseconds = 2000;
+constexpr int RulePublicationMilliseconds = 150;
 constexpr qsizetype MaximumJournalRows = 1000;
 
 QString targetMatcherText(const QString& target)
@@ -35,6 +42,96 @@ QString targetMatcherText(const QString& target)
     return value;
 }
 
+// The rules array of any accepted import shape: a whole Xray config, its
+// "routing" object or a bare "rules" array.
+QJsonArray* rulesArrayOf(QJsonDocument& json, QJsonObject& root, QJsonObject& routing, QJsonArray& bare)
+{
+    if (json.isArray()) {
+        bare = json.array();
+        return &bare;
+    }
+    root = json.object();
+    if (root.value(QStringLiteral("routing")).isObject()) {
+        routing = root.value(QStringLiteral("routing")).toObject();
+        bare = routing.value(QStringLiteral("rules")).toArray();
+        return &bare;
+    }
+    bare = root.value(QStringLiteral("rules")).toArray();
+    return &bare;
+}
+
+// Devour's own per-rule mark ("enabled": false) is not Xray's: read it, take
+// it out, and hand the codec plain Xray rules. One flag per surviving rule.
+struct MarkedImport {
+    agent::RoutingRulesImport imported;
+    std::vector<bool> disabled;
+};
+
+MarkedImport importWithMarks(const QString& text)
+{
+    QJsonParseError parseError{};
+    auto json = QJsonDocument::fromJson(text.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || json.isNull())
+        return {agent::importRoutingRulesJson(text.toStdString()), {}};
+    QJsonObject root;
+    QJsonObject routing;
+    QJsonArray bare;
+    auto* rules = rulesArrayOf(json, root, routing, bare);
+    std::vector<bool> marks;
+    bool anyOff = false;
+    bool stripped = false;
+    for (qsizetype index = 0; index < rules->size(); ++index) {
+        auto entry = rules->at(index).toObject();
+        const bool off = entry.contains(QStringLiteral("enabled")) && !entry.value(QStringLiteral("enabled")).toBool(true);
+        anyOff = anyOff || off;
+        marks.push_back(off);
+        if (entry.contains(QStringLiteral("enabled"))) {
+            entry.remove(QStringLiteral("enabled"));
+            rules->replace(index, entry);
+            stripped = true;
+        }
+    }
+    if (!stripped) {
+        MarkedImport plain{agent::importRoutingRulesJson(text.toStdString()), {}};
+        if (plain.imported.document) plain.disabled.assign(plain.imported.document->rules.size(), false);
+        return plain;
+    }
+    // Rebuild the same shape without the marks.
+    if (json.isArray()) json = QJsonDocument(*rules);
+    else if (root.value(QStringLiteral("routing")).isObject()) {
+        routing.insert(QStringLiteral("rules"), *rules);
+        root.insert(QStringLiteral("routing"), routing);
+        json = QJsonDocument(root);
+    } else {
+        root.insert(QStringLiteral("rules"), *rules);
+        json = QJsonDocument(root);
+    }
+    const auto plain = json.toJson(QJsonDocument::Compact).toStdString();
+    MarkedImport result{agent::importRoutingRulesJson(plain), {}};
+    if (!result.imported.document) return result;
+    const auto count = result.imported.document->rules.size();
+    if (!anyOff) {
+        result.disabled.assign(count, false);
+        return result;
+    }
+    if (result.imported.skippedRules == 0U && count == marks.size()) {
+        result.disabled = std::move(marks);
+        return result;
+    }
+    // Some rules were skipped: import one by one so each mark stays with its rule.
+    agent::RoutingRulesDocument document;
+    document.final = result.imported.document->final;
+    for (qsizetype index = 0; index < rules->size(); ++index) {
+        const QJsonObject single{{QStringLiteral("rules"), QJsonArray{rules->at(index)}}};
+        const auto one = agent::importRoutingRulesJson(QJsonDocument(single).toJson(QJsonDocument::Compact).toStdString());
+        if (!one.document || one.document->rules.size() != 1U) continue;
+        document.rules.push_back(one.document->rules.front());
+        result.disabled.push_back(marks[static_cast<std::size_t>(index)]);
+    }
+    result.imported.document = std::move(document);
+    return result;
+}
+
 } // namespace
 
 RoutingRulesController::RoutingRulesController(SplitTunnelController* split, ClientFactory journalClient,
@@ -43,12 +140,26 @@ RoutingRulesController::RoutingRulesController(SplitTunnelController* split, Cli
       settings_(std::make_unique<QSettings>())
 {
     load();
-    journalTimer_.setInterval(JournalPollMilliseconds);
-    connect(&journalTimer_, &QTimer::timeout, this, [this] { pollJournal(std::nullopt); });
+    initializeJournalTimers();
+    wasConnected_ = connected_ && connected_();
+    publicationTimer_.setSingleShot(true);
+    publicationTimer_.setInterval(RulePublicationMilliseconds);
+    connect(&publicationTimer_, &QTimer::timeout, this, &RoutingRulesController::applyQueuedPublication);
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
     if (split_) {
-        split_->setRoutingRulesSource([this] { return policy(); });
-        if (enabled_) error_ = publish();
+        applicationCapture_ = split_->applicationsEnabled();
+        connect(split, &SplitTunnelController::changed, this, [this] {
+            if (const bool capture = split_->applicationsEnabled(); capture != applicationCapture_) {
+                applicationCapture_ = capture;
+                emit changed();
+            }
+        });
+        if (enabled_) {
+            split_->holdStoredRoutingRules();
+            (void)requestPublication();
+        } else {
+            published_.emplace(std::nullopt);
+        }
     }
 #endif
 }
@@ -68,25 +179,31 @@ RoutingRulesController::RoutingRulesController(Publisher publisher, ClientFactor
       connected_(std::move(connected)), settings_(std::make_unique<QSettings>())
 {
     load();
-    journalTimer_.setInterval(JournalPollMilliseconds);
-    connect(&journalTimer_, &QTimer::timeout, this, [this] { pollJournal(std::nullopt); });
+    initializeJournalTimers();
+    wasConnected_ = connected_ && connected_();
     // Only the next Connect reads the published rules, so binding them at
     // start is safe even beside an adopted running session.
-    if (publisher_) error_ = publish();
-    if (error_ == QStringLiteral("disconnect")) error_.clear();
-}
-
-RoutingRulesController::~RoutingRulesController()
-{
-#if DEVOUR_ROUTING_SPLIT_CONTROLLER
-    if (split_) split_->setRoutingRulesSource({});
-#endif
+    if (publisher_) {
+        (void)settlePublication();
+        reconnectRequired_ = false;
+    }
 }
 
 std::optional<agent::SplitTunnelPolicy> RoutingRulesController::policy() const
 {
     if (!enabled_) return std::nullopt;
-    return agent::routingRulesPolicy(document_);
+    return agent::routingRulesPolicy(effectiveDocument());
+}
+
+agent::RoutingRulesDocument RoutingRulesController::effectiveDocument() const
+{
+    agent::RoutingRulesDocument effective;
+    effective.final = document_.final;
+    for (std::size_t index = 0; index < document_.rules.size(); ++index) {
+        if (index < disabled_.size() && disabled_[index]) continue;
+        effective.rules.push_back(document_.rules[index]);
+    }
+    return effective;
 }
 
 QString RoutingRulesController::finalAction() const
@@ -96,15 +213,33 @@ QString RoutingRulesController::finalAction() const
 
 QVariantList RoutingRulesController::rules() const
 {
+    // Kinds drive the page's type filter: what the rule matches on.
+    const auto domainKind = [](const std::string& value) {
+        if (value.starts_with("geosite:")) return QStringLiteral("list");
+        if (value.starts_with("keyword:") || value.starts_with("regexp:")) return QStringLiteral("pattern");
+        return QStringLiteral("site");
+    };
     QVariantList result;
-    for (const auto& rule : document_.rules) {
+    for (std::size_t index = 0; index < document_.rules.size(); ++index) {
+        const auto& rule = document_.rules[index];
         QStringList matchers;
-        for (const auto& value : rule.domains) matchers.push_back(QString::fromStdString(value));
-        for (const auto& value : rule.ips) matchers.push_back(QString::fromStdString(value));
+        QStringList kinds;
+        for (const auto& value : rule.domains) {
+            matchers.push_back(QString::fromStdString(value));
+            if (const auto kind = domainKind(value); !kinds.contains(kind)) kinds.push_back(kind);
+        }
+        for (const auto& value : rule.ips) {
+            matchers.push_back(QString::fromStdString(value));
+            const auto kind = value.starts_with("geoip:") ? QStringLiteral("country") : QStringLiteral("address");
+            if (!kinds.contains(kind)) kinds.push_back(kind);
+        }
         result.push_back(QVariantMap{
             {QStringLiteral("action"), actionToString(rule.action)},
             {QStringLiteral("matchers"), matchers},
             {QStringLiteral("text"), matchers.join(QStringLiteral(", "))},
+            {QStringLiteral("kinds"), kinds},
+            {QStringLiteral("network"), networkToString(rule.network)},
+            {QStringLiteral("enabled"), !(index < disabled_.size() && disabled_[index])},
         });
     }
     return result;
@@ -112,20 +247,38 @@ QVariantList RoutingRulesController::rules() const
 
 void RoutingRulesController::setProtocol(const QString& protocol)
 {
-    const bool supported = protocol.isEmpty() || agent::routingRulesProtocolSupported(protocol.toStdString());
-    if (supported == protocolSupported_) return;
+    const std::string code = protocol.toStdString();
+    const auto* descriptor = agent::findProtocolDescriptor(code);
+    bool native = false;
+#ifdef _WIN32
+    if (!descriptor) {
+        const auto descriptors = agent::protocolDescriptors();
+        const auto alias = std::ranges::find(descriptors, std::string_view(code),
+            &agent::ProtocolDescriptor::publicCatalogCode);
+        if (alias != descriptors.end()) descriptor = &*alias;
+    }
+    if (descriptor) {
+        native = descriptor->engine == agent::ProtocolEngineKind::WireGuard ||
+            descriptor->engine == agent::ProtocolEngineKind::AmneziaWireGuard;
+    }
+#endif
+    const bool supported = code.empty() || (descriptor && agent::routingRulesProtocolSupported(descriptor->code));
+    if (supported == protocolSupported_ && native == nativeTunnel_) return;
     protocolSupported_ = supported;
+    nativeTunnel_ = native;
     emit changed();
 }
 
 void RoutingRulesController::connectionChanged()
 {
-    if ((!split_ && !publisher_) || (connected_ && connected_())) return;
-    // Rules saved while connected wait for a new engine configuration; once
-    // the VPN is off they can be admitted for the next Connect.
-    if (reconnectRequired_ || !error_.isEmpty()) {
-        error_ = publish();
-        reconnectRequired_ = error_ == QStringLiteral("disconnect");
+    const bool connected = connected_ && connected_();
+    const bool disconnected = wasConnected_ && !connected;
+    wasConnected_ = connected;
+    // A Windows rule apply is retried for the next Connect after a real
+    // disconnect. Other publishers keep their disconnected retry behavior.
+    if ((split_ ? disconnected : !connected) && (split_ || publisher_) && !applyPending() &&
+        (reconnectRequired_ || !error_.isEmpty())) {
+        (void)requestPublication();
         emit changed();
     }
 }
@@ -148,15 +301,34 @@ QString RoutingRulesController::actionToString(const agent::RoutingRuleAction ac
     return QStringLiteral("proxy");
 }
 
+std::optional<agent::RoutingRuleNetwork> RoutingRulesController::networkFromString(const QString& network)
+{
+    if (network.isEmpty() || network == QStringLiteral("any")) return agent::RoutingRuleNetwork::Any;
+    if (network == QStringLiteral("tcp")) return agent::RoutingRuleNetwork::Tcp;
+    if (network == QStringLiteral("udp")) return agent::RoutingRuleNetwork::Udp;
+    return std::nullopt;
+}
+
+QString RoutingRulesController::networkToString(const agent::RoutingRuleNetwork network)
+{
+    switch (network) {
+    case agent::RoutingRuleNetwork::Tcp: return QStringLiteral("tcp");
+    case agent::RoutingRuleNetwork::Udp: return QStringLiteral("udp");
+    case agent::RoutingRuleNetwork::Any: break;
+    }
+    return QStringLiteral("any");
+}
+
 std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QString& action, const QString& matchers,
-    QString* error)
+    QString* error, const QString& network)
 {
     const auto parsedAction = actionFromString(action);
-    if (!parsedAction) {
+    const auto parsedNetwork = networkFromString(network);
+    if (!parsedAction || !parsedNetwork) {
         if (error) *error = QStringLiteral("action");
         return std::nullopt;
     }
-    agent::RoutingRule rule{.action = *parsedAction};
+    agent::RoutingRule rule{.action = *parsedAction, .network = *parsedNetwork};
     static const QRegularExpression separators(QStringLiteral("[,;\\s]+"));
     for (const auto& token : matchers.split(separators, Qt::SkipEmptyParts)) {
         const auto normalized = agent::normalizeRoutingMatcher(token.toStdString());
@@ -181,44 +353,102 @@ std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QStrin
 QString RoutingRulesController::commit(agent::RoutingRulesDocument document, QString preset,
     const std::optional<bool> enabled)
 {
+    // Same rules as now (toggle, final action): keep their on/off flags.
+    // A different rule set (preset, import) starts with every rule on.
+    auto disabled = document.rules == document_.rules ? disabled_ : std::vector<bool>(document.rules.size(), false);
+    return commit(std::move(document), std::move(disabled), std::move(preset), enabled);
+}
+
+QString RoutingRulesController::commit(agent::RoutingRulesDocument document, std::vector<bool> disabled,
+    QString preset, const std::optional<bool> enabled)
+{
+    disabled.resize(document.rules.size(), false);
     if (!agent::isValidSplitTunnelPolicy(agent::routingRulesPolicy(document))) return QStringLiteral("limits");
     const bool nextEnabled = enabled.value_or(enabled_);
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
-    if (nextEnabled && split_ && split_->legacyModesEnabled()) {
-        // One mode at a time: the rules replace exclusions/inverse/apps.
-        for (const auto& refusal : {split_->requestExclusionsEnabled(false), split_->requestInverseEnabled(false),
-                 split_->requestApplicationsEnabled(false)}) {
-            if (!refusal.isEmpty()) {
-                error_ = refusal;
-                emit changed();
-                return refusal;
-            }
-        }
-    }
+    if (nextEnabled && split_ && (split_->enabled() || split_->inverseEnabled()))
+        return QStringLiteral("conflict");
 #endif
     document_ = std::move(document);
+    disabled_ = std::move(disabled);
     preset_ = std::move(preset);
     enabled_ = nextEnabled;
     save();
-    error_ = publish();
-    reconnectRequired_ = error_ == QStringLiteral("disconnect");
-    if (reconnectRequired_) error_.clear();
+    const auto error = requestPublication();
     emit changed();
+    return error;
+}
+
+QString RoutingRulesController::requestPublication()
+{
+#if DEVOUR_ROUTING_SPLIT_CONTROLLER
+    if (split_ && !applyPending() && !publicationUncertain_ && published_ && *published_ == policy())
+        return settlePublication();
+    if (split_ && (applyPending() || split_->mutationPending() ||
+        agentCallInFlight() || (connected_ && connected_()))) {
+        publicationQueued_ = true;
+        error_.clear();
+        reconnectRequired_ = false;
+        if (!publishing_) publicationTimer_.start();
+        return {};
+    }
+#endif
+    return settlePublication();
+}
+
+void RoutingRulesController::applyQueuedPublication()
+{
+#if DEVOUR_ROUTING_SPLIT_CONTROLLER
+    if (split_ && (split_->mutationPending() || agentCallInFlight())) {
+        publicationTimer_.start();
+        return;
+    }
+#endif
+    publicationQueued_ = false;
+    (void)settlePublication();
+    emit changed();
+}
+
+QString RoutingRulesController::settlePublication()
+{
+    const auto next = policy();
+    publishing_ = true;
+    const auto result = publish(next);
+    publishing_ = false;
+    if (publicationQueued_) {
+        // An edit delivered during the responsive IPC wait owns the status.
+        publicationTimer_.start();
+        return {};
+    }
+    reconnectRequired_ = result == QStringLiteral("disconnect");
+    error_ = reconnectRequired_ ? QString{} : result;
     return error_;
 }
 
-QString RoutingRulesController::publish()
+QString RoutingRulesController::publish(const std::optional<agent::SplitTunnelPolicy>& next)
 {
+    if (!publicationUncertain_ && published_ && *published_ == next) return {};
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
-    if (split_) return split_->publishRoutingRules();
+    if (split_) {
+        const bool connected = connected_ && connected_();
+        try {
+            if ((connected || split_->applicationsEnabled()) && !liveClient_ && journalFactory_)
+                liveClient_ = journalFactory_();
+        } catch (...) { }
+        const auto error = split_->publishRoutingRules(next, connected, liveClient_.get());
+        publicationUncertain_ = !error.isEmpty() && error != QStringLiteral("disconnect");
+        if (error.isEmpty()) {
+            published_ = next;
+            ++appliedRevision_;
+        }
+        return error;
+    }
 #endif
     if (!publisher_) return {};
-    auto next = policy();
-    if (published_ && *published_ == next) return {};
     // Bound now so an automatic reconnect already uses it. The engine renders
     // rules at start: a running tunnel keeps the old ones until reconnected.
     if (!publisher_(next)) return QStringLiteral("storage");
-    published_ = std::move(next);
+    published_ = next;
     return connected_ && connected_() ? QStringLiteral("disconnect") : QString{};
 }
 
@@ -244,26 +474,31 @@ QString RoutingRulesController::setFinalAction(const QString& action)
     return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
 }
 
-QString RoutingRulesController::addRule(const QString& action, const QString& matchers)
+QString RoutingRulesController::addRule(const QString& action, const QString& matchers, const QString& network)
 {
     QString error;
-    auto rule = parseRule(action, matchers, &error);
+    auto rule = parseRule(action, matchers, &error, network);
     if (!rule) return error;
     auto document = document_;
     if (document.rules.size() >= agent::MaximumRoutingRules) return QStringLiteral("limits");
     document.rules.push_back(std::move(*rule));
-    return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
+    auto disabled = disabled_;
+    disabled.resize(document_.rules.size(), false);
+    disabled.push_back(false);
+    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
 }
 
-QString RoutingRulesController::updateRule(const int index, const QString& action, const QString& matchers)
+QString RoutingRulesController::updateRule(const int index, const QString& action, const QString& matchers,
+    const QString& network)
 {
     if (index < 0 || static_cast<std::size_t>(index) >= document_.rules.size()) return QStringLiteral("index");
     QString error;
-    auto rule = parseRule(action, matchers, &error);
+    auto rule = parseRule(action, matchers, &error, network);
     if (!rule) return error;
     auto document = document_;
     document.rules[static_cast<std::size_t>(index)] = std::move(*rule);
-    return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
+    // Editing keeps the rule's on/off state.
+    return commit(std::move(document), disabled_, QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::removeRule(const int index)
@@ -271,7 +506,10 @@ QString RoutingRulesController::removeRule(const int index)
     if (index < 0 || static_cast<std::size_t>(index) >= document_.rules.size()) return QStringLiteral("index");
     auto document = document_;
     document.rules.erase(document.rules.begin() + index);
-    return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
+    auto disabled = disabled_;
+    disabled.resize(document_.rules.size(), false);
+    disabled.erase(disabled.begin() + index);
+    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::moveRule(const int from, const int to)
@@ -283,7 +521,22 @@ QString RoutingRulesController::moveRule(const int from, const int to)
     auto rule = std::move(document.rules[static_cast<std::size_t>(from)]);
     document.rules.erase(document.rules.begin() + from);
     document.rules.insert(document.rules.begin() + to, std::move(rule));
-    return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
+    auto disabled = disabled_;
+    disabled.resize(document_.rules.size(), false);
+    const bool flag = disabled[static_cast<std::size_t>(from)];
+    disabled.erase(disabled.begin() + from);
+    disabled.insert(disabled.begin() + to, flag);
+    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
+}
+
+QString RoutingRulesController::setRuleEnabled(const int index, const bool enabled)
+{
+    if (index < 0 || static_cast<std::size_t>(index) >= document_.rules.size()) return QStringLiteral("index");
+    auto disabled = disabled_;
+    disabled.resize(document_.rules.size(), false);
+    if (disabled[static_cast<std::size_t>(index)] == !enabled) return {};
+    disabled[static_cast<std::size_t>(index)] = !enabled;
+    return commit(document_, std::move(disabled), QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::addRuleForTarget(const QString& target, const QString& action)
@@ -294,12 +547,16 @@ QString RoutingRulesController::addRuleForTarget(const QString& target, const QS
     auto document = document_;
     if (document.rules.size() >= agent::MaximumRoutingRules) return QStringLiteral("limits");
     document.rules.insert(document.rules.begin(), std::move(*rule));
-    return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
+    auto disabled = disabled_;
+    disabled.resize(document_.rules.size(), false);
+    disabled.insert(disabled.begin(), false);
+    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
 }
 
 QVariantMap RoutingRulesController::importJson(const QString& text)
 {
-    const auto imported = agent::importRoutingRulesJson(text.toStdString());
+    auto marked = importWithMarks(text);
+    const auto& imported = marked.imported;
     QVariantMap result{
         {QStringLiteral("error"), QString::fromStdString(imported.error)},
         {QStringLiteral("skippedRules"), static_cast<int>(imported.skippedRules)},
@@ -307,7 +564,7 @@ QVariantMap RoutingRulesController::importJson(const QString& text)
         {QStringLiteral("count"), imported.document ? static_cast<int>(imported.document->rules.size()) : 0},
     };
     if (imported.document) {
-        const auto error = commit(*imported.document, QStringLiteral("custom"), std::nullopt);
+        const auto error = commit(*imported.document, std::move(marked.disabled), QStringLiteral("custom"), std::nullopt);
         if (!error.isEmpty()) result[QStringLiteral("error")] = error;
     }
     return result;
@@ -315,7 +572,43 @@ QVariantMap RoutingRulesController::importJson(const QString& text)
 
 QString RoutingRulesController::exportJson() const
 {
-    return QString::fromStdString(agent::exportRoutingRulesJson(document_));
+    const auto plain = QString::fromStdString(agent::exportRoutingRulesJson(document_));
+    if (std::none_of(disabled_.begin(), disabled_.end(), [](const bool off) { return off; })) return plain;
+    // Mark turned-off rules; Xray itself ignores the extra key.
+    auto json = QJsonDocument::fromJson(plain.toUtf8());
+    auto root = json.object();
+    auto routing = root.value(QStringLiteral("routing")).toObject();
+    auto rules = routing.value(QStringLiteral("rules")).toArray();
+    for (qsizetype index = 0; index < rules.size() && static_cast<std::size_t>(index) < disabled_.size(); ++index) {
+        if (!disabled_[static_cast<std::size_t>(index)]) continue;
+        auto entry = rules.at(index).toObject();
+        entry.insert(QStringLiteral("enabled"), false);
+        rules.replace(index, entry);
+    }
+    routing.insert(QStringLiteral("rules"), rules);
+    root.insert(QStringLiteral("routing"), routing);
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
+}
+
+QVariantMap RoutingRulesController::importFromFile(const QUrl& file)
+{
+    QFile source(file.isLocalFile() ? file.toLocalFile() : file.toString());
+    // Rules files are small; a bounded read keeps a wrong pick harmless.
+    constexpr qint64 MaximumBytes = 4 * 1024 * 1024;
+    if (!source.open(QIODevice::ReadOnly) || source.size() > MaximumBytes) {
+        return QVariantMap{{QStringLiteral("error"), QStringLiteral("file")}, {QStringLiteral("count"), 0},
+            {QStringLiteral("skippedRules"), 0}, {QStringLiteral("skippedValues"), 0}};
+    }
+    return importJson(QString::fromUtf8(source.readAll()));
+}
+
+QString RoutingRulesController::exportToFile(const QUrl& file) const
+{
+    QSaveFile target(file.isLocalFile() ? file.toLocalFile() : file.toString());
+    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate)) return QStringLiteral("file");
+    const auto bytes = exportJson().toUtf8();
+    if (target.write(bytes) != bytes.size() || !target.commit()) return QStringLiteral("file");
+    return {};
 }
 
 QString RoutingRulesController::validateMatchers(const QString& matchers) const
@@ -330,19 +623,28 @@ void RoutingRulesController::load()
     enabled_ = settings_->value(QStringLiteral("enabled"), false).toBool();
     preset_ = settings_->value(QStringLiteral("preset"), QStringLiteral("all-vpn")).toString();
     const auto stored = settings_->value(QStringLiteral("document")).toString();
+    const auto storedFinal = settings_->value(QStringLiteral("final")).toString();
     settings_->endGroup();
     // No rules until the user writes some: everything goes via the VPN.
     document_ = *agent::routingRulesPreset("all-vpn");
-    if (!stored.isEmpty()) {
-        if (const auto imported = agent::importRoutingRulesJson(stored.toStdString()); imported.document)
-            document_ = *imported.document;
+    disabled_.clear();
+    if (stored.isEmpty() && storedFinal == QStringLiteral("direct")) {
+        document_.final = agent::RoutingRuleAction::Direct;
+    } else if (!stored.isEmpty()) {
+        // Stored with exportJson(): the per-rule on/off marks come back too.
+        if (auto marked = importWithMarks(stored); marked.imported.document) {
+            document_ = *marked.imported.document;
+            disabled_ = std::move(marked.disabled);
+        }
     }
+    disabled_.resize(document_.rules.size(), false);
     // The app is not tied to one country. Older builds started from the
     // Russia-specific sets; a set still exactly as shipped is dropped, while
     // rules the user edited stay theirs.
     if (preset_ == QStringLiteral("russia-direct") || preset_ == QStringLiteral("blocked-only")) {
         const auto shipped = agent::routingRulesPreset(preset_.toStdString());
         if (stored.isEmpty() || (shipped && document_ == *shipped)) document_ = *agent::routingRulesPreset("all-vpn");
+        disabled_.resize(document_.rules.size(), false);
         preset_ = document_.rules.empty() ? QStringLiteral("all-vpn") : QStringLiteral("custom");
         save();
     }
@@ -353,6 +655,7 @@ void RoutingRulesController::save()
     settings_->beginGroup(QStringLiteral("RoutingRules"));
     settings_->setValue(QStringLiteral("enabled"), enabled_);
     settings_->setValue(QStringLiteral("preset"), preset_);
+    settings_->setValue(QStringLiteral("final"), actionToString(document_.final));
     // An empty rule list (the "all VPN" default) has no exportable rules.
     if (document_.rules.empty()) settings_->remove(QStringLiteral("document"));
     else settings_->setValue(QStringLiteral("document"), exportJson());
@@ -365,11 +668,15 @@ void RoutingRulesController::setJournalEnabled(const bool enabled)
     if (!journalFactory_) return;
     journalEnabled_ = enabled;
     if (!enabled) {
+        journalDisablePending_ = true;
         journal_.clear();
         journalSince_ = 0U;
+        journalExpiryTimer_.stop();
+        journalState_ = agent::TrafficJournalState::Off;
+        journalError_.clear();
     }
     emit journalChanged();
-    pollJournal(enabled);
+    pollJournal();
 }
 
 void RoutingRulesController::setJournalActive(const bool active)
@@ -377,8 +684,8 @@ void RoutingRulesController::setJournalActive(const bool active)
     journalActive_ = active;
     if (active && journalFactory_) {
         journalTimer_.start();
-        pollJournal(std::nullopt);
-    } else {
+        pollJournal();
+    } else if (!journalDisablePending_) {
         journalTimer_.stop();
     }
 }
@@ -386,49 +693,123 @@ void RoutingRulesController::setJournalActive(const bool active)
 void RoutingRulesController::clearJournal()
 {
     journal_.clear();
+    journalExpiryTimer_.stop();
     emit journalChanged();
 }
 
 void RoutingRulesController::refreshJournal()
 {
-    pollJournal(std::nullopt);
+    pollJournal();
 }
 
-void RoutingRulesController::pollJournal(std::optional<bool> setEnabled)
+QString RoutingRulesController::journalState() const
 {
-    if (!journalFactory_ || journalBusy_ || (!setEnabled && !journalEnabled_)) return;
+    const auto state = agent::trafficJournalStateName(journalState_);
+    return QString::fromLatin1(state.data(), static_cast<qsizetype>(state.size()));
+}
+
+void RoutingRulesController::initializeJournalTimers()
+{
+    journalTimer_.setInterval(JournalPollMilliseconds);
+    connect(&journalTimer_, &QTimer::timeout, this, &RoutingRulesController::pollJournal);
+    journalExpiryTimer_.setSingleShot(true);
+    connect(&journalExpiryTimer_, &QTimer::timeout, this, [this] {
+        if (expireJournalRows()) emit journalChanged();
+    });
+}
+
+bool RoutingRulesController::expireJournalRows()
+{
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto cutoff = now - agent::TrafficJournalRetentionMilliseconds;
+    auto untilExpiry = static_cast<qint64>(agent::TrafficJournalRetentionMilliseconds);
+    const auto removed = journal_.removeIf([&](const QVariant& row) {
+        const auto time = row.toMap().value(QStringLiteral("unixMilliseconds")).toLongLong();
+        if (time <= cutoff) return true;
+        if (time <= now) untilExpiry = (std::min)(untilExpiry, time - cutoff);
+        return false;
+    });
+    if (journal_.isEmpty()) journalExpiryTimer_.stop();
+    else journalExpiryTimer_.start(static_cast<int>(untilExpiry));
+    return removed != 0;
+}
+
+void RoutingRulesController::pollJournal()
+{
+    if (!journalFactory_ || journalBusy_ || (!journalDisablePending_ && !journalEnabled_)) return;
     // Every poll restates the switch: a restarted service starts with the
     // journal off, and a first request may not have reached it at all.
-    if (!setEnabled) setEnabled = journalEnabled_;
+    const bool enabled = journalEnabled_ && !journalDisablePending_;
+    journalDisablePending_ = false;
+    const agent::TrafficJournalQuery query{.since = journalSince_, .setEnabled = enabled};
     journalBusy_ = true;
-    if (!journalClient_) journalClient_ = journalFactory_();
     std::optional<agent::TrafficJournalSnapshot> snapshot;
-    if (journalClient_) {
-        const agent::TrafficJournalQuery query{.since = journalSince_, .setEnabled = setEnabled};
-        auto* client = journalClient_.get();
-        try {
+    try {
+        if (!journalClient_) journalClient_ = journalFactory_();
+        if (auto* client = journalClient_.get()) {
             snapshot = runAgentCancellation([client, query] { return client->trafficJournal(query); });
-        } catch (...) {
-            snapshot.reset();
         }
+    } catch (...) {
+        snapshot.reset();
     }
     journalBusy_ = false;
-    if (!snapshot) {
-        // Not connected yet, or an older service: the switch is kept and is
-        // sent again on the next poll.
+    if (!snapshot && !enabled) {
+        // Complete the clear even if the page closed or the switch went back
+        // on during the call. The source may still hold the previous rows.
+        journalDisablePending_ = true;
+        journalState_ = agent::TrafficJournalState::Unavailable;
         journalError_ = QStringLiteral("unavailable");
+        if (!journalTimer_.isActive()) journalTimer_.start();
         emit journalChanged();
         return;
     }
-    journalError_.clear();
-    // A restarted service numbers its entries from the beginning again.
-    if (snapshot->nextSequence <= journalSince_) journalSince_ = 0U;
+    if (journalDisablePending_ || enabled != journalEnabled_) {
+        // The responsive call processed user input. Apply pending switch
+        // changes before accepting rows or state from this reply.
+        QTimer::singleShot(0, this, &RoutingRulesController::pollJournal);
+        return;
+    }
+    if (!journalActive_) journalTimer_.stop();
+    if (!snapshot) {
+        const bool legacyDisconnected = journalGeneration_ == 0U && connected_ && !connected_();
+        journalState_ = legacyDisconnected ? agent::TrafficJournalState::NotConnected
+                                           : agent::TrafficJournalState::Unavailable;
+        journalError_ = legacyDisconnected ? QString{} : QStringLiteral("unavailable");
+        emit journalChanged();
+        return;
+    }
+    journalState_ = snapshot->state;
+    journalError_ = QString::fromStdString(snapshot->error);
+    if (snapshot->generation == 0U && journalState_ == agent::TrafficJournalState::Recording &&
+        connected_ && !connected_()) {
+        journalState_ = agent::TrafficJournalState::NotConnected;
+    }
+
+    const bool restarted = journalNextSequence_ != 0U && (snapshot->generation != journalGeneration_ ||
+        snapshot->nextSequence < journalNextSequence_);
+    journalGeneration_ = snapshot->generation;
+    journalNextSequence_ = snapshot->nextSequence;
+    if (restarted || !snapshot->enabled) {
+        journal_.clear();
+        journalSince_ = 0U;
+    }
+    if (restarted && query.since != 0U && snapshot->enabled) {
+        // This reply used the preceding service's cursor, so it may omit
+        // early rows even when the new counter has already passed that cursor.
+        journalExpiryTimer_.stop();
+        QTimer::singleShot(0, this, &RoutingRulesController::pollJournal);
+        emit journalChanged();
+        return;
+    }
+
     QVariantList fresh;
     for (const auto& entry : snapshot->entries) {
         journalSince_ = (std::max)(journalSince_, entry.sequence);
         const auto domain = QString::fromStdString(entry.domain);
         const auto destination = QString::fromStdString(entry.destination);
         fresh.push_front(QVariantMap{
+            {QStringLiteral("sequence"), QVariant::fromValue<qulonglong>(entry.sequence)},
+            {QStringLiteral("unixMilliseconds"), QVariant::fromValue<qlonglong>(entry.unixMilliseconds)},
             {QStringLiteral("time"), QDateTime::fromMSecsSinceEpoch(entry.unixMilliseconds).toString(QStringLiteral("HH:mm:ss"))},
             {QStringLiteral("network"), QString::fromStdString(entry.network).toUpper()},
             {QStringLiteral("destination"), destination},
@@ -436,6 +817,8 @@ void RoutingRulesController::pollJournal(std::optional<bool> setEnabled)
             {QStringLiteral("target"), domain.isEmpty() ? destination : domain},
             {QStringLiteral("rule"), QString::fromStdString(entry.rule)},
             {QStringLiteral("outbound"), QString::fromStdString(entry.outbound)},
+            {QStringLiteral("app"), QString::fromStdString(entry.app)},
+            {QStringLiteral("engine"), QString::fromStdString(entry.engine)},
         });
     }
     if (!fresh.isEmpty()) {
@@ -443,6 +826,7 @@ void RoutingRulesController::pollJournal(std::optional<bool> setEnabled)
         if (fresh.size() > MaximumJournalRows) fresh.resize(MaximumJournalRows);
         journal_ = std::move(fresh);
     }
+    expireJournalRows();
     emit journalChanged();
 }
 

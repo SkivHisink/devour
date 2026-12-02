@@ -31,7 +31,7 @@ namespace {
 LinuxSealedRecordLoad LinuxRootSealedRecordStore::load(
     const std::string& name)
 {
-    auto loaded = store_.load(name);
+    auto loaded = store_.load(name, waitForLock_);
     return {
         .record = std::move(loaded.record),
         .error = mapError(loaded.error),

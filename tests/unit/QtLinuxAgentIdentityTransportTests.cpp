@@ -3,6 +3,7 @@
 #include "agent/linux/QtLinuxSystemBusAgentTransport.cpp"
 
 #include <QCoreApplication>
+#include <QDBusConnectionInterface>
 #include <QDBusMetaType>
 #include <QDBusVirtualObject>
 #include <QDir>

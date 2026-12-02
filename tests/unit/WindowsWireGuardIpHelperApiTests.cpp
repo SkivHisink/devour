@@ -189,6 +189,14 @@ public:
         : events_(events)
     {
     }
+    [[nodiscard]] bool blockingProtectionRequested() const noexcept override { return blockingRequested; }
+    bool blockingRequested{true};
+    bool setSessionIpv6Protection(const std::uint64_t luid, const bool limited) noexcept override
+    {
+        lastIpv6Protection = std::pair{luid, limited};
+        return true;
+    }
+    std::optional<std::pair<std::uint64_t, bool>> lastIpv6Protection;
 
     [[nodiscard]] bool install(
         const std::uint64_t interfaceLuid,
@@ -273,6 +281,25 @@ public:
         ordinaryTunnels[luid] = {endpoint, true};
         return true;
     }
+    [[nodiscard]] bool installWireGuardStandbyTransport(const std::uint64_t luid,
+        const WireGuardEndpoint& endpoint, const std::uint64_t underlay) override
+    { return underlay != 0U && installEndpointOnly(luid, endpoint, false); }
+    [[nodiscard]] bool installStandbyProbeGuard(const std::uint64_t luid,
+        const std::span<const WireGuardIpAddress> servers) noexcept override
+    {
+        if (servers.empty() || !ordinaryTunnels.contains(luid) || !ordinaryTunnels.at(luid).second) return false;
+        probeLuid = luid;
+        return true;
+    }
+    [[nodiscard]] bool observeStandbyProbeGuard(const std::uint64_t luid) noexcept override
+    { return probeLuid == luid && probeGuardObservable; }
+    [[nodiscard]] bool removeStandbyProbeGuard(const std::uint64_t luid) noexcept override
+    {
+        if (probeLuid == luid) probeLuid.reset();
+        return true;
+    }
+    std::optional<std::uint64_t> probeLuid;
+    bool probeGuardObservable{true};
     [[nodiscard]] bool observeEndpointOnly(const std::uint64_t luid,
         const WireGuardEndpoint& endpoint, const bool tcp) override
     {
@@ -421,6 +448,17 @@ public:
     }
     bool routeSnapshotAvailable{true};
     std::function<void()> onRouteSnapshot;
+    [[nodiscard]] std::optional<std::vector<MIB_UNICASTIPADDRESS_ROW>>
+    unicastSnapshot(const std::uint64_t luid) noexcept override
+    {
+        if (!unicastSnapshotAvailable) return std::nullopt;
+        std::vector<MIB_UNICASTIPADDRESS_ROW> matched;
+        std::ranges::copy_if(addresses, std::back_inserter(matched), [luid](const auto& row) {
+            return row.InterfaceLuid.Value == luid;
+        });
+        return matched;
+    }
+    bool unicastSnapshotAvailable{true};
     std::vector<MIB_IPINTERFACE_ROW> additionalInterfaces;
     explicit FakeNativeApi(std::vector<std::string>& events)
         : events_(events)
@@ -708,25 +746,26 @@ public:
 
     [[nodiscard]] std::optional<
         WindowsWireGuardNetworkSnapshot>
-    readDns(const std::uint64_t) noexcept override
+    readDns(const std::uint64_t luid) noexcept override
     {
         if (operation("dns-read") != NO_ERROR) {
             return std::nullopt;
         }
+        auto& current = dnsByLuid ? (*dnsByLuid)[luid] : dns;
         if (pendingDns) {
             if (pendingDnsReads > 0U) --pendingDnsReads;
-            else if (!dnsNeverPublishes) { dns = *pendingDns; pendingDns.reset(); }
+            else if (!dnsNeverPublishes) { current = *pendingDns; pendingDns.reset(); }
         }
         if (changeGuidOnDnsRead) { ++interfaceGuid[0]; changeGuidOnDnsRead = false; }
         // Model the actual native API, which returns one family per call.
-        return devour::agent::readWindowsDnsSnapshotByFamily([this](const std::uint64_t flags)
+        return devour::agent::readWindowsDnsSnapshotByFamily([this, &current](const std::uint64_t flags)
             -> std::optional<WindowsWireGuardNetworkSnapshot> {
             dnsFamilyReadFlags.push_back(flags);
             const auto family = flags == DNS_SETTING_IPV6 ? WireGuardAddressFamily::Ipv6 : WireGuardAddressFamily::Ipv4;
             WindowsWireGuardNetworkSnapshot result;
-            std::copy_if(dns.dnsServers.begin(), dns.dnsServers.end(), std::back_inserter(result.dnsServers),
+            std::copy_if(current.dnsServers.begin(), current.dnsServers.end(), std::back_inserter(result.dnsServers),
                 [family](const auto& address) { return address.family == family; });
-            std::copy_if(dns.profileDnsServers.begin(), dns.profileDnsServers.end(), std::back_inserter(result.profileDnsServers),
+            std::copy_if(current.profileDnsServers.begin(), current.profileDnsServers.end(), std::back_inserter(result.profileDnsServers),
                 [family](const auto& address) { return address.family == family; });
             if (dnsReadbackReorders) {
                 std::reverse(result.dnsServers.begin(), result.dnsServers.end());
@@ -738,7 +777,7 @@ public:
     }
 
     [[nodiscard]] bool writeDns(
-        const std::uint64_t,
+        const std::uint64_t luid,
         const WindowsWireGuardNetworkSnapshot&
             snapshot) noexcept override
     {
@@ -748,7 +787,8 @@ public:
         if (dnsPublicationDelayReads != 0U || dnsNeverPublishes) {
             pendingDns = snapshot;
             pendingDnsReads = dnsPublicationDelayReads;
-        } else dns = snapshot;
+        } else if (dnsByLuid) (*dnsByLuid)[luid] = snapshot;
+        else dns = snapshot;
         return true;
     }
 
@@ -770,6 +810,7 @@ public:
     std::uint32_t ipv4Mtu{1500U};
     std::uint32_t ipv6Mtu{1500U};
     WindowsWireGuardNetworkSnapshot dns;
+    std::optional<std::map<std::uint64_t, WindowsWireGuardNetworkSnapshot>> dnsByLuid;
     std::optional<WindowsWireGuardNetworkSnapshot> pendingDns;
     std::size_t dnsPublicationDelayReads{0U};
     std::size_t pendingDnsReads{0U};
@@ -1068,12 +1109,16 @@ void diagnosticStandbyUsesLosingDefaultsAndExplicitSourcesOnly()
     using devour::agent::WindowsStandbyProbeRouteMetric;
     std::vector<std::string> events;
     auto guard = std::make_shared<FakeLeakGuard>(events);
+    guard->multipleOrdinaryTunnels = true;
     auto native = std::make_shared<FakeNativeApi>(events);
+    native->dnsByLuid.emplace();
     WindowsWireGuardIpHelperApi api(guard, native);
     auto config = configuration();
     config.interfaceConfiguration.addresses.front().prefixLength = 24U;
     config.interfaceConfiguration.addresses.push_back(prefix(ipv6({0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}), 64U));
     const auto standby = devour::agent::makeWindowsWireGuardProbeStandbyPlan(config);
+    expect(api.installStandbyProbeGuard(7U, standby.endpoint, 42U, standby.dnsServers),
+        "probe isolation could not be staged before the diagnostic routes");
     const auto guid = api.routeInterfaceGuid(7U);
     expect(guid.has_value(), "standby test identity missing");
     expect(!api.standbyProbeRouteSafe(7U, WireGuardAddressFamily::Ipv4), "standby accepted the only default");
@@ -1105,10 +1150,48 @@ void diagnosticStandbyUsesLosingDefaultsAndExplicitSourcesOnly()
             native->addresses.back().OnLinkPrefixLength == (address.address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U),
             "standby source affected unbound address/subnet selection");
     }
-    expect(api.installLeakGuard(7U, standby.endpoint) && api.setMtu(7U, WireGuardAddressFamily::Ipv4, standby.mtu) &&
+    // The active default's zero offset is insufficient if the physical
+    // interface wins on combined cost. The losing reserve cannot win either.
+    const auto activeDefault = standby.routes.front();
+    MIB_IPINTERFACE_ROW underlay{};
+    underlay.InterfaceLuid.Value = 900U;
+    underlay.Family = AF_INET;
+    underlay.Connected = TRUE;
+    underlay.Metric = 10U;
+    native->additionalInterfaces.push_back(underlay);
+    auto reserve = underlay;
+    reserve.InterfaceLuid.Value = 7U;
+    native->additionalInterfaces.push_back(reserve);
+    const auto snapshotLuid = std::exchange(native->snapshotLuid, 0U);
+    expect(api.addRoute(900U, activeDefault), "physical default fixture failed");
+    const auto active = std::ranges::find_if(native->additionalInterfaces, [](const auto& ip) {
+        return ip.InterfaceLuid.Value == 42U && ip.Family == AF_INET;
+    });
+    active->Metric = 20U;
+    expect(!api.observeRoutingRoutePreference(42U, {&activeDefault, 1U}),
+        "rules accepted an active default that lost to the underlay");
+    active->Metric = 5U;
+    expect(api.observeRoutingRoutePreference(42U, {&activeDefault, 1U}),
+        "rules refused the preferred active default alongside the reserve");
+    expect(api.addRoute(900U, prefix(ipv4(0U, 0U, 0U, 0U), 1U)) &&
+        !api.observeRoutingRoutePreference(42U, {&activeDefault, 1U}),
+        "a more-specific underlay half was accepted as a preferred tunnel default");
+    native->routes.pop_back();
+    native->routes.pop_back();
+    native->additionalInterfaces.pop_back();
+    native->additionalInterfaces.pop_back();
+    native->snapshotLuid = snapshotLuid;
+    expect(api.setMtu(7U, WireGuardAddressFamily::Ipv4, standby.mtu) &&
         api.setMtu(7U, WireGuardAddressFamily::Ipv6, standby.mtu) && api.observe(7U, standby),
         "complete independent standby payload was not observable");
     const auto originalDns = native->dns;
+    auto& standbyDns = native->dnsByLuid->at(7U);
+    standbyDns.dnsServers = standby.dnsServers;
+    expect(!api.observe(7U, standby), "standby accepted a published DNS resolver");
+    standbyDns.dnsServers.clear();
+    standbyDns.profileDnsServers = standby.dnsServers;
+    expect(!api.observe(7U, standby), "standby accepted a published profile DNS resolver");
+    standbyDns.profileDnsServers.clear();
     native->onIpInterfaceRead = [](auto& row) { row.Connected = FALSE; };
     expect(!api.observe(7U, standby), "disconnected standby media was accepted as ready");
     native->onIpInterfaceRead = {};
@@ -1160,6 +1243,7 @@ void downProbeStandbyWaitsForPreferredReadinessAndPromotesNormally()
     auto guard = std::make_shared<FakeLeakGuard>(events);
     guard->multipleOrdinaryTunnels = true;
     auto native = std::make_shared<FakeNativeApi>(events);
+    native->dnsByLuid.emplace();
     auto api = std::make_shared<WindowsWireGuardIpHelperApi>(guard, native);
     WindowsWireGuardNetworkPolicy policy(api, std::make_shared<FakeJournal>());
     const auto config = configuration();
@@ -1200,11 +1284,15 @@ void downProbeStandbyWaitsForPreferredReadinessAndPromotesNormally()
         "a Down Deprecated probe was published as ready");
     standbyUp = true;
     expect(policy.observeStandby(7U, config), "Preferred post-Up reserve did not reach readiness");
+    guard->probeGuardObservable = false;
+    expect(!policy.observeStandby(7U, config), "reserve accepted a missing exact probe guard");
+    guard->probeGuardObservable = true;
     forceDeprecated = true;
     expect(!policy.observeStandby(7U, config), "post-Up standby accepted a persistent Deprecated source");
     forceDeprecated = false;
     expect(policy.suspendActive(6U) && policy.promoteStandby(7U, config) && policy.observe(7U, config),
         "ready reserve could not become the owned active payload");
+    expect(!guard->probeLuid, "committed active payload retained the standby-only restriction");
     expect(std::ranges::all_of(native->addresses, [](const auto& row) {
             return row.InterfaceLuid.Value != 7U ||
                 (row.DadState == IpDadStatePreferred && row.SkipAsSource == FALSE);
@@ -1849,6 +1937,33 @@ void dualStackPlanRetainsIpv4WhenIpv6FamilyIsAbsent()
         "one observation re-read the disabled IPv6 family independently for MTU/routes/DNS");
 }
 
+void activeRouteCoverageSelectsSessionIpv6Protection()
+{
+    std::vector<std::string> events;
+    auto guard = std::make_shared<FakeLeakGuard>(events);
+    auto native = std::make_shared<FakeNativeApi>(events);
+    WindowsWireGuardIpHelperApi api(guard, native);
+    auto expected = plan();
+    const auto expectsLimited = [&](const bool limited) {
+        expect(api.configureSessionIpv6Protection(7U, expected) &&
+            guard->lastIpv6Protection == std::pair<std::uint64_t, bool>{7U, limited},
+            "payload default or effective IPv6 stack selected the wrong session guard");
+    };
+    expectsLimited(false);
+    expected.routes.back() = prefix(ipv6({}), 1U);
+    expected.routes.push_back(prefix(ipv6({0x80U}), 1U));
+    expectsLimited(false);
+    native->ipv6Present = false;
+    expectsLimited(true);
+    native->ipv6Present = true;
+    expected.routes = {prefix(ipv4(0U, 0U, 0U, 0U), 0U), prefix(ipv6({0xfdU}), 8U)};
+    expectsLimited(true);
+    expected.endpointOnly = true;
+    guard->lastIpv6Protection.reset();
+    expect(api.configureSessionIpv6Protection(7U, expected) && !guard->lastIpv6Protection,
+        "an endpoint-only reserve acquired a payload IPv6 policy");
+}
+
 void bypassReceiptsSurviveRestartAndNeverAdoptForeignRows()
 {
     std::vector<std::string> events;
@@ -1940,6 +2055,63 @@ void failedBypassRecoveryOnlyDisablesOptionalBypass()
     journal->failLoad = false;
     expect(api.recoverJournaledBypassRoutes() && api.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created,
         "repaired bypass journal could not be recovered without touching foreign state");
+
+    WindowsWireGuardIpHelperApi restarted(guard, native, journal);
+    native->failOnce = "delete-route4";
+    expect(!restarted.recoverJournaledBypassRoutes() && journal->receipts.size() == 1U &&
+        restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Failure && native->routes.size() == 2U,
+        "a transient removal failure lost the receipt or enabled new bypass rows");
+    expect(restarted.recoverJournaledBypassRoutes() && journal->receipts.empty() && native->routes.size() == 1U &&
+        restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created,
+        "retry after restart did not restore bypass admission or preserve the other route");
+}
+
+void routingRulesBatchPublishesAndRecoversOnlyCreatedRoutes()
+{
+    std::vector<std::string> events;
+    auto guard = std::make_shared<FakeLeakGuard>(events);
+    auto native = std::make_shared<FakeNativeApi>(events);
+    auto journal = std::make_shared<FakeBypassJournal>();
+    native->onInterfaceRead = [](auto& row) { row.OperStatus = IfOperStatusUp; };
+    journal->onCommitted = [&] { events.push_back("bypass-journal-commit"); };
+    WindowsWireGuardIpHelperApi api(guard, native, journal);
+    expect(api.recoverJournaledBypassRoutes(), "empty routing rules journal failed recovery");
+
+    std::vector<devour::agent::WindowsBypassRoute> routes;
+    for (unsigned index = 0U; index < 70U; ++index) {
+        routes.push_back({.interfaceLuid = 7U,
+            .prefix = prefix(ipv4(8U, 8U, 8U, static_cast<std::uint8_t>(index)), 32U),
+            .nextHop = ipv4(192U, 0U, 2U, 1U)});
+    }
+    expect(api.addRoutingRulesBypassRoutes(routes) && api.observeRoutingRulesBypassRoutes(routes) &&
+        journal->receipts.size() == routes.size() && journal->writes == 1U,
+        "routing rules could not publish a batch beyond the legacy bypass cap");
+    expect(std::ranges::all_of(native->createdRoutes, [](const auto& row) {
+            return !row.Immortal && row.ValidLifetime == 30U && row.PreferredLifetime == 30U;
+        }) && std::ranges::find(events, "bypass-journal-commit") < std::ranges::find(events, "set-route4"),
+        "a batch row became permanent before publication of its Created receipt");
+
+    const auto owned = native->routes.back();
+    native->routes.back().Metric += 1U;
+    expect(!api.observeRoutingRulesBypassRoutes(routes) && !api.removeRoutingRulesBypassRoutes(routes) &&
+        journal->receipts.size() == 1U && native->routes.size() == 1U,
+        "batch cleanup accepted a changed row or lost its unresolved receipt");
+    native->routes.back() = owned;
+    expect(api.removeRoutingRulesBypassRoutes(routes) && api.removeRoutingRulesBypassRoutes(routes) &&
+        journal->receipts.empty() && native->routes.empty(), "batch cleanup was not idempotent after retry");
+
+    native->routes.push_back(owned);
+    expect(!api.addRoutingRulesBypassRoutes(routes) && journal->receipts.empty() && native->routes.size() == 1U &&
+        api.removeRoutingRulesBypassRoutes(routes) && native->routes.size() == 1U,
+        "AlreadyExists granted a receipt or successful rollback deleted a foreign row");
+    native->routes.clear();
+    journal->failWrite = true;
+    expect(!api.addRoutingRulesBypassRoutes(routes) && journal->receipts.empty() && native->routes.empty(),
+        "failed batch CAS left provisional rows unnecessarily");
+    journal->failWrite = false;
+    native->failOnce = "set-route4";
+    expect(!api.addRoutingRulesBypassRoutes(routes) && journal->receipts.empty() && native->routes.empty(),
+        "failed batch promotion left an active route or cleanup debt");
 }
 
 void pppOnLinkBypassRoutesRetainExactCleanupAuthority()
@@ -2436,6 +2608,10 @@ void dnsWritesOrdinaryAndProfileState()
     expect(api.setDns(7U, mixedOrder) && native->dns.dnsServers == perStackOrder &&
         native->dns.profileDnsServers == perStackOrder,
         "independent family readback lost a DNS address or changed priority within a stack");
+    const std::vector loopback{ipv4(127U, 0U, 0U, 1U)};
+    expect(api.setDns(7U, loopback) && native->dns.dnsServers == loopback &&
+        native->dns.profileDnsServers == loopback,
+        "routing resolver did not replace both DNS settings or left an IPv6 upstream on the adapter");
     expect(
         api.restoreDns(7U, original) &&
             native->dns.dnsServers ==
@@ -2543,12 +2719,19 @@ void managedEndpointRegistrationNeverFallsBackToOrdinaryPermits()
     standby.role = devour::agent::WindowsWireGuardNetworkPlanRole::Standby;
     standby.physicalHostRoute = lanUnderlay();
     native->physicalUnderlay = standby.physicalHostRoute;
+    native->dns = {};
     expect(api.addPhysicalEndpointRoute(*standby.physicalHostRoute) ==
             WindowsLanUnderlayCreateResult::Created, "managed physical endpoint route add failed");
     events.clear();
     expect(api.observe(7U, standby) && !events.empty() &&
             events.front() == "managed-endpoint-observe",
         "managed standby observation used ordinary endpoint proof or touched payload state");
+    native->dns.dnsServers = expected.dnsServers;
+    expect(!api.observe(7U, standby), "standby accepted registered DNS");
+    native->dns = {};
+    expect(api.addRoute(7U, expected.routes.front()), "could not seed unexpected reserve route");
+    expect(!api.observe(7U, standby), "standby accepted a payload route");
+    expect(api.removeRoute(7U, expected.routes.front()), "could not undo unexpected reserve route");
 
     expect(api.installLeakGuard(7U, expected.endpoint) && !guard->endpointOnly,
         "managed promotion did not use the tunnel hook");
@@ -2582,6 +2765,136 @@ void managedEndpointRegistrationNeverFallsBackToOrdinaryPermits()
     guard->succeeds = true;
     expect(api.removeLeakGuard(7U) && api.registerAgentManagedEndpoint(7U, changed),
         "completed cleanup retained an obsolete managed registration");
+}
+
+void routeFreeStandbyAcceptsOnlyAddressDerivedAutomaticRows()
+{
+    using namespace devour::agent;
+    constexpr std::uint64_t luid = 7U;
+    constexpr std::uint32_t index = 7U;
+    for (const bool managed : {false, true}) {
+        std::vector<std::string> events;
+        auto guard = std::make_shared<FakeLeakGuard>(events);
+        guard->multipleOrdinaryTunnels = !managed;
+        auto native = std::make_shared<FakeNativeApi>(events);
+        WindowsWireGuardIpHelperApi api(guard, native);
+        auto standby = plan();
+        standby.endpointOnly = true;
+        standby.role = WindowsWireGuardNetworkPlanRole::Standby;
+        standby.physicalHostRoute = lanUnderlay();
+        native->physicalUnderlay = standby.physicalHostRoute;
+        native->dns = {};
+        expect((!managed || api.registerAgentManagedEndpoint(luid, standby.endpoint)) &&
+            api.installEndpointOnlyLeakGuard(luid, standby.endpoint) &&
+            api.addPhysicalEndpointRoute(*standby.physicalHostRoute) == WindowsLanUnderlayCreateResult::Created &&
+            api.observe(luid, standby), "new native standby did not prove an empty payload plane");
+
+        const auto addLocalRoute = [&](const WireGuardIpPrefix& destination, const NL_ROUTE_ORIGIN origin) {
+            expect(api.addRoute(luid, destination), "could not seed a local standby route");
+            auto& row = native->routes.back();
+            row.InterfaceIndex = index;
+            row.Origin = origin;
+            row.Protocol = MIB_IPPROTO_LOCAL;
+            row.Metric = 256U;
+        };
+        const auto apipa = ipv4(169U, 254U, 19U, 31U);
+        const auto linkLocal = ipv6({0xfeU, 0x80U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 7U});
+        expect(api.addAddress(luid, prefix(apipa, 16U)) &&
+            api.addAddress(luid, prefix(linkLocal, 64U)), "could not seed standby automatic addresses");
+        for (auto& address : native->addresses) {
+            address.InterfaceIndex = index;
+            address.PrefixOrigin = IpPrefixOriginWellKnown;
+        }
+        addLocalRoute(prefix(ipv4(169U, 254U, 0U, 0U), 16U), NlroManual);
+        addLocalRoute(prefix(apipa, 32U), NlroWellKnown);
+        addLocalRoute(prefix(ipv4(169U, 254U, 255U, 255U), 32U), NlroManual);
+        addLocalRoute(prefix(ipv6({0xfeU, 0x80U}), 64U), NlroWellKnown);
+        addLocalRoute(prefix(linkLocal, 128U), NlroWellKnown);
+        native->routes.back().NextHop = {};
+        expect(api.observe(luid, standby), "automatic routes published after initial standby observation retired the reserve");
+
+        native->unicastSnapshotAvailable = false;
+        expect(!api.observe(luid, standby), "a missing unicast snapshot authorized an automatic route");
+        native->unicastSnapshotAvailable = true;
+        const auto exactAddresses = native->addresses;
+        native->addresses.pop_back();
+        expect(!api.observe(luid, standby), "an IPv6 host row without its exact address was admitted");
+        native->addresses = exactAddresses;
+        native->addresses.front().InterfaceLuid.Value = luid + 1U;
+        expect(!api.observe(luid, standby), "another interface's APIPA address authorized a standby route");
+        native->addresses = exactAddresses;
+        native->addresses.front().PrefixOrigin = IpPrefixOriginManual;
+        expect(!api.observe(luid, standby), "a manual APIPA address authorized a standby route");
+        native->addresses = exactAddresses;
+        ++native->routes.back().InterfaceIndex;
+        expect(!api.observe(luid, standby), "the reserve reused a unicast observation across interface indexes");
+        --native->routes.back().InterfaceIndex;
+
+        addLocalRoute(prefix(ipv4(169U, 254U, 19U, 32U), 32U), NlroWellKnown);
+        expect(!api.observe(luid, standby), "an arbitrary APIPA host route was admitted");
+        native->routes.pop_back();
+        const auto unicast = prefix(ipv4(10U, 8U, 7U, 0U), 24U);
+        expect(api.addRoute(luid, unicast) && !api.observe(luid, standby) && api.removeRoute(luid, unicast),
+            "manual unicast payload route was admitted");
+        const auto defaultRoute = prefix(ipv4(0U, 0U, 0U, 0U), 0U);
+        expect(api.addRoute(luid, defaultRoute) && !api.observe(luid, standby) && api.removeRoute(luid, defaultRoute),
+            "manual default route was admitted");
+        native->dns.dnsServers = standby.dnsServers;
+        expect(!api.observe(luid, standby), "standby accepted published DNS with automatic rows present");
+        native->dns = {};
+        expect(api.observe(luid, standby), "negative controls changed the reserve's legitimate native state");
+    }
+}
+
+void xrayUdpReserveRejectsPayloadRoutesAndDns()
+{
+    using namespace devour::agent;
+    std::vector<std::string> events;
+    auto guard = std::make_shared<FakeLeakGuard>(events);
+    auto native = std::make_shared<FakeNativeApi>(events);
+    WindowsWireGuardIpHelperApi api(guard, native);
+    auto standby = plan();
+    standby.endpointOnly = true;
+    standby.role = WindowsWireGuardNetworkPlanRole::Standby;
+    const auto& slot = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Reserve);
+    standby.userspaceEndpointLease = slot.endpointLeaseKey;
+    native->dns = {};
+    expect(api.installUserspaceLeakGuard(7U, standby.endpoint, true) && api.observe(7U, standby),
+        "unconfigured Xray reserve did not pass its endpoint-only observation");
+    guard->multipleManagedTunnels = true;
+    guard->multipleOrdinaryTunnels = true;
+    expect(api.installUserspaceLeakGuard(slot.endpointLeaseKey, standby.endpoint, true) &&
+        api.installUserspaceLeakGuard(7U, standby.endpoint, true), "Xray reserve endpoint lease was not registered");
+    native->interfaceGuid = slot.adapterGuid;
+    for (const auto& address : {slot.ipv4Address, slot.ipv6Address}) {
+        expect(api.addAddress(7U, address), "could not seed Xray reserve address");
+        native->addresses.back().InterfaceIndex = 7U;
+        auto subnet = address;
+        const auto width = address.address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
+        for (auto bit = subnet.prefixLength; bit < width; ++bit)
+            subnet.address.bytes[bit / 8U] &= static_cast<std::uint8_t>(~(0x80U >> (bit % 8U)));
+        for (const auto& derived : {subnet, prefix(address.address, static_cast<std::uint8_t>(width))}) {
+            expect(api.addRoute(7U, derived), "could not seed Xray reserve connected route");
+            auto& row = native->routes.back();
+            row.InterfaceIndex = 7U;
+            row.Origin = NlroManual;
+            row.Protocol = MIB_IPPROTO_LOCAL;
+            row.Metric = 256U;
+        }
+    }
+    expect(api.observe(7U, standby), "Xray reserve rejected exact routes of its pinned TUN slot");
+    native->interfaceGuid[0] ^= 1U;
+    expect(!api.observe(7U, standby), "a foreign GUID authorized the pinned Xray slot's routes");
+    native->interfaceGuid = slot.adapterGuid;
+    expect(api.removeLeakGuard(slot.endpointLeaseKey) && !api.observe(7U, standby) &&
+        api.installUserspaceLeakGuard(slot.endpointLeaseKey, standby.endpoint, true),
+        "a retired Xray lease still authorized its connected routes");
+    native->dns.profileDnsServers = standby.dnsServers;
+    expect(!api.observe(7U, standby), "Xray reserve accepted profile DNS");
+    native->dns = {};
+    const auto route = standby.routes.front();
+    expect(api.addRoute(7U, route) && !api.observe(7U, standby) && api.removeRoute(7U, route),
+        "Xray reserve accepted a native payload route");
 }
 
 void restartedManagedCleanupDoesNotRequireEphemeralRegistration()
@@ -2949,6 +3262,44 @@ void userspacePayloadRespectsLanComplementAndSelectedRoutes()
     include.expectReadOnly();
 }
 
+void xrayLanAccessRequiresExactPublicPhysicalOnLinkProof()
+{
+    using namespace devour::agent;
+    const auto& xray = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Primary);
+    const auto complement = wireGuardLanAllowedNetworks();
+    UserspaceRoutePreferenceFixture guarded({complement.begin(), complement.end()});
+    UserspaceRoutePreferenceFixture open;
+    open.guard->blockingRequested = false;
+    for (auto* f : {&guarded, &open}) {
+        f->expected.userspaceEndpointLease = xray.endpointLeaseKey;
+        const auto local = prefix(ipv4(198U, 18U, 0U, 0U), 24U);
+        f->foreign(local);
+        const auto address = ipv4(198U, 18U, 0U, 10U);
+        f->native->physicalUnderlay = WindowsLanUnderlayRoute{.interfaceLuid = 9U,
+            .destination = f->expected.endpoint.address, .source = address, .nextHop = ipv4(198U, 18U, 0U, 1U)};
+        f->native->onInterfaceRead = [](auto& row) {
+            if (row.InterfaceLuid.Value != 9U) return;
+            row.InterfaceIndex = 9U;
+            ++row.InterfaceGuid.Data1;
+            row.Type = IF_TYPE_ETHERNET_CSMACD;
+            row.OperStatus = IfOperStatusUp;
+            row.InterfaceAndOperStatusFlags.HardwareInterface = TRUE;
+        };
+        expect(!f->ready(), "a public route without an assigned subnet became a LAN exception");
+        expect(f->api.addAddress(9U, prefix(address, 24U)), "could not stage the fake physical address");
+        f->native->addresses.back().DadState = IpDadStatePreferred;
+        expect(f->ready(), "exact physical on-link proof did not authorize public LAN");
+        f->native->routes.back().NextHop.Ipv4.sin_addr.S_un.S_addr = 1U;
+        expect(!f->ready(), "an ordinary gateway route was mistaken for on-link LAN");
+        f->native->routes.back().NextHop.Ipv4.sin_addr.S_un.S_addr = 0U;
+        auto other = f->native->routes.back();
+        other.InterfaceLuid.Value = 10U;
+        other.InterfaceIndex = 10U;
+        f->native->routes.push_back(other);
+        expect(!f->ready(), "a matching route on another interface borrowed the LAN proof");
+    }
+}
+
 void userspacePayloadSnapshotAndIdentityFailuresAreClosed()
 {
     UserspaceRoutePreferenceFixture f;
@@ -3061,6 +3412,9 @@ struct LinkedUserspaceBypassFixture {
 
     LinkedUserspaceBypassFixture()
     {
+        // New capture adapters have independent DNS state. A reserve must
+        // not read either the physical interface's DNS or the primary's DNS.
+        native->dnsByLuid.emplace();
         split->set({.mode = devour::agent::SplitTunnelMode::Exclude,
             .prefixes = {{.address = 0x68120000U, .length = 16U}}});
         primary.peer.allowedNetworks = {
@@ -3295,7 +3649,12 @@ void coordinatorUsesConcreteIpHelperBoundaryInGuardedOrder()
     expect(
         events == std::vector<std::string>{
             "get-if4", "get-if6", "dns-read",
-            "guard+", "create-address4",
+            // Capture the exact adapter GUID for the DNS supervisor before
+            // applying the guarded network plan.
+            "if-exists",
+            // Confirm the payload's IPv6 family before admitting it with a
+            // public default route and then publish the interface address.
+            "guard+", "if-exists", "if-exists", "get-if6", "create-address4",
             "get-if4", "set-if4",
             "get-if6", "set-if6",
             "create-route4", "create-route6",
@@ -3678,6 +4037,7 @@ int main()
         {"application capture stable interface identity and metrics", applicationCaptureProbeRejectsUncertainInterfaceIdentityAndMetrics},
         {"LAN physical endpoint row", lanUnderlayMapsExactPhysicalHostRouteAndSource},
         {"IPv6 physical endpoint row", physicalEndpointRouteSupportsIpv6HostRows},
+        {"payload public IPv6 route coverage selects a session guard", activeRouteCoverageSelectsSessionIpv6Protection},
         {"managed Created route lifetime and exact cleanup", managedOwnedRoutesStayTemporaryUntilCreatedReceiptAndRejectChangedRows},
         {"owned route promotion requires permanent readback", ownedRoutePromotionRequiresSuccessfulSetAndPermanentReadback},
         {"borrowed physical route requires exact permanent proof", existingPhysicalRouteCanOnlyBeBorrowedWithExactPermanentProof},
@@ -3688,6 +4048,7 @@ int main()
         {"routed PPP LTE virtual underlay", routedVirtualAndPointToPointUnderlaysAreEligible},
         {"PPP on-link bypass route durable cleanup", pppOnLinkBypassRoutesRetainExactCleanupAuthority},
         {"durable Created bypass receipts", bypassReceiptsSurviveRestartAndNeverAdoptForeignRows},
+        {"routing rule batch publication and retryable cleanup", routingRulesBatchPublishesAndRecoversOnlyCreatedRoutes},
         {"optional bypass recovery failure", failedBypassRecoveryOnlyDisablesOptionalBypass},
         {"canonical DNS observation preserves write order", dnsObservationUsesCanonicalSetsAndPreservesWriterPriority},
         {"positive disabled IPv6 family proof", disabledIpv6RequiresPositiveFamilyAndIdentityProof},
@@ -3709,6 +4070,8 @@ int main()
         {"DNS publication settles exactly", dnsWriteWaitsForExactPublicationAndRefusesPermanentMismatch},
         {"guard", guardDependencyIsFailClosed},
         {"managed endpoint exact shared guard dispatch", managedEndpointRegistrationNeverFallsBackToOrdinaryPermits},
+        {"Xray UDP reserve is endpoint only", xrayUdpReserveRejectsPayloadRoutesAndDns},
+        {"route-free native reserves accept exact automatic rows", routeFreeStandbyAcceptsOnlyAddressDerivedAutomaticRows},
         {"managed restart cleanup", restartedManagedCleanupDoesNotRequireEphemeralRegistration},
         {"userspace tunnel-only guard dispatch", userspacePayloadGuardUsesOnlySeparatelyOwnedEndpointHooks},
         {"explicit guard release", explicitGuardReleaseRequiresNoTunnelAndIsRetriable},
@@ -3721,6 +4084,7 @@ int main()
         {"Online userspace survives managed standby connected routes", userspaceActiveSurvivesManagedStandbyConnectedRoutes},
         {"managed standby local route requires exact live ownership", userspaceStandbyLocalRouteExceptionRequiresExactLiveOwnership},
         {"userspace LAN complement and selected route preference", userspacePayloadRespectsLanComplementAndSelectedRoutes},
+        {"Xray public on-link LAN requires assigned and physical route proof", xrayLanAccessRequiresExactPublicPhysicalOnLinkProof},
         {"userspace route snapshot and identity failures fail closed", userspacePayloadSnapshotAndIdentityFailuresAreClosed},
         {"userspace absent target IPv6 cannot use physical public IPv6", userspaceMissingTunnelIpv6CannotBypassThroughAnotherInterface},
         {"production HY2 UDP standby lease preserves active route readiness", productionHy2EndpointLeaseKeepsActiveHealthyDuringStandbyAddressPublication},

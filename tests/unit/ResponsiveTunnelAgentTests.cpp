@@ -160,6 +160,17 @@ public:
         }
     }
 
+    [[nodiscard]] bool destroyForRecovery(const TunnelHandle handle) override
+    {
+        recoveryDeadline = devour::diagnostics::currentRequestDeadline;
+        recoveryPurpose = devour::diagnostics::currentRequestPurpose;
+        destroy(handle);
+        return true;
+    }
+
+    devour::diagnostics::SpanClock::time_point recoveryDeadline{};
+    std::uint64_t recoveryPurpose{0U};
+
     [[nodiscard]] bool dropStandby(const TunnelHandle handle) override
     {
         droppedStandby.push_back(handle);
@@ -536,6 +547,30 @@ void workerTracePurposeAndCaptureStayScopedAcrossExceptions()
     }
     expect(captured.command == 3U && captured.correlation == trace.correlation && requestTraceCapture == &outerCapture,
         "first actual transport request correlation was overwritten by a later nested call");
+    RequestTrace poll;
+    {
+        const RequestTraceCaptureScope capture(poll);
+        captureRequestTrace(trace, false);
+        expect(!poll.detail && poll.command == 3U, "steady poll did not suppress wrapper trace detail");
+        captureRequestTrace(requestTrace("22222222-2222-4222-8222-222222222222", 34U));
+        expect(poll.detail && poll.command == 34U, "later changed poll did not retain wrapper detail");
+    }
+}
+
+void coldTeardownDeadlineStaysOnItsOwnWorker()
+{
+    using namespace std::chrono_literals;
+    using namespace devour::diagnostics;
+    BlockingMultiAgent inner;
+    devour::app::ResponsiveTunnelAgent agent(inner);
+    const auto started = SpanClock::now();
+    expect(agent.destroyForRecovery(42U) && inner.destroyed == std::vector<TunnelHandle>{42U},
+        "responsive teardown lost the all-role recovery result");
+    expect(inner.recoveryPurpose == RecoveryRequestPurpose &&
+            inner.recoveryDeadline >= started && inner.recoveryDeadline <= SpanClock::now() + 5s,
+        "the Windows cleanup budget did not reach the worker before native teardown");
+    expect(currentRequestDeadline == (SpanClock::time_point::max)() && currentRequestPurpose == 0U,
+        "recovery scope escaped onto the GUI thread");
 }
 
 void responsiveWorkersPersistAndKeepStopIndependent()
@@ -645,6 +680,23 @@ void localActivationPreservesGenericAndInflightSerialization()
         "local activation bypassed the ordinary mutation mutex");
 }
 
+void ownerReleaseWaitCannotPinNestedEventLoop()
+{
+    using namespace std::chrono_literals;
+    const auto completion = std::make_shared<std::promise<void>>();
+    auto finished = completion->get_future();
+    const auto start = std::chrono::steady_clock::now();
+    const bool result = devour::app::runAgentCancellationUntil<bool>([completion] {
+        std::this_thread::sleep_for(600ms);
+        completion->set_value();
+        return true;
+    }, start + 60ms);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool nestedWaitReleased = elapsed < 500ms && finished.wait_for(0ms) == std::future_status::timeout;
+    finished.wait();
+    expect(!result && nestedWaitReleased, "a stalled Stop worker kept its nested Qt loop alive");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -659,7 +711,9 @@ int main(int argc, char** argv)
         {"callback exception joins before propagation", callbackExceptionJoinsWorkerBeforePropagation},
         {"completed continuation precedes queued optional callbacks", completedContinuationPrecedesQueuedOptionalCallbacks},
         {"worker trace purpose and capture remain scoped on exceptions", workerTracePurposeAndCaptureStayScopedAcrossExceptions},
+        {"cold teardown deadline stays on its own worker", coldTeardownDeadlineStaysOnItsOwnWorker},
         {"persistent workers keep Stop and observer independent", responsiveWorkersPersistAndKeepStopIndependent},
+        {"owner release deadline bounds a stalled worker in the nested loop", ownerReleaseWaitCannotPinNestedEventLoop},
         {"local activation bypasses queued worker without skipping health", localActivationBypassesQueuedWorkerWithoutSkippingHealth},
         {"local activation retains generic and in-flight serialization", localActivationPreservesGenericAndInflightSerialization},
     };

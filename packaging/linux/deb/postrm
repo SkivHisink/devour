@@ -11,6 +11,39 @@ if [ "${1:-}" = 'purge' ]; then
 fi
 
 case "${1:-}" in
+    abort-install|abort-upgrade|remove|purge)
+        # dpkg unwinds the new preinst before invoking the old postinst.
+        fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+        condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+        if [ -f "$fence" ] && [ ! -L "$fence" ]; then
+            content=$(cat -- "$fence")
+            expected=$(printf '[Unit]\n%s' "$condition")
+            clear=no
+            case "${1:-}" in
+                abort-install|abort-upgrade)
+                    [ "$content" != "$(printf '%s\n# Devour preinst dpkg pid=%s' "$expected" "$PPID")" ] || clear=yes
+                    ;;
+                *)
+                    case "$content" in
+                        "$expected") clear=yes ;;
+                        "$expected
+# Devour preinst dpkg pid="*)
+                            signature=$(printf '%s\n# Devour preinst dpkg pid=' "$expected")
+                            pid=${content#"$signature"}
+                            case "$pid" in ''|*[!0-9]*) ;; *) clear=yes ;; esac
+                            ;;
+                    esac
+                    ;;
+            esac
+            if [ "$clear" = yes ]; then
+                rm -- "$fence"
+                timeout 5s systemctl --system daemon-reload >/dev/null || true
+            fi
+        fi
+        ;;
+esac
+
+case "${1:-}" in
     remove|purge)
         rm -f -- /var/lib/polkit-1/localauthority/10-vendor.d/app.devour.client.agent.pkla
         if [ -d /run/systemd/system ]; then

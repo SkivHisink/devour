@@ -23,6 +23,7 @@
 #include "app/DiagnosticsUiSnapshot.h"
 #include <stop_token>
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -69,6 +70,7 @@ public:
 struct EntryDisplayLabel {
     std::string displayName;
     std::string city;
+    profile::ServerDescription description;
 
     [[nodiscard]] bool operator==(const EntryDisplayLabel&) const = default;
 };
@@ -361,17 +363,17 @@ public:
     {
         return std::nullopt;
     }
-    [[nodiscard]] virtual std::optional<client::DeviceExits> selectExit(
+    [[nodiscard]] virtual client::ClientApiResult<client::DeviceExits> selectExit(
         const std::string&)
     {
-        return std::nullopt;
+        return {.error = client::ClientApiError::CapabilityUnavailable};
     }
     // The switch for a list the entry served (the API was unreachable):
     // sent to that entry only, never to the API (roadmap item 14).
-    [[nodiscard]] virtual std::optional<client::DeviceExits> selectExitThroughEntry(
+    [[nodiscard]] virtual client::ClientApiResult<client::DeviceExits> selectExitThroughEntry(
         const std::string&)
     {
-        return std::nullopt;
+        return {.error = client::ClientApiError::CapabilityUnavailable};
     }
     [[nodiscard]] virtual client::SignedProfileImportDocument offlineProfileRequest()
     {
@@ -647,6 +649,9 @@ public:
     exits() const noexcept;
     [[nodiscard]] bool exitBusy() const noexcept;
     [[nodiscard]] QString exitError() const;
+    [[nodiscard]] int exitSwitchElapsedSeconds() const noexcept;
+    [[nodiscard]] QString pendingExitCode() const;
+    void cancelExitSwitch();
     void selectExit(const QString& code);
     [[nodiscard]] ExitIntentObservation exitIntentObservation() const { return exitIntentObservation_; }
     LifecycleWorkflowObservation beginRuntimeWorkflowObservation(QString effect,QString target);
@@ -734,6 +739,7 @@ public:
 
 signals:
     void changed();
+    void exitSwitchProgressChanged();
     // A bootstrap attempt completed, independently of snapshot acceptance.
     void bootstrapFinished();
     // Only an explicit activation/recovery command emits this. Background
@@ -975,6 +981,9 @@ private:
     std::optional<client::SubscriptionStatus> subscription_;
     std::optional<client::DeviceExits> exits_;
     bool exitBusy_{false};
+    std::stop_source exitSwitchStop_;
+    QElapsedTimer exitSwitchElapsed_;
+    QTimer exitSwitchProgressTimer_;
     QString exitError_;
     QString state_;
     QString error_;

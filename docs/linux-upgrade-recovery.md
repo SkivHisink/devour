@@ -1,0 +1,31 @@
+# Recovering a refused Linux upgrade
+
+Devour 0.5.8 refuses to unpack over a running agent, previous-version network state, or unverified objects that collide with its reserved selectors. The preflight also runs on a first install and after a purge. Keep the exact refusal code and the original package command for the supervisor.
+
+## When an old session can be stopped safely
+
+Use a local console with independent baseline access. Have the supervisor identify the installed 0.5.6 or 0.5.7 package and confirm ownership of all affected links, policy rules, routes and nftables chains before operating its agent. A Devour-looking interface name, table number, mark or policy-rule priority alone cannot establish ownership.
+
+Follow the sequence below for `old-agent-running`, `old-unit-stopped`, `old-unit-masked` or `old-unit-failed`. Keep other package managers idle during recovery. For an already running unit, start at step 4.
+
+1. If the refusal is `old-unit-masked`, run `sudo systemctl unmask devour-vpn-agent`. If the unit was intentionally masked, have the supervisor confirm this change first.
+2. If it is Failed, run `sudo systemctl reset-failed devour-vpn-agent`.
+3. If it is stopped, run `sudo systemctl start devour-vpn-agent`. If start fails, collect `systemctl status devour-vpn-agent` and `journalctl -u devour-vpn-agent` and return to the supervisor.
+4. Use **Stop** in the old UI or run the old `devour-cli disconnect` as the desktop user. Wait for it to confirm that the session ended.
+5. From the same user session, verify the baseline. Inspect both policy rule sets with `ip -4 rule show` and `ip -6 rule show`, and check `ip -4 route get ADDRESS` and `ip -6 route get ADDRESS` for known destinations in each configured family. Confirm the selected route uses the expected underlay. Resolve the hostnames of at least two independent destinations you already use, then verify authenticated HTTPS with `curl -4 --max-time 8 URL` and `curl -6 --max-time 8 URL` for their respective configured families. Use your own URLs with working records for the family you are checking. Verify that the foreign objects and DNS settings captured before Stop remain present.
+6. Close all Devour clients, including the UI, tray process and any CLI launcher, scheduled job or supervisor that could reactivate the agent.
+7. Run `sudo systemctl stop devour-vpn-agent`. Old session Stop normally leaves the daemon running. Verify the unit has no main or control PID and that there is no manually launched agent.
+8. Retry the original package command. If a refusal remains, preserve the new reason and inventory for supervision.
+
+## When supervised recovery is required
+
+- `old-binary-unavailable`. Preserve the refused package state. Record the output of `dpkg-query -W -f='${db:Status-Status} ${Version}\n' devour` and `dpkg-query -L devour`. If the old package is still registered, have the supervisor verify the archived DEB against the trusted digest for that exact version and architecture. Extract the DEB offline with `dpkg-deb -x ./AUTHENTIC_OLD.deb ./devour-old-payload`. Have the supervisor restore the missing payload to its original installed location with its archived ownership and permissions. Check the unit and repeat the earlier Stop sequence once ownership and the restored payload have been verified. If the package was purged, the payload cannot be authenticated, or the remaining state is mixed, use a verified pre-failure snapshot or recover under console supervision.
+- `hysteria-supervision`. The old Hysteria engine selected its routing table dynamically. Its shutdown could delete independent policy rules in the reserved priority interval. From the console, collect `systemctl status devour-vpn-agent`, `ip -d link show`, `ip -4 rule show`, `ip -6 rule show`, `ip -4 route show table all`, `ip -6 route show table all`, `resolvectl status` and `sudo nft list ruleset` before operating the old service. Restore a verified known-good snapshot, or establish provenance for every affected object and follow a supervisor-approved recovery plan. Verify normal routing, DNS and HTTPS for each configured family and confirm that the captured foreign state is preserved before retrying. An isolated rule that only shares the priority interval may be reported as `foreign-or-unverified-state`.
+- `orphan-agent`. An unexpected invocation may lack a unit or authentic package. Capture the PID, executable and cgroup and use supervised console or snapshot recovery.
+- `foreign-or-unverified-state`. Have the network administrator identify the independent rules or objects and reconcile the selector collision. Preserve every foreign object and its settings.
+- `inventory-unavailable`. Install iproute2 and nftables before retrying an upgrade or a host with signs of an older installation. The process inventory can use procfs when `pidof` is absent. On a first install with no prior dpkg version, service, agent process, or Devour state directories, preinst can proceed while apt is still installing the inventory tools. It checks every available inventory and looks for reserved link names in sysfs if `ip` is missing. Use the host network namespace and a working local system bus where systemd is running.
+- `fence-unavailable`. Collect the maintainer-script error and systemd state. The fence is published atomically. A fence created by an interrupted dpkg run can be reclaimed by a subsequent run that passes live preflight.
+
+A reboot with the unit masked is a separate supervised contingency when a known-good snapshot is unavailable. Secure console or out-of-band access and arrange restoration of foreign network state first. Capture both pre-reboot and post-reboot inventories, verify both configured families from the desktop user, and restore the administrator's intended unit enablement and mask state only after approval.
+
+After a successful unpack, configuration verifies that the agent finished startup recovery in the active systemd invocation. It checks the executable and confirms that the same process owns the existing system bus name. A launch failure or failed recovery leaves configuration pending. After the supervisor resolves the specific service failure, retry with `sudo dpkg --configure devour`.

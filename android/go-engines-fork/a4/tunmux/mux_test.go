@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"app.devour.client/a1-go-engines/packetjournal"
 )
 
 // fakeTun is a PacketDevice fed from a channel; writes are recorded.
@@ -145,6 +147,37 @@ func TestPacketsGoOnlyToTheActivePort(t *testing.T) {
 	real.reads <- []byte("to-b")
 	expectPackets(t, readB, []byte("to-b"))
 	expectNothing(t, readA)
+}
+
+func TestJournalTracksMuxPortPromotionAndIgnoresPrivatePackets(t *testing.T) {
+	real := newFakeTun(1)
+	m := New(real)
+	defer m.Close()
+	old, _ := m.attach(packetjournal.WireGuard)
+	next, _ := m.attach(packetjournal.AmneziaWG)
+	capture := packetjournal.Select(packetjournal.WireGuard)
+	defer packetjournal.Select(0)
+	packet := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0,
+		192, 0, 2, 1, 192, 0, 2, 10, 0x12, 0x34, 1, 0xbb, 0, 8, 0, 0}
+	// Even a valid flow on the private probe queue must never be recorded.
+	next.probeQueue <- packet
+	expectPackets(t, readAsync(next, 1, 16), packet)
+	for _, port := range []*Port{old, next} {
+		if err := port.Activate(); err != nil {
+			t.Fatal(err)
+		}
+		real.reads <- packet
+		expectPackets(t, readAsync(port, 1, 16), packet)
+	}
+	var engines []packetjournal.Engine
+	capture.Drain(packetjournal.QueueSize, func(row packetjournal.Row) { engines = append(engines, row.Engine) })
+	if len(engines) != 2 || engines[0] != packetjournal.WireGuard || engines[1] != packetjournal.AmneziaWG {
+		t.Fatal(engines)
+	}
+	packetjournal.Select(0)
+	real.reads <- packet
+	expectPackets(t, readAsync(next, 1, 16), packet)
+	capture.Drain(packetjournal.QueueSize, func(row packetjournal.Row) { t.Fatal("capture after off", row) })
 }
 
 func TestEveryAttachedPortMayWrite(t *testing.T) {

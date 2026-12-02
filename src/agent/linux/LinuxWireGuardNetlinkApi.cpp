@@ -2,6 +2,8 @@
 
 #if defined(__linux__)
 
+#include "agent/linux/LinuxNetworkOwnershipFile.h"
+#include "agent/linux/LinuxTunnelInterfaceApi.h"
 #include "profile/StorageSupport.h"
 
 #include <arpa/inet.h>
@@ -12,6 +14,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/wireguard.h>
 #include <net/if.h>
+#include <openssl/evp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -38,7 +41,8 @@ namespace {
 constexpr std::size_t NetlinkAlignment = 4U;
 constexpr std::size_t MaximumNetlinkMessageBytes = 64U * 1024U;
 constexpr std::size_t MaximumNetlinkDatagrams = 16U;
-constexpr long NetlinkTimeoutSeconds = 5L;
+using NetlinkClock = std::chrono::steady_clock;
+constexpr auto NetlinkTimeout = std::chrono::seconds(5);
 
 [[nodiscard]] constexpr std::size_t aligned(
     const std::size_t value) noexcept
@@ -198,6 +202,14 @@ private:
 
 struct NetlinkResponse {
     std::vector<std::vector<std::uint8_t>> messages;
+
+    NetlinkResponse() = default;
+    NetlinkResponse(NetlinkResponse&&) = default;
+    ~NetlinkResponse()
+    {
+        // WireGuard GET_DEVICE replies include private and preshared keys.
+        for (auto& message : messages) OPENSSL_cleanse(message.data(), message.size());
+    }
 };
 
 [[nodiscard]] std::uint32_t nextSequence() noexcept
@@ -214,7 +226,8 @@ struct NetlinkResponse {
     const int protocol,
     const std::span<const std::uint8_t> request,
     const std::uint32_t sequence,
-    const bool requirePayload)
+    const bool requirePayload,
+    const NetlinkClock::time_point deadline = NetlinkClock::now() + NetlinkTimeout)
 {
     OwnedSocket socket(::socket(
         AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol));
@@ -227,16 +240,14 @@ struct NetlinkResponse {
             errno);
         return std::nullopt;
     }
-    const timeval timeout{
-        .tv_sec = NetlinkTimeoutSeconds,
-        .tv_usec = 0,
+    const auto setTimeout = [&](const int option) {
+        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - NetlinkClock::now());
+        if (remaining.count() <= 0) return false;
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+        const timeval timeout{.tv_sec = seconds.count(), .tv_usec = (remaining - seconds).count()};
+        return setsockopt(socket.get(), SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0;
     };
-    if (setsockopt(
-            socket.get(), SOL_SOCKET, SO_RCVTIMEO,
-            &timeout, sizeof(timeout)) != 0 ||
-        setsockopt(
-            socket.get(), SOL_SOCKET, SO_SNDTIMEO,
-            &timeout, sizeof(timeout)) != 0) {
+    if (!setTimeout(SO_SNDTIMEO)) {
         std::fprintf(
             stderr,
             "Devour Linux WireGuard netlink timeout setup failed: "
@@ -280,20 +291,26 @@ struct NetlinkResponse {
 
     NetlinkResponse response;
     bool acknowledged = false;
-    std::array<std::uint8_t, MaximumNetlinkMessageBytes> buffer{};
+    const auto flags = reinterpret_cast<const nlmsghdr*>(request.data())->nlmsg_flags;
+    const bool dump = requirePayload && (flags & NLM_F_DUMP) == NLM_F_DUMP;
+    struct ReplyBuffer {
+        alignas(nlmsghdr) std::array<std::uint8_t, MaximumNetlinkMessageBytes> bytes{};
+        ~ReplyBuffer() { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+    } buffer;
     for (std::size_t datagram = 0U;
          datagram < MaximumNetlinkDatagrams;
          ++datagram) {
+        if (!setTimeout(SO_RCVTIMEO)) return std::nullopt;
         sockaddr_nl sender{};
         socklen_t senderLength = sizeof(sender);
         const ssize_t received = recvfrom(
             socket.get(),
-            buffer.data(),
-            buffer.size(),
-            0,
+            buffer.bytes.data(),
+            buffer.bytes.size(),
+            MSG_TRUNC,
             reinterpret_cast<sockaddr*>(&sender),
             &senderLength);
-        if (received <= 0 || sender.nl_pid != 0U) {
+        if (received <= 0 || static_cast<std::size_t>(received) > buffer.bytes.size() || sender.nl_pid != 0U) {
             std::fprintf(
                 stderr,
                 "Devour Linux WireGuard netlink receive failed: "
@@ -305,7 +322,7 @@ struct NetlinkResponse {
             return std::nullopt;
         }
         std::size_t remaining = static_cast<std::size_t>(received);
-        for (auto* header = reinterpret_cast<const nlmsghdr*>(buffer.data());
+        for (auto* header = reinterpret_cast<const nlmsghdr*>(buffer.bytes.data());
              NLMSG_OK(header, remaining);
              header = NLMSG_NEXT(header, remaining)) {
             if (header->nlmsg_seq != sequence) {
@@ -317,6 +334,7 @@ struct NetlinkResponse {
                     header->nlmsg_seq);
                 continue;
             }
+            if ((header->nlmsg_flags & NLM_F_DUMP_INTR) != 0) return std::nullopt;
             if (header->nlmsg_type == NLMSG_ERROR) {
                 if (header->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
                     return std::nullopt;
@@ -336,6 +354,10 @@ struct NetlinkResponse {
                 continue;
             }
             if (header->nlmsg_type == NLMSG_DONE) {
+                if (header->nlmsg_len < NLMSG_LENGTH(sizeof(int))) return std::nullopt;
+                int error{};
+                std::memcpy(&error, NLMSG_DATA(header), sizeof(error));
+                if (error != 0) return std::nullopt;
                 return !requirePayload || !response.messages.empty()
                     ? std::optional<NetlinkResponse>(std::move(response))
                     : std::nullopt;
@@ -345,7 +367,7 @@ struct NetlinkResponse {
                 reinterpret_cast<const std::uint8_t*>(header) +
                     header->nlmsg_len);
         }
-        if (acknowledged &&
+        if (!dump && acknowledged &&
             (!requirePayload || !response.messages.empty())) {
             return response;
         }
@@ -411,7 +433,8 @@ template <typename Value>
     return true;
 }
 
-[[nodiscard]] std::optional<std::uint16_t> resolveWireGuardFamily()
+[[nodiscard]] std::optional<std::uint16_t> resolveWireGuardFamily(
+    const NetlinkClock::time_point deadline = NetlinkClock::now() + NetlinkTimeout)
 {
     const std::uint32_t sequence = nextSequence();
     const genlmsghdr generic{
@@ -428,7 +451,7 @@ template <typename Value>
         return std::nullopt;
     }
     const auto response = transact(
-        NETLINK_GENERIC, message.bytes(), sequence, true);
+        NETLINK_GENERIC, message.bytes(), sequence, true, deadline);
     if (!response.has_value()) {
         return std::nullopt;
     }
@@ -712,6 +735,84 @@ template <typename Value>
     });
 }
 
+using PublicKey = std::array<std::uint8_t, WireGuardKeyBytes>;
+
+[[nodiscard]] std::string keyHex(const PublicKey& key)
+{
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result;
+    for (const auto byte : key) {
+        result += digits[byte >> 4U];
+        result += digits[byte & 15U];
+    }
+    return result;
+}
+
+[[nodiscard]] std::string wireGuardReceiptPrefix(const LinuxOwnedLink& link)
+{
+    return linux_ownership_detail::receiptNameForLink("wg-config", link.alias) + '-';
+}
+
+[[nodiscard]] std::optional<PublicKey> devicePublicKey(const WireGuardConfiguration& configuration)
+{
+    const auto bytes = configuration.interfaceConfiguration.privateKey.bytes();
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, bytes.data(), bytes.size()), &EVP_PKEY_free);
+    PublicKey result{};
+    auto size = result.size();
+    if (!key || EVP_PKEY_get_raw_public_key(key.get(), result.data(), &size) != 1 || size != result.size())
+        return std::nullopt;
+    return result;
+}
+
+struct DeviceKeys {
+    std::optional<PublicKey> device;
+    std::vector<PublicKey> peers;
+};
+
+[[nodiscard]] std::optional<DeviceKeys> readDeviceKeys(const std::uint16_t family, const LinuxOwnedLink& link,
+    const NetlinkClock::time_point deadline = NetlinkClock::now() + NetlinkTimeout)
+{
+    const auto sequence = nextSequence();
+    NetlinkMessage request(family, NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP, sequence,
+        genlmsghdr{.cmd = WG_CMD_GET_DEVICE, .version = WG_GENL_VERSION});
+    if (!request.appendValue(WGDEVICE_A_IFINDEX, link.index)) return std::nullopt;
+    const auto response = transact(NETLINK_GENERIC, request.bytes(), sequence, true, deadline);
+    if (!response) return std::nullopt;
+    DeviceKeys keys;
+    bool seenIndex = false;
+    bool complete = !response->messages.empty();
+    for (const auto& message : response->messages) {
+        const auto offset = NLMSG_HDRLEN + GENL_HDRLEN;
+        complete = complete && message.size() >= offset &&
+            forEachAttribute(std::span(message).subspan(offset), [&](auto type, auto bytes) {
+                if (type == WGDEVICE_A_IFINDEX) {
+                    std::uint32_t index{};
+                    seenIndex = readValue(bytes, index) && index == link.index;
+                    return seenIndex;
+                }
+                if (type == WGDEVICE_A_PUBLIC_KEY) {
+                    keys.device.emplace();
+                    return readValue(bytes, *keys.device);
+                }
+                if (type != WGDEVICE_A_PEERS) return true;
+                return forEachAttribute(bytes, [&](auto, auto peer) {
+                    std::optional<PublicKey> key;
+                    const auto valid = forEachAttribute(peer, [&](auto field, auto value) {
+                        if (field != WGPEER_A_PUBLIC_KEY) return true;
+                        key.emplace();
+                        return readValue(value, *key);
+                    });
+                    if (!valid || !key) return false;
+                    if (std::ranges::find(keys.peers, *key) == keys.peers.end()) keys.peers.push_back(*key);
+                    return true;
+                });
+            });
+    }
+    if (!complete || !seenIndex) return std::nullopt;
+    return keys;
+}
+
 class LinuxWireGuardNetlinkApi final : public ILinuxWireGuardNetlinkApi {
 public:
     [[nodiscard]] bool createInterface(
@@ -738,7 +839,9 @@ public:
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
             sequence,
             link);
-        if (!message.appendString(IFLA_IFNAME, interfaceName)) {
+        const auto alias = recordLinuxTunnelLinkIntent(interfaceName);
+        if (!alias || !message.appendString(IFLA_IFNAME, interfaceName) ||
+            !message.appendValue(IFLA_GROUP, linuxWireGuardCreationGroup(*alias))) {
             std::fprintf(
                 stderr,
                 "Devour Linux WireGuard interface name packing failed\n");
@@ -761,7 +864,8 @@ public:
                 "Devour Linux WireGuard interface creation transaction "
                 "failed\n");
         }
-        return created;
+        // RTM_NEWLINK creation applies the group but does not set the alias.
+        return created && publishLinuxWireGuardLinkAlias(interfaceName, *alias);
     }
 
     [[nodiscard]] bool applyConfiguration(
@@ -770,8 +874,8 @@ public:
         const WireGuardConfiguration& configuration) override
     {
         const auto family = resolveWireGuardFamily();
-        if (!family.has_value() ||
-            !isCanonicalLinuxWireGuardInterfaceName(interfaceName) ||
+        const auto owned = findLinuxOwnedTunnelLink(interfaceName);
+        if (!family.has_value() || !owned || owned->kind != WG_GENL_NAME ||
             firewallMark == 0U ||
             configuration.interfaceConfiguration.privateKey.size() !=
                 WireGuardKeyBytes ||
@@ -790,18 +894,16 @@ public:
             NLM_F_REQUEST | NLM_F_ACK,
             sequence,
             generic);
-        const std::uint32_t deviceFlags = WGDEVICE_F_REPLACE_PEERS;
         std::uint32_t peerFlags = WGPEER_F_REPLACE_ALLOWEDIPS;
         bool complete =
-            message.appendString(WGDEVICE_A_IFNAME, interfaceName) &&
+            message.appendValue(WGDEVICE_A_IFINDEX, owned->index) &&
             message.append(
                 WGDEVICE_A_PRIVATE_KEY,
                 configuration.interfaceConfiguration.privateKey.bytes()) &&
             message.appendValue(
                 WGDEVICE_A_LISTEN_PORT,
                 configuration.interfaceConfiguration.listenPort) &&
-            message.appendValue(WGDEVICE_A_FWMARK, firewallMark) &&
-            message.appendValue(WGDEVICE_A_FLAGS, deviceFlags);
+            message.appendValue(WGDEVICE_A_FWMARK, firewallMark);
         const auto peers = complete
             ? message.beginNested(WGDEVICE_A_PEERS)
             : std::nullopt;
@@ -833,7 +935,14 @@ public:
         }
         complete = complete && message.endNested(*allowed) &&
             message.endNested(*peer) && message.endNested(*peers);
-        const auto response = complete
+        const auto key = complete ? devicePublicKey(configuration) : std::nullopt;
+        const auto existing = key ? readDeviceKeys(*family, *owned) : std::nullopt;
+        const auto receipt = key ? wireGuardReceiptPrefix(*owned) + keyHex(*key) + '-' +
+            keyHex(configuration.peer.publicKey) : std::string{};
+        // An AllowedIPs write can move an existing prefix away from another
+        // peer. Configure only a fresh device, even when peer keys differ.
+        const auto response = existing && !existing->device && existing->peers.empty() &&
+                linux_ownership_detail::recordIntent(receipt) && findLinuxOwnedTunnelLink(interfaceName) == owned
             ? transact(
                   NETLINK_GENERIC,
                   message.bytes(),
@@ -848,8 +957,8 @@ public:
         const std::string& interfaceName) override
     {
         const auto family = resolveWireGuardFamily();
-        if (!family.has_value() ||
-            !isCanonicalLinuxWireGuardInterfaceName(interfaceName)) {
+        const auto owned = findLinuxOwnedTunnelLink(interfaceName);
+        if (!family.has_value() || !owned || owned->kind != WG_GENL_NAME) {
             return std::nullopt;
         }
         const std::uint32_t sequence = nextSequence();
@@ -863,7 +972,7 @@ public:
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP,
             sequence,
             generic);
-        if (!message.appendString(WGDEVICE_A_IFNAME, interfaceName)) {
+        if (!message.appendValue(WGDEVICE_A_IFINDEX, owned->index)) {
             return std::nullopt;
         }
         const auto response = transact(
@@ -878,7 +987,8 @@ public:
                 return std::nullopt;
             }
         }
-        if (snapshot.interfaceName != interfaceName || !peerSeen) {
+        if (snapshot.interfaceName != interfaceName || !peerSeen ||
+            findLinuxOwnedTunnelLink(interfaceName) != owned) {
             return std::nullopt;
         }
         return snapshot;
@@ -892,36 +1002,12 @@ public:
         }
         // Recovery is idempotent: the kernel may already have removed the
         // interface while the authenticated journal still needs clearing.
-        if (if_nametoindex(interfaceName.c_str()) == 0U) {
-            return true;
-        }
-        const auto family = resolveWireGuardFamily();
-        if (!family.has_value()) {
-            return false;
-        }
-        const std::uint32_t sequence = nextSequence();
-        const genlmsghdr generic{
-            .cmd = WG_CMD_SET_DEVICE,
-            .version = WG_GENL_VERSION,
-            .reserved = 0U,
-        };
-        NetlinkMessage message(
-            *family, NLM_F_REQUEST | NLM_F_ACK, sequence, generic);
-        const std::array<std::uint8_t, WireGuardKeyBytes> zeroKey{};
-        const std::uint32_t flags = WGDEVICE_F_REPLACE_PEERS;
-        const bool complete =
-            message.appendString(WGDEVICE_A_IFNAME, interfaceName) &&
-            message.appendValue(WGDEVICE_A_PRIVATE_KEY, zeroKey) &&
-            message.appendValue(WGDEVICE_A_FLAGS, flags);
-        const auto response = complete
-            ? transact(
-                  NETLINK_GENERIC,
-                  message.bytes(),
-                  sequence,
-                  false)
-            : std::nullopt;
-        message.wipe();
-        return response.has_value();
+        const auto links = inspectLinuxTunnelLinks(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        if (!links) return false;
+        const auto owned = std::ranges::find(*links, interfaceName, &LinuxOwnedLink::name);
+        if (owned == links->end()) return true;
+        if (!owned->owned() || !hasLinuxTunnelLinkReceipt(*owned)) return true; // Removal checks staged links.
+        return retireLinuxWireGuardConfiguration(*owned, std::chrono::steady_clock::now() + std::chrono::seconds(2));
     }
 
     [[nodiscard]] bool removeInterface(
@@ -930,29 +1016,71 @@ public:
         if (!isCanonicalLinuxWireGuardInterfaceName(interfaceName)) {
             return false;
         }
-        const unsigned int index = if_nametoindex(interfaceName.c_str());
-        if (index == 0U) {
-            return true;
-        }
-        if (index > static_cast<unsigned int>(
-                        (std::numeric_limits<int>::max)())) {
-            return false;
-        }
-        const std::uint32_t sequence = nextSequence();
-        ifinfomsg link{};
-        link.ifi_family = AF_UNSPEC;
-        link.ifi_index = static_cast<int>(index);
-        NetlinkMessage message(
-            RTM_DELLINK,
-            NLM_F_REQUEST | NLM_F_ACK,
-            sequence,
-            link);
-        return transact(
-            NETLINK_ROUTE, message.bytes(), sequence, false).has_value();
+        return removeLinuxOwnedTunnelLink(interfaceName);
     }
 };
 
 } // namespace
+
+bool retireLinuxWireGuardConfiguration(const LinuxOwnedLink& link,
+    const std::chrono::steady_clock::time_point deadline, bool* foreign)
+{
+    if (foreign) *foreign = false;
+    if (link.kind != WG_GENL_NAME) return true;
+    const auto family = resolveWireGuardFamily(deadline);
+    const auto live = family ? readDeviceKeys(*family, link, deadline) : std::nullopt;
+    if (!live) return false;
+    if (!link.owned()) {
+        // A staged link has no Devour configuration yet, but another
+        // controller may have added credentials before alias publication.
+        if (foreign) *foreign = live->device.has_value() || !live->peers.empty();
+        return true;
+    }
+    const auto prefix = wireGuardReceiptPrefix(link);
+    const auto records = linux_ownership_detail::listReceipts(prefix);
+    if (!records || findLinuxOwnedTunnelLink(link.name, deadline) != std::optional(link)) return false;
+    const auto matches = [&](const std::string& key, const bool device) {
+        constexpr auto keyLength = WireGuardKeyBytes * 2U;
+        return std::ranges::any_of(*records, [&](const auto& name) {
+            return name.size() == prefix.size() + 2U * keyLength + 1U &&
+                name[prefix.size() + keyLength] == '-' &&
+                name.compare(prefix.size() + (device ? 0U : keyLength + 1U), keyLength, key) == 0;
+        });
+    };
+    const bool revoke = live->device && matches(keyHex(*live->device), true);
+    std::vector<PublicKey> remove;
+    for (const auto& peer : live->peers)
+        if (matches(keyHex(peer), false)) remove.push_back(peer);
+    const auto complete = [&](const DeviceKeys& after) {
+        if ((after.device && matches(keyHex(*after.device), true)) ||
+            std::ranges::any_of(after.peers, [&](const auto& key) { return matches(keyHex(key), false); }))
+            return false;
+        if (foreign) *foreign = after.device.has_value() || !after.peers.empty();
+        return std::ranges::all_of(*records, linux_ownership_detail::forgetReceipt);
+    };
+    if (!revoke && remove.empty()) return complete(*live);
+
+    const auto sequence = nextSequence();
+    NetlinkMessage request(*family, NLM_F_REQUEST | NLM_F_ACK, sequence,
+        genlmsghdr{.cmd = WG_CMD_SET_DEVICE, .version = WG_GENL_VERSION});
+    if (!request.appendValue(WGDEVICE_A_IFINDEX, link.index) ||
+        (revoke && !request.appendValue(WGDEVICE_A_PRIVATE_KEY, PublicKey{}))) return false;
+    if (!remove.empty()) {
+        const auto peers = request.beginNested(WGDEVICE_A_PEERS);
+        if (!peers) return false;
+        for (const auto& key : remove) {
+            const auto peer = request.beginNested(0U);
+            if (!peer || !request.appendValue(WGPEER_A_PUBLIC_KEY, key) ||
+                !request.appendValue(WGPEER_A_FLAGS, std::uint32_t{WGPEER_F_REMOVE_ME}) ||
+                !request.endNested(*peer)) return false;
+        }
+        if (!request.endNested(*peers)) return false;
+    }
+    if (findLinuxOwnedTunnelLink(link.name, deadline) != std::optional(link) ||
+        !transact(NETLINK_GENERIC, request.bytes(), sequence, false, deadline)) return false;
+    const auto after = readDeviceKeys(*family, link, deadline);
+    return after && findLinuxOwnedTunnelLink(link.name, deadline) == std::optional(link) && complete(*after);
+}
 
 std::shared_ptr<ILinuxWireGuardNetlinkApi>
 makeLinuxWireGuardNetlinkApi()

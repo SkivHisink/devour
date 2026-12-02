@@ -18,7 +18,8 @@ bool knownTerminalRefusal(const std::string_view error) noexcept
         error == "connect_failed" || error == "standby_unsupported" ||
         error == "active_awg_standby_unsupported" ||
         error == "concurrent_tunnels_unsupported" || error == "tunnel_limit_reached" ||
-        error == "application_split_protocol_unavailable";
+        error == "application_split_protocol_unavailable" ||
+        error == "application_split_amneziawg_unsupported";
 }
 
 RuntimeNativeOutcome prepareOutcome(const failover::TunnelPrepareResult& result) noexcept
@@ -104,11 +105,16 @@ failover::TunnelAgentCapabilities RuntimeIntentTunnelAgent::capabilities() const
     return inner_->capabilities();
 }
 
-failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareGuarded(
-    const failover::Candidate& candidate, const bool standby)
+failover::CandidatePreference RuntimeIntentTunnelAgent::candidatePreference(
+    const failover::Candidate& candidate) const
 {
-    const auto completion = begin(standby ? "prepare_standby" : "prepare",
-        &candidate, false);
+    return inner_->candidatePreference(candidate);
+}
+
+failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareGuarded(
+    const failover::Candidate& candidate, const std::string_view boundary, const Prepare prepare)
+{
+    const auto completion = begin(boundary, &candidate, false);
     if (!completion) return failover::TunnelPrepareResult::failure(Revoked);
 
     failover::TunnelPrepareResult result;
@@ -117,7 +123,7 @@ failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareGuarded(
     try {
         owned = run(completion, [&] {
             invoked = true;
-            result = standby ? inner_->prepareStandby(candidate) : inner_->prepare(candidate);
+            result = (inner_.get()->*prepare)(candidate);
         });
     } catch (...) {
         (void)complete(completion, RuntimeNativeOutcome::OutcomeUnknown);
@@ -139,7 +145,13 @@ failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareGuarded(
 failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepare(
     const failover::Candidate& candidate)
 {
-    return prepareGuarded(candidate, false);
+    return prepareGuarded(candidate, "prepare", &failover::IMultiTunnelAgent::prepare);
+}
+
+failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareForRecovery(
+    const failover::Candidate& candidate)
+{
+    return prepareGuarded(candidate, "prepare", &failover::IMultiTunnelAgent::prepareForRecovery);
 }
 
 failover::StandbySupportStatus RuntimeIntentTunnelAgent::standbySupport(
@@ -148,10 +160,15 @@ failover::StandbySupportStatus RuntimeIntentTunnelAgent::standbySupport(
     return inner_->standbySupport(candidate);
 }
 
+failover::ServiceStandbyDiscovery RuntimeIntentTunnelAgent::discoverServiceStandby()
+{
+    return inner_->discoverServiceStandby();
+}
+
 failover::TunnelPrepareResult RuntimeIntentTunnelAgent::prepareStandby(
     const failover::Candidate& candidate)
 {
-    return prepareGuarded(candidate, true);
+    return prepareGuarded(candidate, "prepare_standby", &failover::IMultiTunnelAgent::prepareStandby);
 }
 
 failover::TunnelPromotionResult RuntimeIntentTunnelAgent::promoteStandby(
@@ -241,12 +258,27 @@ void RuntimeIntentTunnelAgent::drain(const failover::TunnelHandle handle)
 
 void RuntimeIntentTunnelAgent::destroy(const failover::TunnelHandle handle)
 {
+    (void)destroyGuarded(handle, false);
+}
+
+bool RuntimeIntentTunnelAgent::destroyForRecovery(const failover::TunnelHandle handle)
+{
+    return destroyGuarded(handle, true);
+}
+
+bool RuntimeIntentTunnelAgent::destroyGuarded(const failover::TunnelHandle handle, const bool recovery)
+{
     const auto completion = begin("destroy", nullptr, true);
     if (!completion) throw std::runtime_error(Revoked);
     bool invoked = false;
     bool owned = false;
+    bool handlesAllRoles = false;
     try {
-        owned = run(completion, [&] { invoked = true; inner_->destroy(handle); });
+        owned = run(completion, [&] {
+            invoked = true;
+            if (recovery) handlesAllRoles = inner_->destroyForRecovery(handle);
+            else inner_->destroy(handle);
+        });
     } catch (...) {
         (void)complete(completion, RuntimeNativeOutcome::OutcomeUnknown);
         throw;
@@ -254,6 +286,7 @@ void RuntimeIntentTunnelAgent::destroy(const failover::TunnelHandle handle)
     const bool published = complete(completion, invokeOutcome(invoked, owned));
     if (!invoked) throw std::runtime_error(Revoked);
     if (!owned || !published) throw std::runtime_error(Unknown);
+    return handlesAllRoles;
 }
 
 bool RuntimeIntentTunnelAgent::dropStandby(const failover::TunnelHandle handle)
@@ -284,6 +317,11 @@ failover::PathState RuntimeIntentTunnelAgent::pathState(
     const failover::TunnelHandle handle) const
 {
     return inner_->pathState(handle);
+}
+
+void RuntimeIntentTunnelAgent::requestStandbyEgressProof(const failover::TunnelHandle handle)
+{
+    inner_->requestStandbyEgressProof(handle);
 }
 
 std::vector<failover::TunnelDescriptor> RuntimeIntentTunnelAgent::tunnels() const

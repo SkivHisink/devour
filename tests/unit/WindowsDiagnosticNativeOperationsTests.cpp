@@ -41,7 +41,7 @@ std::vector<std::uint8_t> encodedName(const std::string& text) {
     value.push_back(0); return value;
 }
 
-enum class DnsMode { Normal, Aaaa, Cname, Unrelated, Cycle, WrongId, WrongQuestion, Truncated, Malformed, WrongInterface, WrongSender, NoAnswer, AaaaThenA, AThenAaaa };
+enum class DnsMode { Normal, Aaaa, Cname, Unrelated, Cycle, WrongId, WrongQuestion, Truncated, Malformed, WrongInterface, WrongSender, NoAnswer, AaaaThenA, AThenAaaa, StandbyCanary };
 
 std::vector<std::uint8_t> answerFor(const std::vector<std::uint8_t>& question, DnsMode mode) {
     auto bytes=question; if (bytes.size()<17) return {};
@@ -61,7 +61,13 @@ std::vector<std::uint8_t> answerFor(const std::vector<std::uint8_t>& question, D
     else bytes.insert(bytes.end(),{0xc0,0x0c});
     append16(bytes,type); append16(bytes,1); bytes.insert(bytes.end(),4,0);
     if (type==28) { append16(bytes,16); bytes.insert(bytes.end(),{0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,3}); }
-    else { append16(bytes,4); bytes.insert(bytes.end(),{11,20,30,40}); }
+    else {
+        append16(bytes,4);
+        if (mode == DnsMode::StandbyCanary && std::ranges::equal(
+                std::span(question).subspan(12U, question.size() - 16U), encodedName("dns.google")))
+            bytes.insert(bytes.end(), {8,8,4,4});
+        else bytes.insert(bytes.end(),{11,20,30,40});
+    }
     if (mode==DnsMode::Malformed) bytes.pop_back();
     return bytes;
 }
@@ -204,11 +210,51 @@ public:
         calls.push_back("ssl"); hostname=name; authType=type; policyFlags=policy; ignoreFlags=ignore; error=policyError; return sslOkay;
     }
     std::optional<std::array<std::uint8_t,32>> spkiSha256() noexcept override { calls.push_back("pin"); return hash; }
+    std::optional<bool> chainsToPublicRoot() noexcept override { return publicRoot; }
     bool timeOkay{true},chainOkay{true},sslOkay{true};
     std::uint32_t flags{0},trustErrors{0},authType{0},policyFlags{UINT32_MAX},ignoreFlags{UINT32_MAX},policyError{0};
     std::string usage,hostname; std::optional<std::array<std::uint8_t,32>> hash{std::array<std::uint8_t,32>{}};
     std::vector<std::string> calls;
+    std::optional<bool> publicRoot;
 };
+
+void interceptedStandbyRequiresAnIndependentBoundUdpProof() {
+    Fixture fixture;
+    FakeCertificate proxy;
+    proxy.publicRoot = false;
+    expect(classifyWindowsStandbyTlsPeer(proxy, fixture.endpoint) == WindowsStandbyTlsPeer::Intercepted,
+        "a locally trusted TLS chain outside the public roots passed origin validation");
+    proxy.policyError = static_cast<std::uint32_t>(CERT_E_CN_NO_MATCH);
+    expect(classifyWindowsStandbyTlsPeer(proxy, fixture.endpoint) == WindowsStandbyTlsPeer::Intercepted,
+        "a private interception CA with a different name was not classified");
+    FakeCertificate publicPeer;
+    publicPeer.publicRoot = true;
+    expect(classifyWindowsStandbyTlsPeer(publicPeer, fixture.endpoint) == WindowsStandbyTlsPeer::Public,
+        "a valid public chain failed the standby policy");
+    publicPeer.policyError = static_cast<std::uint32_t>(CERT_E_CN_NO_MATCH);
+    expect(classifyWindowsStandbyTlsPeer(publicPeer, fixture.endpoint) == WindowsStandbyTlsPeer::Rejected,
+        "a public hostname failure was misclassified as interception");
+
+    fixture.script->dnsMode = DnsMode::StandbyCanary;
+    const auto proof = fixture.operations->proveStandbyUdpEgress(fixture.network, fixture.budget());
+    expect(proof.outcome == Outcome::Passed && proof.evidence == Evidence::BoundEgress &&
+        fixture.script->packets == 1U && fixture.script->tlsOpened == 0U,
+        "a corroborated bound public DNS reply did not prove UDP egress");
+    for (const auto mode : {DnsMode::Normal, DnsMode::WrongSender, DnsMode::WrongInterface}) {
+        Fixture bad;
+        bad.script->dnsMode = mode;
+        expect(bad.operations->proveStandbyUdpEgress(bad.network, bad.budget()).outcome != Outcome::Passed,
+            "an unrelated answer or unbound reply was accepted for standby");
+    }
+    for (const auto* resolver : {"10.77.0.1", "9.9.9.9"}) {
+        Fixture onLink;
+        onLink.network.approvedTunnelDns = {resolver};
+        onLink.network.tunnelPrefixes.push_back("9.9.9.0/24");
+        onLink.script->dnsMode = DnsMode::StandbyCanary;
+        expect(onLink.operations->proveStandbyUdpEgress(onLink.network, onLink.budget()).outcome != Outcome::Passed &&
+            onLink.script->packets == 0U, "a private or on-link resolver could stand in for internet egress");
+    }
+}
 
 void bindingPrecedesPackets() {
     Fixture f; const auto result=f.operations->resolve(f.network,f.endpoint,f.budget());
@@ -469,6 +515,7 @@ int main() {
         {"absolute deadline and cancellation",deadlineAndCancellationNeverReanchor},{"actual HTTPS204 trust and partial IO",actualHttps204RequiresTrustBeforeApplicationBytes},
         {"production certificate arguments and status",exactCertificateArgumentsAndStatusAreFailClosed},{"pin adds to complete CA validation",genuineOptionalPinAddsToFullValidation},
         {"probe-only unavailable cached revocation policy",probeCertificatePolicyOnlyToleratesUnavailableCachedRevocation},
+        {"intercepted standby and corroborated bound UDP",interceptedStandbyRequiresAnIndependentBoundUdpProof},
         {"DNS cannot substitute for HTTP204",dnsProofNeverSubstitutesForHttp204},{"HTTP region and resource limits",httpRegionAndResourceBoundsAreExplicit},
         {"stale DNS and post-validation cancellation",staleDnsAndPostValidationCancelCannotSend},{"blocked native ownership and bounded quarantine",delayedNativeCallRetainsOneSlotUntilSafeReturn},
         {"inert capability and extreme clock",capabilityAndExtremeClockChecksAreInert},

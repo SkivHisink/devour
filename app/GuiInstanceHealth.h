@@ -12,6 +12,10 @@ enum class GuiInstanceHandoff { Missing, Ready, Starting, Recovery, Closing, Unr
 // alone is never proof that another instance handled the request.
 [[nodiscard]] GuiInstanceHandoff requestGuiInstanceHealth(const QString& serverName,
     GuiInstanceRequest request=GuiInstanceRequest::Show,int budgetMilliseconds=1500);
+// Wait briefly for a closing instance to release its endpoint. On Windows,
+// a process exiting between pipe open and ACK can first look unresponsive.
+[[nodiscard]] GuiInstanceHandoff awaitGuiInstanceHandoff(const QString& serverName,
+    GuiInstanceHandoff handoff);
 // Takes responsibility for disconnect/deleteLater of this accepted peer. The
 // handler may connect to peer->disconnected before returning Closing to arrange
 // self-exit only after the ACK has been queued/flushed; it must not quit inline.

@@ -35,6 +35,8 @@ struct ClientDaemonHost::OwnedComposition final:RuntimeComposition {
             services.orchestrator.get(),[this] { snapshotDirty=true; });
         QObject::connect(services.orchestrator.get(),&app::ClientOrchestrator::clientLifecycleChanged,
             services.orchestrator.get(),[this] { snapshotDirty=true; });
+        QObject::connect(services.orchestrator.get(),&app::ClientOrchestrator::exitSwitchProgressChanged,
+            services.orchestrator.get(),[this] { snapshotDirty=true; });
     }
     ~OwnedComposition() override
     {

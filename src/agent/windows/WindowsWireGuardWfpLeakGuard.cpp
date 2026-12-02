@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
+#include "agent/windows/WindowsSplitApplicationIdentity.h"
 #include "agent/LocalAgentContract.h"
 #include "agent/windows/WindowsProcessIdentity.h"
 #include "agent/windows/WindowsApplicationDns.h"
@@ -6,6 +7,7 @@
 #include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 #include "profile/OpenSslCrypto.h"
 #include "agent/OpenVpnLanProfile.h"
+#include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "diagnostics/DiagnosticSpan.h"
 
@@ -37,6 +39,7 @@
 namespace devour::agent {
 namespace {
 
+inline constexpr std::uint8_t TcpProtocol = 6U;
 inline constexpr std::uint8_t UdpProtocol = 17U;
 inline constexpr std::uint16_t DhcpV4ClientPort = 68U;
 inline constexpr std::uint16_t DhcpV4ServerPort = 67U;
@@ -50,7 +53,10 @@ inline constexpr std::uint16_t DnsPort = 53U;
 inline constexpr std::uint16_t GuardSubLayerWeight = 0x6000U;
 inline constexpr std::size_t MaximumNativeGuardConditions = 10U;
 [[nodiscard]] bool isRegisteredManagedAwgDynamicFilter(const FWPM_FILTER0&) noexcept;
-[[nodiscard]] bool isRegisteredCoexistenceDynamicFilter(const FWPM_FILTER0&) noexcept;
+[[nodiscard]] bool isRegisteredCoexistenceDynamicFilter(const FWPM_FILTER0&,
+    bool publicIpv6BlockOnly = false) noexcept;
+
+constexpr WireGuardIpPrefix PublicIpv6Prefix{{WireGuardAddressFamily::Ipv6, {0x20U}}, 3U};
 inline constexpr std::size_t LegacyGuardTagBytes =
     WindowsWfpGuardLegacyOwnershipTagBytes;
 inline constexpr std::size_t GuardTagBytes =
@@ -295,6 +301,25 @@ void recordWfpGuardFailure(
     case WindowsWfpGuardFilterRole::ApplicationDhcpIpv4:
     case WindowsWfpGuardFilterRole::ApplicationDhcpIpv6:
         return L"Devour application policy local control permit";
+    case WindowsWfpGuardFilterRole::RoutingDirectIpv4:
+    case WindowsWfpGuardFilterRole::RoutingDirectResponseIpv4:
+        return L"Devour routing rule underlay permit";
+    case WindowsWfpGuardFilterRole::RoutingDirectDnsBlockIpv4:
+        return L"Devour routing rule underlay DNS block";
+    case WindowsWfpGuardFilterRole::RoutingProxyBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyBlockIpv6:
+        return L"Devour routing rule proxy escape block";
+    case WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv6:
+    case WindowsWfpGuardFilterRole::RoutingProxyResponseIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyResponseIpv6:
+        return L"Devour routing rule proxy tunnel permit";
+    case WindowsWfpGuardFilterRole::RoutingBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingBlockIpv6:
+        return L"Devour routing rule destination block";
+    case WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv6:
+        return L"Devour routing rule fallback block";
     }
     return L"Devour leak guard";
 }
@@ -326,6 +351,40 @@ void recordWfpGuardFailure(
 [[nodiscard]] bool isRetainedSplitRole(const WindowsWfpGuardFilterRole role) noexcept
 { return isInverseRole(role) || isApplicationRole(role); }
 
+[[nodiscard]] bool isRoutingRuleRole(const WindowsWfpGuardFilterRole role) noexcept
+{
+    return role >= WindowsWfpGuardFilterRole::RoutingDirectIpv4 &&
+        role <= WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv6;
+}
+
+[[nodiscard]] bool isRoutingRuleDestinationBlock(const WindowsWfpGuardFilterRole role) noexcept
+{
+    return role == WindowsWfpGuardFilterRole::RoutingBlockIpv4 || role == WindowsWfpGuardFilterRole::RoutingBlockIpv6;
+}
+
+[[nodiscard]] std::uint8_t routingRuleBlockProtocol(const WindowsWfpGuardFilter& filter) noexcept
+{
+    if (isRoutingRuleDestinationBlock(filter.role)) {
+        for (const auto& condition : filter.conditions)
+            if (condition.kind == WindowsWfpGuardConditionKind::IpProtocol)
+                return static_cast<std::uint8_t>(condition.integerValue);
+    }
+    return 0U;
+}
+
+[[nodiscard]] bool isRoutingRulePermit(const WindowsWfpGuardFilterRole role) noexcept
+{
+    return role == WindowsWfpGuardFilterRole::RoutingDirectIpv4 ||
+        role == WindowsWfpGuardFilterRole::RoutingDirectResponseIpv4 ||
+        (role >= WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv4 &&
+            role <= WindowsWfpGuardFilterRole::RoutingProxyResponseIpv6);
+}
+
+[[nodiscard]] bool hasRoutingRules(const std::span<const WindowsWfpGuardTunnel> tunnels) noexcept
+{
+    return std::ranges::any_of(tunnels, &WindowsWfpGuardTunnel::routingRulesActive);
+}
+
 [[nodiscard]] std::span<const std::uint8_t> filterApplication(const WindowsWfpGuardFilter& filter) noexcept
 {
     for (const auto& condition : filter.conditions)
@@ -333,10 +392,10 @@ void recordWfpGuardFailure(
     return {};
 }
 
-// Roles whose identity carries an IPv4 prefix: one filter per prefix.
+// Roles whose identity carries a network prefix: one filter per prefix.
 [[nodiscard]] bool isPrefixKeyedRole(const WindowsWfpGuardFilterRole role) noexcept
 {
-    return isLanRole(role) || isBypassRole(role) || isInverseRole(role);
+    return isLanRole(role) || isBypassRole(role) || isInverseRole(role) || isRoutingRuleRole(role);
 }
 
 [[nodiscard]] GUID filterKey(const WindowsWfpGuardFilter& filter) noexcept
@@ -353,11 +412,12 @@ void recordWfpGuardFailure(
         if (const auto digest = profile::sha256(tuple)) std::memcpy(&key, digest->data(), sizeof(key));
         return key;
     }
-    if (isInverseRole(filter.role)) {
+    if (isInverseRole(filter.role) || isRoutingRuleRole(filter.role)) {
         // IPv6 prefixes do not fit the historical bijective IPv4 key. The
         // complete tuple is authenticated by readback; the key uses SHA-256.
-        std::array<std::uint8_t, 28U> tuple{};
-        tuple[0] = 'I'; tuple[1] = static_cast<std::uint8_t>(filter.role);
+        std::array<std::uint8_t, 29U> tuple{};
+        tuple[0] = isInverseRole(filter.role) ? 'I' : 'R';
+        tuple[1] = static_cast<std::uint8_t>(filter.role);
         tuple[2] = static_cast<std::uint8_t>(filter.family);
         for (std::size_t i = 0U; i < 8U; ++i)
             tuple[4U + i] = static_cast<std::uint8_t>(filter.scopeLuid >> (i * 8U));
@@ -366,8 +426,10 @@ void recordWfpGuardFailure(
             std::copy(filter.lanPrefix->address.bytes.begin(),
                 filter.lanPrefix->address.bytes.end(), tuple.begin() + 12);
         }
+        // Keep existing Any identities and distinguish same-prefix TCP and UDP blocks.
+        tuple.back() = routingRuleBlockProtocol(filter);
         const auto digest = profile::sha256(std::string_view(
-            reinterpret_cast<const char*>(tuple.data()), tuple.size()));
+            reinterpret_cast<const char*>(tuple.data()), tuple.size() - (tuple.back() == 0U ? 1U : 0U)));
         GUID key{};
         if (digest) std::memcpy(&key, digest->data(), sizeof(key));
         return key;
@@ -519,6 +581,17 @@ void appendDynamicInterfacePermitPair(std::vector<WindowsWfpGuardFilter>& filter
     // during reauthorization. No ordinary outbound interface test is removed.
     filters.push_back(std::move(outbound));
     filters.push_back(std::move(response));
+}
+
+[[nodiscard]] std::vector<std::uint8_t> localSystemWfpMatchDescriptor()
+{
+    PSECURITY_DESCRIPTOR rawIdentity = nullptr;
+    ULONG identityBytes = 0U;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;CC;;;SY)",
+            SDDL_REVISION_1, &rawIdentity, &identityBytes) || !rawIdentity || !identityBytes) return {};
+    const std::unique_ptr<void, decltype(&LocalFree)> identity(rawIdentity, &LocalFree);
+    const auto* bytes = static_cast<const std::uint8_t*>(identity.get());
+    return {bytes, bytes + identityBytes};
 }
 
 void writeUint64(
@@ -1036,7 +1109,7 @@ private:
     const bool includeRetainedSplit,
     const bool removeStalePermits = false,
     const std::span<const GUID> livePermits = {},
-    const bool unrecognisedOnly = false)
+    const bool unrecognisedOnly = false, const bool includeSessionIpv6 = false)
 {
     // Operation is the sweep's fixed authority flags: retained split=1,
     // stale permits=2, unrecognised only=4. Independent sweeps stay separate.
@@ -1092,6 +1165,13 @@ private:
                     if (!unrecognisedOnly && exactlyOwnedTransitionBlock(engine, *filter)) {
                         blocks.push_back(filter->filterKey);
                         detail::countWindowsNativeDiagnostic(detail::wfpSweepDiagnostics, diagnostics::SpanPhase::WfpOwnedBlockCandidates);
+                        continue;
+                    }
+                    if (includeSessionIpv6 && filter->action.type == FWP_ACTION_BLOCK &&
+                        isRegisteredCoexistenceDynamicFilter(*filter, true)) {
+                        blocks.push_back(filter->filterKey);
+                        detail::countWindowsNativeDiagnostic(detail::wfpSweepDiagnostics,
+                            diagnostics::SpanPhase::WfpOwnedBlockCandidates);
                         continue;
                     }
                     if (unrecognisedOnly && hasOwnedTag(filter->providerData)) continue;
@@ -1358,9 +1438,9 @@ private:
         if (!engine.open(false, transactionWaitMilliseconds)) return false;
         Transaction release(engine.get());
         std::vector<GUID> blocks;
-        if (!release.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, true) ||
+        if (!release.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, true, false, {}, false, true) ||
             !deleteFilters(engine.get(), blocks) || !release.commit()) return false;
-        return collectExactlyOwnedBlocks(engine.get(), blocks, true) && blocks.empty();
+        return collectExactlyOwnedBlocks(engine.get(), blocks, true, false, {}, false, true) && blocks.empty();
     } catch (...) { return false; }
 }
 
@@ -2065,15 +2145,15 @@ void configureCoexistenceFilter(OwnedFwpmFilter& filter,
     value.providerData = {static_cast<UINT32>(CoexistenceMarker.size()),
         const_cast<UINT8*>(CoexistenceMarker.data())};
     value.displayData.name = const_cast<wchar_t*>(registration.dnsGuard
-        ? L"Devour connected tunnel DNS guard" : registration.xrayEndpoint
+        ? L"Devour connected tunnel session guard" : registration.xrayEndpoint
         ? L"Devour Xray dynamic endpoint" : L"Devour foreign split VPN coexistence");
     value.displayData.description = const_cast<wchar_t*>(registration.dnsGuard
-        ? L"Connected UDP/TCP-53 only: tunnel or loopback; dynamic lifetime" : registration.xrayEndpoint
+        ? L"Exact session protection; dynamic lifetime" : registration.xrayEndpoint
         ? L"Exact pinned Xray application, physical interface and endpoint tuple"
         : L"Dynamic interface/prefix or application/underlay permit");
 }
 
-bool isRegisteredCoexistenceDynamicFilter(const FWPM_FILTER0& actual) noexcept
+bool isRegisteredCoexistenceDynamicFilter(const FWPM_FILTER0& actual, const bool publicIpv6BlockOnly) noexcept
 {
     if (!actual.providerKey || (actual.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0U) return false;
     try {
@@ -2081,6 +2161,9 @@ bool isRegisteredCoexistenceDynamicFilter(const FWPM_FILTER0& actual) noexcept
         for (const auto& registration : coexistenceRegistrations) {
             if (!sameGuid(actual.filterKey, registration->key) ||
                 !sameGuid(*actual.providerKey, registration->provider)) continue;
+            if (publicIpv6BlockOnly && (registration->filter.action != WindowsWfpGuardAction::Block ||
+                registration->filter.conditions.size() != 1U ||
+                registration->filter.conditions.front().addressPrefix != PublicIpv6Prefix)) continue;
             OwnedFwpmFilter expected(registration->filter, {});
             configureCoexistenceFilter(expected, *registration);
             return sameFilter(actual, expected.get());
@@ -2259,7 +2342,7 @@ public:
                 FWPM_SUBLAYER0 subLayer{};
                 subLayer.subLayerKey = subLayer_;
                 subLayer.providerKey = &provider_;
-                subLayer.displayData.name = const_cast<wchar_t*>(L"Devour connected tunnel DNS guard");
+                subLayer.displayData.name = const_cast<wchar_t*>(L"Devour connected tunnel session guard");
                 subLayer.weight = (std::numeric_limits<UINT16>::max)();
                 const DWORD status = FwpmSubLayerAdd0(engine_.get(), &subLayer, descriptor.get());
                 if (status != ERROR_SUCCESS) return recordCoexistencePublicationFailure(failure_, 2104U, status);
@@ -2317,6 +2400,54 @@ private:
     bool dnsGuard_{false};
     mutable WindowsWfpCoexistencePublicationDetail failure_{};
 };
+
+struct StandbyProbeFilters {
+    std::uint64_t interfaceLuid;
+    std::vector<WindowsWfpGuardFilter> permits;
+    std::vector<WindowsWfpGuardFilter> dnsPermits;
+    std::vector<WindowsWfpGuardFilter> isolation;
+};
+
+StandbyProbeFilters makeStandbyProbeFilters(const std::uint64_t luid,
+    const std::span<const WireGuardIpAddress> dnsServers,
+    const std::vector<std::uint8_t>& application, const std::vector<std::uint8_t>& identity)
+{
+    StandbyProbeFilters result{.interfaceLuid = luid};
+    for (const auto family : {WireGuardAddressFamily::Ipv4, WireGuardAddressFamily::Ipv6}) {
+        const auto role = family == WireGuardAddressFamily::Ipv4
+            ? WindowsWfpGuardFilterRole::TunnelIpv4 : WindowsWfpGuardFilterRole::TunnelIpv6;
+        // Match each interface independently: a wrongly bound local source
+        // cannot authorize a different next hop, and an unbound application
+        // cannot use a stale diagnostic route after a route preference change.
+        for (const auto kind : {WindowsWfpGuardConditionKind::LocalInterface,
+                WindowsWfpGuardConditionKind::NextHopInterface,
+                WindowsWfpGuardConditionKind::ArrivalInterface}) {
+            result.isolation.push_back(makeFilter(role, family, WindowsWfpGuardAction::Block,
+                14U, false, luid, {integerCondition(kind, luid)}));
+        }
+        const auto permit = [&](const unsigned protocol, const unsigned port,
+                                const WireGuardIpAddress* remote) {
+            auto filter = makeFilter(role, family, WindowsWfpGuardAction::Permit, 13U, false, luid,
+                {localInterfaceCondition(luid), interfaceCondition(luid),
+                    integerCondition(WindowsWfpGuardConditionKind::IpProtocol, protocol),
+                    integerCondition(WindowsWfpGuardConditionKind::RemotePort, port),
+                    {.kind = WindowsWfpGuardConditionKind::ApplicationId, .applicationId = application},
+                    {.kind = WindowsWfpGuardConditionKind::UserIdentity, .userSecurityDescriptor = identity}});
+            if (remote) filter.conditions.push_back(addressCondition(*remote,
+                family == WireGuardAddressFamily::Ipv4 ? 32U : 128U));
+            appendDynamicInterfacePermitPair(result.permits, filter);
+            filter.weight = 15U;
+            appendDynamicInterfacePermitPair(result.isolation, filter);
+            if (remote) appendDynamicInterfacePermitPair(result.dnsPermits, std::move(filter));
+        };
+        permit(TcpProtocol, 443U, nullptr);
+        for (const auto& dns : dnsServers) if (dns.family == family) {
+            permit(UdpProtocol, DnsPort, &dns);
+            permit(TcpProtocol, DnsPort, &dns);
+        }
+    }
+    return result;
+}
 
 [[nodiscard]] bool readOpenVpnApplications(const std::vector<WindowsForeignVpnOuterTransport>& required,
     std::vector<WindowsWfpForeignApplication>& applications,
@@ -2970,7 +3101,8 @@ struct WindowsOwnedPolicyRollbackImage {
 bool detail::windowsWfpOwnedBlockSweepIncludesRole(
     const WindowsWfpGuardFilterRole role, const bool includeRetainedSplit) noexcept
 {
-    return includeRetainedSplit || !isRetainedSplitRole(role);
+    return includeRetainedSplit || (!isRetainedSplitRole(role) &&
+        (!isRoutingRuleRole(role) || isRoutingRulePermit(role)));
 }
 
 FWPM_FILTER_ENUM_TEMPLATE0 detail::windowsWfpOwnedBlockSweepEnumeration(
@@ -3004,18 +3136,22 @@ struct WindowsSystemWfpNativeApi::State {
         ~LeaseOwner() { state.leaseOwner.store(0U, std::memory_order_release); }
     };
     std::shared_ptr<IWindowsWfpOwnedBlockProof> isolatedProof;
+    std::shared_ptr<IWindowsWfpCoexistenceTestApi> isolatedCoexistence;
     // Numeric reason of the last refused reconcile(); diagnostics only.
     std::uint32_t reconcileRefusal{0U};
     EngineHandle dynamicEngine;
     bool persistent{false};
+    bool sessionOnlyPolicyLifetime{false};
     bool requestedPersistent{false};
     bool protectionRequested{false};
     std::atomic<bool> blockingInterrupted{false};
     std::atomic<std::uint64_t> blockingInterruptionEpoch{0U};
     std::atomic<unsigned> blockingInterruptionsInFlight{0U};
     std::atomic<bool> authorityReconciliationDeferred{false};
-    bool coexistencePolicyOpened{false};
+    enum class CoexistenceProjection { Published, Opening, Open };
+    CoexistenceProjection coexistenceProjection{CoexistenceProjection::Published};
     std::optional<WindowsWfpGuardDesiredState> lastDesired;
+    bool routingFiltersDirty{false};
     std::unique_ptr<LifetimeTransitionGuard> retainedLifetimeTransition;
     std::vector<std::array<std::uint8_t, 16U>> excludedAdapterGuids;
     CoexistencePermitSession coexistence;
@@ -3038,6 +3174,54 @@ struct WindowsSystemWfpNativeApi::State {
     // protection or count these narrow filters as whole-machine BLOCK debt.
     std::mutex tunnelDnsMutex;
     CoexistencePermitSession tunnelDns{false, true};
+    CoexistencePermitSession tunnelIpv6{false, true};
+    CoexistencePermitSession standbyProbePermits;
+    CoexistencePermitSession standbyProbeIsolation{false, true};
+    std::vector<StandbyProbeFilters> standbyProbes;
+    std::vector<WindowsWfpGuardFilter> tunnelDnsBase;
+    std::vector<WindowsWfpGuardFilter> tunnelDnsLanPermits;
+    struct LanDnsAuthorization {
+        WindowsLanDnsBinding binding;
+        std::vector<WindowsWfpLanDnsCaller> callers;
+    };
+    std::optional<LanDnsAuthorization> lanDnsBinding;
+
+    [[nodiscard]] std::vector<WindowsWfpGuardFilter> withDnsExceptions(
+        std::vector<WindowsWfpGuardFilter> filters, std::span<const StandbyProbeFilters> probes,
+        std::span<const WindowsWfpGuardFilter> lanPermits) const
+    {
+        // With no connected DNS block, there is nothing to exempt here.
+        if (!filters.empty()) {
+            for (const auto& probe : probes)
+                filters.insert(filters.end(), probe.dnsPermits.begin(), probe.dnsPermits.end());
+            filters.insert(filters.end(), lanPermits.begin(), lanPermits.end());
+        }
+        return filters;
+    }
+
+    [[nodiscard]] bool applyStandbyProbeFilters(const std::span<const StandbyProbeFilters> probes,
+        const bool adding)
+    {
+        std::vector<WindowsWfpGuardFilter> isolation, permits;
+        for (const auto& probe : probes) {
+            isolation.insert(isolation.end(), probe.isolation.begin(), probe.isolation.end());
+            permits.insert(permits.end(), probe.permits.begin(), probe.permits.end());
+        }
+        if (adding && standbyProbePermits.filters().empty()) {
+            EngineHandle metadata;
+            SecurityDescriptor security;
+            if (!metadata.open() || !security.create()) return false;
+            Transaction transaction(metadata.get());
+            if (!transaction.begin() || !providerIsOwned(metadata.get()) || !subLayerIsOwned(metadata.get()) ||
+                !addProviderAndSubLayer(metadata.get(), security.get()) || !transaction.commit()) return false;
+        }
+        // Restrict the interface before a route can be installed. Remove its
+        // permits before isolation; callers withdraw the routes first.
+        if (adding && !standbyProbeIsolation.replace(isolation, {})) return false;
+        if (!standbyProbePermits.replace(permits, {}) ||
+            !tunnelDns.replace(withDnsExceptions(tunnelDnsBase, probes, tunnelDnsLanPermits), {})) return false;
+        return adding || standbyProbeIsolation.replace(isolation, {});
+    }
     std::optional<WireGuardEndpoint> directLanEndpoint;
     bool directLanChoiceUnavailable{false};
     bool directLanSnapshotUnavailable{false};
@@ -3057,7 +3241,8 @@ struct WindowsSystemWfpNativeApi::State {
             if (!engine.open()) return WindowsWfpOwnedBlockObservation::Unknown;
             Transaction proof(engine.get());
             std::vector<GUID> blocks;
-            if (!proof.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, true))
+            if (!proof.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, true, false, {}, false,
+                    blockingInterrupted.load(std::memory_order_acquire)))
                 return WindowsWfpOwnedBlockObservation::Unknown;
             return blocks.empty() ? WindowsWfpOwnedBlockObservation::Absent : WindowsWfpOwnedBlockObservation::Present;
         } catch (...) { return WindowsWfpOwnedBlockObservation::Unknown; }
@@ -3066,13 +3251,33 @@ struct WindowsSystemWfpNativeApi::State {
     [[nodiscard]] std::vector<GUID> livePermitKeys(const HANDLE engine) const
     {
         std::vector<GUID> keys;
-        if (!lastDesired) return keys;
-        for (const auto& filter : lastDesired->filters) {
+        const auto rebuilt = routingFiltersDirty ? canonicalLastDesired() : std::nullopt;
+        const auto& desired = routingFiltersDirty ? rebuilt : lastDesired;
+        if (!desired) return keys;
+        for (const auto& filter : desired->filters) {
             if (filter.action == WindowsWfpGuardAction::Permit && filterMatches(engine,
-                    windowsWfpGuardFilterForLifetime(filter, persistent), filterTagEndpoint(*lastDesired, filter)))
+                    windowsWfpGuardFilterForLifetime(filter, persistent), filterTagEndpoint(*desired, filter)))
                 keys.push_back(filterKey(filter));
         }
         return keys;
+    }
+
+    [[nodiscard]] std::optional<WindowsWfpGuardDesiredState> canonicalLastDesired() const
+    {
+        if (!lastDesired || !routingFiltersDirty) return lastDesired;
+        // Incremental DNS updates change the tunnel selectors and publish
+        // exact filter deltas. Reconstruct the full image only for readers
+        // doing a full transition, cleanup, or rollback.
+        return makeWindowsWfpGuardDesiredState(lastDesired->tunnels, lastDesired->retainedLanRoutes,
+            lastDesired->globalGuardEnabled, lastDesired->inverseMode, lastDesired->inversePrefixes,
+            lastDesired->applicationsMode, lastDesired->applications);
+    }
+
+    void forgetProjection() noexcept
+    {
+        lastDesired.reset();
+        routingFiltersDirty = false;
+        coexistenceProjection = CoexistenceProjection::Published;
     }
 
     void reportCoexistenceError() noexcept
@@ -3120,18 +3325,70 @@ struct WindowsSystemWfpNativeApi::State {
         if (addressNotification) (void)CancelMibChangeNotify2(addressNotification);
     }
 
-    [[nodiscard]] bool refreshDirectLan()
+    [[nodiscard]] bool refreshDirectLan(const WindowsWfpGuardDesiredState* requested = nullptr)
     {
-        if (!directLanEndpoint) {
+        const auto* desired = requested ? requested : lastDesired ? &*lastDesired : nullptr;
+        const bool routing = desired && hasRoutingRules(desired->tunnels);
+        auto endpoint = directLanEndpoint;
+        bool routedPrivate = false;
+        bool routingNoBlocking = false;
+        if (routing) {
+            endpoint.reset();
+            for (const auto& tunnel : desired->tunnels) {
+                if (tunnel.routingRulesActive && !tunnel.endpointOnly &&
+                    (tunnel.routingNoBlocking || tunnel.routingLanAccess)) {
+                    endpoint = tunnel.endpoint;
+                    routedPrivate = tunnel.routingLanAccess;
+                    routingNoBlocking = tunnel.routingNoBlocking;
+                    break;
+                }
+            }
+        }
+        if (!endpoint && !lanDnsBinding) {
             directLanSnapshotUnavailable = false;
             return directLan.close();
         }
-        const auto policy = readWindowsDirectLanPolicyForEndpoint(*directLanEndpoint, excludedAdapterGuids);
-        const auto permits = policy ? makeWindowsWfpDirectLanPermits(*policy) : std::nullopt;
+        // The fixed Xray endpoint lease precedes the payload guard. The
+        // selected full-tunnel LAN complement can therefore authorize the
+        // same positively observed physical on-link subnets as native rules.
+        const bool captureLan = endpoint && desired && std::ranges::any_of(desired->tunnels, [&](const auto& leg) {
+            return leg.endpointOnly && leg.endpoint == *endpoint &&
+                (leg.interfaceLuid == windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality,
+                    WindowsUserspaceSlot::Primary).endpointLeaseKey ||
+                 leg.interfaceLuid == windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality,
+                    WindowsUserspaceSlot::Reserve).endpointLeaseKey);
+        });
+        const auto policy = endpoint
+            ? readWindowsDirectLanPolicyForEndpoint(*endpoint, excludedAdapterGuids, routing || captureLan)
+            : std::nullopt;
+        auto permits = !endpoint ? std::optional<std::vector<WindowsWfpGuardFilter>>{std::in_place}
+            : policy ? makeWindowsWfpDirectLanPermits(*policy, routing || captureLan, routedPrivate || captureLan)
+                     : std::nullopt;
         if (!permits) {
             directLanSnapshotUnavailable = true;
             (void)directLan.close(); // A stale subnet must never stay permitted.
             return false;
+        }
+        if (lanDnsBinding && (!policy || lanDnsBinding->binding.interfaceLuid == policy->underlayLuid) &&
+            (!routing || routingNoBlocking || routedPrivate)) {
+            auto allowed = lanDnsBinding->binding;
+            if (routing) {
+                // The explicit physical Proxy block shares logical priority 18.
+                // Preserve it by omitting the exact LAN exception for that IP.
+                std::erase_if(allowed.servers, [&](const auto& server) {
+                    return std::ranges::any_of(desired->tunnels, [&](const auto& tunnel) {
+                        return !tunnel.routingNoBlocking && std::ranges::any_of(tunnel.routingProxy, [&](const auto& prefix) {
+                            return server.family == prefix.address.family &&
+                                direct_lan_detail::network(server, prefix.prefixLength) == prefix;
+                        });
+                    });
+                });
+            }
+            if (!allowed.servers.empty()) {
+                const auto dns = makeWindowsWfpLanDnsPermits(allowed, lanDnsBinding->callers);
+                if (!dns) return false;
+                permits->insert(permits->end(), dns->begin(), dns->end());
+            }
         }
         if (*permits == directLan.filters()) {
             directLanSnapshotUnavailable = !directLan.observe();
@@ -3192,14 +3449,26 @@ struct WindowsSystemWfpNativeApi::State {
             std::vector<GUID> blocks;
             if (!release.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, false) ||
                 !deleteFilters(engine.get(), blocks) || !release.commit()) return false;
-            coexistencePolicyOpened = true;
+            coexistenceProjection = CoexistenceProjection::Open;
             return true;
         } catch (...) { return false; }
     }
 
     [[nodiscard]] bool refreshCoexistence(const WindowsWfpGuardDesiredState& desired)
     {
+        if (isolatedCoexistence) {
+            coexistenceError = isolatedCoexistence->refreshCoexistence(desired);
+            return coexistenceError == WindowsForeignVpnInventoryError::None;
+        }
         if (!refreshApplicationDns(desired)) return false;
+        if (hasRoutingRules(desired.tunnels)) {
+            // Verified on-link permits are lower priority than any explicit
+            // routing-rule Proxy or Block. Foreign split permits stay closed.
+            if (!refreshDirectLan(&desired) && !directLan.close()) return false;
+            return closeCoexistence();
+        }
+        if (lastDesired && hasRoutingRules(lastDesired->tunnels) &&
+            !refreshDirectLan(&desired) && !directLan.close()) return false;
         if (desired.inverseMode && desired.applicationsMode == SplitTunnelMode::Off) {
             directLanEndpoint.reset();
             return directLan.close() && closeCoexistence();
@@ -3357,6 +3626,8 @@ struct WindowsSystemWfpNativeApi::State {
 
     void releaseBlocksAfterCoexistenceFailure() noexcept
     {
+        if (coexistenceProjection == CoexistenceProjection::Open) return;
+        if (lastDesired && (lastDesired->inverseMode || hasRoutingRules(lastDesired->tunnels))) return;
         // Application selectors have no R2 whole-PC escape. Retain the last
         // exact LAN/socket permits and desired policy while reporting refusal;
         // resetting it would both sever remote LAN access and lose the strict
@@ -3369,17 +3640,32 @@ struct WindowsSystemWfpNativeApi::State {
             // Close ordinary session/whole-PC block debt only. The collector
             // retains accepted site/application BLOCKs until explicit Off;
             // coexistence failure must not turn their fail-closed policy open.
-            (void)dynamicEngine.close();
-            EngineHandle engine;
-            if (!engine.open()) return;
-            Transaction transaction(engine.get());
-            std::vector<GUID> blocks;
-            if (!transaction.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, false) ||
-                !deleteFilters(engine.get(), blocks) || !transaction.commit()) return;
-            (void)closeCoexistence();
-            lastDesired.reset();
-            coexistencePolicyOpened = false;
+            if (isolatedCoexistence) {
+                if (!isolatedCoexistence->releaseGlobalBlocks()) return;
+            } else {
+                // Invalidate prior health proof before attempting session
+                // rundown, which can succeed independently of the sweep.
+                coexistenceProjection = CoexistenceProjection::Opening;
+                if (!dynamicEngine.close()) return;
+                EngineHandle engine;
+                if (!engine.open()) return;
+                Transaction transaction(engine.get());
+                std::vector<GUID> blocks;
+                if (!transaction.begin() || !collectExactlyOwnedBlocks(engine.get(), blocks, false) ||
+                    !deleteFilters(engine.get(), blocks) || !transaction.commit()) return;
+                (void)closeCoexistence();
+            }
+            // Only the installed projection is suspended. The last accepted
+            // owner policy remains the authority for recovery on a clear route.
+            coexistenceProjection = CoexistenceProjection::Open;
         } catch (...) {}
+    }
+
+    void forgetSuspendedCoexistencePolicy() noexcept
+    {
+        if (coexistenceProjection == CoexistenceProjection::Published) return;
+        forgetProjection();
+        protectionRequested = false;
     }
 
     void onNetworkChange() noexcept
@@ -3401,7 +3687,7 @@ struct WindowsSystemWfpNativeApi::State {
             if (authorityReconciliationDeferred.load(std::memory_order_acquire)) return;
             // Withdraw stale local subnets independently of foreign-VPN proof.
             notificationStage.store(1U, std::memory_order_release);
-            (void)refreshDirectLan();
+            if (!isolatedCoexistence) (void)refreshDirectLan();
             // Route/address reads and endpoint/application proofs precede any
             // change to our BLOCKs. Only a confirmed unsafe foreign neighbour
             // grants the explicit R2 escape, surfaced as a typed conflict.
@@ -3438,6 +3724,10 @@ struct WindowsSystemWfpNativeApi::State {
             {diagnostics::Field::RequestCorrelation, diagnostics::currentRequestTrace.correlation},
             {diagnostics::Field::RequestCorrelationHigh, diagnostics::currentRequestTrace.correlationHigh},
         });
+        if (isolatedCoexistence) {
+            coexistenceError = isolatedCoexistence->refreshCoexistence({});
+            return;
+        }
         const auto routes = readWindowsForeignVpnRouteAssessment(excludedAdapterGuids, {});
         if (routes.status == WindowsForeignVpnRouteStatus::ForeignFullTunnel) {
             coexistenceError = WindowsForeignVpnInventoryError::ForeignFullTunnel;
@@ -3471,7 +3761,7 @@ struct WindowsSystemWfpNativeApi::State {
     [[nodiscard]] bool refreshAndProjectCoexistence()
     {
         if (blockingInterrupted.load(std::memory_order_acquire))
-            return removeInterruptedOwnedBlocks();
+            return isolatedCoexistence || removeInterruptedOwnedBlocks();
         if (!lastDesired) {
             if (!protectionRequested) return true;
             // A failed policy publication is not authority for a new default
@@ -3482,13 +3772,14 @@ struct WindowsSystemWfpNativeApi::State {
             reportMissingCanonicalPolicy(6380U);
             return false;
         }
-        const auto desired = *lastDesired;
-        if (!refreshCoexistence(desired)) return false;
+        if (!refreshCoexistence(*lastDesired)) return false;
         // A new foreign split VPN must not rely on a dynamic exception above
         // a surviving Strict block. Reproject before returning protection.
-        return (!coexistencePolicyOpened &&
-                persistent == (desired.inverseMode || windowsWfpGuardPersistentLifetime(requestedPersistent, coexistence.filters()))) ||
-            reconcile(desired, true, requestedPersistent);
+        if (coexistenceProjection == CoexistenceProjection::Published &&
+            persistent == windowsWfpGuardPersistentLifetime(requestedPersistent, coexistence.filters(),
+                sessionOnlyPolicyLifetime, lastDesired->inverseMode)) return true;
+        const auto desired = canonicalLastDesired();
+        return desired && reconcile(*desired, true, requestedPersistent);
     }
 
     [[nodiscard]] bool reconcile(const WindowsWfpGuardDesiredState& requested,
@@ -3503,11 +3794,22 @@ struct WindowsSystemWfpNativeApi::State {
             return false;
         };
         if (blockingInterrupted.load(std::memory_order_acquire)) {
-            (void)removeInterruptedOwnedBlocks();
+            if (!isolatedCoexistence) (void)removeInterruptedOwnedBlocks();
             return refuse(1U);
         }
         if (!isCanonicalDesiredState(requested)) return refuse(2U);
         protectionRequested = protectionRequested || windowsWfpGuardNeedsLifetimeBarrier(requested);
+        if (isolatedCoexistence) {
+            if (!refreshCoexistence(requested)) {
+                releaseBlocksAfterCoexistenceFailure();
+                return refuse(12U);
+            }
+            if (!isolatedCoexistence->applyProjection(requested)) return refuse(19U);
+            const auto targetPersistent = windowsWfpGuardPersistentLifetime(requestedPersistentMode,
+                {}, sessionOnlyPolicyLifetime, requested.inverseMode);
+            acceptProjection(requested, targetPersistent, requestedPersistentMode);
+            return true;
+        }
         EngineHandle ordinary;
         if (!ordinary.open()) return refuse(3U);
         bool replacingRetainedSelectors = false;
@@ -3550,8 +3852,8 @@ struct WindowsSystemWfpNativeApi::State {
             if (windowsWfpCoexistenceFailureRequiresOpen(coexistenceError)) releaseBlocksAfterCoexistenceFailure();
             return refuse(12U);
         }
-        const bool targetPersistent = desired->inverseMode || windowsWfpGuardPersistentLifetime(
-            requestedPersistentMode, coexistence.filters());
+        const bool targetPersistent = windowsWfpGuardPersistentLifetime(requestedPersistentMode,
+            coexistence.filters(), sessionOnlyPolicyLifetime, desired->inverseMode);
         if (!createIfAbsent && providerStatus(ordinary.get()) == WindowsWfpGuardProviderStatus::Absent) {
             return (desired->filters.empty() && desired->tunnels.empty()) || refuse(13U);
         }
@@ -3567,18 +3869,22 @@ struct WindowsSystemWfpNativeApi::State {
             }
             if (rollback.captured)
                 return restoreWindowsOwnedPolicyRollbackImage(ordinary.get(), rollback, blockingInterrupted);
-            if (!lastDesired) return true;
+            if (!lastDesired || coexistenceProjection != CoexistenceProjection::Published) return true;
             // Restore the previous blocking lifetime after a failed handoff;
             // dynamic foreign permits do not revoke an owner's Strict block.
-            const bool restorePersistent = lastDesired->inverseMode || windowsWfpGuardPersistentLifetime(persistent, coexistence.filters());
+            const bool restorePersistent = persistent;
             if (!restorePersistent && !dynamicEngine.open(true)) return false;
             WindowsWfpReconciliationTransaction previous(
                 restorePersistent ? nullptr : dynamicEngine.get(), !restorePersistent,
                 false, &blockingInterrupted);
-            if (previous.open() && reconcileWindowsWfpGuardPolicyTransaction(previous, *lastDesired)) {
-                persistent = restorePersistent;
-                return true;
-            }
+            try {
+                const auto previousDesired = canonicalLastDesired();
+                if (previousDesired && previous.open() &&
+                    reconcileWindowsWfpGuardPolicyTransaction(previous, *previousDesired)) {
+                    persistent = restorePersistent;
+                    return true;
+                }
+            } catch (...) {}
             return false;
         };
         const auto retainFailedHandoff = [&]() noexcept {
@@ -3630,12 +3936,19 @@ struct WindowsSystemWfpNativeApi::State {
             (void)removeInterruptedOwnedBlocks();
             return refuse(21U);
         }
-        persistent = targetPersistent;
-        requestedPersistent = requestedPersistentMode;
-        lastDesired = *desired;
-        coexistencePolicyOpened = false;
+        acceptProjection(*desired, targetPersistent, requestedPersistentMode);
         retainedLifetimeTransition.reset();
         return true;
+    }
+
+    void acceptProjection(const WindowsWfpGuardDesiredState& desired, const bool targetPersistent,
+        const bool requestedPersistentMode)
+    {
+        persistent = targetPersistent;
+        requestedPersistent = requestedPersistentMode;
+        lastDesired = desired;
+        routingFiltersDirty = false;
+        coexistenceProjection = CoexistenceProjection::Published;
     }
 };
 
@@ -3666,40 +3979,20 @@ template <class NativeState, class Reconcile>
 std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::applicationIdForExecutable(
     const std::string_view executable) noexcept
 {
+    return windowsSplitApplicationId(executable);
+}
+
+std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::currentApplicationId() noexcept
+{
     try {
-        if (!isValidSplitTunnelExecutable(executable)) return std::nullopt;
-        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, executable.data(),
-            static_cast<int>(executable.size()), nullptr, 0);
-        if (count <= 0 || count > 1024) return std::nullopt;
-        std::wstring path(static_cast<std::size_t>(count), L'\0');
-        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, executable.data(),
-                static_cast<int>(executable.size()), path.data(), count) != count) return std::nullopt;
-        const auto extendedPath = std::wstring(L"\\\\?\\") + path;
-        const HANDLE image = CreateFileW(extendedPath.c_str(), FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (image == INVALID_HANDLE_VALUE) return std::nullopt;
-        const auto heldImage = std::shared_ptr<void>(image, [](void* handle) { (void)CloseHandle(handle); });
-        std::wstring finalPath(32768U, L'\0');
-        const DWORD finalLength = GetFinalPathNameByHandleW(image, finalPath.data(),
-            static_cast<DWORD>(finalPath.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        if (!finalLength || finalLength >= finalPath.size()) return std::nullopt;
-        finalPath.resize(finalLength);
-        if (finalPath.starts_with(L"\\\\?\\") && finalPath.size() > 6U && finalPath[5] == L':')
-            finalPath.erase(0U, 4U);
-        if (finalPath.size() < 7U || finalPath[1] != L':' || finalPath[2] != L'\\') return std::nullopt;
-        // The admitted selector is a stable canonical image path, not a
-        // junction or 8.3 alias whose target can change independently of the
-        // saved policy. The engine freezes this same literal identity.
-        if (CompareStringOrdinal(path.data(), count, finalPath.data(), static_cast<int>(finalPath.size()), TRUE) !=
-            CSTR_EQUAL) return std::nullopt;
-        const auto applicationPath = std::wstring(L"\\\\?\\") + finalPath;
-        FwpmOwnedMemory<FWP_BYTE_BLOB> application;
-        if (FwpmGetAppIdFromFileName0(applicationPath.c_str(), application.output()) != ERROR_SUCCESS ||
-            !application.get() || !application.get()->data || !application.get()->size ||
-            application.get()->size > 8192U) return std::nullopt;
-        return std::vector<std::uint8_t>(application.get()->data,
-            application.get()->data + application.get()->size);
+        std::wstring image(32768U, L'\0');
+        const auto length = GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size()));
+        if (length == 0U || length >= image.size()) return std::nullopt;
+        image.resize(length);
+        FwpmOwnedMemory<FWP_BYTE_BLOB> app;
+        if (FwpmGetAppIdFromFileName0(image.c_str(), app.output()) != ERROR_SUCCESS ||
+            !app.get() || !app.get()->data || app.get()->size == 0U || app.get()->size > 8192U) return std::nullopt;
+        return std::vector<std::uint8_t>(app.get()->data, app.get()->data + app.get()->size);
     } catch (...) { return std::nullopt; }
 }
 
@@ -3719,7 +4012,13 @@ WindowsSystemWfpNativeApi::WindowsSystemWfpNativeApi(std::shared_ptr<IWindowsWfp
     : state_(std::make_unique<State>())
 {
     if (!isolatedProof) throw std::invalid_argument("isolated WFP BLOCK proof is required");
+    state_->isolatedCoexistence = std::dynamic_pointer_cast<IWindowsWfpCoexistenceTestApi>(isolatedProof);
     state_->isolatedProof = std::move(isolatedProof);
+}
+
+void WindowsSystemWfpNativeApi::refreshIsolatedCoexistence() noexcept
+{
+    if (state_->isolatedCoexistence) state_->onNetworkChange();
 }
 
 bool WindowsSystemWfpNativeApi::setDirectLanChoice(
@@ -3847,7 +4146,7 @@ bool WindowsSystemWfpNativeApi::completeStoppedOwnerReleaseAfterCleanup(const bo
             state_->authorityReconciliationDeferred.load(std::memory_order_acquire)) return complete(8U);
         // End the readback transaction before a retained dynamic transition's
         // engine is closed. State's lease and interruption remain held here.
-        state_->lastDesired.reset();
+        state_->forgetProjection();
         state_->protectionRequested = false;
         state_->requestedPersistent = false;
         state_->retainedLifetimeTransition.reset();
@@ -3909,10 +4208,11 @@ WindowsWfpGuardFilter windowsWfpGuardFilterForLifetime(
 }
 
 bool windowsWfpGuardPersistentLifetime(const bool strictRequested,
-    const std::span<const WindowsWfpGuardFilter> coexistence) noexcept
+    const std::span<const WindowsWfpGuardFilter> coexistence,
+    const bool sessionOnly, const bool inverseMode) noexcept
 {
     (void)coexistence;
-    return strictRequested;
+    return !sessionOnly && (strictRequested || inverseMode);
 }
 
 bool publishWindowsWfpCoexistencePermits(
@@ -4037,22 +4337,39 @@ bool WindowsSystemWfpNativeApi::setProtectionPersistence(const bool persistent) 
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
-        // Accepted selectors own a persistent lifetime independently of the
-        // whole-machine preference. Comparing against the preference alone
-        // repeatedly rebuilt an unchanged Apps policy on every Normal/open
-        // mode configuration, introducing another transport evaluation.
-        const bool targetPersistent = persistent || (state_->lastDesired && state_->lastDesired->inverseMode);
+        const bool targetPersistent = windowsWfpGuardPersistentLifetime(persistent, state_->coexistence.filters(),
+            state_->sessionOnlyPolicyLifetime, state_->lastDesired && state_->lastDesired->inverseMode);
         if (!state_->retainedLifetimeTransition && state_->requestedPersistent == persistent &&
             state_->persistent == targetPersistent) return true;
         // Latch the owner's requested lifetime before reconciliation, including
         // its failure branches. Failed promotion must not authorize an open.
         state_->requestedPersistent = persistent;
         if (!state_->lastDesired) {
-            state_->persistent = persistent;
-            state_->requestedPersistent = persistent;
+            state_->persistent = targetPersistent;
             return true;
         }
-        return state_->reconcile(*state_->lastDesired, true, persistent);
+        const auto desired = state_->canonicalLastDesired();
+        return desired && state_->reconcile(*desired, true, persistent);
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::setSessionOnlyPolicyLifetime(const bool sessionOnly) noexcept
+{
+    try {
+        const std::lock_guard lock(state_->mutex);
+        const State::LeaseOwner owner(*state_, 2U);
+        if (sessionOnly) state_->forgetSuspendedCoexistencePolicy();
+        if (state_->sessionOnlyPolicyLifetime == sessionOnly) return true;
+        if (sessionOnly && !state_->lastDesired && !state_->isolatedProof) {
+            // A previous release could persist NoBlocking selectors. Fresh
+            // NoBlocking authority must open that image before accepting a
+            // new session. Live changes use reconcile's protected handoff.
+            if (!removeInterruptedOwnedBlocks()) return false;
+            state_->persistent = false;
+            state_->requestedPersistent = false;
+        }
+        state_->sessionOnlyPolicyLifetime = sessionOnly;
+        return true;
     } catch (...) { return false; }
 }
 
@@ -4303,6 +4620,20 @@ bool WindowsManagedAwgEndpointPermit::arm(const std::filesystem::path& helper,
     const std::string_view helperSha256, const WireGuardEndpoint& endpoint,
     const std::uint64_t generation, const std::string_view operationId) noexcept
 {
+    return armAtPriority(helper, helperSha256, endpoint, generation, operationId, 12U);
+}
+
+bool WindowsManagedAwgEndpointPermit::armForRoutingRules(const std::filesystem::path& helper,
+    const std::string_view helperSha256, const WireGuardEndpoint& endpoint,
+    const std::uint64_t generation, const std::string_view operationId) noexcept
+{
+    return armAtPriority(helper, helperSha256, endpoint, generation, operationId, 19U);
+}
+
+bool WindowsManagedAwgEndpointPermit::armAtPriority(const std::filesystem::path& helper,
+    const std::string_view helperSha256, const WireGuardEndpoint& endpoint,
+    const std::uint64_t generation, const std::string_view operationId, const std::uint8_t weight) noexcept
+{
     std::scoped_lock lock(state_->mutex);
     if (state_->engine || generation == 0U || operationId.size() != 36U ||
         !helper.is_absolute() || helper != helper.lexically_normal() ||
@@ -4342,7 +4673,7 @@ bool WindowsManagedAwgEndpointPermit::arm(const std::filesystem::path& helper,
         registration->endpoint = endpoint;
         registration->filter = makeFilter(family == WireGuardAddressFamily::Ipv4
             ? WindowsWfpGuardFilterRole::EndpointIpv4 : WindowsWfpGuardFilterRole::EndpointIpv6,
-            family, WindowsWfpGuardAction::Permit, 12U, false, generation,
+            family, WindowsWfpGuardAction::Permit, weight, false, generation,
             {addressCondition(endpoint.address, family == WireGuardAddressFamily::Ipv4 ? 32U : 128U),
              integerCondition(WindowsWfpGuardConditionKind::IpProtocol, UdpProtocol),
              integerCondition(WindowsWfpGuardConditionKind::RemotePort, endpoint.port),
@@ -4447,7 +4778,7 @@ bool WindowsManagedAwgEndpointPermit::remove() noexcept
 std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpXrayEndpointPermits(
     const WireGuardEndpoint& endpoint, const std::uint64_t underlayLuid,
     const std::span<const std::uint8_t> applicationId, const SplitTunnelMode directMode,
-    const std::span<const std::uint8_t> serviceIdentity)
+    const std::span<const std::uint8_t> serviceIdentity, const bool udpOnly)
 {
     if ((directMode != SplitTunnelMode::Off && directMode != SplitTunnelMode::Include &&
             directMode != SplitTunnelMode::Exclude) || !underlayLuid || !endpoint.port ||
@@ -4457,6 +4788,7 @@ std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpXrayEndpointPerm
     const auto endpointFamily = endpoint.address.family;
     std::vector<WindowsWfpGuardFilter> filters;
     for (const auto protocol : {std::uint8_t{6U}, UdpProtocol}) {
+        if (udpOnly && protocol != UdpProtocol) continue;
         appendDynamicInterfacePermitPair(filters, makeFilter(
             endpointFamily == WireGuardAddressFamily::Ipv4
                 ? WindowsWfpGuardFilterRole::EndpointIpv4 : WindowsWfpGuardFilterRole::EndpointIpv6,
@@ -4510,7 +4842,13 @@ std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpXrayEndpointPerm
 struct WindowsXrayEndpointPermit::State {
     std::mutex mutex;
     CoexistencePermitSession permits{true};
+    CoexistencePermitSession lanRules;
     bool armed{false};
+    bool udpOnly{false};
+    std::filesystem::path executable;
+    std::string executableHash;
+    WireGuardEndpoint endpoint;
+    std::uint64_t underlayLuid{0U};
 };
 
 WindowsXrayEndpointPermit::WindowsXrayEndpointPermit() : state_(std::make_unique<State>()) {}
@@ -4520,17 +4858,34 @@ bool WindowsXrayEndpointPermit::arm(const std::filesystem::path& executable,
     const std::string_view expectedSha256, const WireGuardEndpoint& endpoint,
     const std::uint64_t underlayLuid, const SplitTunnelMode directMode) noexcept
 {
+    return armInternal(executable, expectedSha256, endpoint, underlayLuid, directMode, false);
+}
+
+bool WindowsXrayEndpointPermit::armUdp(const std::filesystem::path& executable,
+    const std::string_view expectedSha256, const WireGuardEndpoint& endpoint,
+    const std::uint64_t underlayLuid, const SplitTunnelMode directMode) noexcept
+{
+    return armInternal(executable, expectedSha256, endpoint, underlayLuid, directMode, true);
+}
+
+bool WindowsXrayEndpointPermit::armInternal(const std::filesystem::path& executable,
+    const std::string_view expectedSha256, const WireGuardEndpoint& endpoint,
+    const std::uint64_t underlayLuid, const SplitTunnelMode directMode, const bool udpOnly) noexcept
+{
     try {
         const std::scoped_lock lock(state_->mutex);
-        if (state_->armed || !executable.is_absolute() || executable != executable.lexically_normal() ||
+        if ((state_->armed && (state_->udpOnly != udpOnly || state_->executable != executable ||
+                state_->executableHash != expectedSha256 || state_->endpoint != endpoint ||
+                state_->underlayLuid != underlayLuid)) ||
+            !executable.is_absolute() || executable != executable.lexically_normal() ||
             !isCanonicalSha256(expectedSha256)) return false;
         for (auto parent = executable; !parent.empty(); parent = parent.parent_path()) {
             const auto attributes = GetFileAttributesW(parent.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
             if (parent == parent.root_path()) break;
         }
-        // Retain a read-only file handle that disallows write/delete sharing
-        // until every permit is gone; a basename or mutable image is no proof.
+        // Keep the verified image immutable while the endpoint-only and
+        // active filter sets are exchanged in a native WFP transaction.
         const HANDLE held = CreateFileW(executable.c_str(), GENERIC_READ, FILE_SHARE_READ,
             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (held == INVALID_HANDLE_VALUE) return false;
@@ -4547,8 +4902,13 @@ bool WindowsXrayEndpointPermit::arm(const std::filesystem::path& executable,
         const std::unique_ptr<void, decltype(&LocalFree)> identity(rawIdentity, &LocalFree);
         const auto filters = makeWindowsWfpXrayEndpointPermits(endpoint, underlayLuid,
             {applicationId.get()->data, applicationId.get()->size}, directMode,
-            {static_cast<const std::uint8_t*>(rawIdentity), identityBytes});
+            {static_cast<const std::uint8_t*>(rawIdentity), identityBytes}, udpOnly);
         if (!filters) return false;
+        state_->executable = executable;
+        state_->executableHash = expectedSha256;
+        state_->endpoint = endpoint;
+        state_->underlayLuid = underlayLuid;
+        state_->udpOnly = udpOnly;
         if (!state_->permits.replace(*filters, {std::move(file)})) return false;
         state_->armed = true;
         return true;
@@ -4559,7 +4919,36 @@ bool WindowsXrayEndpointPermit::observe() noexcept
 {
     try {
         const std::scoped_lock lock(state_->mutex);
-        return state_->armed && state_->permits.observe();
+        return state_->armed && state_->permits.observe() && state_->lanRules.observe();
+    } catch (...) { return false; }
+}
+
+std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(const std::uint64_t luid,
+    const std::span<const WindowsRoutingRuleBlock> blocks)
+{
+    std::vector<WindowsWfpGuardFilter> filters;
+    filters.reserve(blocks.size());
+    for (const auto& block : blocks) {
+        const auto& prefix = block.prefix;
+        std::vector<WindowsWfpGuardCondition> conditions{
+            interfaceCondition(luid), addressCondition(prefix.address, prefix.prefixLength)};
+        if (block.network != RoutingRuleNetwork::Any)
+            conditions.push_back(integerCondition(WindowsWfpGuardConditionKind::IpProtocol,
+                block.network == RoutingRuleNetwork::Tcp ? TcpProtocol : UdpProtocol));
+        filters.push_back(makeFilter(prefix.address.family == WireGuardAddressFamily::Ipv4
+                ? WindowsWfpGuardFilterRole::RoutingBlockIpv4 : WindowsWfpGuardFilterRole::RoutingBlockIpv6,
+            prefix.address.family, WindowsWfpGuardAction::Block, 20U, false, luid, std::move(conditions), prefix));
+    }
+    return filters;
+}
+
+bool WindowsXrayEndpointPermit::setLanRoutingBlocks(const std::uint64_t luid,
+    const std::span<const WindowsRoutingRuleBlock> blocks) noexcept
+{
+    try {
+        std::scoped_lock lock(state_->mutex);
+        if (!blocks.empty() && (!state_->armed || !luid || state_->underlayLuid != luid)) return false;
+        return state_->lanRules.replace(makeWindowsWfpXrayLanBlocks(luid, blocks), {});
     } catch (...) { return false; }
 }
 
@@ -4567,7 +4956,7 @@ bool WindowsXrayEndpointPermit::remove() noexcept
 {
     try {
         const std::scoped_lock lock(state_->mutex);
-        if (!state_->permits.close()) return false;
+        if (!state_->lanRules.close() || !state_->permits.close()) return false;
         state_->armed = false;
         return true;
     } catch (...) { return false; }
@@ -4590,6 +4979,19 @@ WindowsWfpGuardFilterScope windowsWfpGuardRoleScope(
     case WindowsWfpGuardFilterRole::InverseTunnelIpv6:
     case WindowsWfpGuardFilterRole::ApplicationTunnelIpv4:
     case WindowsWfpGuardFilterRole::ApplicationTunnelIpv6:
+    case WindowsWfpGuardFilterRole::RoutingDirectIpv4:
+    case WindowsWfpGuardFilterRole::RoutingDirectResponseIpv4:
+    case WindowsWfpGuardFilterRole::RoutingDirectDnsBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyBlockIpv6:
+    case WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv6:
+    case WindowsWfpGuardFilterRole::RoutingProxyResponseIpv4:
+    case WindowsWfpGuardFilterRole::RoutingProxyResponseIpv6:
+    case WindowsWfpGuardFilterRole::RoutingBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingBlockIpv6:
+    case WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv4:
+    case WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv6:
         return WindowsWfpGuardFilterScope::Tunnel;
     case WindowsWfpGuardFilterRole::LanBlockIpv4:
     case WindowsWfpGuardFilterRole::InverseBlockIpv4:
@@ -4643,17 +5045,30 @@ bool detail::visitWindowsWfpGuardFilterProjection(const WindowsWfpGuardFilter& f
 }
 
 std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpDirectLanPermits(
-    const WindowsDirectLanPolicy& policy)
+    const WindowsDirectLanPolicy& policy, const bool routingRules, const bool routedPrivate)
 {
     if (!policy.underlayLuid || policy.prefixes.size() > MaximumWindowsDirectLanPrefixes) return std::nullopt;
+    auto prefixes = policy.prefixes;
+    using Family = WireGuardAddressFamily;
+    if (routingRules && routedPrivate) {
+        // The signed LAN-enabled payload profile omits these private routes.
+        // Authorize their ordinary route only on the verified physical leg.
+        constexpr WireGuardIpPrefix privateLan[] = {
+            {{Family::Ipv4, {10U}}, 8U}, {{Family::Ipv4, {172U, 16U}}, 12U},
+            {{Family::Ipv4, {192U, 168U}}, 16U}, {{Family::Ipv6, {252U}}, 7U},
+        };
+        for (const auto& prefix : privateLan) {
+            if (std::ranges::find(prefixes, prefix) == prefixes.end()) prefixes.push_back(prefix);
+        }
+    }
     std::vector<WindowsWfpGuardFilter> filters;
-    for (const auto& prefix : policy.prefixes) {
+    for (const auto& prefix : prefixes) {
         const auto family = prefix.address.family;
         const auto bits = family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
         if ((family != WireGuardAddressFamily::Ipv4 && family != WireGuardAddressFamily::Ipv6) ||
             !prefix.prefixLength || prefix.prefixLength >= bits ||
             !direct_lan_detail::ordinaryUnicast(prefix.address) ||
-            !wireGuardIpPrefixIsLocalLan(prefix) ||
+            (!routingRules && !wireGuardIpPrefixIsLocalLan(prefix)) ||
             direct_lan_detail::network(prefix.address, prefix.prefixLength) != prefix) return std::nullopt;
         // Supplemental dynamic identity only: the historical Lan* roles and
         // ownership tags continue to describe the independent nested VPN.
@@ -4671,6 +5086,27 @@ std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpDirectLanPermits
             {localInterfaceCondition(policy.underlayLuid), interfaceCondition(policy.underlayLuid),
                 addressCondition(prefix.address, prefix.prefixLength),
                 integerCondition(WindowsWfpGuardConditionKind::RemotePort, DnsPort)}));
+    }
+    if (routingRules) {
+        constexpr WireGuardIpPrefix discovery[] = {
+            {{Family::Ipv4, {169U, 254U}}, 16U},
+            {{Family::Ipv4, {224U, 0U, 0U}}, 24U},
+            {{Family::Ipv4, {239U, 255U, 255U, 250U}}, 32U},
+            {{Family::Ipv4, {255U, 255U, 255U, 255U}}, 32U},
+            {{Family::Ipv6, {254U, 128U}}, 10U},
+            {{Family::Ipv6, {255U, 1U}}, 16U},
+            {{Family::Ipv6, {255U, 2U}}, 16U},
+        };
+        for (const auto& prefix : discovery) {
+            if (std::ranges::find(prefixes, prefix) != prefixes.end()) continue;
+            const auto family = prefix.address.family;
+            const auto role = family == Family::Ipv4 ? WindowsWfpGuardFilterRole::TunnelIpv4
+                                                    : WindowsWfpGuardFilterRole::TunnelIpv6;
+            appendDynamicInterfacePermitPair(filters, makeFilter(role, family, WindowsWfpGuardAction::Permit,
+                16U, false, policy.underlayLuid,
+                {localInterfaceCondition(policy.underlayLuid), interfaceCondition(policy.underlayLuid),
+                    addressCondition(prefix.address, prefix.prefixLength)}));
+        }
     }
     return filters;
 }
@@ -4719,6 +5155,77 @@ std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpTunnelDnsProtect
                 permit.conditions.push_back(integerCondition(WindowsWfpGuardConditionKind::LocalInterface, luid));
                 permit.conditions.push_back(integerCondition(WindowsWfpGuardConditionKind::NextHopInterface, luid));
                 appendDynamicInterfacePermitPair(filters, std::move(permit));
+            }
+        }
+    }
+    return filters;
+}
+
+std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpTunnelIpv6Protection(
+    const std::span<const WindowsWfpGuardTunnel> tunnels,
+    const std::span<const std::uint64_t> limitedPayloads)
+{
+    if (tunnels.size() > MaximumWindowsWfpGuardTunnels || limitedPayloads.size() > tunnels.size())
+        return std::nullopt;
+    std::vector<WindowsWfpGuardFilter> filters;
+    if (limitedPayloads.empty()) return filters;
+    using Role = WindowsWfpGuardFilterRole;
+    using Kind = WindowsWfpGuardConditionKind;
+    constexpr auto family = WireGuardAddressFamily::Ipv6;
+    filters.push_back(makeFilter(Role::BlockIpv6, family, WindowsWfpGuardAction::Block, 1U, false, 0U,
+        {addressCondition(PublicIpv6Prefix.address, PublicIpv6Prefix.prefixLength)}));
+    for (const auto& tunnel : tunnels) {
+        if (!tunnel.interfaceLuid) return std::nullopt;
+        if (!tunnel.endpointOnly)
+            filters.push_back(makeFilter(Role::TunnelIpv6, family, WindowsWfpGuardAction::Permit, 15U, false,
+                tunnel.interfaceLuid, {localInterfaceCondition(tunnel.interfaceLuid),
+                    interfaceCondition(tunnel.interfaceLuid)}));
+        if (tunnel.viaPrimary || tunnel.agentManagedEndpoint || tunnel.endpoint.address.family != family) continue;
+        auto permit = makeFilter(Role::EndpointIpv6, family, WindowsWfpGuardAction::Permit, 15U, false,
+            tunnel.interfaceLuid, {addressCondition(tunnel.endpoint.address, 128U),
+                integerCondition(Kind::IpProtocol, tunnel.endpointTcp ? TcpProtocol : UdpProtocol),
+                integerCondition(Kind::RemotePort, tunnel.endpoint.port)});
+        if (tunnel.endpointUnderlayLuid) {
+            permit.conditions.push_back(localInterfaceCondition(tunnel.endpointUnderlayLuid));
+            permit.conditions.push_back({.kind = Kind::ApplicationId, .applicationId = tunnel.endpointApplicationId});
+        }
+        filters.push_back(std::move(permit));
+    }
+    if (std::ranges::any_of(limitedPayloads, [&](const auto luid) {
+            return !std::ranges::any_of(tunnels, [luid](const auto& tunnel) { return tunnel.interfaceLuid == luid; });
+        })) return std::nullopt;
+    return filters;
+}
+
+std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsWfpLanDnsPermits(
+    const WindowsLanDnsBinding& binding, const std::span<const WindowsWfpLanDnsCaller> callers)
+{
+    if (!binding.interfaceLuid || !binding.interfaceIndex || binding.servers.empty() ||
+        binding.servers.size() > MaximumWindowsLanDnsServers || binding.namespaces.empty() ||
+        callers.size() != (binding.useRulesResolver ? 2U : 1U) ||
+        std::ranges::any_of(callers, [](const auto& caller) {
+            return caller.applicationId.empty() || caller.applicationId.size() > 8192U ||
+                caller.userSecurityDescriptor.empty() || caller.userSecurityDescriptor.size() > 4096U;
+        })) return {};
+    std::vector<WindowsWfpGuardFilter> filters;
+    for (const auto& address : binding.servers) {
+        if (!direct_lan_detail::ordinaryUnicast(address)) return {};
+        const auto family = address.family;
+        const bool ipv4 = family == WireGuardAddressFamily::Ipv4;
+        for (const auto& caller : callers) {
+            for (const auto protocol : {TcpProtocol, UdpProtocol}) {
+                // Dynamic and soft. This only replaces Devour's own DNS block
+                // in each owned sublayer.
+                appendDynamicInterfacePermitPair(filters, makeFilter(
+                    ipv4 ? WindowsWfpGuardFilterRole::TunnelIpv4 : WindowsWfpGuardFilterRole::TunnelIpv6,
+                    family, WindowsWfpGuardAction::Permit, 18U, false, binding.interfaceLuid,
+                    {localInterfaceCondition(binding.interfaceLuid), interfaceCondition(binding.interfaceLuid),
+                        addressCondition(address, ipv4 ? 32U : 128U),
+                        integerCondition(WindowsWfpGuardConditionKind::IpProtocol, protocol),
+                        integerCondition(WindowsWfpGuardConditionKind::RemotePort, DnsPort),
+                        {.kind = WindowsWfpGuardConditionKind::ApplicationId, .applicationId = caller.applicationId},
+                        {.kind = WindowsWfpGuardConditionKind::UserIdentity,
+                            .userSecurityDescriptor = caller.userSecurityDescriptor}}));
             }
         }
     }
@@ -5007,16 +5514,13 @@ bool reconcileWindowsWfpGuardPolicyTransaction(
 
         std::vector<WindowsWfpGuardFilterIdentity> keep;
         keep.reserve(desired.filters.size());
+        auto installedIndex = installed;
+        std::ranges::sort(installedIndex);
         for (const WindowsWfpGuardFilter& filter : desired.filters) {
             const auto identity = windowsWfpGuardFilterIdentity(filter);
             keep.push_back(identity);
 
-            const bool present = std::any_of(
-                installed.begin(),
-                installed.end(),
-                [&identity](const WindowsWfpGuardFilterIdentity& candidate) {
-                    return candidate == identity;
-                });
+            const bool present = std::ranges::binary_search(installedIndex, identity);
             if (present &&
                 transaction.filterMatches(
                     filter,
@@ -5034,13 +5538,9 @@ bool reconcileWindowsWfpGuardPolicyTransaction(
         }
 
         std::vector<WindowsWfpGuardFilterIdentity> stale;
+        std::ranges::sort(keep);
         for (const auto& identity : installed) {
-            const bool wanted = std::any_of(
-                keep.begin(),
-                keep.end(),
-                [&identity](const WindowsWfpGuardFilterIdentity& candidate) {
-                    return candidate == identity;
-                });
+            const bool wanted = std::ranges::binary_search(keep, identity);
             if (!wanted) {
                 stale.push_back(identity);
             }
@@ -5115,7 +5615,10 @@ windowsWfpGuardOwnershipTagBuffer(
     tag[1] = 'B';
     tag[2] = 'W';
     tag[3] = 'G';
-    tag[4] = isApplicationRole(filter.role) ? 5U : isInverseRole(filter.role) ? 4U : isPrefixKeyedRole(filter.role) ? 3U : GuardTagSchemaVersion;
+    if (isRoutingRuleRole(filter.role)) tag[4] = 6U;
+    else if (isApplicationRole(filter.role)) tag[4] = 5U;
+    else if (isInverseRole(filter.role)) tag[4] = 4U;
+    else tag[4] = isPrefixKeyedRole(filter.role) ? 3U : GuardTagSchemaVersion;
     tag[5] = static_cast<std::uint8_t>(filter.role);
     tag[6] = static_cast<std::uint8_t>(filter.family);
     tag[7] = static_cast<std::uint8_t>(
@@ -5138,7 +5641,7 @@ windowsWfpGuardOwnershipTagBuffer(
         tag[34] = filter.lanPrefix->prefixLength;
         std::copy_n(
             filter.lanPrefix->address.bytes.begin(),
-            isInverseRole(filter.role) ? 16U : 4U,
+            (isInverseRole(filter.role) || isRoutingRuleRole(filter.role)) ? 16U : 4U,
             tag.begin() + 36);
     }
     if (isLanRole(filter.role)) {
@@ -5149,13 +5652,14 @@ windowsWfpGuardOwnershipTagBuffer(
             }
         }
     }
+    if (isRoutingRuleDestinationBlock(filter.role)) tag[35] = routingRuleBlockProtocol(filter);
     return tag;
 }
 
 std::size_t windowsWfpGuardOwnershipTagSize(
     const WindowsWfpGuardFilter& filter) noexcept
 {
-    return isRetainedSplitRole(filter.role) ? WindowsWfpGuardMaximumOwnershipTagBytes : isPrefixKeyedRole(filter.role)
+    return (isRetainedSplitRole(filter.role) || isRoutingRuleRole(filter.role)) ? WindowsWfpGuardMaximumOwnershipTagBytes : isPrefixKeyedRole(filter.role)
         ? WindowsWfpGuardOwnershipTagBytes
         : WindowsWfpGuardLegacyOwnershipTagBytes;
 }
@@ -5183,12 +5687,18 @@ bool windowsWfpGuardOwnsTag(
          (tag[4] == 3U &&
           tag.size() == WindowsWfpGuardOwnershipTagBytes &&
           !isInverseRole(static_cast<WindowsWfpGuardFilterRole>(tag[5])) &&
+          !isRoutingRuleRole(static_cast<WindowsWfpGuardFilterRole>(tag[5])) &&
           isPrefixKeyedRole(
               static_cast<WindowsWfpGuardFilterRole>(tag[5]))) ||
          (tag[4] == 4U && tag.size() == WindowsWfpGuardMaximumOwnershipTagBytes &&
           isInverseRole(static_cast<WindowsWfpGuardFilterRole>(tag[5]))) ||
          (tag[4] == 5U && tag.size() == WindowsWfpGuardMaximumOwnershipTagBytes &&
-          isApplicationRole(static_cast<WindowsWfpGuardFilterRole>(tag[5]))));
+          isApplicationRole(static_cast<WindowsWfpGuardFilterRole>(tag[5]))) ||
+         (tag[4] == 6U && tag.size() == WindowsWfpGuardMaximumOwnershipTagBytes &&
+          isRoutingRuleRole(static_cast<WindowsWfpGuardFilterRole>(tag[5])) &&
+          tag[7] == static_cast<std::uint8_t>(WindowsWfpGuardFilterScope::Tunnel) &&
+          (tag[35] == 0U || (isRoutingRuleDestinationBlock(static_cast<WindowsWfpGuardFilterRole>(tag[5])) &&
+              (tag[35] == TcpProtocol || tag[35] == UdpProtocol)))));
 }
 
 std::array<std::uint8_t, 16> windowsWfpGuardFilterIdentity(
@@ -5199,6 +5709,176 @@ std::array<std::uint8_t, 16> windowsWfpGuardFilterIdentity(
     static_assert(sizeof(key) == bytes.size());
     std::memcpy(bytes.data(), &key, bytes.size());
     return bytes;
+}
+
+namespace {
+bool validRoutingPrefix(const WireGuardIpPrefix& prefix) noexcept
+{
+    const auto& address = prefix.address;
+    if (address.family != WireGuardAddressFamily::Ipv4 && address.family != WireGuardAddressFamily::Ipv6)
+        return false;
+    const auto addressBits = address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
+    if (prefix.prefixLength > addressBits) return false;
+    for (auto bit = unsigned(prefix.prefixLength); bit < 128U; ++bit) {
+        if (address.bytes[bit / 8U] & (0x80U >> (bit % 8U))) return false;
+    }
+    return true;
+}
+
+bool routingPrefixContains(const WireGuardIpPrefix& prefix, const WireGuardIpAddress& address) noexcept
+{
+    if (prefix.address.family != address.family) return false;
+    for (auto bit = 0U; bit < prefix.prefixLength; ++bit) {
+        if ((prefix.address.bytes[bit / 8U] ^ address.bytes[bit / 8U]) & (0x80U >> (bit % 8U)))
+            return false;
+    }
+    return true;
+}
+
+bool routingPrefixLess(const WireGuardIpPrefix& left, const WireGuardIpPrefix& right)
+{
+    if (left.address.family != right.address.family) return left.address.family < right.address.family;
+    return prefixLess(left, right);
+}
+
+bool routingBlockLess(const WindowsRoutingRuleBlock& left, const WindowsRoutingRuleBlock& right)
+{
+    if (left.prefix == right.prefix)
+        return std::tie(left.network, left.fallback) < std::tie(right.network, right.fallback);
+    return routingPrefixLess(left.prefix, right.prefix);
+}
+
+bool normalizeRoutingRules(WindowsWfpGuardTunnel& tunnel)
+{
+    const auto count = tunnel.routingDirect.size() + tunnel.routingProxy.size() + tunnel.routingBlock.size();
+    if (!tunnel.routingRulesActive) return !count && !tunnel.routingDirectUnderlayLuid &&
+        !tunnel.routingLanAccess && !tunnel.routingNoBlocking;
+    if (!tunnel.lanRoutes.empty() || !tunnel.bypassRoutes.empty() ||
+        count > 2U * (MaximumWindowsWfpRoutingPrefixesPerFamily + MaximumWindowsRoutingRuleHosts) ||
+        (tunnel.routingDirect.empty() != (tunnel.routingDirectUnderlayLuid == 0U)) ||
+        tunnel.routingDirectUnderlayLuid == tunnel.interfaceLuid || (tunnel.endpointOnly && !tunnel.routingDirect.empty()))
+        return false;
+    if (std::ranges::any_of(tunnel.routingDirect, [](const auto& prefix) {
+        return prefix.address.family != WireGuardAddressFamily::Ipv4 || prefix.prefixLength < 2U;
+    })) return false;
+    for (auto* prefixes : {&tunnel.routingDirect, &tunnel.routingProxy}) {
+        if (!std::ranges::all_of(*prefixes, validRoutingPrefix)) return false;
+        std::ranges::sort(*prefixes, routingPrefixLess);
+        if (std::ranges::adjacent_find(*prefixes) != prefixes->end()) return false;
+    }
+    if (!std::ranges::all_of(tunnel.routingBlock, [](const auto& block) {
+        return validRoutingPrefix(block.prefix) && (!block.fallback || block.network == RoutingRuleNetwork::Any) &&
+            (block.network == RoutingRuleNetwork::Any ||
+            block.network == RoutingRuleNetwork::Tcp || block.network == RoutingRuleNetwork::Udp);
+    })) return false;
+    const auto isIpv4 = [](const auto& prefix) { return prefix.address.family == WireGuardAddressFamily::Ipv4; };
+    const auto ipv4Count = tunnel.routingDirect.size() +
+        static_cast<std::size_t>(std::ranges::count_if(tunnel.routingProxy, isIpv4)) +
+        static_cast<std::size_t>(std::ranges::count_if(tunnel.routingBlock, isIpv4, &WindowsRoutingRuleBlock::prefix));
+    constexpr auto capacity = MaximumWindowsWfpRoutingPrefixesPerFamily + MaximumWindowsRoutingRuleHosts;
+    if (ipv4Count > capacity || count - ipv4Count > capacity) return false;
+    std::ranges::sort(tunnel.routingBlock, routingBlockLess);
+    if (std::ranges::adjacent_find(tunnel.routingBlock, [](const auto& left, const auto& right) {
+            return left.prefix == right.prefix && left.network == right.network;
+        }) != tunnel.routingBlock.end()) return false;
+    // The kernel's exact outer transport is an independently admitted
+    // exception. A conflicting selector is a refused policy.
+    const auto overlapsEndpoint = [&](const auto& prefix) {
+        return routingPrefixContains(prefix, tunnel.endpoint.address);
+    };
+    const auto transportNetwork = tunnel.endpointTcp ? RoutingRuleNetwork::Tcp : RoutingRuleNetwork::Udp;
+    return !std::ranges::any_of(tunnel.routingProxy, overlapsEndpoint) &&
+        !std::ranges::any_of(tunnel.routingBlock, [&](const auto& block) {
+            return !block.fallback && (block.network == RoutingRuleNetwork::Any || block.network == transportNetwork) &&
+                overlapsEndpoint(block.prefix);
+        });
+}
+
+void appendRoutingPermit(std::vector<WindowsWfpGuardFilter>& filters, WindowsWfpGuardFilterRole outboundRole,
+    WindowsWfpGuardFilterRole responseRole, const WireGuardIpPrefix& prefix, const std::uint8_t weight,
+    const std::uint64_t owner, const std::uint64_t interfaceLuid)
+{
+    const auto destination = addressCondition(prefix.address, prefix.prefixLength);
+    filters.push_back(makeFilter(outboundRole, prefix.address.family, WindowsWfpGuardAction::Permit,
+        weight, false, owner, {destination, localInterfaceCondition(interfaceLuid), interfaceCondition(interfaceLuid)},
+        prefix));
+    // Reauthorization of a reply uses arrival, not next-hop, identity.
+    filters.push_back(makeFilter(responseRole, prefix.address.family, WindowsWfpGuardAction::Permit,
+        weight, false, owner, {destination, localInterfaceCondition(interfaceLuid),
+            integerCondition(WindowsWfpGuardConditionKind::ArrivalInterface, interfaceLuid),
+            integerCondition(WindowsWfpGuardConditionKind::NextHopInterfaceEmpty, 0U),
+            integerCondition(WindowsWfpGuardConditionKind::Flags, FWP_CONDITION_FLAG_IS_REAUTHORIZE)}, prefix));
+}
+
+void appendRoutingRuleFilters(WindowsWfpGuardDesiredState& desired, const WindowsWfpGuardTunnel& tunnel)
+{
+    const auto luid = tunnel.interfaceLuid;
+    if (!tunnel.routingNoBlocking) {
+        for (const auto family : {WireGuardAddressFamily::Ipv4, WireGuardAddressFamily::Ipv6}) {
+            const bool v4 = family == WireGuardAddressFamily::Ipv4;
+            const WireGuardIpPrefix all{.address = {.family = family}, .prefixLength = 0U};
+            // Keep the routing guard until the exact adapter routes retire.
+            desired.filters.push_back(makeFilter(v4 ? WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv4
+                : WindowsWfpGuardFilterRole::RoutingFallbackBlockIpv6, family,
+                WindowsWfpGuardAction::Block, 0U, true, luid, {}, all));
+        }
+    }
+    for (const auto& prefix : tunnel.routingDirect) {
+        desired.filters.push_back(makeFilter(WindowsWfpGuardFilterRole::RoutingDirectDnsBlockIpv4,
+            WireGuardAddressFamily::Ipv4, WindowsWfpGuardAction::Block, 9U, true, luid,
+            {addressCondition(prefix.address, prefix.prefixLength),
+                integerCondition(WindowsWfpGuardConditionKind::RemotePort, DnsPort)}, prefix));
+        appendRoutingPermit(desired.filters, WindowsWfpGuardFilterRole::RoutingDirectIpv4,
+            WindowsWfpGuardFilterRole::RoutingDirectResponseIpv4, prefix, 8U, luid, tunnel.routingDirectUnderlayLuid);
+    }
+    for (const auto& prefix : tunnel.routingProxy) {
+        const bool v4 = prefix.address.family == WireGuardAddressFamily::Ipv4;
+        // An explicit Via VPN selector cannot escape through a stale Direct
+        // route, even when the ordinary global kill switch is disabled.
+        desired.filters.push_back(makeFilter(v4 ? WindowsWfpGuardFilterRole::RoutingProxyBlockIpv4
+            : WindowsWfpGuardFilterRole::RoutingProxyBlockIpv6, prefix.address.family,
+            WindowsWfpGuardAction::Block, 18U, true, luid, {addressCondition(prefix.address, prefix.prefixLength)}, prefix));
+        if (!tunnel.endpointOnly) appendRoutingPermit(desired.filters,
+            v4 ? WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv4 : WindowsWfpGuardFilterRole::RoutingProxyTunnelIpv6,
+            v4 ? WindowsWfpGuardFilterRole::RoutingProxyResponseIpv4 : WindowsWfpGuardFilterRole::RoutingProxyResponseIpv6,
+            prefix, 19U, luid, luid);
+    }
+    for (const auto& block : tunnel.routingBlock) {
+        const auto& prefix = block.prefix;
+        std::vector<WindowsWfpGuardCondition> conditions{addressCondition(prefix.address, prefix.prefixLength)};
+        if (block.network != RoutingRuleNetwork::Any)
+            conditions.push_back(integerCondition(WindowsWfpGuardConditionKind::IpProtocol,
+                block.network == RoutingRuleNetwork::Tcp ? TcpProtocol : UdpProtocol));
+        const bool v4 = prefix.address.family == WireGuardAddressFamily::Ipv4;
+        // Explicit blocks outrank every permit. The final fallback applies
+        // above ordinary tunnel data and below DNS and verified physical LAN.
+        desired.filters.push_back(makeFilter(v4 ? WindowsWfpGuardFilterRole::RoutingBlockIpv4
+            : WindowsWfpGuardFilterRole::RoutingBlockIpv6, prefix.address.family,
+            WindowsWfpGuardAction::Block, block.fallback ? 14U : 20U, true, luid, std::move(conditions), prefix));
+    }
+}
+
+std::vector<WindowsWfpGuardFilter> routingFiltersRemoved(const WindowsWfpGuardTunnel& previous,
+    const WindowsWfpGuardTunnel& next)
+{
+    WindowsWfpGuardTunnel delta;
+    delta.interfaceLuid = previous.interfaceLuid;
+    delta.endpointOnly = previous.endpointOnly;
+    delta.routingNoBlocking = true; // Global routing fallback is unchanged.
+    delta.routingDirectUnderlayLuid = previous.routingDirectUnderlayLuid;
+    if (previous.routingDirectUnderlayLuid != next.routingDirectUnderlayLuid)
+        delta.routingDirect = previous.routingDirect;
+    else
+        std::ranges::set_difference(previous.routingDirect, next.routingDirect,
+            std::back_inserter(delta.routingDirect), routingPrefixLess);
+    std::ranges::set_difference(previous.routingProxy, next.routingProxy,
+        std::back_inserter(delta.routingProxy), routingPrefixLess);
+    std::ranges::set_difference(previous.routingBlock, next.routingBlock,
+        std::back_inserter(delta.routingBlock), routingBlockLess);
+    WindowsWfpGuardDesiredState filters;
+    appendRoutingRuleFilters(filters, delta);
+    return std::move(filters.filters);
+}
 }
 
 std::optional<WindowsWfpGuardDesiredState>
@@ -5262,6 +5942,12 @@ makeWindowsWfpGuardDesiredState(
             return std::nullopt;
         }
         auto normalized = tunnel;
+        if (normalized.endpointApplicationId.empty() != (normalized.endpointUnderlayLuid == 0U) ||
+            normalized.endpointApplicationId.size() > 8192U ||
+            (normalized.endpointUnderlayLuid && (normalized.endpointUnderlayLuid == normalized.interfaceLuid ||
+                normalized.endpointTcp || normalized.agentManagedEndpoint || !normalized.lanRoutes.empty())))
+            return std::nullopt;
+        if (!normalizeRoutingRules(normalized) || (inverseMode && normalized.routingRulesActive)) return std::nullopt;
         if (!normalized.bypassRoutes.empty()) {
             // Only a primary tunnel carries split-tunnel policy.
             if (!normalized.lanRoutes.empty() || normalized.endpointOnly ||
@@ -5285,20 +5971,21 @@ makeWindowsWfpGuardDesiredState(
                 // A changed route set requires explicit release of the old policy.
                 return std::nullopt;
             }
-        } else if (normalized.viaPrimary ||
-            (normalized.endpointTcp && !normalized.endpointOnly)) {
+        } else if (normalized.viaPrimary || (normalized.endpointTcp && !normalized.endpointOnly &&
+                normalized.endpoint.address.family != WireGuardAddressFamily::Ipv6)) {
             return std::nullopt;
         }
         desired.tunnels.push_back(std::move(normalized));
     }
 
-    desired.globalGuardEnabled = globalGuardEnabled ||
+    const bool routingNoBlocking = std::ranges::any_of(desired.tunnels, &WindowsWfpGuardTunnel::routingNoBlocking);
+    desired.globalGuardEnabled = !routingNoBlocking && (globalGuardEnabled ||
         std::any_of(
             desired.tunnels.begin(),
             desired.tunnels.end(),
             [](const WindowsWfpGuardTunnel& tunnel) {
                 return tunnel.lanRoutes.empty();
-            });
+            }));
 
     for (const auto& lan : desired.tunnels) {
         if (lan.lanRoutes.empty()) {
@@ -5328,12 +6015,20 @@ makeWindowsWfpGuardDesiredState(
         });
 
     desired.filters.reserve(6U + (desired.tunnels.size() * 3U));
+    const bool routingRules = hasRoutingRules(desired.tunnels);
+    // The LAN leg has an independent tunnel permit above the ordinary
+    // fall-through block. Device rules and that live leg cannot share a
+    // classifier without accidentally granting the LAN leg Proxy traffic.
+    if (routingRules && std::ranges::any_of(desired.tunnels, [](const auto& tunnel) {
+        return !tunnel.lanRoutes.empty();
+    })) return std::nullopt;
 
     // Permits do not survive BFE/system restart. A service crash can leave
     // non-dynamic filters installed until recovery; their exact interface
     // condition still cannot permit fallback over another interface.
     for (const WindowsWfpGuardTunnel& tunnel : desired.tunnels) {
         const bool lan = !tunnel.lanRoutes.empty();
+        if (tunnel.routingRulesActive) appendRoutingRuleFilters(desired, tunnel);
         if (lan) {
             if (!tunnel.endpointOnly) {
                 for (const auto& prefix : tunnel.lanRoutes) {
@@ -5406,7 +6101,7 @@ makeWindowsWfpGuardDesiredState(
         // its selected-destination blocks (12) must win over a generic
         // address/port hole: a LAN server inside a selected prefix stays
         // blocked instead of letting any application reach it directly.
-        desired.filters.push_back(makeFilter(
+        auto endpointFilter = makeFilter(
             endpointFamily == WireGuardAddressFamily::Ipv4
                 ? (lan ? WindowsWfpGuardFilterRole::LanEndpointIpv4
                        : WindowsWfpGuardFilterRole::EndpointIpv4)
@@ -5414,7 +6109,7 @@ makeWindowsWfpGuardDesiredState(
                        : WindowsWfpGuardFilterRole::EndpointIpv6),
             endpointFamily,
             WindowsWfpGuardAction::Permit,
-            inverseMode ? 11U : 12U,
+            inverseMode ? 11U : routingRules ? 19U : 12U,
             false,
             tunnel.interfaceLuid,
             {
@@ -5427,7 +6122,13 @@ makeWindowsWfpGuardDesiredState(
                 integerCondition(
                     WindowsWfpGuardConditionKind::RemotePort,
                     tunnel.endpoint.port),
-            }));
+            });
+        if (tunnel.endpointUnderlayLuid) {
+            endpointFilter.conditions.push_back(localInterfaceCondition(tunnel.endpointUnderlayLuid));
+            endpointFilter.conditions.push_back({.kind = WindowsWfpGuardConditionKind::ApplicationId,
+                .applicationId = tunnel.endpointApplicationId});
+        }
+        desired.filters.push_back(std::move(endpointFilter));
     }
 
     // Same-sublayer arbitration: LAN permit(15) > LAN CIDR block(14) >
@@ -5650,13 +6351,16 @@ bool WindowsSystemWfpNativeApi::reconcileTunnelDnsProtection(
     try {
         const auto filters = makeWindowsWfpTunnelDnsProtection(tunnels);
         if (!filters) return false;
+        if (filters->empty() && !setLanDns(std::nullopt)) return false;
         const std::lock_guard lock(state_->tunnelDnsMutex);
         if (!filters->empty() && state_->blockingInterrupted.load(std::memory_order_acquire)) return false;
-        const bool ok = state_->tunnelDns.replace(*filters, {});
+        const bool ok = state_->tunnelDns.replace(
+            state_->withDnsExceptions(*filters, state_->standbyProbes, state_->tunnelDnsLanPermits), {});
         if (ok && !filters->empty() && state_->blockingInterrupted.load(std::memory_order_acquire)) {
             (void)state_->tunnelDns.close();
             return false;
         }
+        if (ok) state_->tunnelDnsBase = *filters;
         if (ok) diagnostics::record(diagnostics::Event::AgentCommandResult, {
             {diagnostics::Field::Operation, 126U}, {diagnostics::Field::NativeSubstep, 1U},
             {diagnostics::Field::Count, filters->size()}, {diagnostics::Field::Success, 1U}});
@@ -5671,7 +6375,170 @@ bool WindowsSystemWfpNativeApi::observeTunnelDnsProtection(
         const auto filters = makeWindowsWfpTunnelDnsProtection(tunnels);
         if (!filters) return false;
         const std::lock_guard lock(state_->tunnelDnsMutex);
-        return *filters == state_->tunnelDns.filters() && state_->tunnelDns.observe();
+        return state_->withDnsExceptions(*filters, state_->standbyProbes, state_->tunnelDnsLanPermits) ==
+            state_->tunnelDns.filters() &&
+            state_->tunnelDns.observe();
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::reconcileTunnelIpv6Protection(
+    const std::span<const WindowsWfpGuardTunnel> tunnels,
+    const std::span<const std::uint64_t> limitedPayloads) noexcept
+{
+    try {
+        auto filters = makeWindowsWfpTunnelIpv6Protection(tunnels, limitedPayloads);
+        if (!filters) return false;
+        const std::lock_guard lock(state_->mutex);
+        const State::LeaseOwner owner(*state_, 2U);
+        if (filters->empty()) return state_->tunnelIpv6.close();
+        if (state_->blockingInterrupted.load(std::memory_order_acquire)) return false;
+        {
+            // Managed AWG endpoint authority is the pinned helper tuple, not
+            // the looser socket tuple used for in-kernel WireGuard transport.
+            const std::lock_guard registrationLock(managedAwgRegistrationMutex);
+            for (const auto& registration : managedAwgRegistrations) {
+                if (registration->filter.family == WireGuardAddressFamily::Ipv6 &&
+                    std::ranges::any_of(tunnels, [&](const auto& tunnel) {
+                        return tunnel.agentManagedEndpoint && tunnel.endpoint == registration->endpoint;
+                    })) filters->push_back(registration->filter);
+            }
+        }
+        {
+            const std::lock_guard registrationLock(coexistenceRegistrationMutex);
+            for (const auto& registration : coexistenceRegistrations) {
+                const auto& permit = registration->filter;
+                if (!registration->xrayEndpoint || permit.family != WireGuardAddressFamily::Ipv6 ||
+                    permit.action != WindowsWfpGuardAction::Permit) continue;
+                if (std::ranges::any_of(tunnels, [&](const auto& tunnel) {
+                        if (!tunnel.agentManagedEndpoint) return false;
+                        const WireGuardIpPrefix remote{tunnel.endpoint.address, 128U};
+                        return std::ranges::any_of(permit.conditions, [&](const auto& condition) {
+                            return condition.addressPrefix == remote;
+                        }) && std::ranges::any_of(permit.conditions, [&](const auto& condition) {
+                            return condition.kind == WindowsWfpGuardConditionKind::RemotePort &&
+                                condition.integerValue == tunnel.endpoint.port;
+                        });
+                    })) filters->push_back(permit);
+            }
+        }
+        if (!state_->tunnelIpv6.replace(*filters, {})) return false;
+        if (!state_->blockingInterrupted.load(std::memory_order_acquire)) return state_->tunnelIpv6.observe();
+        (void)state_->tunnelIpv6.close();
+        return false;
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::observeTunnelIpv6Protection() noexcept
+{
+    const std::lock_guard lock(state_->mutex);
+    const State::LeaseOwner owner(*state_, 3U);
+    return state_->tunnelIpv6.observe();
+}
+
+bool WindowsSystemWfpNativeApi::setLanDns(const std::optional<WindowsLanDnsBinding>& binding) noexcept
+{
+    try {
+        if (state_->isolatedProof) return !binding;
+        std::optional<State::LanDnsAuthorization> authorization;
+        std::vector<WindowsWfpGuardFilter> filters;
+        if (binding) {
+            auto dnsClient = readWindowsApplicationDnsServiceIdentity();
+            if (dnsClient) {
+                std::vector<WindowsWfpLanDnsCaller> callers{{std::move(dnsClient->serviceHostApplicationId),
+                    std::move(dnsClient->dnsCacheUserSecurityDescriptor)}};
+                if (binding->useRulesResolver) {
+                    // Loopback rules DNS forwards LAN namespaces from the
+                    // agent's raw socket. Dnscache handles NRPT fallback.
+                    auto appId = currentApplicationId();
+                    if (appId) callers.push_back({std::move(*appId), localSystemWfpMatchDescriptor()});
+                }
+                if (auto permits = makeWindowsWfpLanDnsPermits(*binding, callers)) {
+                    authorization.emplace(*binding, std::move(callers));
+                    filters = std::move(*permits);
+                }
+            }
+        }
+        const std::lock_guard stateLock(state_->mutex);
+        const State::LeaseOwner owner(*state_, 2U);
+        const std::lock_guard dnsLock(state_->tunnelDnsMutex);
+        if (binding && (state_->tunnelDnsBase.empty() ||
+                state_->blockingInterrupted.load(std::memory_order_acquire))) return false;
+        const bool authorized = authorization.has_value();
+        if (!authorized && !state_->lanDnsBinding && state_->tunnelDnsLanPermits.empty()) return !binding;
+        auto previous = std::exchange(state_->lanDnsBinding, std::move(authorization));
+        // The base LAN DNS block and the connected DNS block are in distinct
+        // owned sublayers. Both must admit the exact tuple before publishing
+        // the namespace. On a failed update, withdraw the new exception.
+        const bool refreshed = state_->refreshDirectLan() || (!authorized && state_->directLan.close());
+        const bool local = refreshed && std::ranges::all_of(filters, [&](const auto& filter) {
+            const auto& installed = state_->directLan.filters();
+            return std::ranges::find(installed, filter) != installed.end();
+        });
+        const auto next = local ? std::span<const WindowsWfpGuardFilter>{filters}
+                                : std::span<const WindowsWfpGuardFilter>{};
+        const bool connected = state_->tunnelDns.replace(
+            state_->withDnsExceptions(state_->tunnelDnsBase, state_->standbyProbes,
+                next), {});
+        if (connected) state_->tunnelDnsLanPermits.assign(next.begin(), next.end());
+        if (connected && local && (!authorized || !state_->blockingInterrupted.load(std::memory_order_acquire)))
+            return !binding || authorized;
+        auto failed = std::exchange(state_->lanDnsBinding, std::nullopt);
+        if (!state_->refreshDirectLan() && !state_->directLan.close())
+            state_->lanDnsBinding = previous ? std::move(previous) : std::move(failed);
+        if (state_->tunnelDns.replace(state_->withDnsExceptions(state_->tunnelDnsBase, state_->standbyProbes, {}), {}))
+            state_->tunnelDnsLanPermits.clear();
+        return false;
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::supportsStandbyProbeGuard() const noexcept
+{
+    return !state_->isolatedProof;
+}
+
+bool WindowsSystemWfpNativeApi::installStandbyProbeGuard(const std::uint64_t interfaceLuid,
+    const std::span<const WireGuardIpAddress> dnsServers) noexcept
+{
+    try {
+        if (!interfaceLuid || dnsServers.empty() || dnsServers.size() > MaximumWireGuardDnsServers ||
+            state_->isolatedProof) return false;
+        const auto application = currentApplicationId();
+        if (!application) return false;
+        const auto identity = localSystemWfpMatchDescriptor();
+        if (identity.empty()) return false;
+        auto filters = makeStandbyProbeFilters(interfaceLuid, dnsServers, *application, identity);
+        const std::lock_guard lock(state_->tunnelDnsMutex);
+        auto& probes = state_->standbyProbes;
+        if (state_->blockingInterrupted.load(std::memory_order_acquire) || probes.size() >= MaximumWindowsWfpGuardTunnels ||
+            std::ranges::find(probes, interfaceLuid, &StandbyProbeFilters::interfaceLuid) != probes.end()) return false;
+        probes.push_back(std::move(filters));
+        return state_->applyStandbyProbeFilters(probes, true) &&
+            !state_->blockingInterrupted.load(std::memory_order_acquire);
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::observeStandbyProbeGuard(const std::uint64_t interfaceLuid) noexcept
+{
+    try {
+        const std::lock_guard lock(state_->tunnelDnsMutex);
+        const auto& probes = state_->standbyProbes;
+        return std::ranges::find(probes, interfaceLuid, &StandbyProbeFilters::interfaceLuid) != probes.end() &&
+            !state_->standbyProbeIsolation.filters().empty() && !state_->standbyProbePermits.filters().empty() &&
+            state_->standbyProbeIsolation.observe() && state_->standbyProbePermits.observe();
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::removeStandbyProbeGuard(const std::uint64_t interfaceLuid) noexcept
+{
+    try {
+        const std::lock_guard lock(state_->tunnelDnsMutex);
+        auto& probes = state_->standbyProbes;
+        if (std::ranges::find(probes, interfaceLuid, &StandbyProbeFilters::interfaceLuid) == probes.end()) return true;
+        auto retained = probes;
+        std::erase_if(retained, [interfaceLuid](const auto& probe) { return probe.interfaceLuid == interfaceLuid; });
+        if (!state_->applyStandbyProbeFilters(retained, false)) return false;
+        probes = std::move(retained);
+        return true;
     } catch (...) { return false; }
 }
 
@@ -5685,6 +6552,51 @@ bool WindowsSystemWfpNativeApi::reconcileAtomically(
         return reconcileReported(*state_, 2U, [&] {
             return state_->reconcile(requested, createIfAbsent, state_->requestedPersistent);
         });
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::updateRoutingRulesAtomically(WindowsWfpGuardTunnel next) noexcept
+{
+    try {
+        const std::lock_guard lock(state_->mutex);
+        const State::LeaseOwner owner(*state_, 2U);
+        if (state_->blockingInterrupted.load(std::memory_order_acquire) || !state_->lastDesired ||
+            state_->coexistenceProjection != State::CoexistenceProjection::Published) return false;
+        auto& tunnels = state_->lastDesired->tunnels;
+        const auto previous = std::ranges::find(tunnels, next.interfaceLuid, &WindowsWfpGuardTunnel::interfaceLuid);
+        if (previous == tunnels.end() || !previous->routingRulesActive || !next.routingRulesActive ||
+            previous->endpoint != next.endpoint ||
+            previous->routingNoBlocking != next.routingNoBlocking ||
+            previous->routingLanAccess != next.routingLanAccess || previous->endpointOnly != next.endpointOnly ||
+            (!state_->persistent && !state_->dynamicEngine.get())) return false;
+        const auto removed = routingFiltersRemoved(*previous, next);
+        const auto added = routingFiltersRemoved(next, *previous);
+        if (removed.empty() && added.empty()) {
+            *previous = std::move(next);
+            return true;
+        }
+
+        WindowsWfpReconciliationTransaction transaction(state_->persistent ? nullptr : state_->dynamicEngine.get(),
+            !state_->persistent, false, &state_->blockingInterrupted);
+        if (!transaction.open() || !transaction.begin() ||
+            transaction.providerStatus() != WindowsWfpGuardProviderStatus::ActiveOwned || !transaction.subLayerIsOwned())
+            return false;
+        for (const auto& filter : removed) {
+            if (!transaction.filterMatches(filter, previous->endpoint) ||
+                !transaction.deleteFilter(windowsWfpGuardFilterIdentity(filter))) return false;
+        }
+        for (const auto& filter : added) {
+            if (!transaction.addFilter(filter, next.endpoint) ||
+                !transaction.filterMatches(filter, next.endpoint)) return false;
+        }
+        if (transaction.blockingInterrupted() || !transaction.commit()) return false;
+        if (transaction.blockingInterrupted()) {
+            (void)transaction.removeInterruptedBlocks();
+            return false;
+        }
+        *previous = std::move(next);
+        state_->routingFiltersDirty = true;
+        return true;
     } catch (...) { return false; }
 }
 
@@ -5709,6 +6621,10 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
             if (windowsWfpCoexistenceFailureRequiresOpen(state_->coexistenceError))
                 state_->releaseBlocksAfterCoexistenceFailure();
             (void)awgNativeFailure(2301U);
+            // A missing projection invalidates any cached exact health
+            // proof, even if the new inventory or rearm is unavailable.
+            if (state_->coexistenceProjection != State::CoexistenceProjection::Published)
+                return Observation::Mismatch;
             return state_->coexistenceError == WindowsForeignVpnInventoryError::None ||
                 state_->coexistenceError == WindowsForeignVpnInventoryError::Unavailable ||
                 state_->coexistenceError == WindowsForeignVpnInventoryError::OwnedIdentityUnavailable
@@ -5718,6 +6634,7 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
             (void)awgNativeFailure(2302U);
             return Observation::Mismatch;
         }
+        if (state_->isolatedCoexistence) return Observation::Unavailable;
 
         EngineHandle engine;
         if (!engine.open()) return Observation::Unavailable;
@@ -5786,6 +6703,7 @@ bool WindowsSystemWfpNativeApi::disableGlobally() noexcept
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
+        state_->forgetSuspendedCoexistencePolicy();
         state_->retainedLifetimeTransition.reset();
         state_->directLanEndpoint.reset();
         if (!state_->directLan.close()) return false;
@@ -5816,7 +6734,7 @@ bool WindowsSystemWfpNativeApi::disableGlobally() noexcept
         if (!state_->closeCoexistence()) return false;
         Transaction metadata(engine.get());
         if (!metadata.begin() || !deleteGlobalObjects(engine.get()) || !metadata.commit()) return false;
-        state_->lastDesired.reset();
+        state_->forgetProjection();
         return true;
     } catch (...) {
         return false;
@@ -5828,7 +6746,9 @@ bool WindowsSystemWfpNativeApi::removeOwnedPolicy() noexcept
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
+        state_->forgetSuspendedCoexistencePolicy();
         state_->retainedLifetimeTransition.reset();
+        if (!state_->tunnelIpv6.close()) return false;
         state_->directLanEndpoint.reset();
         if (!state_->directLan.close()) return false;
         if (!state_->closeCoexistence()) return false;
@@ -5843,7 +6763,7 @@ bool WindowsSystemWfpNativeApi::removeOwnedPolicy() noexcept
         }
         WindowsOwnedPolicyRemovalTransaction transaction;
         const bool ok = removeWindowsWfpOwnedPolicyTransaction(transaction);
-        if (ok) state_->lastDesired.reset();
+        if (ok) state_->forgetProjection();
         return ok;
     } catch (...) { return false; }
 }
@@ -5853,7 +6773,9 @@ bool WindowsSystemWfpNativeApi::removeOwnedBlocks() noexcept
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
+        state_->forgetSuspendedCoexistencePolicy();
         state_->retainedLifetimeTransition.reset();
+        if (!state_->tunnelIpv6.close()) return false;
         state_->directLanEndpoint.reset();
         if (!state_->directLan.close()) return false;
         // Closing our dynamic BFE session cannot affect a tunnel or another
@@ -5868,7 +6790,7 @@ bool WindowsSystemWfpNativeApi::removeOwnedBlocks() noexcept
         const auto livePermits = state_->livePermitKeys(engine.get());
         if (!collectExactlyOwnedBlocks(engine.get(), blocks, true, true, livePermits) ||
             !deleteFilters(engine.get(), blocks) || !transaction.commit()) return false;
-        state_->lastDesired.reset();
+        state_->forgetProjection();
         state_->persistent = false;
         state_->requestedPersistent = false;
         state_->protectionRequested = false;
@@ -5883,9 +6805,11 @@ bool WindowsSystemWfpNativeApi::removeOwnedGlobalBlocks() noexcept
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
+        state_->forgetSuspendedCoexistencePolicy();
         state_->retainedLifetimeTransition.reset();
         state_->directLanEndpoint.reset();
-        if (!state_->directLan.close() || !state_->dynamicEngine.close()) return false;
+        const bool keepSessionSelectors = state_->lastDesired && state_->lastDesired->inverseMode;
+        if (!state_->directLan.close() || (!keepSessionSelectors && !state_->dynamicEngine.close())) return false;
         EngineHandle engine;
         if (!engine.open()) return false;
         Transaction transaction(engine.get());
@@ -5896,13 +6820,62 @@ bool WindowsSystemWfpNativeApi::removeOwnedGlobalBlocks() noexcept
         // BLOCKs survive even when their policy journal temporarily refuses.
         if (!collectExactlyOwnedBlocks(engine.get(), blocks, false, true, livePermits) ||
             !deleteFilters(engine.get(), blocks) || !transaction.commit()) return false;
-        state_->lastDesired.reset();
-        state_->persistent = false;
-        state_->requestedPersistent = false;
-        state_->protectionRequested = false;
-        if (!state_->closeCoexistence()) return false;
+        if (!keepSessionSelectors) {
+            state_->forgetProjection();
+            state_->persistent = false;
+            state_->requestedPersistent = false;
+            state_->protectionRequested = false;
+            if (!state_->closeCoexistence()) return false;
+        }
         removeUnusedOpenMetadata(engine.get());
         return collectExactlyOwnedBlocks(engine.get(), blocks, false) && blocks.empty();
+    } catch (...) { return false; }
+}
+
+bool WindowsSystemWfpNativeApi::retireRoutingRulesForTunnel(const std::uint64_t interfaceLuid) noexcept
+{
+    try {
+        if (!interfaceLuid) return false;
+        const std::lock_guard lock(state_->mutex);
+        const State::LeaseOwner owner(*state_, 2U);
+        EngineHandle engine;
+        if (!engine.open()) return false;
+        Transaction transaction(engine.get());
+        if (!transaction.begin() || !providerIsOwned(engine.get()) || !subLayerIsOwned(engine.get())) return false;
+        std::vector<GUID> obsolete;
+        for (const auto family : {WireGuardAddressFamily::Ipv4, WireGuardAddressFamily::Ipv6}) {
+            const auto& layer = family == WireGuardAddressFamily::Ipv4 ? FWPM_LAYER_ALE_AUTH_CONNECT_V4 : FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+            FilterEnumHandle enumeration(engine.get());
+            if (!enumeration.create(layer)) return false;
+            for (;;) {
+                FwpmOwnedMemory<FWPM_FILTER0*> page;
+                UINT32 count = 0U;
+                if (FwpmFilterEnum0(engine.get(), enumeration.get(), 64U, page.output(), &count) != ERROR_SUCCESS) return false;
+                for (UINT32 i = 0U; i < count; ++i) {
+                    const auto* filter = page.get()[i];
+                    if (!filter || !hasOwnedTag(filter->providerData) || filter->providerData.data[4] != 6U) continue;
+                    const auto* tag = filter->providerData.data;
+                    std::uint64_t ownerLuid = 0U;
+                    for (auto k = 0U; k < 8U; ++k) ownerLuid |= std::uint64_t(tag[8U + k]) << (k * 8U);
+                    if (ownerLuid != interfaceLuid) continue;
+                    WireGuardIpPrefix prefix{.address = {.family = family}, .prefixLength = tag[34]};
+                    std::copy_n(tag + 36, 16U, prefix.address.bytes.begin());
+                    const auto role = static_cast<WindowsWfpGuardFilterRole>(tag[5]);
+                    WindowsWfpGuardFilter identity{.role = role, .family = family, .scopeLuid = ownerLuid,
+                        .lanPrefix = prefix};
+                    if (tag[35] != 0U) identity.conditions.push_back(
+                        integerCondition(WindowsWfpGuardConditionKind::IpProtocol, tag[35]));
+                    const auto expectedKey = filterKey(identity);
+                    if (tag[6] != static_cast<std::uint8_t>(family) || !validRoutingPrefix(prefix) ||
+                        !filter->providerKey || !sameGuid(*filter->providerKey, GuardProviderKey) ||
+                        !sameGuid(filter->subLayerKey, GuardSubLayerKey) || !sameGuid(filter->filterKey, expectedKey) ||
+                        filter->action.type != (isRoutingRulePermit(role) ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK)) return false;
+                    obsolete.push_back(filter->filterKey);
+                }
+                if (count < 64U) break;
+            }
+        }
+        return obsolete.empty() || (deleteFilters(engine.get(), obsolete) && transaction.commit());
     } catch (...) { return false; }
 }
 
@@ -5944,10 +6917,13 @@ bool WindowsSystemWfpNativeApi::prepareOpenPolicyInScope(const bool createIfAbse
     try {
         const std::lock_guard lock(state_->mutex);
         const State::LeaseOwner owner(*state_, 2U);
+        state_->forgetSuspendedCoexistencePolicy();
         state_->retainedLifetimeTransition.reset();
+        if (includeRetainedSplit && !state_->tunnelIpv6.close()) return false;
+        const bool keepSessionSelectors = !includeRetainedSplit && state_->lastDesired && state_->lastDesired->inverseMode;
         state_->directLanEndpoint.reset();
         if (!state_->directLan.close()) return false;
-        if (!state_->dynamicEngine.close()) return false;
+        if (!keepSessionSelectors && !state_->dynamicEngine.close()) return false;
         EngineHandle engine;
         if (!engine.open()) return false;
         Transaction transaction(engine.get());
@@ -5956,11 +6932,13 @@ bool WindowsSystemWfpNativeApi::prepareOpenPolicyInScope(const bool createIfAbse
         const auto livePermits = state_->livePermitKeys(engine.get());
         if (!collectExactlyOwnedBlocks(engine.get(), blocks, includeRetainedSplit, true, livePermits) ||
             !deleteFilters(engine.get(), blocks) || !transaction.commit()) return false;
-        state_->lastDesired.reset();
-        state_->persistent = false;
-        state_->requestedPersistent = false;
-        state_->protectionRequested = false;
-        if (!state_->closeCoexistence()) return false;
+        if (!keepSessionSelectors) {
+            state_->forgetProjection();
+            state_->persistent = false;
+            state_->requestedPersistent = false;
+            state_->protectionRequested = false;
+            if (!state_->closeCoexistence()) return false;
+        }
         if (createIfAbsent) {
             // Managed helpers may still need empty metadata, but an allocation
             // or metadata failure must never roll a successful BLOCK release
@@ -6169,6 +7147,7 @@ bool WindowsSystemWfpNativeApi::releaseLanPolicy() noexcept
                 state_->lastDesired->tunnels, {}, state_->lastDesired->globalGuardEnabled,
                 state_->lastDesired->inverseMode, state_->lastDesired->inversePrefixes,
                 state_->lastDesired->applicationsMode, state_->lastDesired->applications);
+            state_->routingFiltersDirty = false;
         }
         return ok;
     } catch (...) {
@@ -6187,9 +7166,26 @@ bool WindowsWireGuardWfpLeakGuard::setDirectLanChoice(
 {
     const std::lock_guard lock(mutex_);
     if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
+    if (!endpoint && !nativeApi_->setLanDns(std::nullopt)) return false;
     if (selectivePolicyActive()) return true;
     if (!blockingEnabled_.load(std::memory_order_acquire)) return true;
     return nativeApi_->setDirectLanChoice(endpoint, choiceUnavailable);
+}
+
+bool WindowsWireGuardWfpLeakGuard::setLanDns(const std::optional<WindowsLanDnsBinding>& binding) noexcept
+{
+    try {
+        const std::lock_guard lock(mutex_);
+        if (binding && (connectionProtectionStopped() || selectivePolicyActive() ||
+                (blockingEnabled_ && binding->requiresNoBlocking) ||
+                bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire) ||
+                !std::ranges::any_of(tunnels_, [&](const auto& tunnel) {
+                    return tunnel.interfaceLuid != binding->interfaceLuid && !tunnel.endpointOnly &&
+                        !tunnel.viaPrimary && tunnel.lanRoutes.empty() &&
+                        (!tunnel.routingRulesActive || tunnel.routingNoBlocking || tunnel.routingLanAccess);
+                }))) return false;
+        return nativeApi_->setLanDns(binding);
+    } catch (...) { return false; }
 }
 
 WindowsWireGuardWfpLeakGuard::WindowsWireGuardWfpLeakGuard(
@@ -6251,6 +7247,28 @@ bool WindowsWireGuardWfpLeakGuard::applyDesiredLocked(
             false, true, inversePrefixes_, applicationsMode_.load(std::memory_order_acquire), applications_) : std::optional<WindowsWfpGuardDesiredState>{requested};
     if (!projected) return false;
     const auto& desired = *projected;
+    const bool routingRules = hasRoutingRules(desired.tunnels);
+    const bool retireRoutingRules = !routingRules && hasRoutingRules(tunnels_);
+    if (routingRules || retireRoutingRules) {
+        openPolicyProven_ = false;
+        openPolicyInspectionDeferred_ = false;
+        lastObservedDesired_.reset();
+        // Retirement with the kill switch off publishes an empty WFP policy.
+        // The live leg inventory and its independent DNS guard stay in place.
+        // Projecting an ordinary guard from the legs first would arm a global
+        // block and require unrelated foreign VPN transport proof.
+        const bool retireOpen = retireRoutingRules && !blockingEnabled_;
+        if (!nativeApi_->reconcileAtomically(retireOpen ? WindowsWfpGuardDesiredState{} : desired,
+                createIfAbsent)) return false;
+        if (blockingInterrupted_.load(std::memory_order_acquire)) {
+            (void)nativeApi_->removeOwnedBlocksForOwnerRelease();
+            return false;
+        }
+        if (retireOpen)
+            return nativeApi_->removeOwnedGlobalBlocks() && observeOpenLocked();
+        ownedBlockDebtConfirmed_ = true;
+        return true;
+    }
     if (desired.inverseMode) {
         openPolicyProven_ = false;
         lastObservedDesired_.reset();
@@ -6314,7 +7332,7 @@ bool WindowsWireGuardWfpLeakGuard::observeDesiredLocked(
             false, true, inversePrefixes_, applicationsMode_.load(std::memory_order_acquire), applications_) : std::optional<WindowsWfpGuardDesiredState>{requested};
     if (!projected) return false;
     const auto& desired = *projected;
-    if (desired.inverseMode) return nativeApi_->observeExactly(desired);
+    if (desired.inverseMode || hasRoutingRules(desired.tunnels)) return nativeApi_->observeExactly(desired);
     if (!blockingEnabled_) return openPolicyInspectionDeferred_ || observeOpenLocked();
     const auto observed = nativeApi_->observeExactlyState(desired);
     if (observed == WindowsWfpPolicyObservation::Matches) {
@@ -6332,6 +7350,12 @@ bool WindowsWireGuardWfpLeakGuard::install(
     const std::uint64_t interfaceLuid,
     const WireGuardEndpoint& endpoint)
 {
+    return install(interfaceLuid, endpoint, false);
+}
+
+bool WindowsWireGuardWfpLeakGuard::install(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const bool endpointTcp)
+{
     const std::lock_guard<std::mutex> lock(mutex_);
 
     std::vector<WindowsWfpGuardTunnel> next = tunnels_;
@@ -6346,11 +7370,13 @@ bool WindowsWireGuardWfpLeakGuard::install(
             return false;
         }
         existing->endpoint = endpoint;
+        existing->endpointTcp = endpointTcp;
         existing->endpointOnly = false;
     } else {
         next.push_back({
             .interfaceLuid = interfaceLuid,
             .endpoint = endpoint,
+            .endpointTcp = endpointTcp,
         });
     }
 
@@ -6375,6 +7401,9 @@ bool WindowsWireGuardWfpLeakGuard::remove(
     try {
         const std::lock_guard<std::mutex> lock(mutex_);
 
+        if (!std::ranges::any_of(tunnels_, [&](const auto& tunnel) { return tunnel.interfaceLuid == interfaceLuid; }) &&
+            !nativeApi_->retireRoutingRulesForTunnel(interfaceLuid)) return false;
+
         std::vector<WindowsWfpGuardTunnel> next;
         next.reserve(tunnels_.size());
         for (const WindowsWfpGuardTunnel& tunnel : tunnels_) {
@@ -6397,12 +7426,39 @@ bool WindowsWireGuardWfpLeakGuard::remove(
         }
 
         if (!nativeApi_->reconcileTunnelDnsProtection(tunnelDnsProtectionTunnelsLocked(desired->tunnels))) return false;
+        auto limited = ipv6LimitedPayloads_;
+        if (routingRulesPublicationStopped()) limited.clear();
+        else std::erase(limited, interfaceLuid);
+        if (!nativeApi_->reconcileTunnelIpv6Protection(desired->tunnels, limited)) return false;
+        ipv6LimitedPayloads_ = std::move(limited);
         tunnels_ = desired->tunnels;
-        globalGuardEnabled_ = desired->globalGuardEnabled;
+        globalGuardEnabled_ = desired->globalGuardEnabled && (blockingEnabled_ || hasRoutingRules(tunnels_));
         return true;
     } catch (...) {
         return false;
     }
+}
+
+bool WindowsWireGuardWfpLeakGuard::setSessionIpv6Protection(const std::uint64_t interfaceLuid,
+    const bool limited) noexcept
+{
+    try {
+        const std::lock_guard lock(mutex_);
+        if (routingRulesPublicationStopped() || !std::ranges::any_of(tunnels_, [&](const auto& tunnel) {
+                return tunnel.interfaceLuid == interfaceLuid && !tunnel.endpointOnly;
+            })) return false;
+        auto next = ipv6LimitedPayloads_;
+        std::erase(next, interfaceLuid);
+        if (limited) next.push_back(interfaceLuid);
+        if (!nativeApi_->reconcileTunnelIpv6Protection(tunnels_, next)) return false;
+        ipv6LimitedPayloads_ = std::move(next);
+        return nativeApi_->observeTunnelIpv6Protection();
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardWfpLeakGuard::observeSessionIpv6Protection() noexcept
+{
+    return nativeApi_->observeTunnelIpv6Protection();
 }
 
 bool WindowsWireGuardWfpLeakGuard::observe(
@@ -6459,11 +7515,17 @@ bool WindowsWireGuardWfpLeakGuard::installAgentManaged(
         if (!existing->agentManagedEndpoint || existing->endpoint != endpoint ||
             !existing->lanRoutes.empty() || existing->endpointTcp || existing->viaPrimary) return false;
         existing->endpointOnly = endpointOnly;
-        if (endpointOnly) existing->bypassRoutes.clear();
+        if (endpointOnly) {
+            existing->bypassRoutes.clear();
+            existing->routingDirect.clear();
+            existing->routingDirectUnderlayLuid = 0U;
+        }
     } else next.push_back(expected);
     const auto desired = makeWindowsWfpGuardDesiredState(next, {}, true);
     if (!desired || !applyDesiredLocked(*desired) ||
         !nativeApi_->reconcileTunnelDnsProtection(tunnelDnsProtectionTunnelsLocked(desired->tunnels)) ||
+        (!ipv6LimitedPayloads_.empty() &&
+            !nativeApi_->reconcileTunnelIpv6Protection(desired->tunnels, ipv6LimitedPayloads_)) ||
         !nativeApi_->observeTunnelDnsProtection(tunnelDnsProtectionTunnelsLocked(desired->tunnels)) ||
         !observeDesiredLocked(*desired)) return false;
     tunnels_ = desired->tunnels;
@@ -6504,6 +7566,21 @@ bool WindowsWireGuardWfpLeakGuard::installEndpointOnly(
     const WireGuardEndpoint& endpoint,
     const bool endpointTcp)
 {
+    return installEndpointOnlyInternal(interfaceLuid, endpoint, endpointTcp, 0U, {});
+}
+
+bool WindowsWireGuardWfpLeakGuard::installWireGuardStandbyTransport(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const std::uint64_t underlayLuid)
+{
+    auto app = nativeApi_->currentApplicationId();
+    if (!underlayLuid || !app || app->empty()) return false;
+    return installEndpointOnlyInternal(interfaceLuid, endpoint, false, underlayLuid, std::move(*app));
+}
+
+bool WindowsWireGuardWfpLeakGuard::installEndpointOnlyInternal(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const bool endpointTcp, const std::uint64_t underlayLuid,
+    std::vector<std::uint8_t> applicationId)
+{
     const std::lock_guard<std::mutex> lock(mutex_);
     std::vector<WindowsWfpGuardTunnel> next = tunnels_;
     const auto existing = std::find_if(
@@ -6516,12 +7593,23 @@ bool WindowsWireGuardWfpLeakGuard::installEndpointOnly(
         .endpoint = endpoint,
         .endpointTcp = endpointTcp,
         .endpointOnly = true,
+        .endpointUnderlayLuid = underlayLuid,
+        .endpointApplicationId = std::move(applicationId),
     };
     if (existing != next.end()) {
         if (!existing->lanRoutes.empty() || existing->agentManagedEndpoint) {
             return false;
         }
-        *existing = std::move(tunnel);
+        existing->endpoint = endpoint;
+        existing->endpointTcp = endpointTcp;
+        existing->endpointOnly = true;
+        if (underlayLuid) {
+            existing->endpointUnderlayLuid = underlayLuid;
+            existing->endpointApplicationId = std::move(tunnel.endpointApplicationId);
+        }
+        existing->bypassRoutes.clear();
+        existing->routingDirect.clear();
+        existing->routingDirectUnderlayLuid = 0U;
     } else {
         next.push_back(std::move(tunnel));
     }
@@ -6534,6 +7622,8 @@ bool WindowsWireGuardWfpLeakGuard::installEndpointOnly(
         return false;
     }
     if (!nativeApi_->reconcileTunnelDnsProtection(tunnelDnsProtectionTunnelsLocked(desired->tunnels))) return false;
+    if (!ipv6LimitedPayloads_.empty() &&
+        !nativeApi_->reconcileTunnelIpv6Protection(desired->tunnels, ipv6LimitedPayloads_)) return false;
     tunnels_ = desired->tunnels;
     globalGuardEnabled_ = desired->globalGuardEnabled;
     return true;
@@ -6545,14 +7635,11 @@ bool WindowsWireGuardWfpLeakGuard::observeEndpointOnly(
     const bool endpointTcp)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
-    const WindowsWfpGuardTunnel expected{
-        .interfaceLuid = interfaceLuid,
-        .endpoint = endpoint,
-        .endpointTcp = endpointTcp,
-        .endpointOnly = true,
-    };
-    if (std::find(tunnels_.begin(), tunnels_.end(), expected) ==
-        tunnels_.end()) {
+    if (std::ranges::none_of(tunnels_, [&](const auto& tunnel) {
+        return tunnel.interfaceLuid == interfaceLuid && tunnel.endpoint == endpoint &&
+            tunnel.endpointOnly && tunnel.endpointTcp == endpointTcp &&
+            tunnel.lanRoutes.empty() && !tunnel.agentManagedEndpoint;
+    })) {
         return false;
     }
     const auto desired = makeWindowsWfpGuardDesiredState(
@@ -6578,8 +7665,7 @@ bool WindowsWireGuardWfpLeakGuard::setBypass(
         // Terminal DNS/policy withdrawal may retire tunnel metadata before
         // adapter rollback removes its bypass routes. An empty withdrawal is
         // idempotent only with fresh, full-scope native Open and DNS absence.
-        const bool terminal = selectivePolicyStopped_.load(std::memory_order_acquire) ||
-            blockingInterrupted_.load(std::memory_order_acquire);
+        const bool terminal = routingRulesPublicationStopped();
         return prefixes.empty() && terminal && nativeApi_->observeOwnedBlocksAbsent() &&
             nativeApi_->observeTunnelDnsProtection({});
     }
@@ -6597,6 +7683,78 @@ bool WindowsWireGuardWfpLeakGuard::setBypass(
     tunnels_ = desired->tunnels;
     globalGuardEnabled_ = desired->globalGuardEnabled;
     return true;
+}
+
+bool WindowsWireGuardWfpLeakGuard::setRoutingRules(const std::uint64_t interfaceLuid,
+    const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+    const std::vector<WindowsRoutingRuleBlock>& block, const std::uint64_t directUnderlayLuid, const bool active,
+    const bool lanAccess)
+{
+    try {
+        const std::lock_guard lock(mutex_);
+        const bool terminal = routingRulesPublicationStopped();
+        if (active && (terminal || selectivePolicyConfigured() ||
+                bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire))) return false;
+
+        auto next = tunnels_;
+        const auto leg = std::ranges::find(next, interfaceLuid, &WindowsWfpGuardTunnel::interfaceLuid);
+        if (leg == next.end()) return !active && terminal && nativeApi_->observeOwnedBlocksAbsent();
+        leg->routingRulesActive = active;
+        leg->routingLanAccess = active && lanAccess;
+        leg->routingNoBlocking = active && !blockingEnabled_;
+        leg->routingDirectUnderlayLuid = directUnderlayLuid;
+        leg->routingDirect = direct;
+        leg->routingProxy = proxy;
+        leg->routingBlock = block;
+        const auto desired = makeWindowsWfpGuardDesiredState(next, {}, globalGuardEnabled_);
+        if (!desired) return false;
+        if (active && !lanAccess && blockingEnabled_ && !nativeApi_->setLanDns(std::nullopt)) return false;
+        const bool open = !active && !hasRoutingRules(desired->tunnels) && !blockingEnabled_;
+        const bool alreadyObserved = desired->tunnels == tunnels_ &&
+            (open ? observeOpenLocked() : nativeApi_->observeExactly(*desired));
+        if (!alreadyObserved && !applyDesiredLocked(*desired)) return false;
+        // Keep the new metadata even when readback fails. A subsequent
+        // rollback must retire what was published, rather than the old image.
+        tunnels_ = desired->tunnels;
+        globalGuardEnabled_ = desired->globalGuardEnabled && (blockingEnabled_ || hasRoutingRules(tunnels_));
+        if (open) return observeOpenLocked();
+        return !blockingInterrupted_.load(std::memory_order_acquire) && nativeApi_->observeExactly(*desired);
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardWfpLeakGuard::updateRoutingRules(const std::uint64_t luid,
+    const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+    const std::vector<WindowsRoutingRuleBlock>& block, const std::uint64_t underlay, const bool lan)
+{
+    try {
+        const std::lock_guard lock(mutex_);
+        if (routingRulesPublicationStopped() ||
+            bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
+        const auto current = std::ranges::find(tunnels_, luid, &WindowsWfpGuardTunnel::interfaceLuid);
+        if (current == tunnels_.end() || !current->routingRulesActive || current->routingLanAccess != lan) return false;
+        auto next = *current;
+        next.routingDirect = direct;
+        next.routingProxy = proxy;
+        next.routingBlock = block;
+        next.routingDirectUnderlayLuid = underlay;
+        if (!normalizeRoutingRules(next)) return false;
+        if (next == *current) return true;
+        if (!nativeApi_->updateRoutingRulesAtomically(next)) return false;
+        *current = std::move(next);
+        return !routingRulesPublicationStopped();
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardWfpLeakGuard::retireRoutingRulesForStop(const std::uint64_t interfaceLuid) noexcept
+{
+    try {
+        const std::lock_guard lock(mutex_);
+        // Under terminal Stop authority, verify the independent opening
+        // instead of publishing a restricted image of a retired policy.
+        return routingRulesPublicationStopped() &&
+            nativeApi_->observeOwnedBlocksAbsent() && nativeApi_->observeTunnelDnsProtection({}) &&
+            nativeApi_->retireRoutingRulesForTunnel(interfaceLuid);
+    } catch (...) { return false; }
 }
 
 bool WindowsWireGuardWfpLeakGuard::setInversePolicy(const bool enabled,
@@ -6692,18 +7850,31 @@ bool WindowsWireGuardWfpLeakGuard::setInversePolicy(const bool enabled,
     return observed;
 }
 
+namespace {
+
+std::vector<std::vector<std::uint8_t>> resolveApplicationIdentities(IWindowsWfpNativeApi& native,
+    const std::vector<std::string>& executables)
+{
+    std::vector<std::vector<std::uint8_t>> applications;
+    for (const auto& executable : executables) {
+        auto application = native.applicationIdForExecutable(executable);
+        // A missing image grants no selector. Several saved Squirrel paths
+        // can also converge on one current image across an upgrade.
+        if (!application || application->empty() || application->size() > 8192U ||
+            std::ranges::find(applications, *application) != applications.end()) continue;
+        applications.push_back(std::move(*application));
+    }
+    return applications;
+}
+
+} // namespace
+
 bool WindowsWireGuardWfpLeakGuard::stageDormantPolicy(const SplitTunnelPolicy& policy,
     const std::vector<WireGuardIpPrefix>& learned)
 {
     const std::lock_guard lock(mutex_);
     if (!selectivePolicyStopped_.load(std::memory_order_acquire) || !isValidSplitTunnelPolicy(policy)) return false;
-    std::vector<std::vector<std::uint8_t>> applications;
-    for (const auto& executable : policy.executables) {
-        auto application = nativeApi_->applicationIdForExecutable(executable);
-        if (!application || application->empty() || application->size() > 8192U ||
-            std::ranges::find(applications, *application) != applications.end()) return false;
-        applications.push_back(std::move(*application));
-    }
+    auto applications = resolveApplicationIdentities(*nativeApi_, policy.executables);
     std::vector<WireGuardIpPrefix> prefixes;
     const auto append = [&](const WireGuardIpPrefix& prefix) {
         if (std::ranges::find(prefixes, prefix) == prefixes.end()) prefixes.push_back(prefix);
@@ -6745,20 +7916,13 @@ bool WindowsWireGuardWfpLeakGuard::setApplicationPolicy(const SplitTunnelMode mo
     const std::lock_guard lock(mutex_);
     if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
     if ((mode != SplitTunnelMode::Off && mode != SplitTunnelMode::Include && mode != SplitTunnelMode::Exclude) ||
-        (mode == SplitTunnelMode::Off && !executables.empty()) || executables.size() > 100U) return false;
-    std::vector<std::vector<std::uint8_t>> applications;
-    for (const auto& executable : executables) {
-        if (!isValidSplitTunnelExecutable(executable)) return false;
-        auto application = nativeApi_->applicationIdForExecutable(executable);
-        if (!application || application->empty() || application->size() > 8192U ||
-            std::ranges::find(applications, *application) != applications.end()) return false;
-        applications.push_back(std::move(*application));
-    }
+        (mode == SplitTunnelMode::Off && !executables.empty()) || executables.size() > MaximumSplitTunnelExecutables ||
+        !std::ranges::all_of(executables, isValidSplitTunnelExecutable)) return false;
     // Stage only. setInversePolicy publishes addresses and these executable
     // identities together, so crash recovery never deletes one selector kind
     // while waiting for the other to be rebuilt from the durable authority.
+    pendingApplications_ = resolveApplicationIdentities(*nativeApi_, executables);
     pendingApplicationsMode_ = mode;
-    pendingApplications_ = std::move(applications);
     return true;
 }
 
@@ -6816,12 +7980,12 @@ bool WindowsWireGuardWfpLeakGuard::setProtectionPersistence(const bool persisten
     try {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
+        if (persistent && !nativeApi_->setSessionOnlyPolicyLifetime(false)) return false;
         if (selectivePolicyRestorationPending_.load(std::memory_order_acquire) &&
             !blockingInterrupted_.load(std::memory_order_acquire))
             return !persistent && !blockingEnabled_ && releaseBootstrapGlobalPolicyLocked();
-        if (selectivePolicyActive() && !blockingInterrupted_.load(std::memory_order_acquire))
-            // Native inverse roles remain persistent independently. Preserve
-            // the owner's ordinary lifetime for authenticated selector Off.
+        if ((selectivePolicyActive() || hasRoutingRules(tunnels_)) && !blockingInterrupted_.load(std::memory_order_acquire))
+            // Preserve the owner's requested lifetime for selector Off.
             return nativeApi_->setProtectionPersistence(persistent);
         // A failed open cleanup may leave cached native protection. Asking
         // its ordinary lifetime setter to migrate that cache would arm a
@@ -6833,6 +7997,11 @@ bool WindowsWireGuardWfpLeakGuard::setProtectionPersistence(const bool persisten
 
 bool WindowsWireGuardWfpLeakGuard::setBlockingEnabled(const bool enabled) noexcept
 {
+    return setBlockingEnabled(enabled, !enabled);
+}
+
+bool WindowsWireGuardWfpLeakGuard::setBlockingEnabled(const bool enabled, const bool sessionOnly) noexcept
+{
     if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
     if (!enabled) blockingEnabled_.store(false, std::memory_order_release);
     try {
@@ -6841,6 +8010,8 @@ bool WindowsWireGuardWfpLeakGuard::setBlockingEnabled(const bool enabled) noexce
         const std::lock_guard<std::mutex> lock(mutex_);
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
         if (enabled && blockingInterrupted_.load(std::memory_order_acquire)) return false;
+        if (!nativeApi_->setSessionOnlyPolicyLifetime(sessionOnly)) return false;
+        if (enabled && !blockingEnabled_ && !nativeApi_->setLanDns(std::nullopt)) return false;
         if (selectivePolicyRestorationPending_.load(std::memory_order_acquire) &&
             !blockingInterrupted_.load(std::memory_order_acquire))
             return !enabled && releaseBootstrapGlobalPolicyLocked();
@@ -6858,6 +8029,17 @@ bool WindowsWireGuardWfpLeakGuard::setBlockingEnabled(const bool enabled) noexce
             openPolicyInspectionDeferred_ = false;
             const auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, false, true, inversePrefixes_, applicationsMode_.load(std::memory_order_acquire), applications_);
             return desired && applyDesiredLocked(*desired) && observeDesiredLocked(*desired);
+        }
+        if (hasRoutingRules(tunnels_) && !selectivePolicyStopped_.load(std::memory_order_acquire) &&
+            !blockingInterrupted_.load(std::memory_order_acquire)) {
+            blockingEnabled_.store(enabled, std::memory_order_release);
+            auto next = tunnels_;
+            for (auto& tunnel : next) tunnel.routingNoBlocking = tunnel.routingRulesActive && !enabled;
+            const auto desired = makeWindowsWfpGuardDesiredState(next, {}, true);
+            if (!desired || !applyDesiredLocked(*desired)) return false;
+            tunnels_ = desired->tunnels;
+            globalGuardEnabled_ = desired->globalGuardEnabled;
+            return observeDesiredLocked(*desired);
         }
         if (enabled) {
             if (blockingInterrupted_.load(std::memory_order_acquire)) return false;
@@ -7114,8 +8296,11 @@ bool WindowsWireGuardWfpLeakGuard::releaseFailedNormalPolicy() noexcept
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
         const bool terminal = selectivePolicyStopped_.load(std::memory_order_acquire) ||
             blockingInterrupted_.load(std::memory_order_acquire);
+        if (!terminal && hasRoutingRules(tunnels_)) return false;
         if (terminal && (!nativeApi_->reconcileTunnelDnsProtection({}) ||
-                !nativeApi_->observeTunnelDnsProtection({}))) return false;
+                !nativeApi_->observeTunnelDnsProtection({}) ||
+                !nativeApi_->reconcileTunnelIpv6Protection({}, {}))) return false;
+        if (terminal) ipv6LimitedPayloads_.clear();
         if (selectivePolicyRestorationPending_.load(std::memory_order_acquire) &&
             !blockingInterrupted_.load(std::memory_order_acquire)) return !blockingEnabled_ && releaseBootstrapGlobalPolicyLocked();
         if (selectivePolicyActive() && !blockingInterrupted_.load(std::memory_order_acquire)) {
@@ -7151,6 +8336,12 @@ WindowsWfpProtectionObservation WindowsWireGuardWfpLeakGuard::observeProtectionP
         waitSpan.finish();
         diagnostics::DiagnosticSpan holdSpan(diagnostics::SpanPhase::WfpLockHold);
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return WindowsWfpProtectionObservation::Unknown;
+        if (hasRoutingRules(tunnels_) && !blockingInterrupted_.load(std::memory_order_acquire)) {
+            const auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, true);
+            if (!desired || !nativeApi_->observeExactly(*desired)) return WindowsWfpProtectionObservation::Unknown;
+            return desired->globalGuardEnabled ? WindowsWfpProtectionObservation::Protected
+                                               : WindowsWfpProtectionObservation::OwnedOpen;
+        }
         if (selectivePolicyActive() && !blockingInterrupted_.load(std::memory_order_acquire)) {
             const auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, false, true, inversePrefixes_, applicationsMode_.load(std::memory_order_acquire), applications_);
             if (!desired || !nativeApi_->observeExactly(*desired)) return WindowsWfpProtectionObservation::Unknown;
@@ -7195,7 +8386,12 @@ bool WindowsWireGuardWfpLeakGuard::observeInverseProtection() noexcept
 {
     try {
         const std::lock_guard lock(mutex_);
-        if (blockingInterrupted_.load(std::memory_order_acquire) || !selectivePolicyActive()) return false;
+        if (blockingInterrupted_.load(std::memory_order_acquire)) return false;
+        if (hasRoutingRules(tunnels_) && !selectivePolicyStopped_.load(std::memory_order_acquire)) {
+            const auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, true);
+            return desired && observeDesiredLocked(*desired);
+        }
+        if (!selectivePolicyActive()) return false;
         const auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, false, true, inversePrefixes_, applicationsMode_.load(std::memory_order_acquire), applications_);
         return desired && observeDesiredLocked(*desired);
     } catch (...) { return false; }
@@ -7208,8 +8404,11 @@ bool WindowsWireGuardWfpLeakGuard::disableGlobalGuard() noexcept
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
         const bool terminal = selectivePolicyStopped_.load(std::memory_order_acquire) ||
             blockingInterrupted_.load(std::memory_order_acquire);
+        if (!terminal && hasRoutingRules(tunnels_)) return false;
         if (terminal && (!nativeApi_->reconcileTunnelDnsProtection({}) ||
-                !nativeApi_->observeTunnelDnsProtection({}))) return false;
+                !nativeApi_->observeTunnelDnsProtection({}) ||
+                !nativeApi_->reconcileTunnelIpv6Protection({}, {}))) return false;
+        if (terminal) ipv6LimitedPayloads_.clear();
         if (selectivePolicyRestorationPending_.load(std::memory_order_acquire) &&
             !blockingInterrupted_.load(std::memory_order_acquire)) return !blockingEnabled_ && releaseBootstrapGlobalPolicyLocked();
         if (selectivePolicyActive() && !blockingInterrupted_.load(std::memory_order_acquire)) {

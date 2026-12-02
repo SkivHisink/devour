@@ -117,6 +117,8 @@ makeTrafficJournalClientFactory();
 #endif
 
 #ifdef _WIN32
+[[nodiscard]] agent::LocalAgentCapabilities readApplicationRoutingCapabilities();
+
 // Separate authenticated policy transport. Include is admitted even while the
 // VPN is disconnected, so selected destinations are blocked before Start.
 // Explicit Off also reconciles full-tunnel intent after settings loss. The

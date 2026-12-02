@@ -38,10 +38,15 @@ public:
         Run run = {});
 
     [[nodiscard]] failover::TunnelAgentCapabilities capabilities() const override;
+    [[nodiscard]] failover::CandidatePreference candidatePreference(
+        const failover::Candidate& candidate) const override;
     [[nodiscard]] failover::TunnelPrepareResult prepare(
+        const failover::Candidate& candidate) override;
+    [[nodiscard]] failover::TunnelPrepareResult prepareForRecovery(
         const failover::Candidate& candidate) override;
     [[nodiscard]] failover::StandbySupportStatus standbySupport(
         const failover::Candidate& candidate) const override;
+    [[nodiscard]] failover::ServiceStandbyDiscovery discoverServiceStandby() override;
     [[nodiscard]] failover::TunnelPrepareResult prepareStandby(
         const failover::Candidate& candidate) override;
     [[nodiscard]] failover::TunnelPromotionResult promoteStandby(
@@ -54,9 +59,11 @@ public:
         failover::TunnelHandle handle) override;
     void drain(failover::TunnelHandle handle) override;
     void destroy(failover::TunnelHandle handle) override;
+    [[nodiscard]] bool destroyForRecovery(failover::TunnelHandle handle) override;
     [[nodiscard]] bool dropStandby(failover::TunnelHandle handle) override;
     [[nodiscard]] failover::HealthSnapshot health(
         failover::TunnelHandle handle) override;
+    void requestStandbyEgressProof(failover::TunnelHandle handle) override;
     [[nodiscard]] failover::PathState pathState(
         failover::TunnelHandle handle) const override;
     [[nodiscard]] std::vector<failover::TunnelDescriptor> tunnels() const override;
@@ -68,6 +75,7 @@ public:
         bool retainPrimary, bool protectedState) override;
 
 private:
+    [[nodiscard]] bool destroyGuarded(failover::TunnelHandle handle, bool recovery);
     [[nodiscard]] Permit begin(
         std::string_view boundary, const failover::Candidate* candidate,
         bool cleanup) const noexcept;
@@ -77,8 +85,9 @@ private:
         const Permit& permit, const std::function<void()>& mutation) const;
     [[nodiscard]] std::optional<failover::Candidate> candidateForHandle(
         failover::TunnelHandle handle) const noexcept;
+    using Prepare = failover::TunnelPrepareResult (failover::IMultiTunnelAgent::*)(const failover::Candidate&);
     [[nodiscard]] failover::TunnelPrepareResult prepareGuarded(
-        const failover::Candidate& candidate, bool standby);
+        const failover::Candidate& candidate, std::string_view boundary, Prepare prepare);
 
     std::unique_ptr<failover::IMultiTunnelAgent> inner_;
     Begin begin_;

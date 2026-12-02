@@ -5,6 +5,7 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
 #include "agent/windows/WindowsForeignVpnInventory.h"
 #include "agent/windows/WindowsDirectLanPolicy.h"
+#include "agent/windows/WindowsLanDns.h"
 #include <fwpmu.h>
 
 #include <array>
@@ -93,6 +94,19 @@ enum class WindowsWfpGuardFilterRole : std::uint8_t {
     ApplicationLoopbackIpv6,
     ApplicationDhcpIpv4,
     ApplicationDhcpIpv6,
+    RoutingDirectIpv4,
+    RoutingDirectResponseIpv4,
+    RoutingDirectDnsBlockIpv4,
+    RoutingProxyBlockIpv4,
+    RoutingProxyBlockIpv6,
+    RoutingProxyTunnelIpv4,
+    RoutingProxyTunnelIpv6,
+    RoutingProxyResponseIpv4,
+    RoutingProxyResponseIpv6,
+    RoutingBlockIpv4,
+    RoutingBlockIpv6,
+    RoutingFallbackBlockIpv4,
+    RoutingFallbackBlockIpv6,
     // Legacy roles retain their numbering, keys and ownership tags. Inverse
     // roles require capability admission and carry the complete IPv6 prefix
     // in ownership schema 4; exact-container cleanup can retire stale actions.
@@ -176,6 +190,17 @@ struct WindowsWfpGuardTunnel {
     // Another owner supplies the endpoint permit: RAWG0005 uses its exact
     // app-id dynamic permit; userspace payload legs reference a durable lease.
     bool agentManagedEndpoint{false};
+    // Routing rules use the full guard while this leg is live, including
+    // while Direct routes have yet to earn their underlay permit.
+    bool routingRulesActive{false};
+    bool routingLanAccess{false};
+    bool routingNoBlocking{false};
+    std::uint64_t routingDirectUnderlayLuid{0U};
+    std::vector<WireGuardIpPrefix> routingDirect;
+    std::vector<WireGuardIpPrefix> routingProxy;
+    std::vector<WindowsRoutingRuleBlock> routingBlock;
+    std::uint64_t endpointUnderlayLuid{0U};
+    std::vector<std::uint8_t> endpointApplicationId;
 
     [[nodiscard]] bool operator==(
         const WindowsWfpGuardTunnel&) const noexcept = default;
@@ -219,7 +244,8 @@ makeWindowsWfpForeignSplitPermits(const WindowsForeignVpnInventory& inventory,
     std::span<const WindowsWfpForeignApplication> openVpnApplications);
 
 [[nodiscard]] std::optional<std::vector<WindowsWfpGuardFilter>>
-makeWindowsWfpDirectLanPermits(const WindowsDirectLanPolicy& policy);
+makeWindowsWfpDirectLanPermits(const WindowsDirectLanPolicy& policy, bool routingRules = false,
+    bool routedPrivate = false);
 
 // Independent, process-owned UDP/TCP-53 policy for a tunnel-default DNS path.
 // Only payload tunnel interfaces and local loopback DNS are permitted; no
@@ -230,6 +256,18 @@ makeWindowsWfpDirectLanPermits(const WindowsDirectLanPolicy& policy);
 [[nodiscard]] std::optional<std::vector<WindowsWfpGuardFilter>>
 makeWindowsWfpTunnelDnsProtection(std::span<const WindowsWfpGuardTunnel> tunnels);
 
+[[nodiscard]] std::optional<std::vector<WindowsWfpGuardFilter>>
+makeWindowsWfpTunnelIpv6Protection(std::span<const WindowsWfpGuardTunnel> tunnels,
+    std::span<const std::uint64_t> limitedPayloads);
+
+struct WindowsWfpLanDnsCaller {
+    std::vector<std::uint8_t> applicationId;
+    std::vector<std::uint8_t> userSecurityDescriptor;
+};
+
+[[nodiscard]] std::optional<std::vector<WindowsWfpGuardFilter>>
+makeWindowsWfpLanDnsPermits(const WindowsLanDnsBinding&, std::span<const WindowsWfpLanDnsCaller>);
+
 // The policy model describes the historical durable representation. Normal
 // mode projects every filter (including LAN blocks) into a process-owned BFE
 // session; only an explicitly selected Strict/legacy mode retains persistence.
@@ -239,7 +277,8 @@ makeWindowsWfpTunnelDnsProtection(std::span<const WindowsWfpGuardTunnel> tunnels
 // An explicit Strict choice or retained reconnect keeps its BLOCK lifetime
 // even when a neighbour's independently proven permits are dynamic.
 [[nodiscard]] bool windowsWfpGuardPersistentLifetime(
-    bool strictRequested, std::span<const WindowsWfpGuardFilter> coexistence) noexcept;
+    bool strictRequested, std::span<const WindowsWfpGuardFilter> coexistence,
+    bool sessionOnly = false, bool inverseMode = false) noexcept;
 
 // The complete proof is computed before this atomic supplemental-permit swap.
 // A transient native failure preserves the existing owned blocking policy.
@@ -528,12 +567,22 @@ windowsWfpGuardOwnershipTagBuffer(
 
 class IWindowsWfpNativeApi {
 public:
+    [[nodiscard]] virtual bool supportsStandbyProbeGuard() const noexcept { return false; }
+    [[nodiscard]] virtual bool installStandbyProbeGuard(std::uint64_t,
+        std::span<const WireGuardIpAddress>) noexcept { return false; }
+    [[nodiscard]] virtual bool observeStandbyProbeGuard(std::uint64_t) noexcept { return false; }
+    [[nodiscard]] virtual bool removeStandbyProbeGuard(std::uint64_t) noexcept { return true; }
     [[nodiscard]] virtual bool reconcileTunnelDnsProtection(
         std::span<const WindowsWfpGuardTunnel>) noexcept { return true; }
     [[nodiscard]] virtual bool observeTunnelDnsProtection(
         std::span<const WindowsWfpGuardTunnel>) noexcept { return true; }
+    [[nodiscard]] virtual bool reconcileTunnelIpv6Protection(std::span<const WindowsWfpGuardTunnel>,
+        std::span<const std::uint64_t> limitedPayloads) noexcept { return limitedPayloads.empty(); }
+    [[nodiscard]] virtual bool observeTunnelIpv6Protection() noexcept { return true; }
     [[nodiscard]] virtual std::optional<std::vector<std::uint8_t>> applicationIdForExecutable(
         std::string_view) noexcept { return std::nullopt; }
+    [[nodiscard]] virtual std::optional<std::vector<std::uint8_t>> currentApplicationId() noexcept
+    { return std::nullopt; }
     [[nodiscard]] virtual bool setDirectLanChoice(
         const std::optional<WireGuardEndpoint>& endpoint, bool choiceUnavailable = false) noexcept
     { (void)choiceUnavailable; return !endpoint; }
@@ -557,6 +606,7 @@ public:
     { return retireStoppedOwnerReleaseAfterCleanup() && resetBlockingInterruptionAfterCleanup(); }
     [[nodiscard]] virtual bool setProtectionPersistence(bool) noexcept
     { return true; }
+    [[nodiscard]] virtual bool setSessionOnlyPolicyLifetime(bool) noexcept { return true; }
     // Bring policy to `desired` plus any durably retained LAN CIDR blocks in
     // one transaction within the current lifetime. An explicit mode handoff
     // uses a temporary dynamic deny barrier between BFE sessions. Only
@@ -576,6 +626,7 @@ public:
     [[nodiscard]] virtual bool reconcileAuthorizedSelectorPolicyAtomically(
         const WindowsWfpGuardDesiredState& desired, bool createIfAbsent = true) noexcept
     { return reconcileAtomically(desired, createIfAbsent); }
+    [[nodiscard]] virtual bool updateRoutingRulesAtomically(WindowsWfpGuardTunnel) noexcept { return false; }
 
     [[nodiscard]] virtual bool observeExactly(
         const WindowsWfpGuardDesiredState& desired) noexcept = 0;
@@ -607,6 +658,8 @@ public:
     // Bootstrap has not authenticated the durable selector configuration yet.
     // Opening the global guard cannot revoke those independent BLOCK roles.
     [[nodiscard]] virtual bool removeOwnedGlobalBlocks() noexcept { return false; }
+    // A recovered network journal is exact authority for this leg's selectors.
+    [[nodiscard]] virtual bool retireRoutingRulesForTunnel(std::uint64_t) noexcept { return true; }
     // The proof covers exactly the remover's global-only scope. Selected
     // BLOCK roles may remain and never make this proof a full release proof.
     [[nodiscard]] virtual bool observeOwnedGlobalBlocksAbsent() noexcept { return false; }
@@ -641,6 +694,8 @@ public:
     [[nodiscard]] virtual std::optional<bool> inversePolicyPresent() noexcept { return std::nullopt; }
 
     virtual ~IWindowsWfpNativeApi() = default;
+    [[nodiscard]] virtual bool setLanDns(const std::optional<WindowsLanDnsBinding>& binding) noexcept
+    { return !binding; }
 };
 
 // Isolated host boundary for the exact-owned BLOCK absence readback only.
@@ -654,19 +709,40 @@ public:
     virtual ~IWindowsWfpOwnedBlockProof() = default;
 };
 
+// Native inventory and projection boundary for an isolated coexistence test.
+// Production reads the network and publishes through the WFP engine directly.
+class IWindowsWfpCoexistenceTestApi : public IWindowsWfpOwnedBlockProof {
+public:
+    [[nodiscard]] virtual WindowsForeignVpnInventoryError refreshCoexistence(
+        const WindowsWfpGuardDesiredState&) noexcept = 0;
+    [[nodiscard]] virtual bool releaseGlobalBlocks() noexcept = 0;
+    [[nodiscard]] virtual bool applyProjection(const WindowsWfpGuardDesiredState&) noexcept = 0;
+};
+
 class WindowsSystemWfpNativeApi final
     : public IWindowsWfpNativeApi {
 public:
+    [[nodiscard]] bool supportsStandbyProbeGuard() const noexcept override;
+    [[nodiscard]] bool installStandbyProbeGuard(std::uint64_t interfaceLuid,
+        std::span<const WireGuardIpAddress> dnsServers) noexcept override;
+    [[nodiscard]] bool observeStandbyProbeGuard(std::uint64_t interfaceLuid) noexcept override;
+    [[nodiscard]] bool removeStandbyProbeGuard(std::uint64_t interfaceLuid) noexcept override;
     [[nodiscard]] bool reconcileTunnelDnsProtection(
         std::span<const WindowsWfpGuardTunnel>) noexcept override;
     [[nodiscard]] bool observeTunnelDnsProtection(
         std::span<const WindowsWfpGuardTunnel>) noexcept override;
+    [[nodiscard]] bool reconcileTunnelIpv6Protection(std::span<const WindowsWfpGuardTunnel>,
+        std::span<const std::uint64_t> limitedPayloads) noexcept override;
+    [[nodiscard]] bool observeTunnelIpv6Protection() noexcept override;
+    [[nodiscard]] bool setLanDns(const std::optional<WindowsLanDnsBinding>&) noexcept override;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> applicationIdForExecutable(
         std::string_view) noexcept override;
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> currentApplicationId() noexcept override;
     explicit WindowsSystemWfpNativeApi(
         std::vector<std::array<std::uint8_t, 16U>> excludedAdapterGuids = {}, bool persistentProtectionRequested = false);
     // No native subscriptions or filters are created by isolated host tests.
     explicit WindowsSystemWfpNativeApi(std::shared_ptr<IWindowsWfpOwnedBlockProof> isolatedProof);
+    void refreshIsolatedCoexistence() noexcept;
     ~WindowsSystemWfpNativeApi() override;
     [[nodiscard]] bool setDirectLanChoice(
         const std::optional<WireGuardEndpoint>& endpoint, bool choiceUnavailable = false) noexcept override;
@@ -681,11 +757,13 @@ public:
     [[nodiscard]] bool resetBlockingInterruptionAfterCleanup() noexcept override;
     [[nodiscard]] bool retireAndResetStoppedOwnerReleaseAfterCleanup() noexcept override;
     [[nodiscard]] bool setProtectionPersistence(bool persistent) noexcept override;
+    [[nodiscard]] bool setSessionOnlyPolicyLifetime(bool sessionOnly) noexcept override;
     [[nodiscard]] bool reconcileAtomically(
         const WindowsWfpGuardDesiredState& desired,
         bool createIfAbsent = true) noexcept override;
     [[nodiscard]] bool reconcileAuthorizedSelectorPolicyAtomically(
         const WindowsWfpGuardDesiredState& desired, bool createIfAbsent = true) noexcept override;
+    [[nodiscard]] bool updateRoutingRulesAtomically(WindowsWfpGuardTunnel) noexcept override;
 
     [[nodiscard]] bool observeExactly(
         const WindowsWfpGuardDesiredState& desired) noexcept override;
@@ -696,6 +774,7 @@ public:
     [[nodiscard]] bool removeOwnedPolicy() noexcept override;
     [[nodiscard]] bool removeOwnedBlocks() noexcept override;
     [[nodiscard]] bool removeOwnedGlobalBlocks() noexcept override;
+    [[nodiscard]] bool retireRoutingRulesForTunnel(std::uint64_t) noexcept override;
     [[nodiscard]] bool observeOwnedGlobalBlocksAbsent() noexcept override;
     [[nodiscard]] bool prepareOpenPolicy(bool createIfAbsent) noexcept override;
     [[nodiscard]] bool prepareGlobalOpenPolicy(bool createIfAbsent) noexcept override;
@@ -727,6 +806,10 @@ public:
     [[nodiscard]] virtual bool arm(const std::filesystem::path& pinnedHelper,
         std::string_view helperSha256, const WireGuardEndpoint&,
         std::uint64_t generation, std::string_view operationId) noexcept = 0;
+    [[nodiscard]] virtual bool armForRoutingRules(const std::filesystem::path& pinnedHelper,
+        std::string_view helperSha256, const WireGuardEndpoint& endpoint,
+        std::uint64_t generation, std::string_view operationId) noexcept
+    { return arm(pinnedHelper, helperSha256, endpoint, generation, operationId); }
     [[nodiscard]] virtual bool observe() noexcept = 0;
     [[nodiscard]] virtual bool remove() noexcept = 0;
     virtual ~IWindowsManagedAwgEndpointPermit() = default;
@@ -776,28 +859,40 @@ public:
     [[nodiscard]] std::optional<std::string> applicationIdDigest() noexcept override;
     [[nodiscard]] bool arm(const std::filesystem::path&, std::string_view,
         const WireGuardEndpoint&, std::uint64_t, std::string_view) noexcept override;
+    [[nodiscard]] bool armForRoutingRules(const std::filesystem::path&, std::string_view,
+        const WireGuardEndpoint&, std::uint64_t, std::string_view) noexcept override;
     [[nodiscard]] bool observe() noexcept override;
     [[nodiscard]] bool remove() noexcept override;
 private:
     struct State;
     std::unique_ptr<State> state_;
+    [[nodiscard]] bool armAtPriority(const std::filesystem::path&, std::string_view,
+        const WireGuardEndpoint&, std::uint64_t, std::string_view, std::uint8_t) noexcept;
 };
 
-// Shadowsocks carries native UDP as well as TCP. These dynamic permits are
+// Shadowsocks uses TCP and UDP. WireGuard uses UDP. These dynamic permits are
 // restricted to one pinned Xray application, physical underlay and peer tuple.
 // The response pair is ALE_AUTH_CONNECT reauthorization, not unsolicited input.
 [[nodiscard]] std::optional<std::vector<WindowsWfpGuardFilter>>
 makeWindowsWfpXrayEndpointPermits(const WireGuardEndpoint& endpoint,
     std::uint64_t underlayLuid, std::span<const std::uint8_t> applicationId,
     SplitTunnelMode directMode = SplitTunnelMode::Off,
-    std::span<const std::uint8_t> serviceIdentity = {});
+    std::span<const std::uint8_t> serviceIdentity = {}, bool udpOnly = false);
+
+[[nodiscard]] std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(
+    std::uint64_t underlayLuid, std::span<const WindowsRoutingRuleBlock> blocks);
 
 class IWindowsXrayEndpointPermit {
 public:
     [[nodiscard]] virtual bool arm(const std::filesystem::path& executable,
         std::string_view expectedSha256, const WireGuardEndpoint& endpoint,
         std::uint64_t underlayLuid, SplitTunnelMode directMode = SplitTunnelMode::Off) noexcept = 0;
+    [[nodiscard]] virtual bool armUdp(const std::filesystem::path&,
+        std::string_view, const WireGuardEndpoint&, std::uint64_t, SplitTunnelMode) noexcept
+    { return false; }
     [[nodiscard]] virtual bool observe() noexcept = 0;
+    [[nodiscard]] virtual bool setLanRoutingBlocks(std::uint64_t,
+        std::span<const WindowsRoutingRuleBlock> blocks) noexcept { return blocks.empty(); }
     [[nodiscard]] virtual bool remove() noexcept = 0;
     virtual ~IWindowsXrayEndpointPermit() = default;
 };
@@ -808,9 +903,15 @@ public:
     ~WindowsXrayEndpointPermit() override;
     [[nodiscard]] bool arm(const std::filesystem::path&, std::string_view,
         const WireGuardEndpoint&, std::uint64_t, SplitTunnelMode directMode = SplitTunnelMode::Off) noexcept override;
+    [[nodiscard]] bool armUdp(const std::filesystem::path&, std::string_view,
+        const WireGuardEndpoint&, std::uint64_t, SplitTunnelMode) noexcept override;
     [[nodiscard]] bool observe() noexcept override;
+    [[nodiscard]] bool setLanRoutingBlocks(std::uint64_t,
+        std::span<const WindowsRoutingRuleBlock>) noexcept override;
     [[nodiscard]] bool remove() noexcept override;
 private:
+    [[nodiscard]] bool armInternal(const std::filesystem::path&, std::string_view,
+        const WireGuardEndpoint&, std::uint64_t, SplitTunnelMode, bool udpOnly) noexcept;
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -820,6 +921,7 @@ class WindowsWireGuardWfpLeakGuard final
 public:
     [[nodiscard]] bool setDirectLanChoice(
         const std::optional<WireGuardEndpoint>& endpoint, bool choiceUnavailable = false) override;
+    [[nodiscard]] bool setLanDns(const std::optional<WindowsLanDnsBinding>&) noexcept;
     [[nodiscard]] bool blockingProtectionRequested() const noexcept override
     { return blockingEnabled() && !selectivePolicyActive(); }
     explicit WindowsWireGuardWfpLeakGuard(
@@ -828,6 +930,8 @@ public:
     [[nodiscard]] bool install(
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) override;
+    [[nodiscard]] bool install(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, bool endpointTcp) override;
 
     [[nodiscard]] bool remove(
         std::uint64_t interfaceLuid) noexcept override;
@@ -840,6 +944,8 @@ public:
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint,
         bool endpointTcp = false) override;
+    [[nodiscard]] bool installWireGuardStandbyTransport(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, std::uint64_t underlayLuid) override;
 
     [[nodiscard]] bool observeEndpointOnly(
         std::uint64_t interfaceLuid,
@@ -856,6 +962,7 @@ public:
     [[nodiscard]] bool armAndObserveGlobalGuard() noexcept;
     [[nodiscard]] bool setProtectionPersistence(bool persistent) noexcept;
     [[nodiscard]] bool setBlockingEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool setBlockingEnabled(bool enabled, bool sessionOnly) noexcept;
     // Before inverse-policy restore, native selective roles may outlive this
     // wrapper. Ordinary open-mode cleanup must preserve them until an atomic
     // authenticated selector publication or explicit owner Stop.
@@ -904,10 +1011,21 @@ public:
     [[nodiscard]] WindowsWfpProtectionObservation observeProtectionPolicy() noexcept;
     [[nodiscard]] std::optional<bool> inversePolicyPresent() noexcept;
     [[nodiscard]] bool observeInverseProtection() noexcept;
+    [[nodiscard]] bool supportsStandbyProbeGuard() const noexcept override
+    { return nativeApi_->supportsStandbyProbeGuard(); }
+    [[nodiscard]] bool installStandbyProbeGuard(std::uint64_t interfaceLuid,
+        std::span<const WireGuardIpAddress> dnsServers) noexcept override
+    { return nativeApi_->installStandbyProbeGuard(interfaceLuid, dnsServers); }
+    [[nodiscard]] bool observeStandbyProbeGuard(std::uint64_t interfaceLuid) noexcept override
+    { return nativeApi_->observeStandbyProbeGuard(interfaceLuid); }
+    [[nodiscard]] bool removeStandbyProbeGuard(std::uint64_t interfaceLuid) noexcept override
+    { return nativeApi_->removeStandbyProbeGuard(interfaceLuid); }
     [[nodiscard]] bool installAgentManagedTunnel(std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) override;
     [[nodiscard]] bool observeAgentManagedTunnel(std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) override;
+    [[nodiscard]] bool setSessionIpv6Protection(std::uint64_t interfaceLuid, bool limited) noexcept override;
+    [[nodiscard]] bool observeSessionIpv6Protection() noexcept override;
     [[nodiscard]] bool installAgentManagedEndpointOnly(std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) override;
     [[nodiscard]] bool observeAgentManagedEndpointOnly(std::uint64_t interfaceLuid,
@@ -925,6 +1043,16 @@ public:
     [[nodiscard]] bool releaseLanPolicy() noexcept override;
     [[nodiscard]] bool setBypass(std::uint64_t interfaceLuid,
         const std::vector<WireGuardIpPrefix>& prefixes) override;
+    [[nodiscard]] bool setRoutingRules(std::uint64_t interfaceLuid,
+        const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+        const std::vector<WindowsRoutingRuleBlock>& block, std::uint64_t directUnderlayLuid = 0U,
+        bool active = true, bool lanAccess = false) override;
+    [[nodiscard]] bool routingRulesPublicationStopped() const noexcept override
+    { return connectionProtectionStopped() || blockingInterrupted_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool updateRoutingRules(std::uint64_t, const std::vector<WireGuardIpPrefix>& direct,
+        const std::vector<WireGuardIpPrefix>& proxy, const std::vector<WindowsRoutingRuleBlock>& block,
+        std::uint64_t underlay, bool lan) override;
+    [[nodiscard]] bool retireRoutingRulesForStop(std::uint64_t interfaceLuid) noexcept override;
     [[nodiscard]] bool setInversePolicy(bool enabled,
         const std::vector<WireGuardIpPrefix>& prefixes) override;
     [[nodiscard]] bool setApplicationPolicy(SplitTunnelMode mode,
@@ -942,6 +1070,9 @@ private:
         selectivePolicyConfigured(); }
     [[nodiscard]] bool installAgentManaged(std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint, bool endpointOnly);
+    [[nodiscard]] bool installEndpointOnlyInternal(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, bool endpointTcp, std::uint64_t underlayLuid,
+        std::vector<std::uint8_t> applicationId);
     [[nodiscard]] bool observeAgentManaged(std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint, bool endpointOnly);
     [[nodiscard]] bool applyDesiredLocked(const WindowsWfpGuardDesiredState& desired,
@@ -957,6 +1088,7 @@ private:
     mutable std::mutex mutex_;
     std::mutex openInspectionModeMutex_;
     std::vector<WindowsWfpGuardTunnel> tunnels_;
+    std::vector<std::uint64_t> ipv6LimitedPayloads_;
     // A selector transaction can commit before independent DNS withdrawal
     // fails. Its retry must finish DNS reconciliation even with unchanged mode.
     bool tunnelDnsReconciliationPending_{false};

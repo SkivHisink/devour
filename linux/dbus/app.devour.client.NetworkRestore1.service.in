@@ -1,0 +1,6 @@
+[D-BUS Service]
+Name=app.devour.client.NetworkRestore1
+# Require the systemd service sandbox and its separate cgroup.
+Exec=/bin/false
+User=root
+SystemdService=devour-network-restore.service

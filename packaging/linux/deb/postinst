@@ -2,6 +2,45 @@
 set -e
 
 unit='devour-vpn-agent.service'
+ready_record='/run/devour-network-ownership/startup-ready-v1'
+agent_image='@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent'
+agent_pin='@DEVOUR_LINUX_AGENT_EXPECTED_SHA256@'
+
+agent_state() {
+    timeout 2s systemctl --system show "$unit" --all --property=ActiveState,InvocationID,MainPID
+}
+
+agent_ready() {
+    attempt=0
+    while [ "$attempt" -lt 25 ]; do
+        state=$(agent_state) || return 1
+        active=$(printf '%s\n' "$state" | sed -n 's/^ActiveState=//p')
+        [ "$active" = active ] || [ "$active" = activating ] || return 1
+        pid=$(printf '%s\n' "$state" | sed -n 's/^MainPID=//p')
+        invocation=$(printf '%s\n' "$state" | sed -n 's/^InvocationID=//p')
+        if [ "$active" = active ] && [ -f "$ready_record" ] && [ ! -L "$ready_record" ] &&
+            printf '%s\n%s\n' "$pid" "$invocation" | cmp -s - "$ready_record"; then
+            case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+            case "$invocation" in ''|*[!0-9a-f]*) return 1 ;; esac
+            [ "${#invocation}" -eq 32 ] || return 1
+            [ "$(readlink "/proc/$pid/exe")" = "$agent_image" ] || return 1
+            if [ -n "$agent_pin" ]; then
+                checksum=$(sha256sum "/proc/$pid/exe") || return 1
+                [ "${checksum%% *}" = "$(printf '%s' "$agent_pin" | tr '[:upper:]' '[:lower:]')" ] || return 1
+            fi
+            # Get the already registered bus owner without activating an
+            # inactive or Failed service as a side effect of this check.
+            owner=$(timeout 2s busctl --system --auto-start=no call org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s \
+                app.devour.client.Agent1) || return 1
+            [ "$owner" = "u $pid" ] && [ "$(agent_state)" = "$state" ]
+            return
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
+}
 
 if [ "${1:-}" = 'configure' ]; then
     # polkit 0.105 (e.g. Ubuntu 22.04) has no JavaScript rules: give it the same
@@ -23,11 +62,43 @@ if [ "${1:-}" = 'configure' ]; then
     fi
 
     if [ -d /run/systemd/system ]; then
-        systemctl --system daemon-reload >/dev/null || true
+        if [ ! -d /var/lib/devour-vpn ]; then
+            install -d -m 0700 /var/lib/devour-vpn
+        fi
+        # Reload while fenced. A configure failure can be retried safely,
+        # and postrm clears the owned drop-in on rollback or removal.
+        timeout 5s systemctl --system daemon-reload >/dev/null
+        fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+        condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+        expected=$(printf '[Unit]\n%s' "$condition")
+        if [ -e "$fence" ] || [ -L "$fence" ]; then
+            if ! [ -f "$fence" ] || [ -L "$fence" ]; then
+                echo 'Devour configure could not verify the activation fence.' >&2
+                exit 49
+            fi
+            content=$(cat -- "$fence")
+            signature=$(printf '%s\n# Devour preinst dpkg pid=' "$expected")
+            pid=${content#"$signature"}
+            case "$pid" in
+                ''|0|*[!0-9]*) owned_fence=$expected ;;
+                *) owned_fence="$signature$pid" ;;
+            esac
+            if ! printf '%s\n' "$owned_fence" | cmp -s - "$fence"; then
+                echo 'Devour configure could not verify the activation fence.' >&2
+                exit 49
+            fi
+            rm -- "$fence"
+        fi
+        timeout 5s systemctl --system daemon-reload >/dev/null
         if [ -n "${2:-}" ]; then
+            deb-systemd-invoke stop devour-network-restore.service >/dev/null || true
             deb-systemd-invoke restart "$unit" >/dev/null || true
         else
             deb-systemd-invoke start "$unit" >/dev/null || true
+        fi
+        if ! agent_ready; then
+            echo 'Devour configure did not establish installed agent readiness. Inspect systemctl status devour-vpn-agent and journalctl -u devour-vpn-agent, then run sudo dpkg --configure devour.' >&2
+            exit 54
         fi
     fi
 fi

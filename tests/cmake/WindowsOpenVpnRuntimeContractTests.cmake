@@ -24,6 +24,7 @@ endfunction()
 
 read_required("src/agent/windows/WindowsOpenVpnRuntime.h" runtime_header)
 read_required("src/agent/windows/WindowsOpenVpnRuntime.cpp" runtime_source)
+read_required("src/agent/windows/WindowsUserspaceRuntimeSupport.cpp" process_support)
 read_required("src/agent/windows/WindowsOpenVpnLogReadiness.h" readiness_header)
 read_required("src/agent/windows/WindowsOpenVpnLogReadiness.cpp" readiness_source)
 read_required("tests/unit/WindowsOpenVpnLogReadinessTests.cpp" readiness_tests)
@@ -36,7 +37,7 @@ read_required("scripts/fetch-windows-openvpn-engine.ps1" fetch_source)
 read_required("cmake/ProtocolEnginePins.cmake" pins_source)
 read_required("CMakeLists.txt" cmake_source)
 
-set(runtime_contract "${runtime_header}${runtime_source}")
+set(runtime_contract "${runtime_header}${runtime_source}${process_support}")
 require_contains("${runtime_contract}" "Windows OpenVPN runtime"
     WindowsOpenVpnBootstrapLuid
     windowsOpenVpnAdapterGuid
@@ -48,6 +49,9 @@ require_contains("${runtime_contract}" "Windows OpenVPN runtime"
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    JOB_OBJECT_UILIMIT_HANDLES
+    "createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::ExistingAdapter"
+    holdWindowsVerifiedImage
     CREATE_SUSPENDED
     "--config stdin --service"
     WindowsOpenVpnLanInterfaceAlias
@@ -77,7 +81,7 @@ require_contains("${runtime_contract}" "OpenVPN bounded failure diagnostics"
     WindowsOpenVpnStartFailure
     WindowsOpenVpnFailureLog
     lastStartFailure
-    "const auto nativeError = GetLastError()"
+    "const auto nativeError = creation.systemError"
     "WindowsOpenVpnStartStage::CreateProcess, nativeError"
     "const auto primaryError = processApi_->lastStartError()"
     "failure.category = record->failureLog.category()"

@@ -22,6 +22,17 @@ namespace {
 constexpr const char* protectedReconnectMessage = QT_TRANSLATE_NOOP("ApplicationController",
     "The VPN service has not confirmed a protected reconnect. Try again or disconnect first.");
 QString toQString(const std::string& value) { return QString::fromUtf8(value.data(),static_cast<qsizetype>(value.size())); }
+void addServerDescription(QVariantMap& row, const profile::ServerDescription& description)
+{
+    if (description.empty()) return;
+    QVariantMap translations;
+    for (const auto& [language, text] : description) {
+        translations.insert(toQString(language), toQString(text));
+    }
+    const auto text = profile::localizedServerDescription(description, QLocale().name().left(2).toLower().toStdString());
+    row.insert(QStringLiteral("description"), QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())));
+    row.insert(QStringLiteral("descriptionTranslations"), std::move(translations));
+}
 std::string_view publicProtocolCode(std::string_view executableCode) {
     if (const auto* descriptor=agent::findProtocolDescriptor(executableCode)) return descriptor->publicCatalogCode;
     return executableCode=="WireGuard" ? std::string_view{"wireguard"} : std::string_view{};
@@ -169,6 +180,17 @@ QString RuntimePresentationView::startUnavailableReason() const
     // This describes the same admission gates as canStart(), rather than
     // mistaking a cached profile for permission to start a new connection.
     // Existing tunnels and activation retain their own status and actions.
+    if (runtime_.serviceStopCleanupPending()) {
+        switch (runtime_.desktopOwnerStopCleanup_) {
+        case agent::OwnerStopCleanup::EmergencySweepCompleted:
+            return tr("Emergency network cleanup finished. The VPN service is completing the Stop.");
+        case agent::OwnerStopCleanup::EmergencySweepFailed:
+            return tr("The VPN service could not finish emergency cleanup.");
+        case agent::OwnerStopCleanup::None:
+        case agent::OwnerStopCleanup::Retrying:
+            return tr("The VPN service is finishing cleanup.");
+        }
+    }
     if (runtime_.canStart() || runtime_.canRetry() || runtime_.online() || runtime_.busy() ||
         runtime_.clientNeedsAccessKey() || runtime_.clientRecoverable()) return {};
 
@@ -212,6 +234,9 @@ QString RuntimePresentationView::startUnavailableReason() const
 
 QString RuntimePresentationView::protectionRecoveryMessage() const
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (const auto failure = runtime_.linuxNetworkRestoreFailureMessage(); !failure.isEmpty()) return failure;
+#endif
     switch (runtime_.protectionRecoveryMessage_) {
     case ClientOrchestrator::RecoveryMessage::None: return {};
     case ClientOrchestrator::RecoveryMessage::Unverified:
@@ -236,7 +261,12 @@ QString RuntimePresentationView::protectionRecoveryMessage() const
 
 QString RuntimePresentationView::homeActionError() const
 {
+    if (runtime_.serviceStopCleanupPending()) return tr("Stopped, finishing cleanup");
     if (runtime_.homeActionErrorCode_.isEmpty()) return {};
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("linux_startup_recovery_failed"))
+        return ClientOrchestrator::linuxStartupRecoveryFailureMessage();
+#endif
     if (runtime_.homeActionErrorCode_ == QStringLiteral("service_stop_unconfirmed")) return serviceDisconnectError();
     if (runtime_.homeActionErrorCode_ == QStringLiteral("invalid_access_key"))
         return tr("That key is incomplete or mistyped.");
@@ -275,6 +305,12 @@ QString RuntimePresentationView::homeActionError() const
     if (runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_update_failed") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_invalid"))
         return tr("Could not update the exceptions. Connect again.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("application_split_protocol_unavailable"))
+        return tr("Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("application_split_amneziawg_unsupported"))
+        return tr("This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("routing_rule_network_unsupported"))
+        return tr("WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_applies_on_reconnect"))
         return tr(protectedReconnectMessage);
     if (runtime_.homeActionErrorCode_ == QStringLiteral("exit_applies_on_reconnect"))
@@ -375,7 +411,19 @@ QString RuntimePresentationView::homeActionError() const
 QVariantList RuntimePresentationView::entryServers() const
 {
     if (!runtime_.retainedOperatorServers_.empty() &&
-        (runtime_.poolSourceActive_ || runtime_.poolConnectionPending() || runtime_.awaitingConfiguredAgent_)) return runtime_.retainedOperatorServers_;
+        (runtime_.poolSourceActive_ || runtime_.poolConnectionPending() || runtime_.awaitingConfiguredAgent_)) {
+        auto servers = runtime_.retainedOperatorServers_;
+        const auto language = QLocale().name().left(2).toLower();
+        for (auto& value : servers) {
+            auto row = value.toMap();
+            const auto translations = row.value(QStringLiteral("descriptionTranslations")).toMap();
+            if (translations.isEmpty()) continue;
+            row.insert(QStringLiteral("description"),
+                translations.value(language, translations.value(QStringLiteral("en"))));
+            value = std::move(row);
+        }
+        return servers;
+    }
     // A configured client shows only what the signed profile for the user's
     // key contains; before activation that is nothing. The unconfigured demo
     // shows its own placeholder plan.
@@ -413,24 +461,23 @@ QVariantList RuntimePresentationView::entryServers() const
             continue;
         }
         seenCodes.push_back(candidate->entryCode);
-        QString displayName;
-        QString city;
+        QVariantMap server{
+            {QStringLiteral("code"), QString::fromStdString(candidate->entryCode)},
+            {QStringLiteral("displayName"), QString{}},
+            {QStringLiteral("city"), QString{}},
+            {QStringLiteral("protocols"), QStringList{QString::fromStdString(protocol)}},
+        };
         if (runtime_.clientLifecycleConfigured()) {
             const auto& labels = runtime_.clientLifecycle_->serviceStarting() && !runtime_.clientLifecycle_->profileReady()
                 ? runtime_.clientLifecycle_->cachedConnectionEntryLabels() : runtime_.clientLifecycle_->connectionEntryLabels();
             if (const auto label = labels.find(candidate->entryCode);
                 label != labels.end()) {
-                displayName = QString::fromStdString(label->second.displayName);
-                city = cityNames::display(QString::fromStdString(label->second.city));
+                server.insert(QStringLiteral("displayName"), QString::fromStdString(label->second.displayName));
+                server.insert(QStringLiteral("city"), cityNames::display(QString::fromStdString(label->second.city)));
+                addServerDescription(server, label->second.description);
             }
         }
-        servers.append(QVariantMap{
-            {QStringLiteral("code"), QString::fromStdString(candidate->entryCode)},
-            {QStringLiteral("displayName"), displayName},
-            {QStringLiteral("city"), city},
-            {QStringLiteral("protocols"),
-             QStringList{QString::fromStdString(protocol)}},
-        });
+        servers.append(std::move(server));
     }
     return servers;
 }
@@ -469,6 +516,7 @@ QVariantMap RuntimePresentationView::exits() const
     }
     const auto& exits = runtime_.clientLifecycle_->exits();
     result.insert(QStringLiteral("busy"), runtime_.clientLifecycle_->exitBusy());
+    result.insert(QStringLiteral("pendingCode"), runtime_.clientLifecycle_->pendingExitCode());
     result.insert(QStringLiteral("error"), runtime_.clientLifecycle_->exitError());
     if (!exits.has_value() || !exits->available || exits->options.empty()) {
         return result;
@@ -488,7 +536,7 @@ QVariantMap RuntimePresentationView::exits() const
                 ++reachable;
             }
         }
-        options.append(QVariantMap{
+        QVariantMap row{
             {QStringLiteral("code"), QString::fromStdString(option.code)},
             {QStringLiteral("region"), QString::fromStdString(option.region)},
             {QStringLiteral("label"), cityNames::display(QString::fromStdString(option.label))},
@@ -496,7 +544,9 @@ QVariantMap RuntimePresentationView::exits() const
             {QStringLiteral("limited"),
                 reachable < static_cast<int>(planEntries.size())},
             {QStringLiteral("locked"), option.locked},
-        });
+        };
+        addServerDescription(row, option.description);
+        options.append(std::move(row));
     }
     result.insert(QStringLiteral("planEntryCount"),
         static_cast<int>(planEntries.size()));
@@ -542,6 +592,12 @@ QString RuntimePresentationView::serviceDisconnectError() const
         return tr("The VPN service has not confirmed disconnection yet. Retrying automatically.");
     case ClientOrchestrator::DisconnectError::RetriesExhausted:
         return tr("Could not confirm VPN cleanup. Automatic retries have stopped. Try Connect again or press Disconnect to retry.");
+#if defined(__linux__) && !defined(__ANDROID__)
+    case ClientOrchestrator::DisconnectError::LinuxStartupRecoveryFailed:
+        return ClientOrchestrator::linuxStartupRecoveryFailureMessage();
+    case ClientOrchestrator::DisconnectError::LinuxRestore:
+        return runtime_.linuxNetworkRestoreFailureMessage();
+#endif
     }
     return {};
 }

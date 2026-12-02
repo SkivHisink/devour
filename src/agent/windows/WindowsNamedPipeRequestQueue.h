@@ -21,9 +21,10 @@ public:
     class Reservation final {
     public:
         Reservation(WindowsNamedPipeRequestQueue& queue, const Clock::time_point deadline,
-            const bool firstProof, const std::function<bool()>& canceled = {}) : queue_(queue)
+            const bool firstProof, const std::function<bool()>& canceled = {},
+            const bool recovery = false) : queue_(queue)
         {
-            Waiter waiter{firstProof, Clock::now()};
+            Waiter waiter{firstProof, recovery, Clock::now()};
             std::unique_lock lock(queue_.mutex_);
             if (waiter.queued >= deadline) return;
             queue_.pending_.push_back(&waiter);
@@ -81,10 +82,13 @@ public:
     }
 
 private:
-    struct Waiter { bool firstProof; Clock::time_point queued; };
+    struct Waiter { bool firstProof; bool recovery; Clock::time_point queued; };
     [[nodiscard]] Waiter* nextLocked() const
     {
         if (pending_.empty()) return nullptr;
+        const auto recovery = std::find_if(pending_.begin(), pending_.end(),
+            [](const Waiter* waiter) { return waiter->recovery; });
+        if (recovery != pending_.end()) return *recovery;
         if (proofBypasses_ < MaximumProofBypasses &&
             Clock::now() - pending_.front()->queued < MaximumFifoWait) {
             const auto proof = std::find_if(pending_.begin(), pending_.end(),

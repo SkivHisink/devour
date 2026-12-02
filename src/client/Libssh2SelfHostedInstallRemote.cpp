@@ -171,14 +171,9 @@ public:
 
     SelfHostedSshCommandReply execute(const QByteArray& command,
         const std::stop_token stop, const std::chrono::seconds budget) override
-    { return executeWithInput(command, {}, stop, budget); }
-
-    SelfHostedSshCommandReply executeWithInput(const QByteArray& command, const QByteArray& input,
-        const std::stop_token stop, const std::chrono::seconds budget) override
     {
         SelfHostedSshCommandReply reply;
-        if (!session_ || command.isEmpty() || command.size() > 128 * 1024 ||
-            input.size() > 2 * 1024 * 1024) return reply;
+        if (!session_ || command.isEmpty() || command.size() > 128 * 1024) return reply;
         const auto deadline = Clock::now() + budget;
         LIBSSH2_CHANNEL* channel = nullptr;
         do {
@@ -197,14 +192,6 @@ public:
         } while (result == LIBSSH2_ERROR_EAGAIN);
         if (result != 0) { close(); return {}; }
         commandStarted_ = true;
-        qsizetype sent = 0;
-        while (sent < input.size()) {
-            if (!live(stop, deadline)) { close(); return {}; }
-            const auto count = libssh2_channel_write_ex(channel, 0, input.constData() + sent,
-                static_cast<std::size_t>(input.size() - sent));
-            if (count > 0) sent += static_cast<qsizetype>(count);
-            else if (count != LIBSSH2_ERROR_EAGAIN || !wait(stop, deadline)) { close(); return {}; }
-        }
         do {
             if (!live(stop, deadline)) { close(); return {}; }
             result = libssh2_channel_send_eof(channel);
@@ -318,55 +305,7 @@ QByteArray encodedPlan(const SelfHostedInstallPlan& plan)
     QJsonObject object{{"schema", 1}, {"ipv4", QString::fromStdString(plan.ipv4)},
         {"sshPort", static_cast<int>(plan.sshPort)}, {"domain", QString::fromStdString(plan.domain).toLower()},
         {"selections", selections}};
-    if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan) {
-        object.insert("mode", "prepared_wireguard_lan");
-        object.insert("deploymentId", QString::fromStdString(plan.serverId));
-        object.insert("entryCode", QString::fromStdString(plan.entryCode));
-        object.insert("enableDefaultIsolation", plan.enableDefaultIsolation);
-    }
     return QJsonDocument(object).toJson(QJsonDocument::Compact).toBase64();
-}
-
-QByteArray preparedCommand(const QByteArray& script, const char* operation, const QByteArray& plan)
-{
-    QByteArray command = "if [ ! -x /usr/bin/python3 ]; then printf '{\"schema\":1,\"prerequisite\":\"python\"}'; exit 0; fi\n";
-    command += "if [ ! -x /usr/bin/timeout ]; then printf '{\"schema\":1,\"prerequisite\":\"tools\"}'; exit 0; fi\n";
-    command += "exec /usr/bin/timeout --signal=TERM --kill-after=5s ";
-    command += std::string_view(operation) == "preflight" ? "25s" : "570s";
-    command += " /usr/bin/python3 -B -c 'exec(__import__(\"base64\").b64decode(\"";
-    command += script.toBase64();
-    command += "\"))' ";
-    command += operation;
-    command += ' ';
-    command += plan;
-    return command;
-}
-
-std::optional<SelfHostedPreparedServer> preparedServer(const QJsonObject& object,
-    const SelfHostedInstallPlan& plan)
-{
-    const auto publicKey = object.value("serverPublicKey").toString().toLatin1();
-    const auto decoded = QByteArray::fromBase64(publicKey, QByteArray::AbortOnBase64DecodingErrors);
-    const auto port = object.value("endpointPort").toInt();
-    if (decoded.size() != 32 || decoded.toBase64() != publicKey ||
-        object.value("controlPort").toDouble() != 8462.0 || port < 1 || port > 65535 ||
-        object.value("endpointPort").toDouble() != port || !object.value("isolationEnabled").isBool()) return {};
-    SelfHostedPreparedServer server{object.value("deploymentId").toString().toStdString(),
-        object.value("entryCode").toString().toStdString(), object.value("controlIpv4").toString().toStdString(),
-        8462U, {}, object.value("endpointIpv4").toString().toStdString(), static_cast<std::uint16_t>(port),
-        object.value("isolationEnabled").toBool()};
-    std::ranges::copy(decoded, server.serverPublicKey.begin());
-    return validSelfHostedPreparedServer(server, plan) ? std::optional(server) : std::nullopt;
-}
-
-std::string prerequisiteCode(const QJsonObject& object)
-{
-    const auto code = object.value("prerequisite").toString();
-    for (const auto* fixed : {"platform", "root", "python", "cryptography", "tools", "systemd", "wg0",
-             "peers", "target_conflict", "control_port", "firewall_conflict", "bundle", "binding_changed", "isolation_guard"}) {
-        if (code == QLatin1String(fixed)) return fixed;
-    }
-    return {};
 }
 
 QByteArray preflightCommand(const SelfHostedInstallPlan& plan)
@@ -425,19 +364,11 @@ Libssh2SelfHostedInstallRemote::Libssh2SelfHostedInstallRemote()
     if (source.open(QIODevice::ReadOnly) && source.size() > 0 && source.size() <= 80 * 1024) {
         installer_ = source.readAll();
     }
-    QFile prepared(QStringLiteral(":/devour/self-hosted/enable-wireguard-lan.py"));
-    if (prepared.open(QIODevice::ReadOnly) && prepared.size() > 0 && prepared.size() <= 80 * 1024)
-        preparedInstaller_ = prepared.readAll();
-    QFile bundle(QStringLiteral(":/devour/self-hosted/local-network-bundle.json.gz"));
-    if (bundle.open(QIODevice::ReadOnly) && bundle.size() > 0 && bundle.size() <= 2 * 1024 * 1024)
-        preparedBundle_ = bundle.readAll();
 }
 
 Libssh2SelfHostedInstallRemote::Libssh2SelfHostedInstallRemote(
-    std::unique_ptr<ISelfHostedInstallSshSession> session, QByteArray embeddedInstaller,
-    QByteArray preparedInstaller, QByteArray preparedBundle)
-    : session_(std::move(session)), installer_(std::move(embeddedInstaller)),
-      preparedInstaller_(std::move(preparedInstaller)), preparedBundle_(std::move(preparedBundle))
+    std::unique_ptr<ISelfHostedInstallSshSession> session, QByteArray embeddedInstaller)
+    : session_(std::move(session)), installer_(std::move(embeddedInstaller))
 {
 }
 
@@ -475,27 +406,6 @@ SelfHostedInstallPreflight Libssh2SelfHostedInstallRemote::preflight(
 {
     preflightAccepted_ = false;
     approvedPlan_.clear();
-    approvedServer_.reset();
-    if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan) {
-        if (!session_ || !matchesConnection(plan) || preparedInstaller_.isEmpty() ||
-            preparedInstaller_.size() > 80 * 1024 || preparedBundle_.isEmpty() ||
-            preparedBundle_.size() > 2 * 1024 * 1024 || stop.stop_requested() ||
-            budget <= std::chrono::seconds::zero()) return {};
-        auto reply = session_->executeWithInput(preparedCommand(preparedInstaller_, "preflight", encodedPlan(plan)),
-            preparedBundle_, stop, budget);
-        if (stop.stop_requested()) return {};
-        const auto object = parseReply(reply);
-        SelfHostedInstallPreflight checks{object.value("supportedPlatform").toBool(),
-            object.value("administrativeAccess").toBool(), object.value("cleanTarget").toBool(),
-            object.value("portsAvailable").toBool(), object.value("approvedBundleAvailable").toBool()};
-        checks.preparedServer = preparedServer(object.value("server").toObject(), plan);
-        checks.preparedWireGuardReady = object.value("preparedWireGuardReady").toBool() && checks.preparedServer.has_value();
-        checks.prerequisite = prerequisiteCode(object);
-        preflightAccepted_ = checks.supportedPlatform && checks.administrativeAccess && checks.cleanTarget &&
-            checks.portsAvailable && checks.approvedBundleAvailable && checks.preparedWireGuardReady;
-        if (preflightAccepted_) { approvedPlan_ = encodedPlan(plan); approvedServer_ = checks.preparedServer; }
-        return checks;
-    }
     if (!session_ || !matchesConnection(plan) || installer_.isEmpty() || installer_.size() > 80 * 1024 ||
         stop.stop_requested() || budget <= std::chrono::seconds::zero()) return {};
     auto reply = session_->execute(preflightCommand(plan), stop, budget);
@@ -516,28 +426,6 @@ SelfHostedInstallReply Libssh2SelfHostedInstallRemote::install(const SelfHostedI
     if (!session_ || !matchesConnection(plan) || !preflightAccepted_ || approvedPlan_ != encodedPlan(plan) ||
         stop.stop_requested() || budget <= std::chrono::seconds::zero()) return {};
     preflightAccepted_ = false;
-    if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan) {
-        const auto server = *approvedServer_;
-        const auto key = QByteArray(reinterpret_cast<const char*>(server.serverPublicKey.data()), 32).toBase64();
-        auto boundPlan = QJsonDocument::fromJson(QByteArray::fromBase64(approvedPlan_)).object();
-        boundPlan.insert("expectedServer", QJsonObject{{"deploymentId", QString::fromStdString(server.deploymentId)},
-            {"entryCode", QString::fromStdString(server.entryCode)}, {"controlIpv4", QString::fromStdString(server.controlIpv4)},
-            {"controlPort", 8462}, {"serverPublicKey", QString::fromLatin1(key)},
-            {"endpointIpv4", QString::fromStdString(server.endpointIpv4)}, {"endpointPort", server.endpointPort},
-            {"isolationEnabled", server.isolationEnabled}});
-        const auto encoded = QJsonDocument(boundPlan).toJson(QJsonDocument::Compact).toBase64();
-        auto reply = session_->executeWithInput(preparedCommand(preparedInstaller_, "install", encoded),
-            preparedBundle_, stop, budget);
-        if (stop.stop_requested()) return {};
-        const auto object = parseReply(reply);
-        const auto installedServer = preparedServer(object.value("server").toObject(), plan);
-        if (!object.value("completed").toBool() || !installedServer || installedServer != approvedServer_ ||
-            object.contains("keys")) return {};
-        SelfHostedInstallReply installed;
-        installed.completed = true;
-        installed.preparedServer = installedServer;
-        return installed;
-    }
     // Base64 is the only variable shell input. The password is used exclusively
     // by libssh2_userauth_password_ex and never enters a command or environment.
     QByteArray command = R"SH(exec /usr/bin/timeout --signal=TERM --kill-after=5s 570s /bin/sh -s <<'DEVOUR_SELF_HOSTED_INSTALLER'
@@ -593,7 +481,6 @@ void Libssh2SelfHostedInstallRemote::close() noexcept
     login_.clear();
     port_ = 0U;
     approvedPlan_.clear();
-    approvedServer_.reset();
 }
 
 } // namespace devour::client

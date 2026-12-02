@@ -48,6 +48,10 @@ $sources = @(
     'tests\android\stubs\android\content\ServiceConnection.java',
     'tests\android\stubs\android\content\Intent.java',
     'tests\android\stubs\android\content\pm\ServiceInfo.java',
+    'tests\android\stubs\android\content\pm\ApplicationInfo.java',
+    'tests\android\stubs\android\content\pm\PackageManager.java',
+    'tests\android\stubs\android\content\pm\PackageInfo.java',
+    'tests\android\stubs\android\content\res\AssetManager.java',
     'tests\android\stubs\android\graphics\drawable\Icon.java',
     'tests\android\stubs\android\net\Network.java',
     'tests\android\stubs\android\net\ConnectivityManager.java',
@@ -100,6 +104,8 @@ $sources = @(
     'android\src\app\devour\client\DevourOpenVpnPacketEngine.java',
     'android\src\app\devour\client\DevourVpnServiceContract.java',
     'android\src\app\devour\client\DevourVpnIpc.java',
+    'android\src\app\devour\client\DevourTrafficJournal.java',
+    'android\src\app\devour\client\DevourRoutingRules.java',
     'android\src\app\devour\client\DevourVpnPlan.java',
     'android\src\app\devour\client\DevourProfileRenewalReason.java',
     'android\src\app\devour\client\DevourHotReservePolicy.java',
@@ -117,6 +123,7 @@ $sources = @(
     'tests\android\java\app\devour\client\DevourVpnDataPlaneContractTests.java',
     'tests\android\java\app\devour\client\DevourVpnServiceContractTests.java'
     'tests\android\java\app\devour\client\DevourVpnIpcContractTests.java'
+    'tests\android\java\app\devour\client\DevourTrafficJournalTests.java'
     'tests\android\java\app\devour\client\DevourHotReserveServiceContractTests.java'
     'tests\android\java\app\devour\client\DevourDiagnosticLogStoreTests.java'
     'tests\android\java\app\devour\client\DevourProfileRenewalContractTests.java'
@@ -256,6 +263,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 & $JavaExecutable -cp $classes app.devour.client.DevourVpnIpcContractTests
 if ($LASTEXITCODE -ne 0) { throw 'Android private VPN Binder/lifetime contracts failed.' }
+& $JavaExecutable -cp $classes app.devour.client.DevourTrafficJournalTests
+if ($LASTEXITCODE -ne 0) { throw 'Android traffic journal contracts failed.' }
 & $JavaExecutable -cp $classes app.devour.client.DevourHotReserveServiceContractTests
 if ($LASTEXITCODE -ne 0) { throw 'Android hot reserve service contracts failed.' }
 & $JavaExecutable -cp $classes app.devour.client.DevourDiagnosticLogStoreTests `

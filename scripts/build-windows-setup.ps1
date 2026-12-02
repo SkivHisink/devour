@@ -13,6 +13,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'High'
 $sourceDirectory = Split-Path -Parent $PSScriptRoot
+# This optional sequential Setup canary is bound to the reviewed 0.4.5
+# payload. DevourSetup.cpp validates the same footer version and MSI name.
+# Current releases use build-windows-msi.ps1 and do not use this wrapper.
 $setupVersion = '0.4.5'
 
 function Get-DevourSetupPin {

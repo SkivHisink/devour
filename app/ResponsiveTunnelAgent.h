@@ -10,12 +10,15 @@
 #include <QEvent>
 #include <QMetaObject>
 #include <QThread>
+#include <QTimer>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -111,8 +114,9 @@ protected:
     bool event(QEvent* event) override
     {
         if (event->type() != QEvent::User) return QObject::event(event);
-        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-            diagnostics::SpanPhase::ResponsiveCompletion, trace_, posted_, diagnostics::SpanClock::now());
+        if (trace_.detail)
+            diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+                diagnostics::SpanPhase::ResponsiveCompletion, trace_, posted_, diagnostics::SpanClock::now());
         loop_.quit();
         return true;
     }
@@ -138,6 +142,7 @@ auto runResponsiveCall(Call&& call, const bool serialize,
     using Result = std::invoke_result_t<Call&>;
     const auto parentTrace = diagnostics::currentRequestTrace;
     const auto parentPurpose = diagnostics::currentRequestPurpose;
+    const auto parentDeadline = diagnostics::currentRequestDeadline;
     auto trace = parentTrace;
     const auto enqueued = diagnostics::SpanClock::now();
     QCoreApplication* const application = QCoreApplication::instance();
@@ -155,6 +160,7 @@ auto runResponsiveCall(Call&& call, const bool serialize,
     std::packaged_task<Result()> task([&]() -> Result {
         const diagnostics::RequestTraceScope traceScope(parentTrace);
         const diagnostics::RequestPurposeScope purposeScope(parentPurpose);
+        const diagnostics::RequestDeadlineScope deadlineScope(parentDeadline);
         const diagnostics::RequestTraceCaptureScope traceCapture(trace);
         workerStarted = diagnostics::SpanClock::now();
         std::unique_lock<std::mutex> lock(detail::agentCallMutex, std::defer_lock);
@@ -173,7 +179,7 @@ auto runResponsiveCall(Call&& call, const bool serialize,
     std::packaged_task<void()> execution([&task, &completion, &trace, enqueued] {
         task();
         // Wrapper elapsed time begins at enqueue, while the random UUID and
-        // command are the first real transport request executed by this call.
+        // command identify the first transport request that retained detail.
         trace.started = enqueued;
         completion.post(trace);
     });
@@ -194,16 +200,18 @@ auto runResponsiveCall(Call&& call, const bool serialize,
     // Also finish posting before destroying stack-owned completion/trace,
     // including when an event callback throws out of the nested event loop.
     finished.get();
-    diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-        diagnostics::SpanPhase::ResponsiveEnqueue, trace, enqueued, scheduled);
-    diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-        diagnostics::SpanPhase::ResponsiveWorkerStart, trace, enqueued, workerStarted);
-    diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-        diagnostics::SpanPhase::ResponsiveMutexWait, trace, mutexWaiting, mutexAcquired);
-    diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-        diagnostics::SpanPhase::ResponsiveRpc, trace, mutexAcquired, rpcEnded);
-    diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
-        diagnostics::SpanPhase::ResponsiveLoopExit, trace, exited, diagnostics::SpanClock::now());
+    if (trace.detail) {
+        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+            diagnostics::SpanPhase::ResponsiveEnqueue, trace, enqueued, scheduled);
+        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+            diagnostics::SpanPhase::ResponsiveWorkerStart, trace, enqueued, workerStarted);
+        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+            diagnostics::SpanPhase::ResponsiveMutexWait, trace, mutexWaiting, mutexAcquired);
+        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+            diagnostics::SpanPhase::ResponsiveRpc, trace, mutexAcquired, rpcEnded);
+        diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
+            diagnostics::SpanPhase::ResponsiveLoopExit, trace, exited, diagnostics::SpanClock::now());
+    }
     if (loopException) {
         std::rethrow_exception(loopException);
     }
@@ -219,6 +227,34 @@ auto runAgentCall(Call&& call) -> std::invoke_result_t<Call&>
 template <typename Call>
 auto runAgentCancellation(Call&& call) -> std::invoke_result_t<Call&>
 { return runResponsiveCall(std::forward<Call>(call), false); }
+
+// Unlike the shared worker, this operation owns everything it captures.
+// When its deadline expires, no worker can keep the nested Qt loop alive.
+template <typename Result>
+Result runAgentCancellationUntil(std::function<Result()> call,
+    const std::chrono::steady_clock::time_point deadline)
+{
+    using namespace std::chrono_literals;
+    if (std::chrono::steady_clock::now() >= deadline) return {};
+    std::packaged_task<Result()> task(std::move(call));
+    auto result = task.get_future();
+    std::thread(std::move(task)).detach();
+
+    QEventLoop loop;
+    QTimer check;
+    check.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&check, &QTimer::timeout, &loop, [&] {
+        if (result.wait_for(0ms) == std::future_status::ready ||
+            std::chrono::steady_clock::now() >= deadline) loop.quit();
+    });
+    if (result.wait_for(0ms) != std::future_status::ready) {
+        check.start(10);
+        loop.exec();
+    }
+    if (std::chrono::steady_clock::now() < deadline &&
+        result.wait_for(0ms) == std::future_status::ready) return result.get();
+    return {};
+}
 
 // Baseline/next-candidate proof is mandatory, but it cannot queue ahead of a
 // user's Stop merely because its independent status transport is slow.
@@ -246,7 +282,16 @@ public:
 
     [[nodiscard]] failover::TunnelAgentCapabilities capabilities() const override
     {
-        return runAgentCall([this] { return inner_->capabilities(); });
+        return runAgentCall([this, limit = healthOrStandbyDeadline()] {
+            const diagnostics::RequestDeadlineScope deadline(limit);
+            return inner_->capabilities();
+        });
+    }
+
+    [[nodiscard]] failover::CandidatePreference candidatePreference(
+        const failover::Candidate& candidate) const override
+    {
+        return inner_->candidatePreference(candidate);
     }
 
     [[nodiscard]] failover::TunnelPrepareResult prepare(
@@ -255,10 +300,20 @@ public:
         return call([this, &candidate] { return inner_->prepare(candidate); });
     }
 
+    [[nodiscard]] failover::TunnelPrepareResult prepareForRecovery(
+        const failover::Candidate& candidate) override
+    {
+        return call([this, &candidate] {
+            const diagnostics::RequestPurposeScope purpose(diagnostics::RecoveryRequestPurpose);
+            return inner_->prepareForRecovery(candidate);
+        });
+    }
+
     [[nodiscard]] failover::StandbySupportStatus standbySupport(
         const failover::Candidate& candidate) const override
     {
-        return runAgentCall([this, &candidate] {
+        return runAgentCall([this, &candidate, limit = healthOrStandbyDeadline()] {
+            const diagnostics::RequestDeadlineScope deadline(limit);
             return inner_->standbySupport(candidate);
         });
     }
@@ -266,7 +321,12 @@ public:
     [[nodiscard]] failover::TunnelPrepareResult prepareStandby(
         const failover::Candidate& candidate) override
     {
-        return call([this, &candidate] { return inner_->prepareStandby(candidate); });
+        return callBounded([this, &candidate] { return inner_->prepareStandby(candidate); });
+    }
+
+    [[nodiscard]] failover::ServiceStandbyDiscovery discoverServiceStandby() override
+    {
+        return callBounded([this] { return inner_->discoverServiceStandby(); });
     }
 
     [[nodiscard]] failover::TunnelPromotionResult promoteStandby(
@@ -307,18 +367,32 @@ public:
         call([this, handle] { inner_->destroy(handle); });
     }
 
+    [[nodiscard]] bool destroyForRecovery(const failover::TunnelHandle handle) override
+    {
+        return call([this, handle, limit = diagnostics::SpanClock::now() + std::chrono::seconds(5)] {
+            const diagnostics::RequestPurposeScope purpose(diagnostics::RecoveryRequestPurpose);
+            const diagnostics::RequestDeadlineScope deadline(limit);
+            return inner_->destroyForRecovery(handle);
+        });
+    }
+
     [[nodiscard]] bool dropStandby(const failover::TunnelHandle handle) override
     {
-        return call([this, handle] { return inner_->dropStandby(handle); });
+        return callBounded([this, handle] { return inner_->dropStandby(handle); });
     }
 
     [[nodiscard]] failover::HealthSnapshot health(
         const failover::TunnelHandle handle) override
     {
-        return call([this, handle] {
+        return callBounded([this, handle] {
             const diagnostics::RequestPurposeScope purpose(primaryProofHasPriority() ? 2U : 0U);
             return inner_->health(handle);
         });
+    }
+
+    void requestStandbyEgressProof(const failover::TunnelHandle handle) override
+    {
+        callBounded([this, handle] { inner_->requestStandbyEgressProof(handle); });
     }
 
     [[nodiscard]] failover::PathState pathState(
@@ -368,6 +442,13 @@ public:
     }
 
 private:
+    static diagnostics::SpanClock::time_point healthOrStandbyDeadline() noexcept
+    {
+        // These calls observe cached native health or admit standby work.
+        // The service runs reserve engine creation in its background worker.
+        return diagnostics::SpanClock::now() + std::chrono::seconds(3);
+    }
+
     struct View {
         std::vector<failover::TunnelDescriptor> tunnels;
         std::optional<failover::TunnelHandle> activeTunnel;
@@ -398,6 +479,15 @@ private:
             refreshView();
             return result;
         }
+    }
+
+    template <typename Call>
+    auto callBounded(Call&& work) -> std::invoke_result_t<Call&>
+    {
+        return call([&work, limit = healthOrStandbyDeadline()] {
+            const diagnostics::RequestDeadlineScope deadline(limit);
+            return work();
+        });
     }
 
     std::unique_ptr<failover::SingleTunnelAgentAdapter> fallback_;

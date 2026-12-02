@@ -31,6 +31,7 @@ failover::FailoverPolicy connectionPolicyFromManifest(
         .maxAutomaticSwitches =
             manifestPolicy.maxSwitchesPer15Minutes,
         .switchWindow = std::chrono::minutes(15),
+        .preemptToPrimary = manifestPolicy.preemptToPrimary,
     };
 }
 

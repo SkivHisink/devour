@@ -20,16 +20,25 @@ struct TrafficJournalEntry {
     std::string network;     // "tcp" | "udp"
     std::string destination; // "1.2.3.4:443" | "[2001:db8::1]:443"
     std::string domain;      // sniffed name, may be empty
-    std::string rule;        // "u<N>" (user rule N), "final", "dns"
+    std::string rule;        // Xray: "u<N>", "final", "dns", "default"; otherwise: "tunnel", "split", "killswitch"
     std::string outbound;    // "proxy" | "direct" | "block"
+    std::string app;         // process image basename, may be empty
+    std::string engine;      // "xray" | "wireguard" | "amneziawg" | "hysteria2" | "openvpn"
 
     [[nodiscard]] bool operator==(const TrafficJournalEntry&) const noexcept = default;
 };
+
+enum class TrafficJournalState { Off, NotConnected, Recording, Unavailable };
+
+[[nodiscard]] std::string_view trafficJournalStateName(TrafficJournalState state) noexcept;
 
 struct TrafficJournalSnapshot {
     bool enabled{false};
     std::uint64_t nextSequence{0U};
     std::vector<TrafficJournalEntry> entries;
+    TrafficJournalState state{TrafficJournalState::Off};
+    std::string error;
+    std::uint64_t generation{0U}; // Zero identifies snapshots decoded from v1.
 
     [[nodiscard]] bool operator==(const TrafficJournalSnapshot&) const noexcept = default;
 };
@@ -47,9 +56,10 @@ inline constexpr std::int64_t TrafficJournalRetentionMilliseconds = 15LL * 60LL 
 inline constexpr std::size_t MaximumTrafficJournalFieldBytes = 260U;
 
 [[nodiscard]] bool isValidTrafficJournalEntry(const TrafficJournalEntry& entry) noexcept;
+[[nodiscard]] bool isValidTrafficJournalApp(std::string_view app) noexcept;
 
 // One parsed Xray dispatcher line. Xray prefixes every message with the
-// connection's session id; "sniffed domain" precedes "Hit route rule".
+// connection's session id; "sniffed domain" precedes the routing decision.
 struct XrayRouteLogLine {
     enum class Kind { SniffedDomain, RouteHit };
     Kind kind{Kind::RouteHit};
@@ -65,32 +75,52 @@ struct XrayRouteLogLine {
 
 class TrafficJournal final {
 public:
+    TrafficJournal();
+
     // The agent process owns one journal shared by its engine log readers and
     // the IPC handler.
     [[nodiscard]] static TrafficJournal& instance();
 
     void setEnabled(bool enabled);
     [[nodiscard]] bool enabled() const;
+    [[nodiscard]] bool recording() const;
+    // Each platform sets the source state while the owner has enabled recording.
+    void setState(TrafficJournalState state, std::string error = {});
     void clear();
-    void observeXrayLine(std::string_view line, std::int64_t unixMilliseconds);
+    void clearPendingXray();
+    void prune(std::int64_t unixMilliseconds);
+    // Observer entry point. Assigns the journal sequence to a validated decision.
+    void record(TrafficJournalEntry entry);
+    void observeXrayLine(std::string_view line, std::int64_t unixMilliseconds, bool requireRecording = false);
     [[nodiscard]] TrafficJournalSnapshot snapshot(std::uint64_t since, std::int64_t unixMilliseconds);
 
 private:
+    struct PendingDomain {
+        std::string name;
+        std::int64_t unixMilliseconds;
+    };
+
+    void recordLocked(TrafficJournalEntry entry);
     void pruneLocked(std::int64_t unixMilliseconds);
+    void pruneExpiredLocked(std::int64_t unixMilliseconds);
 
     mutable std::mutex mutex_;
     bool enabled_{false};
+    const std::uint64_t generation_;
+    TrafficJournalState state_{TrafficJournalState::Off};
+    std::string error_;
     std::uint64_t nextSequence_{1U};
     std::deque<TrafficJournalEntry> entries_;
-    std::unordered_map<std::uint64_t, std::string> pendingDomains_;
-    std::deque<std::uint64_t> pendingOrder_;
+    std::unordered_map<std::uint64_t, PendingDomain> pendingDomains_;
 };
 
 [[nodiscard]] std::int64_t trafficJournalNowMilliseconds() noexcept;
 
-// The Android packet engine's snapshot, CBOR ["traffic_journal_v1", enabled,
-// nextSequence, [[seq, ms, network, destination, domain, rule, outbound]...]]
-// (the wire response payload shape). Anything else is refused.
+// Standalone CBOR snapshot, also used as the local-agent response payload.
+// v2: [tag, enabled, nextSequence, rows, state, error, generation].
+// Each row is [sequence, time, network, destination, domain, rule, outbound, app, engine].
+// The legacy v1 decoder supplies empty app/engine and a zero generation.
+[[nodiscard]] std::vector<std::uint8_t> encodeTrafficJournalCbor(const TrafficJournalSnapshot& snapshot);
 [[nodiscard]] std::optional<TrafficJournalSnapshot> decodeTrafficJournalCbor(
     const std::vector<std::uint8_t>& bytes);
 

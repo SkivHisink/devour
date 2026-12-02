@@ -3003,6 +3003,10 @@
             <source>The provider has no available connections for this device. Contact your VPN provider.</source>
             <translation>Le fournisseur n’a aucune connexion disponible pour cet appareil. Contactez votre fournisseur VPN.</translation>
         </message>
+        <message>
+            <source>The app could not verify the VPN service endpoint. Run the installer to repair Devour.</source>
+            <translation>L’application n’a pas pu vérifier le point de connexion du service VPN. Lancez le programme d’installation pour réparer Devour.</translation>
+        </message>
     </context>
     <context>
         <name>HomePage</name>
@@ -3546,7 +3550,23 @@
             <source>Reported by server for this device: %1 GB</source>
             <translation>Données du serveur pour cet appareil : %1 Go</translation>
         </message>
-</context>
+        <message>
+            <source>Reconnecting…</source>
+            <translation>Reconnexion…</translation>
+        </message>
+        <message>
+            <source>Next attempt in %1 s</source>
+            <translation>Prochaine tentative dans %1 s</translation>
+        </message>
+        <message>
+            <source>Another VPN is active</source>
+            <translation>Un autre VPN est actif</translation>
+        </message>
+        <message>
+            <source>CLEANUP</source>
+            <translation>NETTOYAGE</translation>
+        </message>
+    </context>
     <context>
         <name>LabeledField</name>
         <message>
@@ -3663,6 +3683,10 @@
         <message>
             <source>CONNECTION</source>
             <translation>CONNEXION</translation>
+        </message>
+        <message>
+            <source>The connection comes back by itself when the switch finishes.</source>
+            <translation>La connexion revient d'elle-même une fois le changement terminé.</translation>
         </message>
     </context>
     <context>
@@ -4098,7 +4122,11 @@
             <source>Certificate name (optional)</source>
             <translation>Nom du certificat (facultatif)</translation>
         </message>
-</context>
+        <message>
+            <source>This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.</source>
+            <translation>Ce profil vérifie uniquement l’autorité de certification et le rôle du certificat serveur. Un serveur disposant d’un autre certificat serveur valide de la même autorité peut usurper l’identité de ce serveur VPN. Saisissez le nom de certificat attendu si vous le connaissez.</translation>
+        </message>
+    </context>
     <context>
         <name>PageHeader</name>
         <message>
@@ -4291,6 +4319,14 @@
         <message>
             <source>The saved server is also your exit point.</source>
             <translation>Le serveur enregistré est aussi votre point de sortie.</translation>
+        </message>
+        <message>
+            <source>Switching the exit point... %1 s</source>
+            <translation>Changement du point de sortie... %1 s</translation>
+        </message>
+        <message>
+            <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
+            <translation>Le service changeait encore le point de sortie à la fin de l'attente. Vérifiez la sortie dans une minute.</translation>
         </message>
     </context>
     <context>
@@ -5652,6 +5688,34 @@
             <source>Could not update the exceptions. Connect again.</source>
             <translation>Impossible de mettre à jour les exceptions. Reconnectez-vous.</translation>
         </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.</source>
+            <translation>WireGuard et AmneziaWG ne peuvent limiter à TCP ou UDP que les règles « Bloquer ». Dans les règles de routage, réglez les règles « Direct » et « Via le VPN » sur « TCP et UDP » ou désactivez-les.</translation>
+        </message>
+        <message>
+            <source>This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.</source>
+            <translation>Ce service VPN ne peut pas router AmneziaWG par application. Mettez à jour le service VPN, choisissez WireGuard ou désactivez le routage par application.</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.</source>
+            <translation>Le routage par application n’est pas disponible pour le protocole choisi avec ce service VPN. Choisissez un protocole pris en charge pour conserver votre politique par application.</translation>
+        </message>
+        <message>
+            <source>Stopped, finishing cleanup</source>
+            <translation>Arrêté, fin du nettoyage en cours</translation>
+        </message>
+        <message>
+            <source>The VPN service is finishing cleanup.</source>
+            <translation>Le service VPN termine le nettoyage.</translation>
+        </message>
+        <message>
+            <source>Emergency network cleanup finished. The VPN service is completing the Stop.</source>
+            <translation>Le nettoyage réseau d’urgence est terminé. Le service VPN finalise l’arrêt.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not finish emergency cleanup.</source>
+            <translation>Le service VPN n’a pas pu terminer le nettoyage d’urgence.</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6229,8 +6293,8 @@
             <translation>Xray compare les chemins exacts des programmes. En mode VPN uniquement, un site OU une application correspondant aux règles utilise le VPN.</translation>
         </message>
         <message>
-            <source>Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.</source>
-            <translation>Le routage par application nécessite VLESS, VMess, Trojan ou Shadowsocks sous Windows. Il est indisponible avec WireGuard, AmneziaWG et Hysteria 2. Choisissez d’abord un protocole compatible.</translation>
+            <source>Per-application routing is unavailable with WireGuard, AmneziaWG and Hysteria 2 on Windows. Choose VLESS, VMess, Trojan or Shadowsocks to route by application. With WireGuard or AmneziaWG, use Routing rules to route by site or address for all applications.</source>
+            <translation>Le routage par application est indisponible avec WireGuard, AmneziaWG et Hysteria 2 sous Windows. Choisissez VLESS, VMess, Trojan ou Shadowsocks pour l’utiliser. Avec WireGuard ou AmneziaWG, utilisez les règles de routage pour diriger le trafic par site ou par adresse pour toutes les applications.</translation>
         </message>
         <message>
             <source>Application lists are available on Windows only.</source>
@@ -6312,7 +6376,23 @@
             <source>Add %1</source>
             <translation>Ajouter %1</translation>
         </message>
-</context>
+        <message>
+            <source>Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.</source>
+            <translation>Choisissez WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan ou Shadowsocks pour utiliser le routage par application.</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.</source>
+            <translation>Le routage par application n’est pas disponible pour cette connexion avec le service VPN actuel. Choisissez un protocole pris en charge ou mettez à jour le service VPN.</translation>
+        </message>
+        <message>
+            <source>Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.</source>
+            <translation>Xray compare les chemins exacts des programmes. En mode « VPN uniquement », une correspondance avec un site ou une application suffit.</translation>
+        </message>
+        <message>
+            <source>Executable unavailable. This application is skipped.</source>
+            <translation>Exécutable indisponible. Cette application est ignorée.</translation>
+        </message>
+    </context>
     <context>
         <name>InverseSplitDraftPanel</name>
         <message>
@@ -7637,8 +7717,20 @@
             <translation>Les règles sont vérifiées de haut en bas ; la première correspondance décide. Elles remplacent les autres modes de tunnel partagé.</translation>
         </message>
         <message>
-            <source>Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in "Protocol and routing" or turn the rules off.</source>
-            <translation>Les règles fonctionnent uniquement avec VLESS, VMess, Trojan et Shadowsocks. Choisissez-en un dans « Protocole et routage » ou désactivez les règles.</translation>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG. Hysteria 2 is unsupported.</source>
+            <translation>Sous Windows, les règles de routage fonctionnent avec VLESS, VMess, Trojan, Shadowsocks, WireGuard et AmneziaWG. Hysteria 2 n’est pas pris en charge.</translation>
+        </message>
+        <message>
+            <source>Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.</source>
+            <translation>Les règles de routage fonctionnent avec VLESS, VMess, Trojan et Shadowsocks. Hysteria 2 n’est pas pris en charge.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. Per-application routing is unavailable.</source>
+            <translation>Avec WireGuard et AmneziaWG, les règles par nom s’appliquent aux requêtes DNS traitées par le VPN. Tant que le VPN n’a pas vu une adresse dans une réponse DNS, les résolutions en cache, le DNS externe et les adresses saisies directement suivent les règles par IP. Si plusieurs noms partagent une adresse, « Bloquer » est prioritaire, puis « Via le VPN » et « Direct ». Le trafic IPv6 soumis à l’action « Direct » est bloqué. Certaines adresses IPv4 réservées ne peuvent pas utiliser l’action « Direct ». Le routage par application est indisponible.</translation>
+        </message>
+        <message>
+            <source>Choose a supported protocol in "Protocol and routing" or turn the rules off.</source>
+            <translation>Choisissez un protocole pris en charge dans « Protocole et routage » ou désactivez les règles.</translation>
         </message>
         <message>
             <source>Saved. Reconnect the VPN to apply the new rules.</source>
@@ -7732,6 +7824,298 @@
             <source>See where each connection went</source>
             <translation>Voir où est partie chaque connexion</translation>
         </message>
+        <message>
+            <source>Could not read or write the file.</source>
+            <translation>Impossible de lire ou d’écrire le fichier.</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.</source>
+            <translation>WireGuard et AmneziaWG ne peuvent limiter à TCP ou UDP que les règles « Bloquer ». Réglez les règles « Direct » et « Via le VPN » sur « TCP et UDP ».</translation>
+        </message>
+        <message>
+            <source>TCP only</source>
+            <translation>TCP uniquement</translation>
+        </message>
+        <message>
+            <source>UDP only</source>
+            <translation>UDP uniquement</translation>
+        </message>
+        <message>
+            <source>TCP and UDP</source>
+            <translation>TCP et UDP</translation>
+        </message>
+        <message>
+            <source>Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).</source>
+            <translation>Règles importées : %1. Règles ignorées : %2, entrées ignorées : %3 (les ports et autres conditions ne sont pas pris en charge).</translation>
+        </message>
+        <message>
+            <source>Less</source>
+            <translation>Moins</translation>
+        </message>
+        <message>
+            <source>More about WireGuard rules</source>
+            <translation>En savoir plus sur les règles WireGuard</translation>
+        </message>
+        <message>
+            <source>Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.</source>
+            <translation>Les règles %1 limitent « Direct » ou « Via le VPN » à TCP ou UDP. WireGuard et AmneziaWG ne le permettent pas, le VPN ne se connectera donc pas : réglez ces règles sur « TCP et UDP » ou désactivez-les.</translation>
+        </message>
+        <message>
+            <source>Search rules: site, list or address</source>
+            <translation>Rechercher une règle : site, liste ou adresse</translation>
+        </message>
+        <message>
+            <source>Any action</source>
+            <translation>Toute action</translation>
+        </message>
+        <message>
+            <source>Any type</source>
+            <translation>Tout type</translation>
+        </message>
+        <message>
+            <source>Sites</source>
+            <translation>Sites</translation>
+        </message>
+        <message>
+            <source>Keywords and patterns</source>
+            <translation>Mots-clés et motifs</translation>
+        </message>
+        <message>
+            <source>Site lists (geosite)</source>
+            <translation>Listes de sites (geosite)</translation>
+        </message>
+        <message>
+            <source>Addresses and networks</source>
+            <translation>Adresses et réseaux</translation>
+        </message>
+        <message>
+            <source>Countries (geoip)</source>
+            <translation>Pays (geoip)</translation>
+        </message>
+        <message>
+            <source>On and off</source>
+            <translation>Activées et désactivées</translation>
+        </message>
+        <message>
+            <source>Only on</source>
+            <translation>Activées uniquement</translation>
+        </message>
+        <message>
+            <source>Only off</source>
+            <translation>Désactivées uniquement</translation>
+        </message>
+        <message>
+            <source>Shown: %1 of %2. The numbers are the order in which the rules are checked.</source>
+            <translation>Affichées : %1 sur %2. Les numéros indiquent l’ordre dans lequel les règles sont vérifiées.</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ⋯ to change it.</source>
+            <translation>Règles : %1. Elles sont vérifiées dans l’ordre à partir du numéro 1. Faites un clic droit sur une règle ou appuyez sur ⋯ pour la modifier.</translation>
+        </message>
+        <message>
+            <source>Turn this rule off</source>
+            <translation>Désactiver cette règle</translation>
+        </message>
+        <message>
+            <source>Turn this rule on</source>
+            <translation>Activer cette règle</translation>
+        </message>
+        <message>
+            <source>On: the rule is used</source>
+            <translation>Activée : la règle s’applique</translation>
+        </message>
+        <message>
+            <source>Off: the rule is kept but not used</source>
+            <translation>Désactivée : la règle est conservée mais ne s’applique pas</translation>
+        </message>
+        <message>
+            <source>Rule actions</source>
+            <translation>Actions sur la règle</translation>
+        </message>
+        <message>
+            <source>Edit, move, turn off or delete</source>
+            <translation>Modifier, déplacer, désactiver ou supprimer</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else" below. Add a rule or import a list.</source>
+            <translation>Aucune règle pour l’instant : tout suit « Tout le reste » ci-dessous. Ajoutez une règle ou importez une liste.</translation>
+        </message>
+        <message>
+            <source>No rules match the search and filters.</source>
+            <translation>Aucune règle ne correspond à la recherche et aux filtres.</translation>
+        </message>
+        <message>
+            <source>Rule %1: %2</source>
+            <translation>Règle %1 : %2</translation>
+        </message>
+        <message>
+            <source>Turn off (keep the rule)</source>
+            <translation>Désactiver (la règle est conservée)</translation>
+        </message>
+        <message>
+            <source>Turn on</source>
+            <translation>Activer</translation>
+        </message>
+        <message>
+            <source>Move to the top (checked first)</source>
+            <translation>Placer en haut (vérifiée en premier)</translation>
+        </message>
+        <message>
+            <source>Move down</source>
+            <translation>Descendre</translation>
+        </message>
+        <message>
+            <source>Move to the bottom (checked last)</source>
+            <translation>Placer en bas (vérifiée en dernier)</translation>
+        </message>
+        <message>
+            <source>From a file…</source>
+            <translation>Depuis un fichier…</translation>
+        </message>
+        <message>
+            <source>Paste Xray JSON…</source>
+            <translation>Coller du JSON Xray…</translation>
+        </message>
+        <message>
+            <source>To a file…</source>
+            <translation>Vers un fichier…</translation>
+        </message>
+        <message>
+            <source>Import routing rules</source>
+            <translation>Importer des règles de routage</translation>
+        </message>
+        <message>
+            <source>Rules files (*.json)</source>
+            <translation>Fichiers de règles (*.json)</translation>
+        </message>
+        <message>
+            <source>All files (*)</source>
+            <translation>Tous les fichiers (*)</translation>
+        </message>
+        <message>
+            <source>Export routing rules</source>
+            <translation>Exporter les règles de routage</translation>
+        </message>
+        <message>
+            <source>Rules saved to the file.</source>
+            <translation>Règles enregistrées dans le fichier.</translation>
+        </message>
+        <message>
+            <source>Edit rule %1</source>
+            <translation>Modifier la règle %1</translation>
+        </message>
+        <message>
+            <source>New rule</source>
+            <translation>Nouvelle règle</translation>
+        </message>
+        <message>
+            <source>Action</source>
+            <translation>Action</translation>
+        </message>
+        <message>
+            <source>Traffic</source>
+            <translation>Trafic</translation>
+        </message>
+        <message>
+            <source>Sites, lists and networks</source>
+            <translation>Sites, listes et réseaux</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP only, on every port and for every app.</source>
+            <translation>La règle ne concerne que TCP, sur tous les ports et pour toutes les applications.</translation>
+        </message>
+        <message>
+            <source>The rule covers UDP only (including QUIC), on every port and for every app.</source>
+            <translation>La règle ne concerne que UDP (QUIC compris), sur tous les ports et pour toutes les applications.</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP and UDP, every port and every app.</source>
+            <translation>La règle concerne TCP et UDP, sur tous les ports et pour toutes les applications.</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.</source>
+            <translation>WireGuard et AmneziaWG ne peuvent limiter à TCP ou UDP que les règles « Bloquer ». Avec eux, cette règle empêche le VPN de se connecter ; elle fonctionne avec VLESS, VMess, Trojan et Shadowsocks.</translation>
+        </message>
+        <message>
+            <source>Rule %1 saved.</source>
+            <translation>Règle %1 enregistrée.</translation>
+        </message>
+        <message>
+            <source>Rule added at the end of the list. Move it up if it should be checked earlier.</source>
+            <translation>Règle ajoutée en fin de liste. Montez-la si elle doit être vérifiée plus tôt.</translation>
+        </message>
+        <message>
+            <source>Import rules from Xray JSON</source>
+            <translation>Importer des règles depuis du JSON Xray</translation>
+        </message>
+        <message>
+            <source>Paste a whole Xray config, its "routing" block or a "rules" array. The imported rules replace the current list.</source>
+            <translation>Collez une configuration Xray complète, son bloc « routing » ou un tableau « rules ». Les règles importées remplacent la liste actuelle.</translation>
+        </message>
+        <message>
+            <source>Copy to the clipboard</source>
+            <translation>Copier dans le presse-papiers</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.</source>
+            <translation>Règles : %1. Elles sont vérifiées dans l’ordre à partir du numéro 1. Faites un clic droit sur une règle ou appuyez sur ••• pour la modifier.</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else". Add a rule or import a list.</source>
+            <translation>Aucune règle pour l’instant : tout suit « Tout le reste ». Ajoutez une règle ou importez une liste.</translation>
+        </message>
+        <message>
+            <source>Filters</source>
+            <translation>Filtres</translation>
+        </message>
+        <message>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>Sous Windows, les règles de routage fonctionnent avec VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG et Hysteria 2.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>Avec WireGuard et AmneziaWG, les règles par nom s’appliquent aux requêtes DNS traitées par le VPN. Tant que le VPN n’a pas vu une adresse dans une réponse DNS, les résolutions en cache, le DNS externe et les adresses saisies directement suivent les règles par IP. Si plusieurs noms partagent une adresse, « Bloquer » est prioritaire, puis « Via le VPN » et « Direct ». Le trafic IPv6 soumis à l’action « Direct » est bloqué. Certaines adresses IPv4 réservées ne peuvent pas utiliser l’action « Direct ». Ces règles de routage s’appliquent à toutes les applications.</translation>
+        </message>
+        <message>
+            <source>Could not apply the routing rules. The previous rules are still active.</source>
+            <translation>Impossible d’appliquer les règles de routage. Les règles précédentes restent actives.</translation>
+        </message>
+        <message>
+            <source>Could not verify the previous routing policy. VPN policy recovery is required.</source>
+            <translation>Impossible de vérifier la politique de routage précédente. La politique VPN doit être restaurée.</translation>
+        </message>
+        <message>
+            <source>Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.</source>
+            <translation>Les règles sont vérifiées de haut en bas ; la première correspondance décide. Tant qu’elles sont actives, le tunnel partagé par site est désactivé et le routage par application est en attente ; il revient quand vous désactivez les règles.</translation>
+        </message>
+        <message>
+            <source>Applying routing rules…</source>
+            <translation>Application des règles de routage…</translation>
+        </message>
+        <message>
+            <source>Applied.</source>
+            <translation>Appliqué.</translation>
+        </message>
+        <message>
+            <source>Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.</source>
+            <translation>Règles par nom en pause : DNS indisponible. Internet continue de fonctionner et les règles IP s’appliquent toujours. Les règles par nom reprendront quand le DNS répondra à nouveau.</translation>
+        </message>
+        <message>
+            <source>Name rules unavailable: DNS blocked by kill switch.</source>
+            <translation>Règles par nom indisponibles : DNS bloqué par le coupe-circuit.</translation>
+        </message>
+        <message>
+            <source>Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.</source>
+            <translation>Le DNS sécurisé (DNS over HTTPS) configuré dans votre navigateur peut contourner les règles par nom. Configurez le navigateur pour utiliser le DNS du système.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>Avec WireGuard et AmneziaWG, les règles par nom s’appliquent aux requêtes DNS traitées par le VPN. Les noms bloqués reçoivent une réponse NXDOMAIN quel que soit le choix TCP/UDP. Si le VPN voit la même adresse pour un nom « Direct » et pour un nom « Via le VPN », le VPN est prioritaire tant que les deux réponses sont valides. Les règles par IP s’appliquent toujours. Les résolutions en cache, le DNS externe et les adresses saisies directement peuvent échapper aux règles par nom. Les réponses IPv6 pour les noms « Direct » passent par le VPN. Les règles IP IPv6 réglées sur « Direct » bloquent le trafic. Certaines adresses IPv4 réservées ne peuvent pas utiliser l’action « Direct ». Ces règles de routage s’appliquent à toutes les applications.</translation>
+        </message>
+        <message>
+            <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
+            <translation>Le choix TCP/UDP ne limite que les blocages par IP. Les blocages de noms DNS s’appliquent à TCP et UDP.</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -7776,12 +8160,8 @@
             <translation>Enregistrer le journal</translation>
         </message>
         <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works while connected with routing rules (VLESS, VMess, Trojan, Shadowsocks).</source>
-            <translation>Conservé uniquement dans la mémoire de cet appareil pendant 15 minutes et effacé à la désactivation. Fonctionne une fois connecté avec des règles de routage (VLESS, VMess, Trojan, Shadowsocks).</translation>
-        </message>
-        <message>
-            <source>No data yet: connect the VPN with routing rules turned on.</source>
-            <translation>Pas encore de données : connectez le VPN avec les règles de routage activées.</translation>
+            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
+            <translation>Conservé uniquement dans la mémoire de cet appareil pendant 15 minutes et effacé à la désactivation. Fonctionne avec tous les protocoles.</translation>
         </message>
         <message>
             <source>All</source>
@@ -7792,8 +8172,12 @@
             <translation>Recherche : site ou adresse</translation>
         </message>
         <message>
-            <source>Rule added at the top. Reconnect the VPN to apply it.</source>
-            <translation>Règle ajoutée en tête. Reconnectez le VPN pour l’appliquer.</translation>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>La règle a été ajoutée en tête de liste. Elle s’appliquera à VLESS, VMess, Trojan, Shadowsocks, WireGuard et AmneziaWG après reconnexion. Hysteria 2 n’est pas pris en charge.</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>La règle a été ajoutée en tête de liste. Elle s’appliquera à VLESS, VMess, Trojan et Shadowsocks après reconnexion. Hysteria 2 n’est pas pris en charge.</translation>
         </message>
         <message>
             <source>Could not add the rule.</source>
@@ -7812,12 +8196,103 @@
             <translation>Bloquer</translation>
         </message>
         <message>
-            <source>No connections yet</source>
-            <translation>Aucune connexion pour l’instant</translation>
+            <source>Rule for this address: any port, every app</source>
+            <translation>Règle pour cette adresse : tous les ports, toutes les applications</translation>
+        </message>
+        <message>
+            <source>Rule for this site and its subdomains, every app</source>
+            <translation>Règle pour ce site et ses sous-domaines, toutes les applications</translation>
+        </message>
+        <message>
+            <source>Show new connections: %1</source>
+            <translation>Afficher les nouvelles connexions : %1</translation>
         </message>
         <message>
             <source>Clear the list</source>
             <translation>Vider la liste</translation>
+        </message>
+        <message>
+            <source>all traffic via VPN</source>
+            <translation>tout le trafic via le VPN</translation>
+        </message>
+        <message>
+            <source>split tunneling</source>
+            <translation>tunnel fractionné</translation>
+        </message>
+        <message>
+            <source>kill switch</source>
+            <translation>coupe-circuit</translation>
+        </message>
+        <message>
+            <source>no rule</source>
+            <translation>sans règle</translation>
+        </message>
+        <message>
+            <source>Turn the journal on to see where new connections go.</source>
+            <translation>Activez le journal pour voir où vont les nouvelles connexions.</translation>
+        </message>
+        <message>
+            <source>Connect the VPN: the journal records connections while it is on.</source>
+            <translation>Connectez le VPN : le journal enregistre les connexions tant qu’il est actif.</translation>
+        </message>
+        <message>
+            <source>The journal could not start on this device.</source>
+            <translation>Le journal n’a pas pu démarrer sur cet appareil.</translation>
+        </message>
+        <message>
+            <source>Nothing matches the filter</source>
+            <translation>Rien ne correspond au filtre</translation>
+        </message>
+        <message>
+            <source>Recording. New connections appear here within a few seconds.</source>
+            <translation>Enregistrement en cours. Les nouvelles connexions apparaissent ici en quelques secondes.</translation>
+        </message>
+        <message>
+            <source>Reason: %1</source>
+            <translation>Raison : %1</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2 after you reconnect.</source>
+            <translation>Règle ajoutée en haut. Elle s’applique à VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG et Hysteria 2 après la reconnexion.</translation>
+        </message>
+        <message>
+            <source>Group repeated connections</source>
+            <translation>Regrouper les connexions répétées</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>Règle ajoutée en haut. Elle s’applique immédiatement à VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG et Hysteria 2.</translation>
+        </message>
+        <message>
+            <source>Tunnel ingress</source>
+            <translation>Envoyé dans le tunnel</translation>
+        </message>
+        <message>
+            <source>Engine decision unavailable</source>
+            <translation>Décision du moteur indisponible</translation>
+        </message>
+    </context>
+    <context>
+        <name>devour::app::ClientOrchestrator</name>
+        <message>
+            <source>The VPN service is checking for leftover tunnel state.</source>
+            <translation>Le service VPN vérifie s’il reste des éléments du tunnel.</translation>
+        </message>
+        <message>
+            <source>VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.</source>
+            <translation>La récupération du VPN a échoué. Appuyez sur Arrêter, choisissez « Rétablir l’accès Internet » ou exécutez devour-cli disconnect.</translation>
+        </message>
+        <message>
+            <source>Permission to restore internet access was denied.</source>
+            <translation>L’autorisation de rétablir l’accès Internet a été refusée.</translation>
+        </message>
+        <message>
+            <source>The VPN network restoration service could not be reached.</source>
+            <translation>Le service VPN de rétablissement du réseau est inaccessible.</translation>
+        </message>
+        <message>
+            <source>Devour could not remove or verify these network objects: %1</source>
+            <translation>Devour n’a pas pu supprimer ou vérifier les objets réseau suivants : %1</translation>
         </message>
     </context>
 </TS>

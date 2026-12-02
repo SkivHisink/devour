@@ -1,5 +1,5 @@
 #include "agent/linux/LinuxUserspaceNftablesLeakGuardApi.h"
-#include "agent/linux/LinuxNftablesGuardHandover.h"
+#include "agent/linux/LinuxNftGuardRetirement.h"
 
 #if defined(__linux__)
 
@@ -26,6 +26,8 @@ namespace {
 struct nft_ctx;
 
 constexpr unsigned int NftJsonOutputFlag = 1U << 4U;
+constexpr unsigned int NftHandleOutputFlag = 1U << 3U;
+constexpr unsigned int NftEchoWithHandleFlags = (1U << 3U) | (1U << 5U);
 constexpr std::size_t MaximumNftOutputBytes = 1024U * 1024U;
 constexpr std::string_view TablePrefix = "devour_u_";
 constexpr std::string_view OutputChain = "output";
@@ -108,7 +110,7 @@ public:
             getOutputBuffer_ && bufferError_ && unbufferError_ && runBuffer_;
     }
 
-    [[nodiscard]] nft_ctx* createContext(const bool json) const noexcept
+    [[nodiscard]] nft_ctx* createContext(const bool json, const bool echo) const noexcept
     {
         if (!available()) {
             return nullptr;
@@ -123,8 +125,9 @@ public:
         }
         if (json) {
             setOutputFlags_(
-                context, getOutputFlags_(context) | NftJsonOutputFlag);
+                context, getOutputFlags_(context) | NftJsonOutputFlag | NftHandleOutputFlag);
         }
+        if (echo) setOutputFlags_(context, getOutputFlags_(context) | NftEchoWithHandleFlags);
         return context;
     }
 
@@ -176,9 +179,9 @@ class OwnedContext final {
 public:
     OwnedContext(
         std::shared_ptr<const NftablesLibrary> library,
-        const bool json) noexcept
+        const bool json, const bool echo = false) noexcept
         : library_(std::move(library))
-        , context_(library_ ? library_->createContext(json) : nullptr)
+        , context_(library_ ? library_->createContext(json, echo) : nullptr)
     {
     }
     OwnedContext(const OwnedContext&) = delete;
@@ -261,7 +264,7 @@ private:
     const auto iterator = object.find(key);
     return iterator == object.end() ||
         (iterator->is_string() &&
-         iterator->get<std::string>() == expected);
+         linuxNftUnmarkedComment(iterator->get_ref<const std::string&>()) == expected);
 }
 
 [[nodiscard]] bool verdict(
@@ -428,7 +431,7 @@ private:
             if (comment == rule.end() || !comment->is_string()) {
                 return false;
             }
-            const std::string value = comment->get<std::string>();
+            const std::string value(linuxNftUnmarkedComment(comment->get_ref<const std::string&>()));
             if (!comments.insert(value).second ||
                 !validateRule(rule, value, plan, *endpoint)) {
                 return false;
@@ -449,51 +452,6 @@ private:
     return tables == 1U && chains == 1U && comments == expected;
 }
 
-[[nodiscard]] std::optional<std::string> installTransaction(
-    const LinuxUserspaceTunnelPlan& plan)
-{
-    const auto expectedSignature = signature(plan);
-    const auto endpoint = addressText(plan.endpoint.address);
-    if (!expectedSignature || !endpoint) {
-        return std::nullopt;
-    }
-    const std::string table = tableName(plan);
-    const std::string family =
-        plan.endpoint.address.family == WireGuardAddressFamily::Ipv4
-        ? "ip"
-        : "ip6";
-    const std::string transport(transportName(plan.transport));
-    std::string transaction;
-    transaction.reserve(1024U);
-    transaction += "create table inet " + table + " { comment \"" +
-        *expectedSignature + "\"; }\n";
-    transaction += "add chain inet " + table + " " +
-        std::string(OutputChain) +
-        " { type filter hook output priority " +
-        std::to_string(OutputPriority) +
-        "; policy accept; comment \"devour-vpn:u1:output\"; }\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) +
-        " oifname \"lo\" accept comment \"devour-vpn:u1:loopback\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) + " oifname \"" + plan.interfaceName +
-        "\" accept comment \"devour-vpn:u1:tunnel\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) + " " + family + " daddr " + *endpoint +
-        " " + transport + " dport " + std::to_string(plan.endpoint.port) +
-        " accept comment \"devour-vpn:u1:endpoint\"\n";
-    if (plan.directMark != 0U) {
-        transaction += "add rule inet " + table + " " +
-            std::string(OutputChain) + " meta mark " +
-            std::to_string(plan.directMark) +
-            " accept comment \"devour-vpn:u1:direct\"\n";
-    }
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) +
-        " reject comment \"devour-vpn:u1:fail-closed\"\n";
-    return transaction;
-}
-
 class LinuxUserspaceNftablesLeakGuardApi final
     : public ILinuxUserspaceLeakGuardApi {
 public:
@@ -505,31 +463,40 @@ public:
 
     bool install(const LinuxUserspaceTunnelPlan& plan) override
     {
+        return writeGuard(plan, singleSessionHandover_);
+    }
+
+    bool repair(const LinuxUserspaceTunnelPlan& plan) override
+    {
+        return writeGuard(plan, false);
+    }
+
+private:
+    bool writeGuard(const LinuxUserspaceTunnelPlan& plan, const bool handover)
+    {
         try {
-            const auto create = installTransaction(plan);
+            using namespace std::chrono_literals;
+            if (!isValidLinuxUserspaceTunnelPlan(plan)) return false;
+            const auto marker = signature(plan);
             OwnedContext inventory(library_, true);
-            OwnedContext context(library_, false);
-            if (!isValidLinuxUserspaceTunnelPlan(plan) || !create ||
-                !inventory || !context ||
-                library_->run(inventory.get(), "list ruleset inet\n") != 0) {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            const auto generation = linuxNftGeneration(deadline);
+            if (!marker || !inventory || !generation || library_->run(inventory.get(), "list ruleset inet\n") != 0)
                 return false;
-            }
             const auto output = library_->output(inventory.get());
-            const auto retire = output
-                ? linuxNftablesGuardRemovalCommands(
-                    *output, tableName(plan), singleSessionHandover_)
-                : std::nullopt;
-            if (!retire || library_->run(context.get(), *retire + *create) != 0) {
-                return false;
-            }
-            // Readback failure leaves protection installed. Only an explicit
-            // ReleaseProtection operation is allowed to remove the last guard.
+            if (!output || !replaceLinuxNftGuard(LinuxNftGuardSpec{
+                    .table = tableName(plan), .interfaceName = plan.interfaceName, .marker = *marker,
+                    .rulePrefix = "devour-vpn:u1:", .markComment = "direct", .priority = OutputPriority,
+                    .endpoint = plan.endpoint, .udp = plan.transport == LinuxUserspaceEndpointTransport::Udp,
+                    .mark = plan.directMark},
+                    *output, handover, *generation, deadline)) return false;
             return observe(plan);
         } catch (...) {
             return false;
         }
     }
 
+public:
     bool observe(const LinuxUserspaceTunnelPlan& plan) override
     {
         try {
@@ -555,79 +522,18 @@ public:
     bool remove(const LinuxUserspaceTunnelPlan& plan) override
     {
         try {
-            if (!isValidLinuxUserspaceTunnelPlan(plan)) {
-                return false;
-            }
-            if (!observe(plan) && tableAbsent(plan)) {
-                return true;
-            }
-            const auto commands = tableOwnedRemovalCommands(plan);
-            if (!commands) {
-                return false;
-            }
-            OwnedContext context(library_, false);
-            if (!context ||
-                library_->run(
-                    context.get(),
-                    *commands) != 0) {
-                return false;
-            }
-            return tableAbsent(plan);
+            if (!isValidLinuxUserspaceTunnelPlan(plan)) return false;
+            return linuxNftRetirementComplete(retireLinuxNftWithKernel(tableName(plan), [&]() -> std::optional<std::string> {
+                OwnedContext inventory(library_, true);
+                if (!inventory || library_->run(inventory.get(), "list ruleset inet\n") != 0) return std::nullopt;
+                return library_->output(inventory.get());
+            }, std::chrono::steady_clock::now() + std::chrono::seconds(2)));
         } catch (...) {
             return false;
         }
     }
 
 private:
-    [[nodiscard]] std::optional<std::string> tableOwnedRemovalCommands(
-        const LinuxUserspaceTunnelPlan& plan) const
-    {
-        const auto expectedSignature = signature(plan);
-        OwnedContext context(library_, true);
-        if (!expectedSignature || !context ||
-            library_->run(
-                context.get(),
-                "list table inet " + tableName(plan) + "\n") != 0) {
-            return std::nullopt;
-        }
-        const auto output = library_->output(context.get());
-        if (!output || !validateRuleset(*output, plan)) {
-            return std::nullopt;
-        }
-        return linuxNftablesGuardRemovalCommands(*output, tableName(plan));
-    }
-
-    [[nodiscard]] bool tableAbsent(
-        const LinuxUserspaceTunnelPlan& plan) const
-    {
-        OwnedContext context(library_, true);
-        if (!context ||
-            library_->run(context.get(), "list tables inet\n") != 0) {
-            return false;
-        }
-        const auto output = library_->output(context.get());
-        if (!output) {
-            return false;
-        }
-        const auto document = nlohmann::json::parse(*output, nullptr, false);
-        if (document.is_discarded() || !document.is_object() ||
-            !document.contains("nftables") ||
-            !document["nftables"].is_array()) {
-            return false;
-        }
-        const std::string expected = tableName(plan);
-        return std::ranges::none_of(
-            document["nftables"], [&](const nlohmann::json& entry) {
-                if (!entry.is_object() || !entry.contains("table")) {
-                    return false;
-                }
-                const auto& table = entry["table"];
-                return table.is_object() &&
-                    jsonStringEquals(table, "family", "inet") &&
-                    jsonStringEquals(table, "name", expected);
-            });
-    }
-
     std::shared_ptr<const NftablesLibrary> library_;
     bool singleSessionHandover_{false};
 };

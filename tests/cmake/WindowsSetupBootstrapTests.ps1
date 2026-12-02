@@ -415,7 +415,12 @@ Assert-True ($bounded.Contains('limits.BasicLimitInformation.LimitFlags=0;') -an
     $resumed -notmatch 'nativeFailure\(L"RB_MSI_PROCESS_TIMEOUT"') 'A resumed privileged PnP/provisioning tree must reach terminal, preserve a late successful exit and never be killed or rolled back just for crossing a deadline.'
 Assert-True ($guard.Contains('rollbackOwnedWfpSafety(h,attempt,bridge)') -and
     $guard.Contains('RollbackFailureOwnedWfpCleanup') -and
-    $guard.Contains('runBounded(attempt,agent,{L"--remove-legacy-owned-wfp-policy"}')) 'Install rollback must independently clear only pinned-agent-owned WFP even if script compensation fails.'
+    $guard.Contains('runBounded(attempt,agent,{L"--remove-owned-network-policy"}')) 'Install rollback must independently clear only pinned-agent-owned WFP and NRPT even if script compensation fails.'
+Assert-True ($guard -match '(?s)void rollbackOwnedWfpSafety\(.*?runBounded\(attempt,agent,\{L"--remove-owned-network-policy"\}.*?IndependentPolicyCleanup' -and
+    $bounded.Contains('if(!independent&&hasNativeOperationDebt(') -and $bounded.Contains('DevourInstallerNetworkCleanup-v1') -and
+    $bounded.Contains('arguments.front()!=L"--remove-owned-network-policy"') -and
+    $guard -match '(?s)if\(retainedNativeJobPending\(\)\|\|hasNativeOperationDebt\(attempt,true\)\)\{.{0,400}CompensationRefusedNativeOwnerAndProtectedDebtRetained' -and
+    $guard -notmatch '(?s)allowSafety=false;.{0,180}CompensationRefusedNativeOwnerAndProtectedDebtRetained') 'Late preparation can defer compensation but cannot disable the independent WFP rollback sweep.'
 Write-Host 'PASS privileged timeout preserves resumed child/descendant ownership; hard termination is restricted to an unresumed child'
 
 if ($BootstrapExecutable) {

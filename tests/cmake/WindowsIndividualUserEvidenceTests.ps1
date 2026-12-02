@@ -1,7 +1,10 @@
-﻿param([Parameter(Mandatory)][string]$SourceDirectory)
+﻿param([Parameter(Mandatory)][string]$SourceDirectory,[Parameter(Mandatory)][string]$HelperDirectory)
 . (Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 . (Join-Path $SourceDirectory 'scripts/windows/devour-user-account.ps1')
+. (Join-Path $SourceDirectory 'tests/helpers/WindowsInstallerNativeFixture.ps1')
+$null=Import-DevourInstallerNativeFixture $HelperDirectory
+function Initialize-DevourInstallerNative {}
 function Check([bool]$ok,[string]$m){if(-not $ok){throw $m}}
 foreach($kind in @('local','domain','entra','group','alias','computer','service','unknown','disabled','missing-profile','retained')){
  $e=[pscustomobject]@{Canonical=$true;Local=($kind -in @('local','disabled'));NormalSamUser=$true;Disabled=($kind -eq 'disabled');NonUser=($kind -in @('group','alias','computer','service'));ProtectedProfile=($kind -ne 'missing-profile');InteractiveUser=($kind -in @('domain','entra'));RetainedUserProof=($kind -eq 'retained')}

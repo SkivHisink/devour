@@ -2,14 +2,16 @@
 
 #ifdef _WIN32
 
-#include "agent/TrafficJournal.h"
 #include "agent/XrayRealityClientConfig.h"
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include "agent/windows/WindowsUserspaceConfigPipeIo.h"
 #include "agent/windows/WindowsUserspaceEngineExit.h"
 #include "agent/windows/WindowsUserspaceLogLines.h"
 #include "agent/windows/WindowsWintunCoexistence.h"
+#include "agent/windows/WindowsWireGuardRoutingRules.h"
 
 #include <openssl/evp.h>
 
@@ -105,7 +107,7 @@ struct AttributeList final {
 
 [[nodiscard]] bool initializeHandleList(
     AttributeList& attributes,
-    const std::array<HANDLE, 2U>& inheritedHandles)
+    const std::span<const HANDLE> inheritedHandles)
 {
     SIZE_T bytes = 0U;
     InitializeProcThreadAttributeList(nullptr, 1U, 0U, &bytes);
@@ -127,22 +129,9 @@ struct AttributeList final {
                attributes.value, 0U,
                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                const_cast<HANDLE*>(inheritedHandles.data()),
-                sizeof(inheritedHandles), nullptr, nullptr) != FALSE;
+                inheritedHandles.size_bytes(), nullptr, nullptr) != FALSE;
     if (!updated) recordXrayStartFailure(14U, GetLastError(), 3U);
     return updated;
-}
-
-[[nodiscard]] bool configureKillJob(const HANDLE job, const bool killOnClose = true) noexcept
-{
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION information{};
-    information.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
-        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    if (killOnClose) information.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    information.BasicLimitInformation.ActiveProcessLimit = 1U;
-    return SetInformationJobObject(
-               job, JobObjectExtendedLimitInformation,
-               &information, sizeof(information)) != FALSE;
 }
 
 [[nodiscard]] bool processAlive(const HANDLE process) noexcept
@@ -266,7 +255,7 @@ interfaceCounters(const std::uint64_t luidValue) noexcept
 } // namespace
 
 bool detail::allowWindowsXrayManagedChildToFinish(void* const nativeJob) noexcept
-{ return nativeJob && configureKillJob(static_cast<HANDLE>(nativeJob), false); }
+{ return nativeJob && configureWindowsEngineJob(nativeJob, false); }
 
 WindowsXrayFatalCategory classifyWindowsXrayFatalLogLine(const std::string_view line) noexcept
 {
@@ -369,13 +358,19 @@ struct WindowsSystemXrayProcessApi::State {
     struct ProcessRecord {
         std::uint64_t token{0U};
         std::uint64_t interfaceLuid{0U};
+        std::uint32_t processId{0U};
         std::array<std::uint8_t, 16U> adapterGuid{};
         const WindowsUserspaceSlotIdentity* slotIdentity{nullptr};
         bool exitReported{false};
         UniqueHandle process;
+        WindowsTrafficJournalOwnedProcess journalProcess;
         UniqueHandle job;
         UniqueHandle logRead;
         UniqueHandle stopInput;
+        UniqueHandle routingAck;
+        std::shared_ptr<void> wintunPath;
+        std::shared_ptr<void> wintunImage;
+        std::uint64_t nextRoutingRequest{1U};
         bool resumed{false};
         std::atomic<bool> ready{false};
         std::atomic<bool> fatalReported{false};
@@ -401,12 +396,13 @@ struct WindowsSystemXrayProcessApi::State {
     {
         try {
             WindowsUserspaceLogLines lines;
+            WindowsUserspaceLogBackoff backoff;
             std::array<char, 1024U> buffer{};
             while (!token.stop_requested()) {
                 DWORD available = 0U;
                 if (!PeekNamedPipe(record->logRead.get(), nullptr, 0U, nullptr, &available, nullptr)) break;
                 if (available == 0U) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    std::this_thread::sleep_for(backoff.idle());
                     continue;
                 }
                 DWORD read = 0U;
@@ -415,10 +411,9 @@ struct WindowsSystemXrayProcessApi::State {
                               nullptr) || read == 0U) {
                     break;
                 }
+                backoff.received();
                 lines.feed(std::string_view(buffer.data(), read), [record](const std::string_view line) {
-                    // Routing decisions for the owner's traffic journal; a
-                    // no-op unless the owner switched it on.
-                    TrafficJournal::instance().observeXrayLine(line, trafficJournalNowMilliseconds());
+                    observeWindowsXrayTrafficJournalLine(record->processId, line);
                     {
                         std::scoped_lock lock(record->logMutex);
                         record->connectLog.observe(line);
@@ -460,6 +455,7 @@ struct WindowsSystemXrayProcessApi::State {
 
     static bool terminate(ProcessRecord& record) noexcept
     {
+        record.journalProcess.bindInterface(0U);
         if (record.resumed) {
             // The private config pipe remains open after its exact frame.
             // Closing its sole parent write end requests managed shutdown.
@@ -479,6 +475,7 @@ struct WindowsSystemXrayProcessApi::State {
         // Retain the exact job/process ownership when termination could not be
         // positively proved. A later retry must not mistake closed handles for
         // an already stopped child while the endpoint lease is outstanding.
+        record.journalProcess.reset();
         record.job.reset();
         record.process.reset();
         record.stopInput.reset();
@@ -706,6 +703,13 @@ WindowsSystemXrayProcessApi::WindowsSystemXrayProcessApi()
 {
 }
 
+std::vector<WireGuardIpPrefix> WindowsSystemXrayUnderlayApi::lanPrefixes(const std::uint64_t luid,
+    const std::span<const std::array<std::uint8_t, 16U>> excluded) noexcept
+{
+    auto observed = readWindowsDirectLanPolicy(luid, excluded, true);
+    return observed ? std::move(observed->prefixes) : std::vector<WireGuardIpPrefix>{};
+}
+
 WindowsSystemXrayProcessApi::~WindowsSystemXrayProcessApi()
 {
     static_cast<void>(stopAll());
@@ -842,17 +846,25 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
         recordXrayStartFailure(11U, GetLastError());
         return std::nullopt;
     }
+    HANDLE rawRoutingAckRead = nullptr;
+    HANDLE rawRoutingAckWrite = nullptr;
+    if (!CreatePipe(&rawRoutingAckRead, &rawRoutingAckWrite, &inherited, 4096U)) {
+        return std::nullopt;
+    }
+    UniqueHandle routingAckRead(rawRoutingAckRead);
+    UniqueHandle routingAckWrite(rawRoutingAckWrite);
+    if (!SetHandleInformation(routingAckRead.get(), HANDLE_FLAG_INHERIT, 0U)) return std::nullopt;
 
     UniqueHandle job(static_cast<HANDLE>(makeWindowsUserspaceSlotProcessJob(expectedSlot)));
     if (!job.valid()) {
         recordXrayStartFailure(12U, GetLastError());
         return std::nullopt;
     }
-    if (!configureKillJob(job.get())) {
+    if (!configureWindowsEngineJob(job.get())) {
         recordXrayStartFailure(13U, GetLastError());
         return std::nullopt;
     }
-    const std::array inheritedHandles{inputRead.get(), logWrite.get()};
+    const std::array inheritedHandles{inputRead.get(), logWrite.get(), routingAckWrite.get()};
     AttributeList attributes;
     if (!initializeHandleList(attributes, inheritedHandles)) {
         return std::nullopt;
@@ -867,7 +879,8 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
     startup.lpAttributeList = attributes.value;
 
     std::wstring commandLine = L"\"" + configuration.executablePath.native() +
-        L"\" run -config=managed-stdin: -format=json -managed-stop-stdin";
+        L"\" run -config=managed-stdin: -format=json -managed-stop-stdin -managed-routing-ack-handle=" +
+        std::to_wstring(reinterpret_cast<std::uintptr_t>(routingAckWrite.get()));
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back(L'\0');
     PROCESS_INFORMATION processInformation{};
@@ -889,19 +902,36 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
     }
     const DWORD creationFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
         CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    if (!CreateProcessW(
-            configuration.executablePath.c_str(), mutableCommand.data(),
-            nullptr, nullptr, TRUE, creationFlags, nullptr,
-            configuration.executablePath.parent_path().c_str(),
-            &startup.StartupInfo, &processInformation)) {
-        recordXrayStartFailure(15U, GetLastError());
+    const auto trustedPath = holdWindowsProtectedPath(configuration.executablePath, false);
+    const auto image = trustedPath ? holdWindowsVerifiedImage(configuration.executablePath,
+        configuration.expectedSha256) : nullptr;
+    auto trustedWintun = holdWindowsProtectedPath(configuration.wintunPath, false);
+    auto wintun = trustedWintun ? holdWindowsVerifiedImage(configuration.wintunPath,
+        configuration.expectedWintunSha256) : nullptr;
+    if (!image || !wintun) {
+        recordXrayStartFailure(3U, ERROR_INVALID_DATA);
+        return std::nullopt;
+    }
+    if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+        recordXrayStartFailure(state_->connectCancelled.load() ? 32U : 20U,
+            state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT);
+        return std::nullopt;
+    }
+    auto record = std::make_unique<State::ProcessRecord>();
+    const auto launchError = createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::WintunDeviceInstallation,
+        configuration.executablePath, mutableCommand.data(), creationFlags, &startup.StartupInfo, &processInformation);
+    if (launchError != ERROR_SUCCESS) {
+        recordXrayStartFailure(15U, launchError);
         return std::nullopt;
     }
     UniqueHandle process(processInformation.hProcess);
     UniqueHandle primaryThread(processInformation.hThread);
-    auto record = std::make_unique<State::ProcessRecord>();
+    // The Go engine resolves wintun.dll lazily after its primary thread starts.
+    record->wintunPath = std::move(trustedWintun);
+    record->wintunImage = std::move(wintun);
     record->adapterGuid = expectedSlot.adapterGuid;
     record->slotIdentity = &expectedSlot;
+    record->processId = processInformation.dwProcessId;
     record->token = state_->nextToken++;
     if (record->token == 0U) {
         record->token = state_->nextToken++;
@@ -910,6 +940,7 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
     record->job = std::move(job);
     record->logRead = std::move(logRead);
     record->stopInput = std::move(inputWrite);
+    record->routingAck = std::move(routingAckRead);
     const auto failedStart = [&]() -> std::optional<WindowsXrayProcessStart> {
         state_->lastExitCode = detail::unexpectedWindowsUserspaceEngineExit(
             record->process.get(), ProtocolEngineKind::XrayReality, record->exitReported, 1U);
@@ -924,6 +955,7 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
         recordXrayStartFailure(13U, GetLastError(), 1U);
         return failedStart();
     }
+    record->journalProcess.attach(record->processId);
     if (ResumeThread(primaryThread.get()) == static_cast<DWORD>(-1)) {
         recordXrayStartFailure(17U, GetLastError());
         return failedStart();
@@ -932,6 +964,7 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
     primaryThread.reset();
     inputRead.reset();
     logWrite.reset();
+    routingAckWrite.reset();
     record->logReader = std::jthread(
         [pointer = record.get()](const std::stop_token token) {
             State::readLogs(pointer, token);
@@ -952,7 +985,7 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
     if (configured) {
         configurationStep = 5U;
         configured = detail::userspaceConfigPipeIo(record->stopInput.get(), jsonConfiguration.bytes(), false,
-            deadline, &state_->connectCancelled);
+            deadline, &state_->connectCancelled, MaximumXrayConfigurationBytes);
     }
     if (configured) {
         configurationStep = 6U;
@@ -1000,6 +1033,7 @@ std::optional<WindowsXrayProcessStart> WindowsSystemXrayProcessApi::start(
                 return failedStart();
             }
             record->interfaceLuid = *luid;
+            record->journalProcess.bindInterface(*luid);
             const WindowsXrayProcessStart result{
                 .token = record->token,
                 .interfaceLuid = *luid,
@@ -1088,6 +1122,49 @@ std::optional<std::uint32_t> WindowsSystemXrayProcessApi::lastUnexpectedExitCode
 {
     try { std::scoped_lock lock(state_->mutex); return state_->lastExitCode; }
     catch (...) { return std::nullopt; }
+}
+
+WindowsXrayRoutingUpdate WindowsSystemXrayProcessApi::replaceRoutingRules(const std::uint64_t token,
+    const std::span<const std::uint8_t> json) noexcept
+{
+    using Result = WindowsXrayRoutingUpdate;
+    constexpr std::size_t HeaderSize = 12U;
+    try {
+        std::scoped_lock lock(state_->mutex);
+        auto* const child = state_->active.get();
+        if (!child || state_->retiring || child->token != token || !child->ready.load() ||
+            !processAlive(child->process.get()) || json.empty() ||
+            json.size() > MaximumXrayConfigurationBytes - HeaderSize) return Result::Rejected;
+        const auto sequence = child->nextRoutingRequest++;
+        if (sequence == 0U) return Result::Rejected;
+        std::vector<std::uint8_t> frame(HeaderSize);
+        for (std::size_t byte = 0U; byte < 4U; ++byte)
+            frame[byte] = static_cast<std::uint8_t>(json.size() >> (byte * 8U));
+        for (std::size_t byte = 0U; byte < 8U; ++byte)
+            frame[4U + byte] = static_cast<std::uint8_t>(sequence >> (byte * 8U));
+        frame.insert(frame.end(), json.begin(), json.end());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        if (!detail::userspaceConfigPipeIo(child->stopInput.get(), frame, false, deadline,
+                nullptr, MaximumXrayConfigurationBytes)) return Result::Uncertain;
+        std::array<std::uint8_t, 9U> response{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            DWORD available = 0U;
+            if (!PeekNamedPipe(child->routingAck.get(), nullptr, 0U, nullptr, &available, nullptr)) break;
+            if (available < response.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            DWORD read = 0U;
+            if (!ReadFile(child->routingAck.get(), response.data(), static_cast<DWORD>(response.size()),
+                    &read, nullptr) || read != response.size()) break;
+            if (std::ranges::equal(std::span(response).first<8>(), std::span(frame).subspan(4U, 8U))) {
+                if (response[8] == 0U) return Result::Rejected;
+                if (response[8] == 1U) return Result::Applied;
+                break;
+            }
+        }
+        return Result::Uncertain;
+    } catch (...) { return Result::Uncertain; }
 }
 
 WindowsXrayProcessHealth WindowsSystemXrayProcessApi::health(
@@ -1211,6 +1288,223 @@ VpnInstanceResult WindowsXrayRealityRuntime::startStandby(
     return startInternal(candidateIdValue, std::move(configuration), true);
 }
 
+VpnInstanceResult WindowsXrayRealityRuntime::startWireGuard(
+    const std::string_view candidateIdValue, WireGuardConfiguration configuration)
+{
+    return startInternal(candidateIdValue, std::move(configuration), false);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::startWireGuardStandby(
+    const std::string_view candidateIdValue, WireGuardConfiguration configuration)
+{
+    if (!supportsStandby()) return {.error = VpnAdapterError::BackendUnavailable};
+    return startInternal(candidateIdValue, std::move(configuration), true);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::startHysteria2(const std::string_view candidateId,
+    Hysteria2Configuration configuration, const bool standby)
+{
+    return startInternal(candidateId, std::move(configuration), standby);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntime::startAmneziaWireGuard(const std::string_view candidateId,
+    AmneziaWireGuardConfiguration configuration, const bool standby)
+{
+    return startInternal(candidateId, std::move(configuration), standby);
+}
+
+std::optional<WireGuardIpAddress> WindowsXrayRealityRuntime::endpointAddress() const
+{
+    std::scoped_lock lock(mutex_);
+    return networkConfiguration_ ? std::optional{networkConfiguration_->peer.endpoint.address} : std::nullopt;
+}
+
+bool WindowsXrayRealityRuntime::setUdpCaptureDirectModeLocked(const SplitTunnelMode mode)
+{
+    return endpointPermit_->armUdp(configuration_.executablePath, configuration_.expectedSha256,
+        networkConfiguration_->peer.endpoint, underlayLuid_, mode) && endpointPermit_->observe();
+}
+
+bool WindowsXrayRealityRuntime::updateDirectPermitLocked(const SplitTunnelMode mode) noexcept
+{
+    if (!endpointPermitHeld_ && mode == SplitTunnelMode::Off) return true;
+    endpointPermitHeld_ = true;
+    if (udpCaptureEntry_) return setUdpCaptureDirectModeLocked(mode);
+    return endpointPermit_->arm(configuration_.executablePath, configuration_.expectedSha256,
+        networkConfiguration_->peer.endpoint, underlayLuid_, mode) && endpointPermit_->observe();
+}
+
+std::vector<std::string> WindowsXrayRealityRuntime::lanRoutingPrefixesLocked() const
+{
+    std::vector<std::string> result;
+    if (!allowLan_) return result;
+    for (const auto& prefix : underlayApi_->lanPrefixes(underlayLuid_, configuration_.excludedAdapterGuids)) {
+        const auto address = socketAddress(prefix.address);
+        std::array<char, INET6_ADDRSTRLEN> text{};
+        const bool v4 = prefix.address.family == WireGuardAddressFamily::Ipv4;
+        const void* const bytes = v4 ? static_cast<const void*>(&address.Ipv4.sin_addr)
+                                     : static_cast<const void*>(&address.Ipv6.sin6_addr);
+        if (InetNtopA(v4 ? AF_INET : AF_INET6, bytes, text.data(), text.size()))
+            result.push_back(std::string(text.data()) + "/" + std::to_string(prefix.prefixLength));
+    }
+    return result;
+}
+
+std::optional<WindowsXrayRealityRuntime::LanRoutingProjection>
+WindowsXrayRealityRuntime::projectLanRoutingLocked(const SplitTunnelPolicy& policy) const
+{
+    LanRoutingProjection result;
+    if (!policy.routingRulesEnabled) return result;
+
+    // The physical routing table can bypass the dispatcher for on-link
+    // destinations. Project explicit selected IP coverage on that plane too.
+    const auto onLink = underlayApi_->lanPrefixes(underlayLuid_, configuration_.excludedAdapterGuids);
+    std::vector<WireGuardIpPrefix> local{
+        {ipv4({10U, 0U, 0U, 0U}), 8U}, {ipv4({172U, 16U, 0U, 0U}), 12U},
+        {ipv4({192U, 168U, 0U, 0U}), 16U}, {ipv4({169U, 254U, 0U, 0U}), 16U},
+        {ipv4({224U, 0U, 0U, 0U}), 4U}, {ipv4({255U, 255U, 255U, 255U}), 32U},
+        {ipv6({0xfcU}), 7U}, {ipv6({0xfeU, 0x80U}), 10U}, {ipv6({0xffU}), 8U},
+    };
+    local.insert(local.end(), onLink.begin(), onLink.end());
+    const bool transportSelectors = std::ranges::any_of(policy.routingRules, [](const auto& rule) {
+        return !rule.ips.empty() && rule.network != RoutingRuleNetwork::Any;
+    });
+    const auto& endpoint = networkConfiguration_->peer.endpoint.address;
+    const auto addRoute = [&](const WireGuardIpPrefix& route) {
+        if (std::ranges::find(result.routes, route) == result.routes.end()) result.routes.push_back(route);
+    };
+    for (const auto action : {RoutingRuleAction::Block, RoutingRuleAction::Proxy}) {
+        if (std::ranges::none_of(policy.routingRules, [action](const auto& rule) {
+                return rule.action == action && !rule.ips.empty();
+            })) continue;
+        // Only the selected action appears in the Block projection. Using
+        // a synthetic marker keeps the existing ordered, disjoint compiler
+        // independent of platform-specific defaults or IPv6 direct limits.
+        const auto projectPrefix = [&](const WireGuardIpPrefix& selected, const RoutingRuleNetwork network) {
+            for (const auto& prefix : local) {
+                const auto& narrow = prefix.prefixLength >= selected.prefixLength ? prefix : selected;
+                const auto& wide = prefix.prefixLength >= selected.prefixLength ? selected : prefix;
+                if (!windowsWireGuardRoutingPrefixContains(wide, narrow.address)) continue;
+                // Refuse rules that would deny this child's transport.
+                if (windowsWireGuardRoutingPrefixContains(narrow, endpoint)) return false;
+                const WindowsRoutingRuleBlock physicalEscape{narrow, network};
+                if (std::ranges::find(result.blocks, physicalEscape) == result.blocks.end())
+                    result.blocks.push_back(physicalEscape);
+                if (action == RoutingRuleAction::Block) continue;
+                if (std::ranges::find(onLink, narrow) == onLink.end()) {
+                    addRoute(narrow);
+                } else {
+                    // Two subnets strictly outrank the physical on-link
+                    // route without relying on the user's adapter metric.
+                    auto half = narrow;
+                    ++half.prefixLength;
+                    addRoute(half);
+                    const auto bit = narrow.prefixLength;
+                    half.address.bytes[bit / 8U] |= static_cast<std::uint8_t>(0x80U >> (bit % 8U));
+                    addRoute(half);
+                }
+            }
+            return true;
+        };
+        for (const auto network : {RoutingRuleNetwork::Any, RoutingRuleNetwork::Tcp, RoutingRuleNetwork::Udp}) {
+            if (transportSelectors == (network == RoutingRuleNetwork::Any)) continue;
+            SplitTunnelPolicy orderedIps{.routingRulesEnabled = true};
+            for (const auto& rule : policy.routingRules) {
+                if (rule.ips.empty() || (rule.network != RoutingRuleNetwork::Any && rule.network != network)) continue;
+                orderedIps.routingRules.push_back({
+                    .action = rule.action == action ? RoutingRuleAction::Block : RoutingRuleAction::Proxy,
+                    .ips = rule.ips,
+                });
+            }
+            if (orderedIps.routingRules.empty()) continue;
+            const auto compiled = WindowsWireGuardRoutingRules::compile(orderedIps,
+                configuration_.executablePath.parent_path(), true);
+            if (!compiled) return std::nullopt;
+            for (const auto& rule : compiled->blocked()) {
+                if (!projectPrefix(rule.prefix, network)) return std::nullopt;
+            }
+        }
+    }
+    return result;
+}
+
+SplitTunnelPolicy WindowsXrayRealityRuntime::appliedRoutingRules() const
+{
+    std::scoped_lock lock(mutex_);
+    return appliedRoutingPolicy_;
+}
+
+VpnAdapterResult WindowsXrayRealityRuntime::applyRoutingRules(const SplitTunnelPolicy& policy) noexcept
+{
+    using Update = WindowsXrayRoutingUpdate;
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || (role_ != Role::Active && role_ != Role::Standby) ||
+            !processWitness_ || !processWitness_->aliveInOwnedJob() || appliedRoutingJson_.empty()) {
+            return {.error = VpnAdapterError::ObservationFailure};
+        }
+        auto selected = policy;
+        const auto localPrefixes = lanRoutingPrefixesLocked();
+        const auto snapshot = configuration_.routingSnapshotPath.generic_u8string();
+        auto next = renderWindowsManagedXrayRoutingJson(selected,
+            std::string_view(reinterpret_cast<const char*>(snapshot.data()), snapshot.size()),
+            {.allowed = allowLan_, .onLink = localPrefixes});
+        auto nextLan = projectLanRoutingLocked(selected);
+        if (!nextLan) return {.error = VpnAdapterError::ConfigurationFailure};
+        const auto mode = selected.routingRulesEnabled ? SplitTunnelMode::Exclude : selected.applicationsMode;
+        const bool changePermit = (role_ == Role::Active || !udpCaptureEntry_) &&
+            (mode != activeDirectMode_ || routingStateUncertain_);
+        const bool changeLanBlocks = role_ == Role::Active &&
+            (nextLan->blocks != appliedLanRouting_.blocks || routingStateUncertain_);
+        const bool changeLanRoutes = role_ == Role::Active &&
+            (nextLan->routes != appliedLanRouting_.routes || routingStateUncertain_);
+        const auto failed = [&](const bool restored, const VpnAdapterError error) {
+            if (restored && !routingStateUncertain_) return VpnAdapterResult{.error = error};
+            // Keep this slot out of promotion until the agent can observe a
+            // full ruleset again. A stale engine must not gain a direct escape.
+            routingStateUncertain_ = true;
+            (void)updateDirectPermitLocked(SplitTunnelMode::Off);
+            return VpnAdapterResult{.error = VpnAdapterError::CleanupFailure};
+        };
+        // When broadening the engine-scoped permit, establish and observe it
+        // first. The old router cannot use the new freedom until acknowledged.
+        if (changePermit && mode != SplitTunnelMode::Off && !updateDirectPermitLocked(mode)) {
+            return failed(updateDirectPermitLocked(activeDirectMode_), VpnAdapterError::NetworkGuardFailure);
+        }
+        const auto updated = processApi_->replaceRoutingRules(processToken_, next);
+        if (updated != Update::Applied) {
+            const bool restoredRouter = updated == Update::Rejected ||
+                processApi_->replaceRoutingRules(processToken_, appliedRoutingJson_) == Update::Applied;
+            const bool restoredPermit = !changePermit || updateDirectPermitLocked(activeDirectMode_);
+            return failed(restoredRouter && restoredPermit, VpnAdapterError::ConfigurationFailure);
+        }
+        // On disable the new router stops assigning direct before we remove
+        // that permit, preserving the entry's lease and existing proxy flows.
+        const auto capture = changeLanRoutes
+            ? networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, nextLan->routes)
+            : VpnAdapterResult{};
+        if (!capture.succeeded() ||
+            (changeLanBlocks && !endpointPermit_->setLanRoutingBlocks(underlayLuid_, nextLan->blocks)) ||
+            (changePermit && mode == SplitTunnelMode::Off && !updateDirectPermitLocked(mode))) {
+            const bool restoredPermit = !changePermit || updateDirectPermitLocked(activeDirectMode_);
+            const bool restoredLan = !changeLanBlocks ||
+                endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks);
+            const bool restoredRoutes = capture.error != VpnAdapterError::CleanupFailure &&
+                (!changeLanRoutes || !capture.succeeded() ||
+                    networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, appliedLanRouting_.routes).succeeded());
+            const bool restoredRouter = processApi_->replaceRoutingRules(processToken_, appliedRoutingJson_) == Update::Applied;
+            return failed(restoredPermit && restoredLan && restoredRoutes && restoredRouter,
+                capture.succeeded() ? VpnAdapterError::NetworkGuardFailure : capture.error);
+        }
+        appliedRoutingPolicy_ = std::move(selected);
+        appliedRoutingJson_ = std::move(next);
+        appliedLanRouting_ = std::move(*nextLan);
+        activeDirectMode_ = mode;
+        routingStateUncertain_ = false;
+        return {};
+    } catch (...) { return {.error = VpnAdapterError::ConfigurationFailure}; }
+}
+
 VpnInstanceResult WindowsXrayRealityRuntime::failStartLocked(const VpnAdapterError error) noexcept
 {
     diagnostics::record(diagnostics::Event::RuntimeFailure, {
@@ -1225,8 +1519,8 @@ VpnInstanceResult WindowsXrayRealityRuntime::failStartLocked(const VpnAdapterErr
 }
 
 VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
-    const std::string_view candidateIdValue, XrayRealityConfiguration configuration,
-    const bool standby)
+    const std::string_view candidateIdValue, WindowsXrayEntry configuration,
+    const bool standby, const std::optional<WireGuardIpAddress> excludedEndpoint)
 {
     std::scoped_lock lock(mutex_);
     configuration_.adapterReadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -1249,28 +1543,45 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
     // Other live legs in the shared policy are expected. Only this fixed slot's
     // recovered/failed obligations may block this child.
     try {
-        if (configuration.endpoint.hostname.has_value()) {
-            const auto resolved = endpointResolver_->resolve(*configuration.endpoint.hostname);
+        auto* const awg = std::get_if<AmneziaWireGuardConfiguration>(&configuration);
+        auto* const wireGuard = awg ? &awg->wireGuard : std::get_if<WireGuardConfiguration>(&configuration);
+        auto* const hysteria = std::get_if<Hysteria2Configuration>(&configuration);
+        auto* const entry = std::get_if<XrayRealityConfiguration>(&configuration);
+        auto& endpoint = wireGuard ? wireGuard->peer.endpoint : hysteria ? hysteria->endpoint.address : entry->endpoint.address;
+        auto& hostname = wireGuard ? wireGuard->peer.endpointHostname : hysteria ? hysteria->endpoint.hostname : entry->endpoint.hostname;
+        if (hostname) {
+            if (hysteria) return {.error = VpnAdapterError::EndpointResolutionFailure};
+            const auto resolved = endpointResolver_->resolve(*hostname);
             if (!resolved) return {.error = VpnAdapterError::EndpointResolutionFailure};
-            configuration.endpoint.address.address = *resolved;
-            configuration.endpoint.hostname.reset();
+            endpoint.address = *resolved;
+            hostname.reset();
         }
-        if (!isValidWireGuardEndpointAddress(configuration.endpoint.address.address) ||
-            configuration.endpoint.address.port == 0U) {
+        if (!isValidWireGuardEndpointAddress(endpoint.address) || endpoint.port == 0U ||
+            (excludedEndpoint && *excludedEndpoint == endpoint.address)) {
             return {.error = VpnAdapterError::InvalidConfiguration};
         }
         VpnInstanceHandle handle = nextHandle_++;
         if (handle == InvalidVpnInstanceHandle) handle = nextHandle_++;
         active_ = VpnInstanceDescriptor{handle, std::string(candidateIdValue), 0U};
         role_ = Role::Starting;
-        nativeRealityAuthenticationAllowed_ = configuration.entryProtocol == XrayEntryProtocol::VlessReality;
+        udpCaptureEntry_ = wireGuard != nullptr || hysteria != nullptr;
+        nativeRealityAuthenticationAllowed_ = entry && entry->entryProtocol == XrayEntryProtocol::VlessReality;
+        const auto mtu = wireGuard ? wireGuard->interfaceConfiguration.mtu : hysteria
+            ? static_cast<std::uint16_t>(hysteria->mtu == 0U ? 1500U : hysteria->mtu) : entry->mtu;
+        allowLan_ = wireGuard
+            ? wireGuardAllowedNetworksExcludeLan(wireGuard->peer.allowedNetworks,
+                wireGuard->interfaceConfiguration.dnsServers, wireGuard->localNetworkMemberAddresses)
+            : hysteria ? hysteria->excludeLan : entry->excludeLan;
         networkConfiguration_ = xrayNetworkConfiguration(
-            configuration.endpoint.address, configuration.mtu, slot, configuration.excludeLan);
+            endpoint, mtu, slot, allowLan_);
+        if (wireGuard) networkConfiguration_->interfaceConfiguration.dnsServers =
+            wireGuard->interfaceConfiguration.dnsServers;
         // Mark ownership before the call: a durable intent can survive a failed
         // API invocation and must be reconciled instead of reused silently.
         const auto splitTunnel = configuration_.splitTunnel
             ? configuration_.splitTunnel->snapshot() : SplitTunnelPolicy{};
         const bool applicationRouting = splitTunnel.applicationsMode != SplitTunnelMode::Off;
+        const bool liveRules = processApi_->supportsLiveRoutingRules();
         // Device routing rules may send any destination physical-direct, so the
         // engine needs the same pinned broad direct permit as application Exclude.
         const bool directRouting = applicationRouting || splitTunnel.routingRulesEnabled;
@@ -1280,32 +1591,37 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
              configuration_.routingSnapshotPath.parent_path().filename() != L"inverse-sites")) {
             return failStartLocked(VpnAdapterError::InvalidConfiguration);
         }
-        const bool nativeUdp = configuration.entryProtocol == XrayEntryProtocol::Shadowsocks;
+        const bool nativeUdp = udpCaptureEntry_ || (entry && entry->entryProtocol == XrayEntryProtocol::Shadowsocks);
         endpointLeaseHeld_ = true;
         if (!networkPolicy_->prepareUserspaceEndpointLease(
-                slot.endpointLeaseKey, configuration.endpoint.address, !nativeUdp,
+                slot.endpointLeaseKey, endpoint, !nativeUdp,
                 configuration_.excludedAdapterGuids) ||
             !networkPolicy_->observeCurrent(slot.endpointLeaseKey)) {
             return failStartLocked(VpnAdapterError::NetworkGuardFailure);
         }
         // The exact endpoint host route now exists on the physical underlay.
-        const auto underlay = underlayApi_->resolve(configuration.endpoint.address.address,
+        const auto underlay = underlayApi_->resolve(endpoint.address,
                                                     configuration_.excludedAdapterGuids);
         if (!underlay || underlay->interfaceLuid == 0U || underlay->interfaceAlias.empty()) {
             return failStartLocked(VpnAdapterError::EndpointResolutionFailure);
         }
-        if (nativeUdp || directRouting) {
+        if (nativeUdp || directRouting || liveRules) {
             // The route lease, sockopt binding and both TCP/UDP WFP paths must
             // agree on one physical interface before the child can execute.
             if (networkPolicy_->userspaceEndpointLeaseUnderlayLuid(slot.endpointLeaseKey) !=
                 std::optional<std::uint64_t>{underlay->interfaceLuid}) {
                 return failStartLocked(VpnAdapterError::NetworkGuardFailure);
             }
+            underlayLuid_ = underlay->interfaceLuid;
+            activeDirectMode_ = splitTunnel.routingRulesEnabled ? SplitTunnelMode::Exclude : splitTunnel.applicationsMode;
+        }
+        if (nativeUdp || directRouting) {
             endpointPermitHeld_ = true;
-            if (!endpointPermit_->arm(configuration_.executablePath, configuration_.expectedSha256,
-                    configuration.endpoint.address, underlay->interfaceLuid,
-                    splitTunnel.routingRulesEnabled ? SplitTunnelMode::Exclude : splitTunnel.applicationsMode) ||
-                !endpointPermit_->observe()) {
+            const bool permitted = udpCaptureEntry_
+                ? setUdpCaptureDirectModeLocked(SplitTunnelMode::Off)
+                : endpointPermit_->arm(configuration_.executablePath, configuration_.expectedSha256,
+                    endpoint, underlayLuid_, activeDirectMode_) && endpointPermit_->observe();
+            if (!permitted) {
                 return failStartLocked(VpnAdapterError::NetworkGuardFailure);
             }
         }
@@ -1314,12 +1630,23 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
             recordXrayStartFailure(30U);
             return failStartLocked(VpnAdapterError::ConfigurationFailure);
         }
-        auto rendered = renderWindowsManagedXrayRealityClientJson(
-            configuration, slot, underlay->interfaceAlias, proxy_->renderView(), &splitTunnel,
-            [&] {
-                const auto encoded = configuration_.routingSnapshotPath.generic_u8string();
-                return std::string(reinterpret_cast<const char*>(encoded.data()), encoded.size());
-            }(), directRouting ? underlay->interfaceLuid : 0U);
+        const auto snapshotU8 = configuration_.routingSnapshotPath.generic_u8string();
+        const std::string snapshotPath(reinterpret_cast<const char*>(snapshotU8.data()), snapshotU8.size());
+        const auto localPrefixes = lanRoutingPrefixesLocked();
+        const WindowsXrayLanRouting lan{.allowed = allowLan_, .onLink = localPrefixes};
+        if (liveRules) {
+            appliedRoutingPolicy_ = splitTunnel;
+            appliedRoutingJson_ = renderWindowsManagedXrayRoutingJson(splitTunnel, snapshotPath, lan);
+            auto lanProjection = projectLanRoutingLocked(splitTunnel);
+            if (!lanProjection) return failStartLocked(VpnAdapterError::ConfigurationFailure);
+            appliedLanRouting_ = std::move(*lanProjection);
+        }
+        auto rendered = std::visit([&](const auto& config) {
+            return renderWindowsManagedXrayRealityClientJson(config, slot, underlay->interfaceAlias,
+                proxy_->renderView(), &splitTunnel, snapshotPath,
+                udpCaptureEntry_ || directRouting || liveRules ? underlay->interfaceLuid : 0U, lan);
+        }, configuration);
+        if (rendered.size() == 0U) return failStartLocked(VpnAdapterError::ConfigurationFailure);
         const auto started = processApi_->start(configuration_, std::move(rendered));
         if (!started || !started->started()) {
             return failStartLocked(processApi_->lastUnexpectedExitCode()
@@ -1353,10 +1680,16 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
             // Cold active creation has no old payload owner. Promotion itself
             // commits addresses/routes/DNS; a second commit would duplicate it.
             if (!networkPolicy_->promoteStandby(active_->interfaceLuid, *networkConfiguration_) ||
-                !networkPolicy_->observeCurrent(active_->interfaceLuid)) {
+                !networkPolicy_->observeCurrent(active_->interfaceLuid) ||
+                (!appliedLanRouting_.routes.empty() && !networkPolicy_->updateUserspaceCaptureRoutes(
+                    active_->interfaceLuid, appliedLanRouting_.routes).succeeded()) ||
+                (udpCaptureEntry_ && activeDirectMode_ != SplitTunnelMode::Off &&
+                    !setUdpCaptureDirectModeLocked(activeDirectMode_)) ||
+                !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
                 return failStartLocked(VpnAdapterError::NetworkCommitFailure);
             }
             role_ = Role::Active;
+            if (reserveProbe_) reserveProbe_->setActive();
         }
         return {.handle = handle};
     } catch (...) {
@@ -1377,11 +1710,19 @@ VpnAdapterResult WindowsXrayRealityRuntime::armStandbyReadiness(
             context.selection.candidateId != active_->candidateId) {
             return {.error = VpnAdapterError::InvalidConfiguration};
         }
+        if (context.refreshStandbyProof) {
+            auto expected = context;
+            expected.refreshStandbyProof = false;
+            if (role_ != Role::Standby || !probeRequest_ || probeRequest_->context != expected)
+                return {.error = VpnAdapterError::InvalidConfiguration};
+            reserveProbe_->refresh();
+            return {};
+        }
         if (!probeRequest_ || probeRequest_->context != context) proofEntryProcess_.reset();
         reserveProbe_->stop();
         probeRequest_.reset();
         WindowsUserspaceReserveProbeRequest request{context, epoch_, processWitness_, proxy_,
-            ProtocolEngineKind::XrayReality, configuration_.slot};
+            ProtocolEngineKind::XrayReality, configuration_.slot, role_ == Role::Standby};
         if (!reserveProbe_->arm(request)) return {.error = VpnAdapterError::ObservationFailure};
         probeRequest_ = std::move(request);
         lastProbeSequence_ = 0U;
@@ -1392,29 +1733,40 @@ VpnAdapterResult WindowsXrayRealityRuntime::armStandbyReadiness(
 
 bool WindowsXrayRealityRuntime::standbyReadyLocked()
 {
-    return active_ && processWitness_ && vpnAdapterReady(healthLocked());
+    return active_ && processWitness_ && !routingStateUncertain_ && vpnAdapterReady(healthLocked());
 }
 
 VpnAdapterResult WindowsXrayRealityRuntime::promoteStandby(const VpnInstanceHandle handle) noexcept
 {
     try {
         std::scoped_lock lock(mutex_);
-        if (!active_ || active_->handle != handle || role_ != Role::Standby ||
-            !networkConfiguration_ || !standbyReadyLocked()) {
+        if (!active_ || active_->handle != handle || role_ != Role::Standby) {
+            return {.error = VpnAdapterError::ObservationFailure};
+        }
+        if (!networkConfiguration_ || !standbyReadyLocked()) {
+            role_ = Role::FailedPromotion;
             return {.error = VpnAdapterError::ObservationFailure};
         }
         if (!networkPolicy_->promoteStandby(active_->interfaceLuid, *networkConfiguration_)) {
+            role_ = Role::FailedPromotion;
             return {.error = VpnAdapterError::NetworkCommitFailure};
         }
-        // Read back native ownership and route/guard state after commitment.
-        // Public diagnostics cannot withdraw a successfully committed path.
-        if (!standbyReadyLocked()) {
+        // Read back route/guard ownership while the old child is still held.
+        // A UDP capture reserve must still have its private, exact-child proof.
+        const bool directGranted = !udpCaptureEntry_ || activeDirectMode_ == SplitTunnelMode::Off ||
+            setUdpCaptureDirectModeLocked(activeDirectMode_);
+        if (!directGranted || (!appliedLanRouting_.routes.empty() &&
+                !networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, appliedLanRouting_.routes).succeeded()) ||
+            !standbyReadyLocked() || !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
+            role_ = Role::FailedPromotion;
+            const bool narrowed = !udpCaptureEntry_ || setUdpCaptureDirectModeLocked(SplitTunnelMode::Off);
+            const bool lanWithdrawn = endpointPermit_->setLanRoutingBlocks(underlayLuid_, {});
             const bool withdrawn = networkPolicy_->suspendActive(active_->interfaceLuid);
-            if (withdrawn) role_ = Role::Suspended;
-            return {.error = withdrawn ? VpnAdapterError::ObservationFailure
-                : VpnAdapterError::CleanupFailure};
+            return {.error = withdrawn && narrowed && lanWithdrawn ? VpnAdapterError::ObservationFailure
+                                                   : VpnAdapterError::CleanupFailure};
         }
         role_ = Role::Active;
+        if (reserveProbe_) reserveProbe_->setActive();
         // Keep this exact child's independent diagnostic worker across handover.
         return {};
     } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
@@ -1426,11 +1778,24 @@ VpnAdapterResult WindowsXrayRealityRuntime::suspendActive(const VpnInstanceHandl
         std::scoped_lock lock(mutex_);
         if (!active_ || active_->handle != handle || role_ != Role::Active ||
             !networkConfiguration_) return {.error = VpnAdapterError::InvalidConfiguration};
+        const bool hasDirectGrant = udpCaptureEntry_ && activeDirectMode_ != SplitTunnelMode::Off;
+        if (hasDirectGrant && !setUdpCaptureDirectModeLocked(SplitTunnelMode::Off)) {
+            return {.error = VpnAdapterError::NetworkGuardFailure};
+        }
         // A failed/dead active child still needs its payload removed so that an
         // already-established reserve can be promoted safely.
         if (!networkPolicy_->suspendActive(active_->interfaceLuid)) {
+            // A rejected suspend may have left the old owner fully active, or
+            // removed part of its native state. Only grant direct in the first
+            // case, and let resume reconcile the second using the same slot.
+            if (hasDirectGrant && networkPolicy_->observe(active_->interfaceLuid, *networkConfiguration_) &&
+                !setUdpCaptureDirectModeLocked(activeDirectMode_)) {
+                return {.error = VpnAdapterError::CleanupFailure};
+            }
             return {.error = VpnAdapterError::NetworkCommitFailure};
         }
+        if (!endpointPermit_->setLanRoutingBlocks(underlayLuid_, {}))
+            return {.error = VpnAdapterError::CleanupFailure};
         role_ = Role::Suspended;
         return {};
     } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
@@ -1440,17 +1805,35 @@ VpnAdapterResult WindowsXrayRealityRuntime::resumeActive(const VpnInstanceHandle
 {
     try {
         std::scoped_lock lock(mutex_);
-        if (!active_ || active_->handle != handle || role_ != Role::Suspended ||
-            !networkConfiguration_ || !processWitness_ || !processWitness_->aliveInOwnedJob() ||
-            (endpointPermitHeld_ && !endpointPermit_->observe())) {
+        if (!active_ || active_->handle != handle ||
+            (role_ != Role::Suspended && role_ != Role::Active) || !networkConfiguration_ ||
+            !processWitness_ || !processWitness_->aliveInOwnedJob()) {
             return {.error = VpnAdapterError::ObservationFailure};
         }
         const auto process = processApi_->health(processToken_, active_->interfaceLuid);
-        if (!process.alive || !process.ready ||
-            !networkPolicy_->resumeActive(active_->interfaceLuid, *networkConfiguration_) ||
+        if (!process.alive || !process.ready) return {.error = VpnAdapterError::ObservationFailure};
+        const bool stillActive = role_ == Role::Active &&
+            networkPolicy_->observe(active_->interfaceLuid, *networkConfiguration_);
+        if (udpCaptureEntry_ && !stillActive && !setUdpCaptureDirectModeLocked(SplitTunnelMode::Off)) {
+            return {.error = VpnAdapterError::NetworkGuardFailure};
+        }
+        if (endpointPermitHeld_ && (!udpCaptureEntry_ || activeDirectMode_ == SplitTunnelMode::Off) &&
+            !endpointPermit_->observe()) {
+            return {.error = VpnAdapterError::ObservationFailure};
+        }
+        if ((!stillActive && !networkPolicy_->resumeActive(active_->interfaceLuid, *networkConfiguration_)) ||
             !networkPolicy_->observeCurrent(active_->interfaceLuid) ||
             !networkPolicy_->observeCurrent(slotIdentity().endpointLeaseKey)) {
             return {.error = VpnAdapterError::NetworkCommitFailure};
+        }
+        if ((udpCaptureEntry_ && activeDirectMode_ != SplitTunnelMode::Off &&
+                !setUdpCaptureDirectModeLocked(activeDirectMode_)) ||
+            !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
+            const bool narrowed = !udpCaptureEntry_ || setUdpCaptureDirectModeLocked(SplitTunnelMode::Off);
+            const bool lanWithdrawn = endpointPermit_->setLanRoutingBlocks(underlayLuid_, {});
+            const bool withdrawn = networkPolicy_->suspendActive(active_->interfaceLuid);
+            return {.error = withdrawn && narrowed && lanWithdrawn ? VpnAdapterError::NetworkGuardFailure
+                                                   : VpnAdapterError::CleanupFailure};
         }
         role_ = Role::Active;
         return {};
@@ -1477,6 +1860,8 @@ VpnAdapterResult WindowsXrayRealityRuntime::stopLocked() noexcept
             }
             payloadLegHeld_ = false;
         }
+        if (!endpointPermit_->setLanRoutingBlocks(underlayLuid_, {}))
+            return {.error = VpnAdapterError::CleanupFailure};
         // Payload is detached. The owned worker retains the endpoint escape
         // until the exact child exits; pending retirement is a successful Stop.
         if (!processApi_->stopAndCleanup(processToken_,
@@ -1496,6 +1881,14 @@ VpnAdapterResult WindowsXrayRealityRuntime::stopLocked() noexcept
         networkConfiguration_.reset();
         role_ = Role::Starting;
         nativeRealityAuthenticationAllowed_ = false;
+        udpCaptureEntry_ = false;
+        underlayLuid_ = 0U;
+        activeDirectMode_ = SplitTunnelMode::Off;
+        appliedRoutingPolicy_ = {};
+        appliedRoutingJson_.clear();
+        appliedLanRouting_ = {};
+        allowLan_ = false;
+        routingStateUncertain_ = false;
         return {};
     } catch (...) { return {.error = VpnAdapterError::CleanupFailure}; }
 }
@@ -1662,7 +2055,8 @@ VpnAdapterHealth WindowsXrayRealityRuntime::health(const VpnInstanceHandle handl
 {
     try {
         std::scoped_lock lock(mutex_);
-        if (!active_ || active_->handle != handle || !processWitness_) return {.hardFailure = true};
+        if (!active_ || active_->handle != handle || !processWitness_ || role_ == Role::FailedPromotion)
+            return {.hardFailure = true};
         return healthLocked();
     } catch (...) { return {.hardFailure = true}; }
 }
@@ -1721,11 +2115,11 @@ VpnAdapterHealth WindowsXrayRealityRuntime::healthLocked()
         proofEntryProcess_ = processWitness_->identity();
         entry = EntryLiveness::Alive;
     }
+    const bool authenticated = udpCaptureEntry_ && role_ == Role::Standby ? healthyProof :
+        (nativeRealityAuthenticationAllowed_ && process.nativeEntryAuthenticated) || proofEntryProcess_.has_value();
     return {.engineHealthy = engineHealthy,
             .nativeAuthenticated = (role_ == Role::Active || role_ == Role::Standby) &&
-                engineHealthy && ((nativeRealityAuthenticationAllowed_ && process.nativeEntryAuthenticated) ||
-                    proofEntryProcess_.has_value()) &&
-                entry != EntryLiveness::Dead,
+                engineHealthy && authenticated && entry != EntryLiveness::Dead,
             .rxObserved = process.rxBytes > 0U,
             .hardFailure = !engineHealthy || entry == EntryLiveness::Dead,
             .rxBytes = process.rxBytes, .txBytes = process.txBytes,
@@ -1735,9 +2129,16 @@ VpnAdapterHealth WindowsXrayRealityRuntime::healthLocked()
             .dnsHealthy = healthyProof && engineHealthy,
             .egressProbeHealthy = healthyProof && engineHealthy,
             .probeFresh = healthyProof && proof.sequence != 0U && engineHealthy,
+            .probeAgeMilliseconds = windowsProbeAgeMilliseconds(
+                healthyProof ? proof.observedAt : proof.lastProofAt, proofNow),
+            .lastProofError = proof.lastProofError,
+            .proofKind = proof.lastProofAt != decltype(proof.lastProofAt){}
+                ? EgressProofKind::Https : EgressProofKind::None,
             .actualExitRegion = healthyProof ? proof.actualExitRegion : std::string{},
             .confirmedEgressFailure = freshProof && consecutiveProbeFailures_ >= 2U && engineHealthy,
-            .entryLiveness = entry};
+            .entryLiveness = entry,
+            .entryProbeUnanswered = freshProof && proof.confirmedUnanswered &&
+                proofNow - proof.observedAt <= std::chrono::seconds(10)};
 }
 
 } // namespace devour::agent

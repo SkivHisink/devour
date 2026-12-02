@@ -75,6 +75,8 @@ public:
         VpnInstanceHandle handle) const noexcept override;
     [[nodiscard]] std::optional<std::uint64_t> interfaceLuid(
         VpnInstanceHandle handle) const noexcept override;
+    [[nodiscard]] std::optional<LinuxJournalUnderlay> trafficJournalUnderlay(
+        VpnInstanceHandle handle) const noexcept;
     [[nodiscard]] VpnAdapterHealth health(
         VpnInstanceHandle handle) noexcept override;
 

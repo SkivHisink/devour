@@ -2,6 +2,12 @@
 param([Parameter(Mandatory)][string]$SourceDirectory)
 function Remove-DevourOwnedSignInValues {}
 function Remove-DevourUninstalledRecoveryRecords {}
+function Get-DevourUninstallServiceRegistration {
+    param([string]$Name)
+    if($Name -ceq $script:deleteFailure){return 5}
+    if($script:services.ContainsKey($Name)){return 0}
+    return 1060
+}
 function Initialize-DevourServiceStatusReadOnly {}
 function Get-DevourOwnedServiceConfiguration {return $null}
 # This fixture never launches a native command; the production drain has no

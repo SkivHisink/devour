@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,11 @@ currentProcessUserSid();
 
 [[nodiscard]] std::optional<std::string>
 fileSha256(const std::filesystem::path& path);
+
+// Hash an exact, non-reparse file handle that denies write and delete sharing.
+// Retain the result through image mapping and hold the trusted path separately.
+[[nodiscard]] std::shared_ptr<void> holdWindowsVerifiedImage(
+    const std::filesystem::path& path, std::string_view expectedSha256) noexcept;
 
 // Numeric observations of the process-image admission cache only. No paths,
 // SIDs, process IDs or image bytes leave this read-only measurement seam.
@@ -69,7 +75,7 @@ currentProcessImageSha256();
 
 // Kernel-derived process/token/logon/creation identity held until the actor
 // and its outstanding job release it. No values are accepted from wire/UI.
-// Existing bool identity check and its limited-query authorization remain.
+// The caller token must have at least Medium integrity.
 [[nodiscard]] std::optional<AuthenticatedDiagnosticActor> captureAuthenticatedDiagnosticActor(
     std::uint32_t processId, std::wstring_view expectedUserSid,
     std::string_view expectedImageSha256, std::uint64_t authorizationEpoch) noexcept;

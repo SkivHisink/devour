@@ -6,6 +6,8 @@
 #include "agent/windows/WindowsInverseDns.h"
 #include "agent/windows/WindowsInversePolicyService.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
+#include "agent/windows/WindowsWireGuardRoutingRules.h"
+#include "diagnostics/DiagnosticLog.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -194,8 +197,8 @@ public:
     std::vector<std::optional<WireGuardEndpoint>> directLanChoices;
     [[nodiscard]] bool addStandbyProbeAddress(const std::uint64_t luid,
         const WireGuardIpPrefix& address) override { return addAddress(luid, address); }
-    [[nodiscard]] bool standbyProbeRouteSafe(std::uint64_t, WireGuardAddressFamily) override
-    { return standbySafe && operation("probe-route-safe"); }
+    [[nodiscard]] bool standbyProbeRouteSafe(std::uint64_t, const WireGuardAddressFamily family) override
+    { return standbySafe && family != unsafeProbeFamily && operation("probe-route-safe"); }
     [[nodiscard]] bool standbyProbeActiveRoutesPreferred(const std::uint64_t activeLuid,
         const std::uint64_t probeLuid, const std::vector<WireGuardIpPrefix>& routes) override
     {
@@ -218,6 +221,7 @@ public:
         const WindowsWireGuardNetworkPlan& plan, const WindowsRouteInterfaceGuid& guid) override
     { return guid == currentRouteGuid && observe(luid, plan); }
     bool standbySafe{true};
+    std::optional<WireGuardAddressFamily> unsafeProbeFamily;
     std::vector<WireGuardIpPrefix> probeRoutesCreated, probeRoutesRemoved;
     struct LanRouteCall {
         std::uint64_t luid;
@@ -625,7 +629,7 @@ public:
     std::vector<std::uint64_t> observedLuids;
     std::vector<WindowsWireGuardNetworkPlan> observedPlans;
 
-private:
+protected:
     [[nodiscard]] bool operation(const std::string& name)
     {
         events_.push_back(name);
@@ -639,6 +643,7 @@ private:
         return true;
     }
 
+private:
     std::vector<std::string>& events_;
 };
 
@@ -654,6 +659,7 @@ public:
         std::uint32_t ipv6Mtu{1500U};
         bool activeGuard{false};
         bool endpointGuard{false};
+        bool probeGuard{false};
         [[nodiscard]] bool operator==(const Payload&) const noexcept = default;
     };
 
@@ -671,6 +677,7 @@ public:
         if (!FakeNetworkApi::removeLeakGuard(luid)) return false;
         payloads[luid].activeGuard = false;
         payloads[luid].endpointGuard = false;
+        payloads[luid].probeGuard = false;
         return true;
     }
     bool installEndpointOnlyLeakGuard(const std::uint64_t luid,
@@ -686,6 +693,19 @@ public:
     {
         return FakeNetworkApi::observeEndpointOnlyLeakGuard(luid, endpoint, tcp) &&
             payloads[luid].endpointGuard && !payloads[luid].activeGuard;
+    }
+    bool supportsStandbyProbeGuard() const noexcept override { return probeGuardSupported; }
+    bool installStandbyProbeGuard(const std::uint64_t luid, const WireGuardEndpoint& endpoint,
+        const std::uint64_t, std::span<const WireGuardIpAddress>) override
+    {
+        if (!installEndpointOnlyLeakGuard(luid, endpoint) || !operation("probe-guard+")) return false;
+        payloads[luid].probeGuard = true;
+        return true;
+    }
+    bool removeStandbyProbeGuard(const std::uint64_t luid) noexcept override
+    {
+        payloads[luid].probeGuard = false;
+        return true;
     }
     WindowsLanUnderlayCreateResult addPhysicalEndpointRoute(
         const WindowsLanUnderlayRoute& route) override
@@ -768,7 +788,11 @@ public:
         const WindowsWireGuardNetworkPlan& value) override
     {
         const auto& state = payloads[luid];
-        return FakeNetworkApi::observe(luid, value) && state.activeGuard &&
+        if (value.role == WindowsWireGuardNetworkPlanRole::Standby && value.endpointOnly)
+            return FakeNetworkApi::observe(luid, value) && state.endpointGuard && !state.activeGuard &&
+                !state.probeGuard && state.addresses.empty() && state.routes.empty() && state.dns.empty();
+        const bool probe = value.role == WindowsWireGuardNetworkPlanRole::ProbeStandby;
+        return FakeNetworkApi::observe(luid, value) && (probe ? state.endpointGuard && state.probeGuard : state.activeGuard) &&
             state.addresses == value.interfaceAddresses &&
             state.routes == value.routes && (value.role == WindowsWireGuardNetworkPlanRole::ProbeStandby || state.dns == value.dnsServers) &&
             state.ipv4Mtu == value.mtu && state.ipv6Mtu == value.mtu;
@@ -780,6 +804,7 @@ public:
     }
 
     std::map<std::uint64_t, Payload> payloads;
+    bool probeGuardSupported{false};
     std::vector<WindowsLanUnderlayRoute> physicalRoutes;
     std::function<void()> beforePhysicalRemove;
     std::function<void()> beforeGuardRemove;
@@ -1486,17 +1511,41 @@ void signedLanPolicySurvivesPromotionResumeAndClearsOnNormalProfile()
     api->selectedPhysicalUnderlay = underlayRoute(lan.peer.endpoint);
     expect(policy.prepare(6U,normal) && policy.commit(6U,normal) &&
         !api->directLanChoices.back(),"normal profile acquired direct LAN permission");
+    const auto normalDns = policy.activeProfileDnsTunnel(true);
+    expect(normalDns && normalDns->interfaceLuid == 6U && !normalDns->lanAccess &&
+        normalDns->lanUnderlayLuid == api->selectedPhysicalUnderlay->interfaceLuid &&
+        normalDns->dnsServers == normal.interfaceConfiguration.dnsServers, "ordinary native profile did not own its DNS");
+    const auto openDns = policy.activeProfileDnsTunnel(false);
+    expect(openDns && openDns->lanAccess && openDns->lanUnderlayLuid == normalDns->lanUnderlayLuid &&
+        openDns->lanTunnelRoutes == normal.peer.allowedNetworks,
+        "NoBlocking full-tunnel DNS did not inspect the selected physical underlay");
     const auto beforeStandby = api->directLanChoices.size();
     expect(policy.prepareProbeStandby(7U,lan,{}) && policy.observeStandby(7U,lan) &&
         api->directLanChoices.size() == beforeStandby,"LAN reserve changed active direct LAN choice");
-    expect(policy.suspendActive(6U) && policy.promoteStandby(7U,lan) &&
+    expect(policy.activeProfileDnsTunnel(true)->interfaceLuid == 6U && policy.suspendActive(6U) &&
+        !policy.activeProfileDnsTunnel(true) && policy.promoteStandby(7U,lan) &&
         api->directLanChoices.back() == std::optional<WireGuardEndpoint>{lan.peer.endpoint} &&
         api->payloads.at(7U).routes == lan.peer.allowedNetworks && policy.observe(7U,lan),
         "LAN promotion lost exact Internet complement, tunnel DNS or current underlay choice");
+    const auto promotedDns = policy.activeProfileDnsTunnel(true);
+    expect(promotedDns && promotedDns->interfaceLuid == 7U && promotedDns->lanAccess &&
+        promotedDns->lanUnderlayLuid == api->selectedPhysicalUnderlay->interfaceLuid &&
+        promotedDns->dnsServers == lan.interfaceConfiguration.dnsServers,
+        "LAN DNS did not follow the committed reserve's profile and underlay");
+    auto changedUnderlay = *api->selectedPhysicalUnderlay;
+    changedUnderlay.interfaceLuid = 50U;
+    api->selectedPhysicalUnderlay = changedUnderlay;
+    expect(policy.activeProfileDnsTunnel(true)->lanUnderlayLuid == changedUnderlay.interfaceLuid,
+        "DNS binding retained a stale underlay after a physical network change");
+    const auto expectedGuid = api->currentRouteGuid;
+    api->currentRouteGuid.front() ^= 0x42U;
+    expect(!policy.activeProfileDnsTunnel(true), "a replacement adapter inherited the prior DNS binding");
+    api->currentRouteGuid = expectedGuid;
     expect(policy.suspendActive(7U) && policy.resumeActive(7U,lan) &&
         api->directLanChoices.back() == std::optional<WireGuardEndpoint>{lan.peer.endpoint},
         "LAN resume lost physical permission policy");
     expect(policy.release(7U) && policy.release(6U),"LAN promotion cleanup failed");
+    expect(!policy.activeProfileDnsTunnel(true), "disconnected leg retained profile DNS ownership");
     expect(api->payloads.at(7U).routes.empty(), "released network retained a member route");
     expect(policy.prepare(8U,normal) && policy.commit(8U,normal) && !api->directLanChoices.back(),
         "normal profile inherited previous LAN choice");
@@ -1535,14 +1584,16 @@ void probeStandbyKeepsDefaultTrafficAndDnsOnActiveUntilOwnedPromotion()
     WindowsWireGuardNetworkPolicy policy(api, journal);
     auto config = configuration();
     config.interfaceConfiguration.addresses.front().prefixLength = 24U;
+    api->probeGuardSupported = true;
     api->selectedPhysicalUnderlay = underlayRoute(config.peer.endpoint);
     expect(policy.prepare(6U, config) && policy.commit(6U, config), "active fixture failed");
     const auto activeBefore = api->payloads.at(6U);
     const auto dnsWritesBefore = std::count(events.begin(), events.end(), "dns+");
-    expect(policy.prepareProbeStandby(7U, config, {}), "bound probe standby preparation failed");
+    expect(policy.prepareOwnedStandby(7U, config, {}), "owned standby did not prepare bound probe payload");
     expect(api->payloads.at(6U) == activeBefore &&
         api->payloads.at(7U).addresses.front().address == activeBefore.addresses.front().address &&
         api->payloads.at(7U).addresses.front().prefixLength == 32U &&
+        api->payloads.at(7U).probeGuard && api->payloads.at(7U).endpointGuard && !api->payloads.at(7U).activeGuard &&
         api->payloads.at(7U).dns.empty() &&
         std::count(events.begin(), events.end(), "dns+") == dnsWritesBefore,
         "standby touched active payload, published DNS, or retained a connected subnet");
@@ -1557,6 +1608,7 @@ void probeStandbyKeepsDefaultTrafficAndDnsOnActiveUntilOwnedPromotion()
     expect(api->payloads.at(7U).addresses == config.interfaceConfiguration.addresses &&
         api->payloads.at(7U).routes == config.peer.allowedNetworks &&
         api->payloads.at(7U).dns == config.interfaceConfiguration.dnsServers &&
+        api->payloads.at(7U).activeGuard && !api->payloads.at(7U).probeGuard &&
         policy.observe(7U, config), "promoted payload retained host-only standby configuration");
     expect(!api->probeRoutesRemoved.empty() && policy.release(6U) && policy.release(7U) &&
         journal->records.empty(), "promotion or final cleanup lost dormant route receipts");
@@ -1564,7 +1616,7 @@ void probeStandbyKeepsDefaultTrafficAndDnsOnActiveUntilOwnedPromotion()
 
 void probeStandbyDefersReadinessButKeepsPreparationSafetyProofs()
 {
-    for (const std::string failure : {"observe", "identity", "physical-observe", "route-safety", "guard+"}) {
+    for (const std::string failure : {"observe", "identity", "physical-observe", "route-safety", "probe-guard+"}) {
         std::vector<std::string> events;
         auto api = std::make_shared<TrackedNetworkApi>(events);
         auto journal = std::make_shared<FakeJournal>();
@@ -1586,6 +1638,27 @@ void probeStandbyDefersReadinessButKeepsPreparationSafetyProofs()
             expect(policy.observeStandby(7U, config), "successful post-Up readback could not certify reserve");
         } else expect(!prepared, "deferring readiness weakened preparation's " + failure + " check");
     }
+}
+
+void ownedStandbyFallsBackOnlyAfterProbeCleanup()
+{
+    std::vector<std::string> events;
+    const auto api = std::make_shared<TrackedNetworkApi>(events);
+    const auto journal = std::make_shared<FakeJournal>();
+    const auto config = configuration();
+    api->selectedPhysicalUnderlay = underlayRoute(config.peer.endpoint);
+    api->probeGuardSupported = true;
+    api->failAlways = "probe-guard+";
+    WindowsWireGuardNetworkPolicy policy(api, journal);
+    expect(policy.prepareOwnedStandby(7U, config, {}) && policy.observeStandby(7U, config),
+        "refused probe isolation prevented route-free transport readiness");
+    const auto refused = std::ranges::find(events, "probe-guard+");
+    const auto removed = std::ranges::find(events, "guard-");
+    expect(refused < removed && removed < events.end() && api->probeRoutesCreated.empty() &&
+        journal->records.size() == 1U &&
+        journal->records.front().plan.role == WindowsWireGuardNetworkPlanRole::Standby,
+        "probe fallback left isolated route authority or skipped cleanup");
+    expect(policy.release(7U), "transport fallback could not be retired");
 }
 
 void probeStandbyRejectsUnsafeDefaultsAndRecoversJournaledPayload()
@@ -1732,6 +1805,41 @@ void probeStandbyFileJournalRetainsVersionSixReceipts()
     }
     expect(recovered.release(6U) && recovered.release(7U) && journal->load().records.empty(),
         "file journal promoted generation could not be retired");
+}
+
+void diagnosticStandbyAdmitsIpv4WithNoLosingIpv6Route()
+{
+    TemporaryNetworkDirectory temporary;
+    auto config = configuration();
+    config.interfaceConfiguration.addresses.push_back({.address = ipv6({0xfdU, 1U}), .prefixLength = 64U});
+    std::vector<std::string> events;
+    const auto api = std::make_shared<TrackedNetworkApi>(events);
+    const auto journal = std::make_shared<ObservedFileJournal>(temporary.path());
+    api->selectedPhysicalUnderlay = underlayRoute(config.peer.endpoint);
+    api->probeGuardSupported = true;
+    api->unsafeProbeFamily = WireGuardAddressFamily::Ipv6;
+
+    WindowsWireGuardNetworkPolicy policy(api, journal);
+    expectFileStep(policy.prepare(6U, config) && policy.commit(6U, config), "dual-stack active", *journal, events);
+    expectFileStep(policy.prepareOwnedStandby(7U, config, {}) && policy.observeStandby(7U, config),
+        "IPv4 diagnostic requires no IPv6 alternate default", *journal, events);
+    const auto saved = policy.currentPayloadPlan(7U);
+    expect(saved && saved->role == WindowsWireGuardNetworkPlanRole::ProbeStandby &&
+        saved->interfaceAddresses.size() == 1U && saved->routes.size() == 1U &&
+        saved->interfaceAddresses.front().address.family == WireGuardAddressFamily::Ipv4 &&
+        saved->routes.front().address.family == WireGuardAddressFamily::Ipv4,
+        "reserve assigned address or losing route from unproved family");
+    auto& source = config.interfaceConfiguration.addresses.front().address;
+    const auto originalSource = source;
+    source = ipv4(10U, 5U, 8U, 9U);
+    expect(!policy.observeStandby(7U, config), "selected-family readback accepted another source address");
+    source = originalSource;
+    expectFileStep(policy.suspendActive(6U) && policy.promoteStandby(7U, config) && policy.observe(7U, config),
+        "promotion restores full signed dual-stack configuration", *journal, events);
+    expect(api->payloads.at(7U).addresses == config.interfaceConfiguration.addresses &&
+        api->payloads.at(7U).routes == config.peer.allowedNetworks,
+        "promoted tunnel omitted non-probe family payload");
+    expectFileStep(policy.release(6U) && policy.release(7U), "dual-stack cleanup", *journal, events);
 }
 
 void successfulTransactionIsOrderedAndIdempotent()
@@ -2516,9 +2624,10 @@ void suspendAndResumeMoveInterfaceConfigurationAroundPayloadState()
             dnsRestore < mtuRestore && routeRestore < mtuRestore &&
             mtuRestore < addressRemove,
         "suspend did not remove payload routes/DNS before MTU/address artifacts");
-    expect(std::ranges::find(events, "endpoint-guard+") != events.end() &&
+    expect(std::ranges::find(events, "endpoint-guard+") < dnsRestore &&
+            std::ranges::find(events, "endpoint-guard+") < routeRestore &&
             std::ranges::find(events, "endpoint-guard-observe") != events.end(),
-        "suspend did not leave an endpoint-only guard");
+        "suspend did not revoke payload permits before native withdrawal");
 
     events.clear();
     expect(policy.observeCurrent(7U) && events == std::vector<std::string>{"endpoint-guard-observe"},
@@ -3727,6 +3836,7 @@ void managedAwgPhysicalRouteRequiresReceiptAndPendingExpiryProof()
 
 void recoveredGenerationBlocksActivationUntilCleanup()
 {
+    using namespace devour::agent;
     auto journal = std::make_shared<FakeJournal>();
     const auto config = configuration();
     {
@@ -3745,8 +3855,14 @@ void recoveredGenerationBlocksActivationUntilCleanup()
     std::vector<std::string> recoveryEvents;
     auto recoveryApi =
         std::make_shared<FakeNetworkApi>(recoveryEvents);
+    const auto store = std::make_shared<SplitTunnelPolicyStore>();
     WindowsWireGuardNetworkPolicy recovered(
-        recoveryApi, journal);
+        recoveryApi, journal, store);
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        store->set({.mode = mode, .applicationsMode = mode, .executables = {R"(C:\Apps\qbittorrent.exe)"}});
+        expect(!recovered.nativePayloadPolicySupported() && recoveryEvents.empty(),
+            "restored executable policy allowed native forward activation");
+    }
     expect(
         recovered.journalHealthy() &&
             recovered.recoveryRequired() &&
@@ -3778,6 +3894,10 @@ void recoveredGenerationBlocksActivationUntilCleanup()
             recovered.pendingInterfaceLuids().empty() &&
             journal->records.empty(),
         "restart cleanup did not clear durable state");
+    expect(!recovered.nativePayloadPolicySupported(),
+        "retiring the native journal implicitly dropped the executable policy");
+    store->set({});
+    expect(recovered.nativePayloadPolicySupported(), "explicit Off did not allow a native start");
     expect(
         recovered.prepare(7U, config),
         "new activation remained blocked after recovery");
@@ -4187,12 +4307,22 @@ void inverseProbeStandbyUsesOnlySelectiveRoutesThroughPromotion()
     WindowsWireGuardNetworkPolicy policy(api, journal, store);
     expectFileStep(policy.prepare(6U, config) && policy.commit(6U, config),
         "inverse active fixture", *journal, events);
+    api->activeRoutesPreferred = false;
+    expect(!policy.prepareProbeStandby(7U, config, {}) && api->probeRoutesCreated.empty(),
+        "selective policy prepared a route without exact preference for the active owner");
+    api->activeRoutesPreferred = true;
     expectFileStep(policy.prepareProbeStandby(7U, config, {}), "inverse selective standby", *journal, events);
     expect(!api->probeRoutesCreated.empty() && std::ranges::none_of(api->probeRoutesCreated,
         [](const auto& prefix) { return prefix.prefixLength == 0U; }) &&
         policy.inverseTunnelBinding(7U) && policy.observeStandby(7U, config),
         "inverse probe installed a default or lacked an identity-checked DNS binding");
     const WireGuardIpPrefix infrastructure{ipv4(1U, 0U, 0U, 1U), 32U};
+    api->activeRoutesPreferred = false;
+    expect(!policy.observeStandby(7U, config) && !policy.inverseTunnelBinding(7U) &&
+        !policy.setInverseInfrastructurePrefixes({infrastructure}) &&
+        std::ranges::find(api->probeRoutesCreated, infrastructure) == api->probeRoutesCreated.end(),
+        "selective standby kept probe authority or added a host route without active preference");
+    api->activeRoutesPreferred = true;
     expectFileStep(policy.setInverseInfrastructurePrefixes({infrastructure}),
         "inverse probe infrastructure refresh", *journal, events);
     expect(std::ranges::find(api->probeRoutesCreated, infrastructure) != api->probeRoutesCreated.end(),
@@ -4374,6 +4504,7 @@ void inverseApplicationProbeKeepsCaptureSeparateFromEngineProjection()
     store->set(applicationSelection(SplitTunnelMode::Include));
     auto config = configuration();
     config.interfaceConfiguration.addresses.front().prefixLength = 24U;
+    config.interfaceConfiguration.addresses.push_back({.address = ipv6({0xfdU, 2U}), .prefixLength = 64U});
     api->selectedPhysicalUnderlay = underlayRoute(config.peer.endpoint);
     WindowsWireGuardNetworkPolicy policy(api, journal, store);
     std::vector<WireGuardIpPrefix> projection;
@@ -4765,6 +4896,496 @@ void excludedDomainActualDnsAnswersPublishRoutesAndPermitsBeforeReply()
         "stale DNS network snapshot returned bypass answer after its active leg retired");
 }
 
+void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
+    const unsigned regression = 0U, const std::filesystem::path& assets = {})
+{
+    using namespace devour::agent;
+    using Action = RoutingRuleAction;
+    using Network = RoutingRuleNetwork;
+    class NetworkApi final : public FakeNetworkApi {
+    public:
+        explicit NetworkApi(std::vector<std::string>& events) : FakeNetworkApi(events), events_(events) {}
+        std::vector<WindowsBypassRoute> physicalRoutes;
+        std::vector<WireGuardIpPrefix> direct, proxy;
+        std::vector<WindowsRoutingRuleBlock> blocks;
+        std::uint64_t ruleLuid{0U};
+        bool rulesActive{false};
+        bool failNextRules{false};
+        bool failNextDefaultPreference{false};
+        bool ownerStopFence{false};
+        bool nativeOpeningConfirmed{false};
+        unsigned refusedStopPublications{0U};
+        std::vector<std::uint64_t> stoppedRoutingOwners;
+        std::map<std::uint64_t, std::vector<WireGuardIpAddress>> adapterDns;
+        bool supportsStandbyProbeGuard() const noexcept override { return true; }
+        bool installStandbyProbeGuard(std::uint64_t luid, const WireGuardEndpoint& endpoint,
+            std::uint64_t, std::span<const WireGuardIpAddress>) override
+        { return installEndpointOnlyLeakGuard(luid, endpoint); }
+        bool setDns(std::uint64_t luid, std::span<const WireGuardIpAddress> servers) override
+        {
+            adapterDns[luid].assign(servers.begin(), servers.end());
+            return FakeNetworkApi::setDns(luid, servers);
+        }
+        bool restoreDns(std::uint64_t luid, const WindowsWireGuardNetworkSnapshot& snapshot) noexcept override
+        {
+            adapterDns.erase(luid);
+            return FakeNetworkApi::restoreDns(luid, snapshot);
+        }
+        bool observe(std::uint64_t luid, const WindowsWireGuardNetworkPlan& plan) override
+        {
+            const auto dns = adapterDns.find(luid);
+            return FakeNetworkApi::observe(luid, plan) &&
+                (plan.endpointOnly || (plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby
+                    ? dns == adapterDns.end() : dns != adapterDns.end() && dns->second == plan.dnsServers));
+        }
+        bool observeRoutingRoutePreference(std::uint64_t, std::span<const WireGuardIpPrefix> routes) override
+        {
+            return !std::exchange(failNextDefaultPreference, false) &&
+                std::ranges::any_of(routes, [](const auto& route) { return route.prefixLength == 0U; });
+        }
+        bool addRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
+        {
+            physicalRoutes.insert(physicalRoutes.end(), routes.begin(), routes.end());
+            return record("rule-route-create");
+        }
+        bool observeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
+        {
+            return std::ranges::all_of(routes, [&](const auto& route) {
+                return std::ranges::find(physicalRoutes, route) != physicalRoutes.end();
+            }) && record("rule-route-readback");
+        }
+        bool removeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
+        {
+            for (const auto& route : routes) std::erase(physicalRoutes, route);
+            return record("rule-route-remove");
+        }
+        bool setRoutingRules(std::uint64_t luid, const std::vector<WireGuardIpPrefix>& nextDirect,
+            const std::vector<WireGuardIpPrefix>& nextProxy, const std::vector<WindowsRoutingRuleBlock>& nextBlocks,
+            std::uint64_t underlay, bool active, bool) override
+        {
+            expect((luid == 7U || luid == 8U) && (nextDirect.empty() ? underlay == 0U : underlay == 900U),
+                "rules published to the wrong adapter");
+            if (active && ownerStopFence) {
+                ++refusedStopPublications;
+                return false;
+            }
+            if (!record("rule-filters") || std::exchange(failNextRules, false)) return false;
+            if (!active && ruleLuid != luid) return true;
+            ruleLuid = luid;
+            rulesActive = active;
+            direct = nextDirect;
+            proxy = nextProxy;
+            blocks = nextBlocks;
+            return true;
+        }
+        bool updateRoutingRules(std::uint64_t luid, const std::vector<WireGuardIpPrefix>& nextDirect,
+            const std::vector<WireGuardIpPrefix>& nextProxy, const std::vector<WindowsRoutingRuleBlock>& nextBlocks,
+            std::uint64_t underlay, bool) override
+        {
+            if (ownerStopFence || !rulesActive || ruleLuid != luid ||
+                (nextDirect.empty() ? underlay != 0U : underlay != 900U)) return false;
+            if (!record("rule-filter-delta") || std::exchange(failNextRules, false)) return false;
+            direct = nextDirect;
+            proxy = nextProxy;
+            blocks = nextBlocks;
+            return true;
+        }
+        bool routingRulesPublicationStopped() const noexcept override { return ownerStopFence; }
+        bool retireRoutingRulesForStop(std::uint64_t luid) noexcept override
+        {
+            if (!ownerStopFence || !nativeOpeningConfirmed || luid != ruleLuid) return false;
+            stoppedRoutingOwners.push_back(luid);
+            rulesActive = false;
+            direct.clear();
+            proxy.clear();
+            blocks.clear();
+            return true;
+        }
+    private:
+        bool record(const std::string& event)
+        {
+            events_.push_back(event);
+            return failAlways != event;
+        }
+        std::vector<std::string>& events_;
+    };
+    class DnsBackend final : public IWindowsInverseDnsBackend {
+    public:
+        std::uint8_t lastOctet{8U};
+        std::array<std::uint8_t, 3U> firstOctets{8U, 8U, 8U};
+        std::uint64_t lastLuid{0U};
+        std::vector<std::uint8_t> exchange(const WindowsInverseDnsNetwork& network,
+            std::span<const std::uint8_t> query, bool) override
+        {
+            lastLuid = network.interfaceLuid;
+            std::vector<std::uint8_t> reply(query.begin(), query.end());
+            reply[2] = 0x81U; reply[3] = 0x80U; reply[7] = 1U;
+            const std::array<std::uint8_t, 16U> answer{0xc0U, 0x0cU, 0U, 1U, 0U, 1U,
+                0U, 0U, 0U, 60U, 0U, 4U, firstOctets[0], firstOctets[1], firstOctets[2], lastOctet};
+            reply.insert(reply.end(), answer.begin(), answer.end());
+            return reply;
+        }
+    };
+    SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingRules = {
+        {.action = Action::Proxy, .domains = {"domain:api.anthropic.com", "domain:chatgpt.com"}},
+        {.action = Action::Direct, .domains = {"domain:desktop.app.music.yandex.net"}},
+        {.action = Action::Direct, .ips = {"8.8.8.0/24"}},
+        {.action = Action::Proxy, .domains = {"full:proxy.test"}},
+        {.action = Action::Block, .domains = {"full:tcp.test"}, .network = Network::Tcp},
+        {.action = Action::Block, .domains = {"full:udp.test"}, .network = Network::Udp},
+        {.action = Action::Block, .domains = {"full:deny.test"}},
+        {.action = Action::Direct, .domains = {"domain:test"}},
+    }};
+    if (regression == 1U) rules.routingRules.push_back({.action = Action::Direct, .ips = {"geoip:ru"}});
+    const auto compiled = WindowsWireGuardRoutingRules::compile(rules, assets);
+    expect(compiled.has_value(), "rules integration policy compilation");
+    const auto program = std::make_shared<WindowsWireGuardRoutingRules>(*compiled);
+    const auto config = configuration();
+    const auto upstreams = config.interfaceConfiguration.dnsServers;
+    for (const bool managedAwg : {false, true}) {
+        std::vector<std::string> events;
+        const auto api = std::make_shared<NetworkApi>(events);
+        const auto journal = std::make_shared<FakeJournal>(&events);
+        const auto store = std::make_shared<SplitTunnelPolicyStore>();
+        store->set(rules);
+        WindowsWireGuardNetworkPolicy policy(api, journal, store);
+        api->bypassUnderlay = WindowsLanUnderlayRoute{.interfaceLuid = 900U, .nextHop = ipv4(192U, 0U, 2U, 1U)};
+        if (managedAwg) {
+            api->selectedPhysicalUnderlay = underlayRoute(config.peer.endpoint);
+            expect(policy.registerAgentManagedEndpoint(7U, config.peer.endpoint), "AWG endpoint admission");
+        }
+        expect(policy.configureRoutingRules(rules, program) && policy.prepare(7U, config) &&
+            policy.commit(7U, config) && policy.activeInverseTunnel().has_value(), "rules activation and DNS binding");
+        const auto binding = policy.activeInverseTunnel();
+        const auto profileDns = policy.activeProfileDnsTunnel(true);
+        expect(profileDns && profileDns->routingRulesNeedDns && api->adapterDns.at(7U) == upstreams &&
+            binding->dnsServers == upstreams &&
+            journal->records.front().plan.dnsServers == upstreams,
+            "rules activation lost authenticated adapter DNS before resolver admission");
+        const auto backend = std::make_shared<DnsBackend>();
+        WindowsInverseDnsController dns(backend, {}, {}, [&](const auto name, const auto hosts, auto now, auto tunnelLuid) {
+            return policy.publishRoutingAnswers(name, hosts, now, tunnelLuid);
+        }, [&](auto name) {
+            return policy.routingDnsNameBlocked(name);
+        });
+        expect(dns.setRoutingRules(), "rules DNS setup");
+        dns.setNetwork(WindowsInverseDnsNetwork{7U, binding->dnsServers, binding->interfaceLuid, binding->sourceAddresses});
+        dns.setLanNamespace(WindowsInverseDnsLanNamespace{
+            {900U, {ipv4(192U, 168U, 77U, 3U)}, 900U, {ipv4(192U, 168U, 77U, 140U)}}, {"lan.test"}});
+        const auto clock = std::chrono::steady_clock::now();
+        const auto resolveName = [&](std::string_view name, WindowsInverseDnsTime now = WindowsInverseDnsTime{}) {
+            std::vector<std::uint8_t> query{0x12U, 0x34U, 1U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 0U,
+            };
+            while (!name.empty()) {
+                const auto dot = name.find('.');
+                const auto label = name.substr(0U, dot);
+                query.push_back(static_cast<std::uint8_t>(label.size()));
+                query.insert(query.end(), label.begin(), label.end());
+                if (dot == std::string_view::npos) break;
+                name.remove_prefix(dot + 1U);
+            }
+            query.insert(query.end(), {0U, 0U, 1U, 0U, 1U});
+            const auto reply = dns.answer(query, now == WindowsInverseDnsTime{} ? clock : now);
+            expect(reply.size() >= 12U, "rules DNS reply");
+            return reply[3] & 15U;
+        };
+        if (regression == 1U) {
+            backend->firstOctets = {11U, 55U, 66U};
+            const WireGuardIpPrefix first{ipv4(11U, 55U, 66U, 1U), 32U};
+            const WireGuardIpPrefix second{ipv4(11U, 55U, 66U, 2U), 32U};
+            expect(compiled->direct().size() > 5'000U, "geoip fixture has too few Direct prefixes");
+            std::vector<std::int64_t> times;
+            events.clear();
+            for (unsigned i = 1U; i <= MaximumWindowsRoutingRuleHosts + 1U; ++i) {
+                if (i == MaximumWindowsRoutingRuleHosts + 1U) {
+                    backend->firstOctets[2] = 66U;
+                    backend->lastOctet = 1U;
+                    expect(resolveName("learn1.test") == 0U, "LRU touch failed");
+                }
+                backend->firstOctets[2] = static_cast<std::uint8_t>(66U + i / 254U);
+                backend->lastOctet = static_cast<std::uint8_t>(1U + (i - 1U) % 254U);
+                const auto started = std::chrono::steady_clock::now();
+                if (resolveName("learn" + std::to_string(i) + ".test") != 0U) {
+                    std::cerr << "Rules DNS refused answer " << i << '\n';
+                    expect(false, "long-running routing DNS reached a hard refusal");
+                }
+                times.push_back(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - started).count());
+            }
+            expect(std::ranges::find(api->direct, first) != api->direct.end(),
+                "LRU evicted the refreshed answer");
+            expect(std::ranges::find(api->direct, second) == api->direct.end(),
+                "LRU retained the oldest unused answer");
+            dns.refresh(clock + std::chrono::seconds(61));
+            expect(std::ranges::find(api->direct, first) == api->direct.end(), "expired DNS route survived its TTL");
+            std::ranges::sort(times);
+            std::cout << "rules DNS geoip Direct prefixes=" << compiled->direct().size()
+                << " answers=" << times.size() << " p50_us=" << times[times.size() / 2U]
+                << " p95_us=" << times[times.size() * 95U / 100U]
+                << " full reconciles=" << std::ranges::count(events, "rule-filters") << '\n';
+            expect(std::ranges::find(events, "rule-filters") == events.end(),
+                "DNS answers called the full filter reconciler");
+            return;
+        }
+        if (regression == 2U) {
+            backend->firstOctets = {11U, 55U, 66U};
+            const WireGuardIpPrefix shared{ipv4(11U, 55U, 66U, 8U), 32U};
+            expect(resolveName("direct.test") == 0U && std::ranges::find(api->direct, shared) != api->direct.end(),
+                "Direct DNS rule did not publish");
+            expect(resolveName("unmatched.example") == 0U &&
+                std::ranges::find(api->direct, shared) == api->direct.end() &&
+                std::ranges::find(api->proxy, shared) != api->proxy.end(),
+                "a proxied CDN neighbour inherited a learned Direct route");
+            backend->lastOctet = 9U;
+            const WireGuardIpPrefix reverse{ipv4(11U, 55U, 66U, 9U), 32U};
+            expect(resolveName("another.example") == 0U && resolveName("reverse.test") == 0U &&
+                std::ranges::find(api->direct, reverse) == api->direct.end() &&
+                std::ranges::find(api->proxy, reverse) != api->proxy.end(),
+                "a later Direct name moved an already-proxied CDN address to the underlay");
+            return;
+        }
+        if (regression == 3U) {
+            const auto before = backend->lastLuid;
+            expect(resolveName("deny.test") == 3U && backend->lastLuid == before &&
+                std::ranges::none_of(api->blocks, [&](const auto& block) {
+                    return block.prefix == WireGuardIpPrefix{ipv4(8U, 8U, 8U, 8U), 32U};
+                }), "domain Block did not stay in DNS");
+            return;
+        }
+        const auto resolve = [&](const std::string_view label) {
+            return resolveName(std::string(label) + ".test");
+        };
+        const WireGuardIpPrefix proxyHost{ipv4(8U, 8U, 8U, 8U), 32U};
+        backend->firstOctets = {192U, 168U, 10U};
+        expect(resolve("lan") == 0U && backend->lastLuid == 900U && api->physicalRoutes.size() == 1U &&
+            policy.activeProfileDnsTunnel(false)->lanAccess, "LAN DNS used the routing rules tunnel projection");
+        backend->firstOctets = {8U, 8U, 8U};
+        events.clear();
+        expect(resolve("proxy") == 0U && std::ranges::find(api->proxy, proxyHost) != api->proxy.end() &&
+            std::ranges::find(journal->records.front().routesAdded, proxyHost) != journal->records.front().routesAdded.end() &&
+            std::ranges::find(events, "route4+") < std::ranges::find(events, "rule-filter-delta") &&
+            events.back() == "observe",
+            "Proxy DNS host must beat the broader underlay prefix before its answer");
+        const auto learnedPlan = policy.currentPayloadPlan(7U);
+        expect(learnedPlan && learnedPlan->dnsServers == upstreams &&
+            learnedPlan->routingBaseRouteCount == config.peer.allowedNetworks.size() &&
+            std::ranges::equal(learnedPlan->baseRoutes(), config.peer.allowedNetworks) && policy.observe(7U, config),
+            "learned host route changed the authenticated peer route plan");
+        backend->lastOctet = 9U;
+        const WireGuardIpPrefix sharedHost{ipv4(8U, 8U, 8U, 9U), 32U};
+        const auto hasBlock = [&](const auto network) {
+            return std::ranges::find(api->blocks, WindowsRoutingRuleBlock{sharedHost, network}) != api->blocks.end();
+        };
+        expect(resolve("other") == 0U && std::ranges::find(api->direct, sharedHost) != api->direct.end(),
+            "Direct neighbour was not learned");
+        expect(resolve("tcp") == 3U && resolve("udp") == 3U && resolve("deny") == 3U &&
+            !hasBlock(Network::Tcp) && !hasBlock(Network::Udp) && !hasBlock(Network::Any) &&
+            std::ranges::find(api->direct, sharedHost) != api->direct.end(), "DNS Block affected a shared IP");
+        const auto apply = [&](const SplitTunnelPolicy& next) {
+            std::shared_ptr<const WindowsWireGuardRoutingRules> projection;
+            if (next.routingRulesEnabled) {
+                const auto parsed = WindowsWireGuardRoutingRules::compile(next, {});
+                expect(parsed.has_value(), "live rules did not compile");
+                projection = std::make_shared<WindowsWireGuardRoutingRules>(*parsed);
+            }
+            const auto result = policy.replaceRoutingRules(next, std::move(projection));
+            if (result == LocalAgentError::None) store->set(next);
+            return result;
+        };
+        auto reordered = rules;
+        std::swap(reordered.routingRules[1], reordered.routingRules.back());
+        expect(apply(reordered) == LocalAgentError::None &&
+            std::ranges::find(api->proxy, proxyHost) == api->proxy.end() && policy.observe(7U, config),
+            "reorder failed to reclassify an already learned answer");
+        const auto oldBypass = api->physicalRoutes;
+        const auto oldBlocks = api->blocks;
+        api->failNextRules = true;
+        auto extra = reordered;
+        extra.routingRules.push_back({.action = Action::Direct, .ips = {"1.1.1.2"}});
+        expect(apply(extra) == LocalAgentError::RoutingRulesApplyFailed && api->physicalRoutes == oldBypass &&
+            api->blocks == oldBlocks && policy.observe(7U, config), "failed live apply changed the committed policy");
+        api->failNextDefaultPreference = true;
+        expect(apply(extra) == LocalAgentError::RoutingRulesApplyFailed && api->physicalRoutes == oldBypass &&
+            api->blocks == oldBlocks && policy.observe(7U, config), "losing default did not roll back the staged policy");
+        expect(apply(extra) == LocalAgentError::None && api->physicalRoutes.size() == oldBypass.size() + 1U &&
+            apply(reordered) == LocalAgentError::None && api->physicalRoutes == oldBypass, "add/delete did not replace routes live");
+        events.clear();
+        for (unsigned cycle = 0; cycle < 5U; ++cycle) {
+            expect(apply({}) == LocalAgentError::None && !api->rulesActive && api->physicalRoutes.empty() &&
+                api->adapterDns.at(7U) == upstreams &&
+                !policy.activeInverseTunnel() && !policy.activeProfileDnsTunnel(true)->routingRulesNeedDns &&
+                policy.observe(7U, config), "turning rules off did not restore the original tunnel");
+            expect(apply(rules) == LocalAgentError::None && api->rulesActive && !hasBlock(Network::Any) &&
+                api->adapterDns.at(7U) == upstreams && policy.activeProfileDnsTunnel(true)->routingRulesNeedDns &&
+                std::ranges::find(api->proxy, proxyHost) != api->proxy.end(),
+                "turning rules back on lost known host decisions or profile DNS");
+        }
+        expect(std::ranges::find(events, "dns+") == events.end() &&
+            std::ranges::find(events, "dns-") == events.end(), "a rules toggle rewrote adapter DNS");
+        auto defaultDirect = rules;
+        defaultDirect.routingFinal = Action::Direct;
+        expect(apply(defaultDirect) == LocalAgentError::None &&
+            std::ranges::any_of(api->direct, [](const auto& prefix) {
+                return windowsWireGuardRoutingPrefixContains(prefix, ipv4(1U, 1U, 1U, 2U));
+            }) && std::ranges::none_of(api->direct, [&](const auto& prefix) {
+                return windowsWireGuardRoutingPrefixContains(prefix, upstreams.front());
+            }) && std::ranges::find(journal->records.front().routesAdded, WireGuardIpPrefix{upstreams.front(), 32U}) !=
+                journal->records.front().routesAdded.end() &&
+            !policy.routingRulesTunnelTarget("unmatched.example", ipv4(1U, 1U, 1U, 2U)) &&
+            policy.routingRulesTunnelTarget("proxy.test", proxyHost.address) &&
+            !policy.routingRulesTunnelTarget("tcp.test", sharedHost.address) &&
+            std::ranges::find(api->proxy, proxyHost) != api->proxy.end() && policy.observe(7U, config) &&
+            apply(rules) == LocalAgentError::None, "live final Direct overwrote a known explicit Proxy or stopped the tunnel");
+        std::latch observationEntered{1}, finishObservation{1};
+        api->beforeObserve = [&] { observationEntered.count_down(); finishObservation.wait(); };
+        bool observed = false;
+        std::thread observing([&] { observed = policy.observe(7U, config); });
+        observationEntered.wait();
+        bool busy = false;
+        const auto busyBinding = policy.activeProfileDnsTunnel(true, &busy);
+        const bool deferred = !policy.suspendRoutingAnswers();
+        finishObservation.count_down();
+        observing.join();
+        api->beforeObserve = {};
+        expect(observed && deferred && busy && !busyBinding && resolve("other") == 2U,
+            "busy native transaction stalled the watchdog or left publication open");
+        expect(policy.suspendRoutingAnswers() && policy.suspendRoutingAnswers() && !hasBlock(Network::Any) &&
+            std::ranges::find(api->proxy, proxyHost) == api->proxy.end() &&
+            std::ranges::find(api->direct, WireGuardIpPrefix{ipv4(8U, 8U, 8U, 0U), 24U}) != api->direct.end() &&
+            api->adapterDns.at(7U) == upstreams,
+            "pausing name rules did not retire learned projections while preserving static rules and profile DNS");
+        policy.resumeRoutingAnswers();
+        expect(resolve("other") == 0U && !hasBlock(Network::Any), "rearmed resolver could not relearn a rule");
+        auto reserve = configuration();
+        reserve.peer.endpoint.address = ipv4(203U, 0U, 113U, 47U);
+        api->selectedPhysicalUnderlay = underlayRoute(reserve.peer.endpoint);
+        if (!managedAwg) expect(policy.registerAgentManagedEndpoint(8U, reserve.peer.endpoint), "reserve AWG admission");
+        events.clear();
+        expect(policy.prepareOwnedStandby(8U, reserve, {}) && policy.observeStandby(8U, reserve) &&
+            policy.currentPayloadPlan(8U)->role == WindowsWireGuardNetworkPlanRole::ProbeStandby &&
+            !api->probeRoutesCreated.empty() &&
+            !api->adapterDns.contains(8U) &&
+            api->ruleLuid == 7U && std::ranges::find(events, "rule-filters") == events.end() &&
+            policy.activeInverseTunnel()->interfaceLuid == 7U, "native standby changed live rules or DNS ownership");
+        // Stop closes routing publication while the active leg still owns
+        // learned rules and the reserve is Ready. DNS retirement may defer,
+        // but must never stage or roll back a live WFP projection.
+        TemporaryNetworkDirectory diagnosticDirectory;
+        using namespace devour::diagnostics;
+        const auto diagnosticPath = diagnosticDirectory.path() / "diagnostics";
+        expect(start({diagnosticPath, Role::Agent}), "routing diagnostics capture could not start");
+        api->ownerStopFence = true;
+        backend->lastOctet = 20U;
+        const auto answer = resolve("other");
+        const auto activePlan = policy.currentPayloadPlan(7U);
+        const auto nativeAttempts = api->refusedStopPublications;
+        auto fencedRules = rules;
+        fencedRules.routingRules.push_back({.action = Action::Block, .ips = {"192.168.77.65"}});
+        const auto liveEdit = apply(fencedRules);
+        const bool paused = policy.suspendRoutingAnswers();
+        stop();
+        std::ifstream diagnosticFile(diagnosticPath / "diagnostic-current.jsonl");
+        expect(diagnosticFile.is_open(), "routing diagnostics capture could not be read");
+        bool replacementOrRollbackRecorded = false;
+        for (std::string line; std::getline(diagnosticFile, line);) {
+            const auto event = nlohmann::json::parse(line);
+            const auto step = event.value("native_substep", 0U);
+            replacementOrRollbackRecorded |= event.value("operation", 0U) == 760U &&
+                (step == 504U || step == 512U);
+        }
+        expect(answer == 2U && nativeAttempts == 0U && activePlan &&
+            !replacementOrRollbackRecorded, "DNS answer after Stop crossed the WFP fence or left cleanup debt");
+        expect(liveEdit != LocalAgentError::None && !paused &&
+            api->refusedStopPublications == 0U &&
+            policy.currentPayloadPlan(8U) &&
+            policy.currentPayloadPlan(8U)->role == WindowsWireGuardNetworkPlanRole::ProbeStandby,
+            "owner Stop allowed a live edit or DNS retirement to publish rules");
+        api->ownerStopFence = false;
+        policy.resumeRoutingAnswers();
+        expect(apply({}) == LocalAgentError::None && api->adapterDns.at(7U) == upstreams &&
+            policy.observeStandby(8U, reserve) && !api->adapterDns.contains(8U) &&
+            apply(rules) == LocalAgentError::None && api->adapterDns.at(7U) == upstreams &&
+            policy.observeStandby(8U, reserve) && !api->adapterDns.contains(8U),
+            "live rules toggle rewrote or displaced the ready native reserve");
+        backend->firstOctets = {160U, 79U, 104U};
+        backend->lastOctet = 10U;
+        expect(resolveName("api.anthropic.com") == 0U, "Via VPN Anthropic answer failed");
+        backend->firstOctets = {104U, 18U, 32U};
+        backend->lastOctet = 47U;
+        expect(resolveName("chatgpt.com") == 0U, "Via VPN ChatGPT answer failed");
+        backend->firstOctets = {37U, 9U, 64U};
+        backend->lastOctet = 225U;
+        const WireGuardIpPrefix musicHost{ipv4(37U, 9U, 64U, 225U), 32U};
+        const auto routedByPolicy = [&](const std::uint64_t luid) {
+            const auto current = policy.currentPayloadPlan(luid);
+            return current && std::ranges::find(current->routes, WireGuardIpPrefix{ipv4(0U, 0U, 0U, 0U), 0U}) != current->routes.end() &&
+                std::ranges::find(current->routes, WireGuardIpPrefix{ipv4(160U, 79U, 104U, 10U), 32U}) != current->routes.end() &&
+                std::ranges::find(current->routes, WireGuardIpPrefix{ipv4(104U, 18U, 32U, 47U), 32U}) != current->routes.end() &&
+                std::ranges::any_of(api->physicalRoutes, [&](const auto& row) {
+                    return row.interfaceLuid == 900U && row.prefix == musicHost;
+                });
+        };
+        expect(resolveName("desktop.app.music.yandex.net") == 0U && routedByPolicy(7U) &&
+            policy.observe(7U, config) && policy.observeStandby(8U, reserve),
+            "NoBlocking default, Via VPN or Direct routing failed on the active/reserve pair");
+        backend->firstOctets = {8U, 8U, 8U};
+        backend->lastOctet = 9U;
+        auto reservePolicy = rules;
+        const WireGuardIpPrefix lanHost{ipv4(192U, 168U, 77U, 66U), 32U};
+        reservePolicy.routingRules.push_back({.action = Action::Block, .ips = {"192.168.77.66"}});
+        expect(apply(reservePolicy) == LocalAgentError::None && policy.observeStandby(8U, reserve),
+            "live edit interrupted the prepared reserve");
+        expect(policy.suspendActive(7U) && !policy.activeInverseTunnel() && resolve("other") == 2U,
+            "DNS accepted a routed answer between payload owners");
+        events.clear();
+        api->ownerStopFence = true;
+        expect(!policy.promoteStandby(8U, reserve) && events.empty() && policy.observeStandby(8U, reserve),
+            "owner Stop allowed a prepared promotion to mutate the route or WFP policy");
+        api->ownerStopFence = false;
+        events.clear();
+        expect(policy.promoteStandby(8U, reserve) && api->ruleLuid == 8U && !hasBlock(Network::Any) &&
+            api->adapterDns.at(8U) == upstreams && !api->adapterDns.contains(7U) &&
+            std::ranges::find(api->blocks, WindowsRoutingRuleBlock{lanHost, Network::Any}) != api->blocks.end() &&
+            policy.activeInverseTunnel()->interfaceLuid == 8U && routedByPolicy(8U) && policy.observe(8U, reserve),
+            "policy did not follow the promoted owner");
+        expect(std::ranges::find(events, "route4+") < std::ranges::find(events, "guard+") &&
+            std::ranges::find(events, "guard+") != events.end(), "promotion granted payload before staging its routes");
+        expect(resolve("other") == 2U, "a stale DNS binding published to the promoted owner");
+        dns.setNetwork(WindowsInverseDnsNetwork{8U, reserve.interfaceConfiguration.dnsServers, 8U,
+            {reserve.interfaceConfiguration.addresses.front().address}});
+        backend->lastOctet = 9U;
+        expect(resolve("other") == 0U && api->ruleLuid == 8U, "promoted DNS publication did not bind to the new owner");
+        expect(apply({}) == LocalAgentError::None && api->physicalRoutes.empty() &&
+            !api->rulesActive && policy.observe(8U, reserve) &&
+            policy.currentPayloadPlan(8U)->routes == reserve.peer.allowedNetworks,
+            "disable after promotion did not restore the new active full tunnel");
+        expect(apply(reservePolicy) == LocalAgentError::None && routedByPolicy(8U) && policy.release(7U),
+            "re-enabling rules after promotion lost the retained route decisions");
+        backend->lastOctet = 10U;
+        const WireGuardIpPrefix refusedHost{ipv4(8U, 8U, 8U, 10U), 32U};
+        api->failNextRules = true;
+        expect(resolve("other") == 2U && std::ranges::find(api->direct, refusedHost) == api->direct.end() &&
+            std::ranges::none_of(api->physicalRoutes, [&](const auto& route) { return route.prefix == refusedHost; }),
+            "DNS acknowledged a failed incremental transaction or retained its route");
+        api->ownerStopFence = true;
+        expect(resolve("other") == 2U &&
+            std::ranges::find(api->blocks, WindowsRoutingRuleBlock{lanHost, Network::Any}) != api->blocks.end(),
+            "DNS acknowledged a fenced publication or retired the explicit IP block");
+        const auto refusedBeforeRollback = api->refusedStopPublications;
+        expect(!policy.rollback(8U) && api->stoppedRoutingOwners.empty() &&
+            api->refusedStopPublications == refusedBeforeRollback,
+            "terminal route cleanup bypassed opening proof or tried to publish a new filter");
+        api->nativeOpeningConfirmed = true;
+        expect(policy.rollback(8U) && policy.release(8U) && api->physicalRoutes.empty() &&
+            !api->stoppedRoutingOwners.empty() &&
+            std::ranges::all_of(api->stoppedRoutingOwners, [](auto luid) { return luid == 8U; }) &&
+            policy.suspendRoutingAnswers() && resolve("other") == 2U,
+            "terminal cleanup republished WFP, left owned routes or acknowledged stale DNS");
+        expect(std::ranges::find(api->direct, refusedHost) == api->direct.end(),
+            "cleanup retained a host whose projection was refused");
+    }
+}
+
 void excludedDomainInitialBypassFailureCannotCommitOnlineOrAdoptForeignRows()
 {
     using namespace devour::agent;
@@ -4807,7 +5428,7 @@ void managedAwgPolicyKeepsLowerNativeFailureAcrossFallbackAndCleanup()
         "policy wrapper or failed cleanup overwrote the lower native return code");
 }
 
-int main()
+int main(int argc, char** argv)
 {
     const std::vector<std::pair<
         std::string,
@@ -4832,13 +5453,21 @@ int main()
         {"signed LAN promotion resume and normal reset", signedLanPolicySurvivesPromotionResumeAndClearsOnNormalProfile},
         {"probe standby payload and owned promotion", probeStandbyKeepsDefaultTrafficAndDnsOnActiveUntilOwnedPromotion},
         {"probe standby defers readiness and keeps safety proofs", probeStandbyDefersReadinessButKeepsPreparationSafetyProofs},
+        {"owned standby falls back after isolated probe cleanup", ownedStandbyFallsBackOnlyAfterProbeCleanup},
         {"probe standby safe admission and crash cleanup", probeStandbyRejectsUnsafeDefaultsAndRecoversJournaledPayload},
         {"probe standby durable version-six role", probeStandbyFileJournalRetainsVersionSixReceipts},
+        {"probe standby admits IPv4 independently and restores full dual-stack payload", diagnosticStandbyAdmitsIpv4WithNoLosingIpv6Route},
         {"failed probe promotion exact cleanup and active restore", failedDiagnosticPromotionRetainsExactDebtAndRestoresOwnedActive},
         {"owned route finalizer tuples survive durable record replacement", ownedRouteFinalizersKeepExactTuplesAcrossRecordReplacement},
         {"bypass ownership collision", bypassCollisionNeverAdoptsForeignRowsOrSweepsByMetric},
         {"excluded domain actual DNS answers await routes and WFP permits", excludedDomainActualDnsAnswersPublishRoutesAndPermitsBeforeReply},
         {"excluded domain initial bypass failure prevents Online", excludedDomainInitialBypassFailureCannotCommitOnlineOrAdoptForeignRows},
+        {"WG and managed AWG DNS routing rules publication", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(); }},
+        {"Rules DNS long-running geoip Direct set", [] {
+            routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(1U, DEVOUR_TEST_GEODATA_DIR);
+        }},
+        {"Rules DNS CDN collision", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(2U); }},
+        {"Rules DNS name-only Block", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(3U); }},
         {"LAN routes and DNS isolation", lanRoutesAndTransportPreserveMainDns},
         {"LAN conflict gate", lanConflictAndInvalidRoutesFailBeforeMutation},
         {"bootstrap durable intent", bootstrapIntentPrecedesWritesAndCleanupUsesExactUnderlay},
@@ -4939,8 +5568,11 @@ int main()
         {"explicit global release", explicitGuardReleaseRequiresFreshEmptyDurableState},
     };
 
-    std::size_t passed = 0U;
+    std::cout << std::unitbuf;
+    std::size_t passed = 0U, selected = 0U;
     for (const auto& [name, test] : tests) {
+        if (argc > 1 && name.find(argv[1]) == std::string::npos) continue;
+        ++selected;
         try {
             test();
             ++passed;
@@ -4950,7 +5582,7 @@ int main()
                       << error.what() << '\n';
         }
     }
-    std::cout << passed << '/' << tests.size()
+    std::cout << passed << '/' << selected
               << " tests passed\n";
-    return passed == tests.size() ? 0 : 1;
+    return selected && passed == selected ? 0 : 1;
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"sync"
 
+	"app.devour.client/a1-go-engines/packetjournal"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -16,7 +17,7 @@ type WireGuardPort struct {
 
 // AttachWireGuard returns an inactive Port usable as a WireGuard tun.Device.
 func (m *Mux) AttachWireGuard() (*WireGuardPort, error) {
-	port, err := m.Attach()
+	port, err := m.attach(packetjournal.WireGuard)
 	if err != nil {
 		return nil, err
 	}

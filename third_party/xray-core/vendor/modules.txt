@@ -1,3 +1,15 @@
+# github.com/amnezia-vpn/amneziawg-go/v3 v3.0.1
+## explicit; go 1.25.0
+github.com/amnezia-vpn/amneziawg-go/v3/conn
+github.com/amnezia-vpn/amneziawg-go/v3/conn/winrio
+github.com/amnezia-vpn/amneziawg-go/v3/device
+github.com/amnezia-vpn/amneziawg-go/v3/ipc
+github.com/amnezia-vpn/amneziawg-go/v3/ipc/namedpipe
+github.com/amnezia-vpn/amneziawg-go/v3/ratelimiter
+github.com/amnezia-vpn/amneziawg-go/v3/replay
+github.com/amnezia-vpn/amneziawg-go/v3/rwcancel
+github.com/amnezia-vpn/amneziawg-go/v3/tai64n
+github.com/amnezia-vpn/amneziawg-go/v3/tun
 # github.com/andybalholm/brotli v1.0.6
 ## explicit; go 1.12
 github.com/andybalholm/brotli

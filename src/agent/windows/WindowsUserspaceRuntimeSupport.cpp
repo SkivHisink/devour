@@ -222,6 +222,37 @@ private:
     HANDLE value_{nullptr};
 };
 
+[[nodiscard]] DWORD makeEngineToken(const WindowsEnginePrivileges privileges, HANDLE* token) {
+    const bool retainDriverLoad = privileges == WindowsEnginePrivileges::WintunDeviceInstallation;
+    if (!retainDriverLoad && privileges != WindowsEnginePrivileges::ExistingAdapter) return ERROR_INVALID_PARAMETER;
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY, &raw))
+        return GetLastError();
+    const Handle parent(raw);
+    LUID traverse{}, loadDriver{};
+    if (!LookupPrivilegeValueW(nullptr, L"SeChangeNotifyPrivilege", &traverse) ||
+        (retainDriverLoad && !LookupPrivilegeValueW(nullptr, L"SeLoadDriverPrivilege", &loadDriver))) return GetLastError();
+    DWORD size = 0;
+    if (GetTokenInformation(parent.get(), TokenPrivileges, nullptr, 0U, &size) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || size < sizeof(DWORD)) return ERROR_INVALID_DATA;
+    std::vector<std::uint8_t> bytes(size);
+    if (!GetTokenInformation(parent.get(), TokenPrivileges, bytes.data(), size, &size)) return GetLastError();
+    const auto& available = *reinterpret_cast<const TOKEN_PRIVILEGES*>(bytes.data());
+    const auto sameLuid = [](const LUID& left, const LUID& right) {
+        return left.LowPart == right.LowPart && left.HighPart == right.HighPart;
+    };
+    std::vector<LUID_AND_ATTRIBUTES> removed;
+    for (DWORD index = 0; index < available.PrivilegeCount; ++index) {
+        const auto& candidate = available.Privileges[index];
+        if (!sameLuid(candidate.Luid, traverse) && !(retainDriverLoad && sameLuid(candidate.Luid, loadDriver)))
+            removed.push_back(candidate);
+    }
+    // Wintun creates the software device and may stage its driver on first use.
+    // Keep driver loading available, with its source token's enabled state.
+    return CreateRestrictedToken(parent.get(), 0U, 0U, nullptr,
+        static_cast<DWORD>(removed.size()), removed.data(), 0U, nullptr, token) ? ERROR_SUCCESS : GetLastError();
+}
+
 std::uint64_t creationTime(HANDLE process) noexcept {
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0U;
@@ -309,6 +340,45 @@ std::optional<std::uint16_t> portCandidate() noexcept {
 }
 
 } // namespace
+
+std::uint32_t createRestrictedWindowsEngineProcess(const WindowsEnginePrivileges privileges,
+    const std::filesystem::path& executable, wchar_t* commandLine, const std::uint32_t creationFlags,
+    void* startupInformation, void* processInformation) noexcept
+{
+    try {
+        if (!(creationFlags & CREATE_SUSPENDED) || (creationFlags & CREATE_BREAKAWAY_FROM_JOB))
+            return ERROR_INVALID_PARAMETER;
+        HANDLE rawToken = nullptr;
+        const auto tokenError = makeEngineToken(privileges, &rawToken);
+        if (tokenError != ERROR_SUCCESS) return tokenError;
+        const Handle token(rawToken);
+        const BOOL inheritHandles = (creationFlags & EXTENDED_STARTUPINFO_PRESENT) != 0;
+        if (!CreateProcessAsUserW(token.get(), executable.c_str(), commandLine,
+                nullptr, nullptr, inheritHandles, creationFlags, nullptr, executable.parent_path().c_str(),
+                static_cast<LPSTARTUPINFOW>(startupInformation), static_cast<LPPROCESS_INFORMATION>(processInformation)))
+            return GetLastError();
+        return ERROR_SUCCESS;
+    } catch (...) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+}
+
+bool configureWindowsEngineJob(void* job, const bool killOnClose) noexcept
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (killOnClose) limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1U;
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{
+        JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD |
+        JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_GLOBALATOMS |
+        JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_EXITWINDOWS};
+    // Apply UI restrictions after assignment and before the first ResumeThread.
+    // Windows refuses assignment into a job whose UI restrictions are already set
+    // when the process inherited an outer job from the service host.
+    return (killOnClose || SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui))) &&
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+}
 
 const WindowsUserspaceSlotIdentity& windowsUserspaceSlotIdentity(
     const ProtocolEngineKind engine, const WindowsUserspaceSlot slot) {

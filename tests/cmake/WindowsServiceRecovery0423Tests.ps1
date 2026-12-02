@@ -30,16 +30,23 @@ foreach($failure in @('','failure','failureflag')){
     Write-Output ('PASS SCM recovery synthetic case '+ $(if($failure){$failure}else{'success'}))
 }
 $service=[IO.File]::ReadAllText((Join-Path $SourceDirectory 'agent/windows/AgentServiceMain.cpp'))
+$coordinator=[IO.File]::ReadAllText((Join-Path $SourceDirectory 'src/agent/windows/WindowsProtectionCoordinator.cpp'))
 $dispatch=$service.IndexOf('startupSessionRestoreThread = std::jthread(')
-if($dispatch -lt 0 -or $service.LastIndexOf('startProtectionServer();',$dispatch) -lt 0 -or
-    $service.LastIndexOf('startCancelServer();',$dispatch) -lt 0 -or
-    $service.LastIndexOf('server.prepareListener();',$dispatch) -lt 0 -or
-    -not $service.Contains('if (!controlServer->prepareListener()) { protectionServerFailure.store(true); return; }') -or
-    -not $service.Contains('if (!cancelServer->prepareListener()) { cancelServerFailure.store(true); return; }') -or
-    -not $service.Contains('!protectionServerFailure.load() && !cancelServerFailure.load() && server.prepareListener();') -or
-    -not $service.Contains('!StopRequested.load() && startupRestoreIpcReady)') -or
-    $service.IndexOf('expected = *startupSessionRestoreGeneration',$dispatch) -lt 0){
-    throw 'Startup restore lost independent Stop/cancel IPC, listener readiness or expected-generation fence'
+$published=$service.IndexOf('if (!publishServiceStatus(SERVICE_RUNNING, NO_ERROR, 0U))')
+if($dispatch -lt 0 -or $published -lt 0 -or $published -gt $dispatch -or
+    $service.LastIndexOf('requirePipeListener(server, 0U);',$published) -lt 0 -or
+    $service.LastIndexOf('startLanServer();',$published) -lt 0 -or
+    $service.LastIndexOf('startProtectionServer();',$published) -lt 0 -or
+    $service.LastIndexOf('startProtectionModeServer();',$published) -lt 0 -or
+    $service.LastIndexOf('startCancelServer();',$published) -lt 0 -or
+    $service.LastIndexOf('publishStartupRestoreIpcReady(server.prepareListener());',$dispatch) -lt 0 -or
+    -not $service.Contains('requirePipeListener(*listener, laneNumber);') -or
+    -not $service.Contains('!protectionServerFailure.load() && !cancelServerFailure.load(), std::memory_order_release);') -or
+    $service.IndexOf('if (!startupRestoreIpcReady->load(std::memory_order_acquire))',$dispatch) -lt 0 -or
+    $service.IndexOf('coordinator->retryStartupConnectionRestore()',$dispatch) -lt 0 -or
+    -not $coordinator.Contains('restoreConnectionAfterRestartLocked(*startupRestoreGeneration_)') -or
+    -not $coordinator.Contains('sameGeneration(record_.generation, expected)')){
+    throw 'Startup restore lost independent Stop/cancel IPC, listener retry or authenticated startup generation fence'
 }
 Write-Output 'PASS production startup restore dispatch follows ready Stop/cancel IPC and listener'
 if(-not $service.Contains('ServiceStopControlReceived.store(true);') -or

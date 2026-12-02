@@ -9,6 +9,7 @@ namespace devour::agent {
 
 class LinuxRootSealedRecordStore final : public ILinuxSealedRecordStore {
 public:
+    explicit LinuxRootSealedRecordStore(bool waitForLock = true) : waitForLock_(waitForLock) {}
     [[nodiscard]] LinuxSealedRecordLoad load(
         const std::string& name) override;
     [[nodiscard]] LinuxSealedRecordStoreError save(
@@ -19,6 +20,7 @@ public:
 
 private:
     LinuxRootJournalStore store_;
+    bool waitForLock_;
 };
 
 } // namespace devour::agent

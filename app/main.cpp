@@ -37,8 +37,6 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QPointer>
-#include <QElapsedTimer>
-#include <QThread>
 #include <QPalette>
 #include <QLocale>
 #include <QQmlApplicationEngine>
@@ -56,12 +54,22 @@
 #endif
 #ifdef _WIN32
 #include "app/CrashCapture.h"
+#ifdef DEVOUR_DESKTOP_CLI
+#include "agent/RoutingRulesCodec.h"
+#include "app/WindowsGuiProcessHardening.h"
+#include "diagnostics/DiagnosticLog.h"
+#include <QFile>
+#endif
 #define NOMINMAX
 #include <windows.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
+#ifdef DEVOUR_DESKTOP_CLI
+#include "app/WindowsDesktopQuit.h"
+#endif
 #endif
 
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 #include <memory>
@@ -267,10 +275,74 @@ void showWindows(const QQmlApplicationEngine& engine)
 }
 #endif
 
+#if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
+[[nodiscard]] int applyLiveRoutingRulesCommand(const QStringList& arguments)
+{
+    using namespace devour::agent;
+    if (arguments.size() < 3 || arguments[1] != QStringLiteral("--apply-routing-rules")) {
+        std::fputs("Usage: devour-cli --apply-routing-rules <off|on|file.json> "
+                   "[--keep-app-include|--keep-app-exclude [exe ...]]\n", stderr);
+        return 2;
+    }
+
+    SplitTunnelPolicy policy;
+    if (arguments[2] == QStringLiteral("on")) {
+        policy.routingRulesEnabled = true;
+    } else if (arguments[2] != QStringLiteral("off")) {
+        constexpr qint64 maximumDocumentBytes = 2 * 1024 * 1024;
+        QFile file(arguments[2]);
+        if (!file.open(QIODevice::ReadOnly) || file.size() > maximumDocumentBytes) {
+            std::fputs("Routing rules document unreadable or too large\n", stderr);
+            return 2;
+        }
+        const auto bytes = file.read(maximumDocumentBytes + 1);
+        if (bytes.size() > maximumDocumentBytes || file.error() != QFile::NoError) return 2;
+        const auto imported = importRoutingRulesJson({bytes.constData(), static_cast<std::size_t>(bytes.size())});
+        if (!imported.document || imported.skippedRules || imported.skippedValues) {
+            std::fputs("Routing rules document contains invalid or unsupported entries\n", stderr);
+            return 2;
+        }
+        policy = routingRulesPolicy(*imported.document);
+    }
+    if (arguments.size() > 3) {
+        if (arguments[3] == QStringLiteral("--keep-app-include")) policy.mode = SplitTunnelMode::Include;
+        else if (arguments[3] == QStringLiteral("--keep-app-exclude")) policy.mode = SplitTunnelMode::Exclude;
+        else return 2;
+        policy.applicationsMode = policy.mode;
+        for (qsizetype index = 4; index < arguments.size(); ++index)
+            policy.executables.push_back(arguments[index].toUtf8().toStdString());
+        if (!isValidSplitTunnelPolicy(policy)) return 2;
+    }
+
+    const auto factory = devour::app::makeTrafficJournalClientFactory();
+    const auto client = factory ? factory() : nullptr;
+    if (!client || !client->capabilities().liveRoutingRulesAvailable) {
+        std::fputs("Live routing rules capability unavailable\n", stderr);
+        return 1;
+    }
+    const auto active = client->sessionStatus();
+    if (!active.succeeded() || active.state != LocalAgentConnectionState::Connected) {
+        std::fputs("An active VPN session is required\n", stderr);
+        return 1;
+    }
+    const auto result = client->setSplitTunnelPolicy(std::move(policy));
+    if (!result.succeeded()) {
+        const auto error = localAgentErrorCode(result.error);
+        std::fprintf(stderr, "%.*s\n", static_cast<int>(error.size()), error.data());
+        return 1;
+    }
+    std::puts("Applied.");
+    return 0;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
+#if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
+    const auto processHardening = devour::app::hardenWindowsGuiProcess();
+#endif
 #if defined(__ANDROID__)
     if (devour::app::isAndroidProfileRenewalInvocation(argc, argv))
         return devour::app::runAndroidProfileRenewal(argc, argv);
@@ -280,6 +352,15 @@ int main(int argc, char* argv[])
     if (!devour::client::linux_desktop::adoptInvokingUser("Devour"))
         return 77;
 #ifdef DEVOUR_DESKTOP_CLI
+    for (int index = 1; index < argc; ++index) {
+        if (argv[index] != nullptr && std::string_view(argv[index]) == "--connect") {
+            if (!devour::app::armLinuxConnectionOwner()) {
+                std::fputs("could not watch for a connection stop request\n", stderr);
+                return 1;
+            }
+            break;
+        }
+    }
     // A command over SSH or from a console has no display. Commands never show
     // a window, so they run on the bundled offscreen platform instead of
     // failing to open one. An explicit QT_QPA_PLATFORM is kept.
@@ -289,6 +370,10 @@ int main(int argc, char* argv[])
 #endif
 #endif
     QGuiApplication app(argc, argv);
+#if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
+    const auto arguments = QCoreApplication::arguments();
+    if (arguments.contains(QStringLiteral("--apply-routing-rules"))) return applyLiveRoutingRulesCommand(arguments);
+#endif
 #if defined(__ANDROID__)
     // The VPN service owns tunnel lifetime. A UI close is never a Stop.
     app.setQuitOnLastWindowClosed(false);
@@ -319,8 +404,76 @@ int main(int argc, char* argv[])
     }
     devour::app::DesktopDiagnostics diagnostics;
 #ifdef _WIN32
+    const auto recordHardeningError = [](std::uint64_t component, std::uint32_t error) {
+        if (error == 0) return;
+        devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
+            {devour::diagnostics::Field::Operation, 743U},
+            {devour::diagnostics::Field::Error, component},
+            {devour::diagnostics::Field::SystemError, error},
+        });
+    };
+    recordHardeningError(1U, processHardening.processAccessError);
+    recordHardeningError(2U, processHardening.imageLoadError);
+    recordHardeningError(3U, processHardening.extensionPointError);
     devour::app::installCrashCapture();
 #endif
+    // CLI commands never participate in GUI handoff. Claim a GUI instance
+    // before controller startup can issue agent RPCs or resolve routing names
+    // underneath the local handoff event loop.
+    const auto request = devour::app::parseCommandLine(QCoreApplication::arguments());
+    const bool guiLaunch = request.kind == devour::app::CommandLineRequest::Kind::None;
+    const auto instanceScope = guiLaunch ? devour::app::currentGuiInstanceScope() : devour::app::GuiInstanceScope{};
+    QLocalServer instanceServer;
+    if (instanceScope.enabled()) {
+        // Windows includes the account SID and interactive SessionId, so a
+        // shortcut launch shows a tray window only in its own session.
+#ifdef _WIN32
+        AllowSetForegroundWindow(ASFW_ANY);
+#endif
+        using Handoff = devour::app::GuiInstanceHandoff;
+        using Request = devour::app::GuiInstanceRequest;
+        const auto handoffToPrimary = [&instanceScope] {
+            using devour::app::awaitGuiInstanceHandoff;
+            using devour::app::requestGuiInstanceHealth;
+            auto result = awaitGuiInstanceHandoff(instanceScope.serverName,
+                requestGuiInstanceHealth(instanceScope.serverName));
+            if (result == Handoff::Recovery) {
+                result = awaitGuiInstanceHandoff(instanceScope.serverName,
+                    requestGuiInstanceHealth(instanceScope.serverName, Request::Restart));
+            }
+            return result;
+        };
+        auto handoff = handoffToPrimary();
+        if (handoff == Handoff::Ready || handoff == Handoff::Starting) return EXIT_SUCCESS;
+        if (handoff != Handoff::Missing) {
+            qWarning("single-instance handoff did not acknowledge a ready instance");
+            return EXIT_FAILURE;
+        }
+        instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
+        if (!instanceServer.listen(instanceScope.serverName)) {
+            // Remove only an endpoint proven absent above. A concurrent/live
+            // listener is never displaced, including an unresponsive one.
+            handoff = handoffToPrimary();
+            if (handoff == Handoff::Ready || handoff == Handoff::Starting) return EXIT_SUCCESS;
+            if (handoff != Handoff::Missing) return EXIT_FAILURE;
+            QLocalServer::removeServer(instanceScope.serverName);
+            if (!instanceServer.listen(instanceScope.serverName)) {
+                qWarning("single-instance endpoint unavailable");
+                return EXIT_FAILURE;
+            }
+        }
+    } else if (guiLaunch) {
+        // Fixed, bounded diagnostic: no account, SID or endpoint is logged.
+        qWarning("single-instance identity unavailable; opening local GUI without handoff");
+    }
+    const auto startingInstanceHandler = QObject::connect(&instanceServer, &QLocalServer::newConnection,
+        &instanceServer, [&instanceServer] {
+            while (auto* peer = instanceServer.nextPendingConnection()) {
+                devour::app::serveGuiInstanceHealth(peer, [](devour::app::GuiInstanceRequest) {
+                    return devour::app::GuiInstanceHealth::Starting;
+                });
+            }
+        });
 #endif
 #ifdef _WIN32
     // Each access key on this device has its own directory; the lifecycle
@@ -475,11 +628,6 @@ int main(int argc, char* argv[])
 #endif
 
 #ifdef DEVOUR_DESKTOP_CLI
-    // Desktop packages expose a diagnostic CLI. Mobile launch arguments belong
-    // to the OS activity/application lifecycle and must never be interpreted as
-    // an activation command or mirrored into a transcript file.
-    const auto request =
-        devour::app::parseCommandLine(QCoreApplication::arguments());
     // GUI and --connect share the same saved policy before either can start
     // a tunnel. Observational/status commands do not start background DNS.
     std::unique_ptr<devour::app::SplitTunnelController> splitTunnel;
@@ -489,18 +637,22 @@ int main(int argc, char* argv[])
 #ifdef _WIN32
         splitTunnel = std::make_unique<devour::app::SplitTunnelController>(splitTunnelSettings);
         const auto updateApplicationProtocol = [&applicationController, controller = splitTunnel.get()] {
-            const auto pin = applicationController.managedProtocolPin();
-            const auto active = applicationController.activeProtocol();
-            const auto pool = applicationController.selectedPoolProtocol();
-            controller->setApplicationProtocol(applicationController.poolSourceActive() || (pin.isEmpty() && active.isEmpty())
-                ? pool : (pin.isEmpty() ? active : pin));
+            controller->setApplicationProtocol(applicationController.applicationRoutingProtocol());
         };
         updateApplicationProtocol();
         QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
             splitTunnel.get(), updateApplicationProtocol);
         QObject::connect(&applicationController, &devour::app::ApplicationController::keyPoolChanged,
             splitTunnel.get(), updateApplicationProtocol);
-        splitTunnel->setPolicyAdmission(
+        QObject::connect(&applicationController, &devour::app::ApplicationController::routeDataChanged,
+            splitTunnel.get(), updateApplicationProtocol);
+        if (request.kind == devour::app::CommandLineRequest::Kind::None) {
+            QTimer::singleShot(0, splitTunnel.get(), [controller = QPointer(splitTunnel.get())] {
+                auto capabilities = devour::app::runAgentCall(devour::app::readApplicationRoutingCapabilities);
+                if (controller) controller->setApplicationRoutingCapabilities(std::move(capabilities));
+            });
+        }
+        auto splitPolicyAdmission =
             [&applicationController, splitTunnelSettings,
              admit = devour::app::makeSplitTunnelPolicyAdmission()](
                 const devour::agent::SplitTunnelPolicy& policy) mutable {
@@ -513,16 +665,17 @@ int main(int argc, char* argv[])
                 // Retained app protection is admitted before a candidate exists.
                 // Every candidate is checked for engine support before Connect/Prepare.
                 const auto result = devour::app::runAgentCall([&] { return admit(policy); });
-                if (result.succeeded()) return QString{};
-                return result.error == devour::agent::LocalAgentError::CapabilityUnavailable ||
-                    result.error == devour::agent::LocalAgentError::ProtocolVersionMismatch
-                    ? QStringLiteral("capability") : QStringLiteral("admission");
-            });
+                return devour::app::SplitTunnelController::agentPolicyError(result.error);
+            };
+        // Give saved routing rules first use of the policy lane. The legacy
+        // startup reconciliation would otherwise infer Off from empty legacy drafts.
+        splitTunnel->setRuntimePolicyAdmission(splitPolicyAdmission);
         // Device routing rules + traffic journal (ROADMAP 18/19). Rules ride
         // the split policy; the journal has its own authenticated transport.
         routingRules = std::make_unique<devour::app::RoutingRulesController>(splitTunnel.get(),
             devour::app::makeTrafficJournalClientFactory(),
             [&applicationController] { return applicationController.canDisconnect(); });
+        if (!routingRules->enabled()) splitTunnel->setPolicyAdmission(std::move(splitPolicyAdmission));
         const auto updateRulesProtocol = [&applicationController, rules = routingRules.get()] {
             const auto pin = applicationController.managedProtocolPin();
             const auto active = applicationController.activeProtocol();
@@ -560,56 +713,28 @@ int main(int argc, char* argv[])
         applicationController.refreshSplitTunnelPolicy();
     }
     if (request.kind != devour::app::CommandLineRequest::Kind::None) {
-        return devour::app::runCommandLine(request, applicationController);
+        const auto result = devour::app::runCommandLine(request, applicationController);
+#if defined(__linux__) && !defined(__ANDROID__)
+        devour::app::setHeldCommandExitCode(result);
+#endif
+        return result;
     }
 
-    const auto instanceScope = devour::app::currentGuiInstanceScope();
-    QLocalServer instanceServer;
-    if (instanceScope.enabled()) {
-        // Windows includes the account SID and interactive SessionId, so a
-        // shortcut launch shows a tray window only in its own session.
-#ifdef _WIN32
-        AllowSetForegroundWindow(ASFW_ANY);
-#endif
-        auto handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName);
-        using Handoff = devour::app::GuiInstanceHandoff;
-        if (handoff == Handoff::Ready || handoff == Handoff::Starting) return EXIT_SUCCESS;
-        if (handoff == Handoff::Recovery)
-            handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName,
-                devour::app::GuiInstanceRequest::Restart);
-        if (handoff == Handoff::Closing) {
-            // The primary closes itself after its ACK; never kill another GUI
-            // or remove a live endpoint to manufacture a successful launch.
-            QElapsedTimer deadline; deadline.start();
-            do {
-                QThread::msleep(50);
-                handoff = devour::app::requestGuiInstanceHealth(instanceScope.serverName,
-                    devour::app::GuiInstanceRequest::Show, 100);
-            } while (handoff != Handoff::Missing && deadline.elapsed() < 3000);
-        }
-        if (handoff != Handoff::Missing) {
-            qWarning("single-instance handoff did not acknowledge a ready instance");
-            return EXIT_FAILURE;
-        }
-        instanceServer.setSocketOptions(QLocalServer::UserAccessOption);
-        if (!instanceServer.listen(instanceScope.serverName)) {
-            // Remove only an endpoint proven absent above. A concurrent/live
-            // listener is never displaced, including an unresponsive one.
-            if (devour::app::requestGuiInstanceHealth(instanceScope.serverName) != Handoff::Missing)
-                return EXIT_FAILURE;
-            QLocalServer::removeServer(instanceScope.serverName);
-            if (!instanceServer.listen(instanceScope.serverName)) {
-                qWarning("single-instance endpoint unavailable");
-                return EXIT_FAILURE;
-            }
-        }
-    } else {
-        // Fixed, bounded diagnostic: no account, SID or endpoint is logged.
-        qWarning("single-instance identity unavailable; opening local GUI without handoff");
-    }
 #endif
 
     QQmlApplicationEngine engine;
+#if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
+    applicationController.enableDesktopConnectionIntent();
+    // Qt.quit() is emitted by the explicit tray and Settings actions. Close,
+    // session shutdown and the instance handoff use the application directly.
+    QObject::disconnect(&engine, &QQmlEngine::quit, &app, nullptr);
+    devour::app::WindowsDesktopQuit explicitQuit(
+        [&applicationController] { applicationController.quitDevour(); },
+        [&applicationController] { return applicationController.stopping(); });
+    QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+        &explicitQuit, &devour::app::WindowsDesktopQuit::finishIfStopped, Qt::QueuedConnection);
+    QObject::connect(&engine, &QQmlEngine::quit, &explicitQuit, &devour::app::WindowsDesktopQuit::request);
+#endif
 #if defined(__ANDROID__)
     engine.rootContext()->setContextProperty(QStringLiteral("androidDiagnostics"), &androidDiagnostics);
 #endif
@@ -633,16 +758,23 @@ int main(int argc, char* argv[])
     QObject::connect(&preferences, &devour::app::AppPreferences::languageChanged,
         &applicationController, &devour::app::ApplicationController::retranslate);
     devour::app::OpenVpnComponentReport openVpnComponent;
+    QObject::disconnect(startingInstanceHandler);
+#ifdef _WIN32
+    const auto guiInstanceClosing = [&explicitQuit] { return explicitQuit.pending(); };
+#else
+    const auto guiInstanceClosing = [] { return false; };
+#endif
     QObject::connect(
         &instanceServer,
         &QLocalServer::newConnection,
         &app,
-        [&instanceServer, &engine, &applicationController, &app] {
+        [&instanceServer, &engine, &applicationController, &app, guiInstanceClosing] {
             while (QLocalSocket* peer =
                        instanceServer.nextPendingConnection()) {
                 devour::app::serveGuiInstanceHealth(peer,
-                    [peer, &engine, &applicationController, &app](devour::app::GuiInstanceRequest request) {
+                    [peer, &engine, &applicationController, &app, guiInstanceClosing](devour::app::GuiInstanceRequest request) {
                         using Health = devour::app::GuiInstanceHealth;
+                        if (guiInstanceClosing()) return Health::Closing;
                         const bool recovering = !applicationController.clientProfileReady() &&
                             (applicationController.canResetLocalKeys() ||
                              applicationController.clientLifecycleState() == QStringLiteral("recovery_required"));
@@ -819,5 +951,9 @@ int main(int argc, char* argv[])
     updateAndroidActivity(app.applicationState());
 #endif
 
-    return app.exec();
+    const int result = app.exec();
+#ifdef DEVOUR_DESKTOP_CLI
+    instanceServer.close();
+#endif
+    return result;
 }

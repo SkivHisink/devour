@@ -1,5 +1,7 @@
 #pragma once
 
+#include "profile/ServerDescription.h"
+
 #include "client/DeviceIdentity.h"
 #include "profile/SecretBytes.h"
 
@@ -15,6 +17,8 @@
 #include <vector>
 
 namespace devour::client {
+
+inline constexpr auto ExitSwitchTimeout = std::chrono::seconds(120);
 
 enum class ClientApiError {
     None,
@@ -186,6 +190,7 @@ enum class ClientSignedResource {
     Status,
     Devices,
     Subscription,
+    Locations,
 };
 
 struct SignedResourceResponse {
@@ -258,6 +263,7 @@ struct ExitOption {
     std::vector<std::string> entries;
     // Listed but not selectable: a higher plan would unlock it (schema 3).
     bool locked{false};
+    profile::ServerDescription description;
 };
 
 struct DeviceExits {
@@ -351,6 +357,8 @@ struct ClientApiResult {
     // Validated, bounded service scheduling metadata. An outer owner must
     // preserve this minimum delay when the current operation cannot wait.
     std::optional<std::chrono::milliseconds> retryAfter;
+    // Authenticated, request-bound problem code when exposed by the endpoint.
+    std::string problemCode;
 
     [[nodiscard]] bool succeeded() const noexcept
     {

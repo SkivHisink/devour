@@ -176,6 +176,7 @@ QtObject {
         case "service_unavailable":
             return qsTr("Cannot reach the VPN service. Retrying shortly.")
         case "service_identity_rejected":
+            return qsTr("The app could not verify the VPN service endpoint. Run the installer to repair Devour.")
         case "service_incompatible":
             return qsTr("The app and VPN service do not match. Run the installer to repair the app.")
         case "tls_intercepted":

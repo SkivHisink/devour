@@ -159,6 +159,10 @@ WindowsUserspaceProxyHttpsObservation WindowsSystemUserspaceReserveProbeNativeAp
     const auto report = [&](const Stage stage, const DWORD error,
                             WindowsUserspaceProxyHttpsObservation result = {}) noexcept {
         result.lastStage = static_cast<std::uint8_t>(stage);
+        result.systemError = error;
+        result.unanswered = (stage == Stage::Send || stage == Stage::Receive) &&
+            (error == ERROR_WINHTTP_TIMEOUT || error == WAIT_TIMEOUT ||
+             error == ERROR_WINHTTP_CONNECTION_ERROR);
         diagnostics::record(diagnostics::Event::RuntimeFailure, {
             {diagnostics::Field::Operation, 120U},
             {diagnostics::Field::Protocol,
@@ -332,15 +336,18 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
     const WindowsUserspaceReserveProbeRequest& request,
     const WindowsTunnelHealthProbeConfiguration& configuration,
     const std::shared_ptr<IWindowsUserspaceReserveProbeNativeApi>& nativeApi,
-    const std::stop_token stop, const bool joinOwners) noexcept {
+    const std::stop_token stop, const bool joinOwners,
+    const std::chrono::milliseconds cycleBudget = WindowsUserspaceProbeCycleTimeout) noexcept {
     struct Cycle {
         std::mutex mutex;
         std::condition_variable condition;
         std::stop_source cancellation;
         std::size_t completed{0U};
+        std::size_t unanswered{0U};
         bool healthy{false};
         bool hardFailure{false};
         std::uint8_t lastStage{0U};
+        std::uint32_t lastProofError{0U};
         Clock::time_point observedAt{};
     };
     const auto cycle = std::make_shared<Cycle>();
@@ -355,7 +362,7 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
         if (listener == WindowsUserspaceListenerState::Missing) return {};
         if (listener != WindowsUserspaceListenerState::Owned) return terminal(request);
         const auto cycleStarted = nativeApi->monotonicNow();
-        const auto cycleDeadline = cycleStarted + WindowsUserspaceProbeCycleTimeout;
+        const auto cycleDeadline = cycleStarted + cycleBudget;
         std::stop_callback cancelled(stop, [cycle] {
             cycle->cancellation.request_stop();
             cycle->condition.notify_all();
@@ -372,11 +379,16 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
                     response.exactProxyPeer && !response.hardFailure && response.httpStatus == 204U &&
                     response.exitRegionValid;
                 std::scoped_lock lock(cycle->mutex);
-                if (!cycle->healthy || healthy) cycle->lastStage = response.lastStage;
+                if (!cycle->healthy || healthy) {
+                    cycle->lastStage = response.lastStage;
+                    cycle->lastProofError = healthy ? 0U :
+                        response.systemError ? response.systemError : ERROR_INVALID_DATA;
+                }
                 if (healthy && !cycle->healthy) cycle->observedAt = observedAt;
                 cycle->healthy = cycle->healthy || healthy;
                 cycle->hardFailure = cycle->hardFailure || response.hardFailure ||
                     (response.completed && !response.exactProxyPeer);
+                if (response.unanswered) ++cycle->unanswered;
                 ++cycle->completed;
                 cycle->condition.notify_all();
             });
@@ -390,7 +402,10 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
             .egressHealthy = cycle->healthy, .domainPathHealthy = cycle->healthy,
             .hardFailure = !cycle->healthy && cycle->hardFailure,
             .observedAt = cycle->healthy ? cycle->observedAt : nativeApi->monotonicNow(),
-            .processIdentity = identity, .slotEpoch = request.slotEpoch, .lastStage = cycle->lastStage};
+            .processIdentity = identity, .slotEpoch = request.slotEpoch, .lastStage = cycle->lastStage,
+            .unanswered = cycle->unanswered == configuration.endpoints.size() && !cycle->hardFailure,
+            .lastProofError = cycle->healthy ? 0U :
+                cycle->lastProofError ? cycle->lastProofError : ERROR_TIMEOUT};
         lock.unlock();
         // Production returns immediately; cancelled owners retain the exact
         // process witness, proxy access, native API and WinHTTP buffers.
@@ -434,7 +449,10 @@ struct WindowsUserspaceReserveProbe::State {
         : configuration(std::move(config)), nativeApi(std::move(native)),
           worker([this](const std::stop_token stop) { run(stop); }) {}
     ~State() {
-        worker.request_stop();
+        {
+            std::scoped_lock lock(mutex);
+            worker.request_stop();
+        }
         cancellation.request_stop();
         condition.notify_all();
     }
@@ -444,6 +462,8 @@ struct WindowsUserspaceReserveProbe::State {
             condition.wait(lock, [&] { return stop.stop_requested() || request.has_value(); });
             if (stop.stop_requested()) return;
             const auto current = *request;
+            cycleRunning = true;
+            refreshRequested = false;
             const auto currentGeneration = generation;
             const auto operationStop = cancellation.get_token();
             if (currentGeneration != healthyGeneration) {
@@ -452,7 +472,7 @@ struct WindowsUserspaceReserveProbe::State {
             }
             const auto cycleStarted = Clock::now();
             try {
-                if (current.context.operatorEgressProbe) {
+                if (current.context.operatorEgressProbe && !current.standby) {
                     auto next = std::make_shared<CountryState>();
                     next->started = cycleStarted;
                     previousCountryState = countryState;
@@ -472,8 +492,11 @@ struct WindowsUserspaceReserveProbe::State {
                 previousCountryState.reset();
             }
             lock.unlock();
-            auto result = observeWindowsUserspaceReserveProbeCycle(current, configuration, nativeApi, operationStop);
+            const auto budget = current.standby ? WindowsStandbyProbeBudget :
+                healthySinceArmed ? WindowsTunnelProbeActiveBudget : WindowsUserspaceProbeCycleTimeout;
+            auto result = observeCycle(current, configuration, nativeApi, operationStop, false, budget);
             lock.lock();
+            cycleRunning = false;
             if (stop.stop_requested()) return;
             if (request && generation == currentGeneration && sameRequest(*request, current)) {
                 if (healthySinceArmed && !result.ready && !operationStop.stop_requested()) {
@@ -485,12 +508,16 @@ struct WindowsUserspaceReserveProbe::State {
                 result.sequence = snapshot.sequence + 1U;
                 result.consecutiveFailures = result.healthy() ? 0U
                     : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
+                result.confirmedUnanswered = result.unanswered && snapshot.unanswered;
+                result.lastProofAt = result.healthy() ? result.observedAt : snapshot.lastProofAt;
                 snapshot = result;
             }
             healthySinceArmed = healthySinceArmed || result.healthy();
-            condition.wait_until(lock, windowsTunnelProbeNextStart(cycleStarted,
-                healthySinceArmed, configuration.refreshInterval), [&] {
-                return stop.stop_requested() || generation != currentGeneration || !request;
+            const auto next = current.standby ? cycleStarted + WindowsStandbyProbeInterval :
+                healthySinceArmed ? cycleStarted + WindowsTunnelProbeActiveInterval :
+                windowsTunnelProbeNextStart(cycleStarted, false, configuration.refreshInterval);
+            condition.wait_until(lock, next, [&] {
+                return stop.stop_requested() || generation != currentGeneration || !request || refreshRequested;
             });
         }
     }
@@ -506,6 +533,8 @@ struct WindowsUserspaceReserveProbe::State {
     std::uint64_t generation{0U};
     std::uint64_t healthyGeneration{0U};
     bool healthySinceArmed{false};
+    bool cycleRunning{false};
+    bool refreshRequested{false};
     std::jthread worker;
 };
 
@@ -519,6 +548,21 @@ WindowsUserspaceReserveProbe::WindowsUserspaceReserveProbe(
 }
 
 WindowsUserspaceReserveProbe::~WindowsUserspaceReserveProbe() = default;
+
+void WindowsUserspaceReserveProbe::refresh() noexcept {
+    const std::scoped_lock lock(state_->mutex);
+    if (!state_->request || state_->cycleRunning) return;
+    state_->refreshRequested = true;
+    state_->condition.notify_all();
+}
+
+void WindowsUserspaceReserveProbe::setActive() noexcept {
+    const std::scoped_lock lock(state_->mutex);
+    if (!state_->request || !state_->request->standby) return;
+    state_->request->standby = false;
+    state_->refreshRequested = true;
+    state_->condition.notify_all();
+}
 
 bool WindowsUserspaceReserveProbe::arm(const WindowsUserspaceReserveProbeRequest& request) {
     try {
@@ -572,7 +616,9 @@ WindowsUserspaceReserveProbeSnapshot WindowsUserspaceReserveProbe::sample(
         if (listener == WindowsUserspaceListenerState::ForeignOrAmbiguous) return terminal(request);
         if (listener == WindowsUserspaceListenerState::Missing && state_->snapshot.healthy()) return {};
         if (!isFreshWindowsUserspaceReserveProbeSnapshot(state_->snapshot, request,
-                Clock::now(), state_->configuration.staleAfter)) return {};
+                Clock::now(), state_->configuration.staleAfter))
+            return {.lastProofAt = state_->snapshot.lastProofAt,
+                .lastProofError = state_->snapshot.lastProofError};
         auto result = state_->snapshot;
         // Metadata never delays independent connectivity readiness. Only a
         // completed, same-request operator response can annotate a fresh proof.

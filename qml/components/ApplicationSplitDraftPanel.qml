@@ -19,6 +19,7 @@ ColumnLayout {
     readonly property bool editable: draft !== null && draft.editable === true
     readonly property bool mutationPending: draft !== null && draft.mutationPending === true
     readonly property bool validDraft: editable && !mutationPending && !listLocked && !draft.invalidStoredDraft
+    readonly property var unavailableEntries: visible && draft ? draft.unavailableEntries : []
     spacing: Theme.spacingSmall
 
     function addFromField() {
@@ -63,7 +64,7 @@ ColumnLayout {
         case "disconnect":
             return qsTr("Disconnect VPN before changing this mode.")
         case "protocol":
-            return qsTr("Choose VLESS, VMess, Trojan or Shadowsocks to use application routing.")
+            return qsTr("Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.")
         default:
             return code.length > 0 ? qsTr("Could not change the application policy.") : ""
         }
@@ -82,8 +83,8 @@ ColumnLayout {
         objectName: "applicationSplitRoutingNotice"
         Layout.fillWidth: true
         text: panel.routingAvailable
-            ? qsTr("Exact executable paths are matched by Xray. In VPN-only mode a site OR an application match uses the VPN.")
-            : qsTr("Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.")
+            ? qsTr("Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.")
+            : qsTr("Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.")
         color: Theme.textSecondary
         font.pixelSize: Theme.fontCaption
         wrapMode: Text.WordWrap
@@ -257,13 +258,28 @@ ColumnLayout {
             Layout.fillWidth: true
             spacing: Theme.spacingSmall
 
-            Label {
+            ColumnLayout {
                 Layout.fillWidth: true
-                text: appRow.modelData
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                color: Theme.textPrimary
-                font.pixelSize: Theme.fontCaption
+                spacing: Theme.spacingSmall
+
+                Label {
+                    Layout.fillWidth: true
+                    text: appRow.modelData
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontCaption
+                }
+
+                Label {
+                    objectName: "applicationSplitUnavailable" + appRow.index
+                    Layout.fillWidth: true
+                    visible: !!panel.unavailableEntries && panel.unavailableEntries.indexOf(appRow.modelData) >= 0
+                    text: qsTr("Executable unavailable. This application is skipped.")
+                    color: Theme.danger
+                    font.pixelSize: Theme.fontCaption
+                    wrapMode: Text.WordWrap
+                }
             }
 
             AppButton {

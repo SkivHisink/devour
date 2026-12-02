@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -21,10 +22,11 @@ type Router struct {
 	balancers      map[string]*Balancer
 	dns            dns.Client
 
-	ctx        context.Context
-	ohm        outbound.Manager
-	dispatcher routing.Dispatcher
-	mu         sync.Mutex
+	ctx          context.Context
+	ohm          outbound.Manager
+	dispatcher   routing.Dispatcher
+	mu           sync.Mutex
+	managedRules atomic.Pointer[[]*Rule]
 }
 
 // Route is an implementation of routing.Route.
@@ -119,6 +121,29 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 		return r.ReloadRules(c, shouldAppend)
 	}
 	return errors.New("AddRule: config type error")
+}
+
+// ReplaceManagedRules replaces the complete ordered ruleset of the managed
+// Windows child. Conditions are built before the snapshot becomes visible.
+// The child has no API listener and uses only these fixed outbounds.
+func (r *Router) ReplaceManagedRules(config *Config) error {
+	if config.DomainStrategy != r.domainStrategy || len(config.BalancingRule) != 0 || len(config.Rule) == 0 {
+		return errors.New("invalid managed routing policy")
+	}
+	rules := make([]*Rule, 0, len(config.Rule))
+	for _, rule := range config.Rule {
+		tag := rule.GetTag()
+		if rule.GetWebhook() != nil || (tag != "devour-reality" && tag != "devour-direct" && tag != "devour-block") {
+			return errors.New("invalid managed routing target")
+		}
+		condition, err := rule.BuildCondition()
+		if err != nil {
+			return err
+		}
+		rules = append(rules, &Rule{Condition: condition, Tag: tag, RuleTag: rule.GetRuleTag()})
+	}
+	r.managedRules.Store(&rules)
+	return nil
 }
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
@@ -245,6 +270,10 @@ func (r *Router) ListRule() []routing.Route {
 }
 
 func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
+	rules := r.rules
+	if managed := r.managedRules.Load(); managed != nil {
+		rules = *managed
+	}
 	// SkipDNSResolve is set from DNS module.
 	// the DOH remote server maybe a domain name,
 	// this prevents cycle resolving dead loop
@@ -254,7 +283,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 	}
 
-	for _, rule := range r.rules {
+	for _, rule := range rules {
 		if rule.Apply(ctx) {
 			return rule, ctx, nil
 		}
@@ -267,7 +296,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 	ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 
 	// Try applying rules again if we have IPs.
-	for _, rule := range r.rules {
+	for _, rule := range rules {
 		if rule.Apply(ctx) {
 			return rule, ctx, nil
 		}

@@ -6,8 +6,10 @@
 
 #include "agent/ProtocolConfiguration.h"
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include "agent/windows/WindowsBoundedNativeOperation.h"
+#include "agent/windows/WindowsNamedPipeBudget.h"
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 #include "agent/windows/WindowsRouteDiagnostics.h"
 
@@ -584,6 +586,10 @@ WindowsWireGuardNtLibrary::WindowsWireGuardNtLibrary(
         throw std::invalid_argument(
             "invalid WireGuardNT library configuration");
     }
+    const auto trustedPath = holdWindowsProtectedPath(configuration.dllPath, false);
+    const auto image = trustedPath ? holdWindowsVerifiedImage(configuration.dllPath,
+        configuration.expectedSha256) : nullptr;
+    if (!image) throw std::invalid_argument("untrusted WireGuardNT library image");
     const HMODULE module = LoadLibraryExW(configuration.dllPath.c_str(),
                                           nullptr,
                                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
@@ -885,7 +891,7 @@ void WindowsWireGuardNtLibrary::closeAdapter(
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
-            }, [](const bool) {}, std::chrono::seconds(2), [call] { call->finish(); });
+            }, [](const bool) {}, localAgentResponseWait(std::chrono::seconds(2)), [call] { call->finish(); });
             if (!closed) {
                 SetLastError(WAIT_TIMEOUT);
                 recordNativeFailure(205U);
@@ -958,7 +964,7 @@ bool WindowsWireGuardNtLibrary::setState(
                 const bool down = functions->setAdapterState(adapter, AdapterStateDown) != FALSE;
                 if (!down) recordNativeFailure(204U);
                 return down;
-            }, [](const bool) {}, std::chrono::seconds(2), [functions, call, completion, adapter] {
+            }, [](const bool) {}, localAgentResponseWait(std::chrono::seconds(2)), [functions, call, completion, adapter] {
                 call->finish();
                 completion->finish();
                 const std::lock_guard lock(functions->stateOperationsMutex);
@@ -1182,6 +1188,9 @@ WindowsWireGuardInstanceResult WindowsWireGuardNtAdapter::createInternal(
     std::vector<std::array<std::uint8_t, 16U>> excludedGuids;
     {
         std::scoped_lock lock(mutex_);
+        if (!networkPolicy_->nativePayloadPolicySupported()) {
+            return {.error = WindowsWireGuardAdapterError::BackendUnavailable};
+        }
         if (!networkPolicy_->journalHealthy()) {
             return {.error = WindowsWireGuardAdapterError::NetworkGuardFailure};
         }
@@ -1378,7 +1387,7 @@ WindowsWireGuardInstanceResult WindowsWireGuardNtAdapter::createInternal(
         return cleanupLocal(WindowsWireGuardAdapterError::ConfigurationFailure);
     }
     const bool prepared = role == SlotRole::Standby
-        ? networkPolicy_->prepareProbeStandby(*luid, policyConfig, excludedGuids)
+        ? networkPolicy_->prepareOwnedStandby(*luid, policyConfig, excludedGuids)
         : networkPolicy_->prepare(*luid, policyConfig);
     if (!prepared) {
         return cleanupLocal(WindowsWireGuardAdapterError::NetworkGuardFailure);
@@ -1397,9 +1406,22 @@ WindowsWireGuardInstanceResult WindowsWireGuardNtAdapter::createInternal(
     if (!state.has_value() || !*state) {
         return cleanupLocal(WindowsWireGuardAdapterError::AdapterStateFailure);
     }
-    const bool observed = role == SlotRole::Standby
+    bool observed = role == SlotRole::Standby
         ? networkPolicy_->observeStandby(*luid, policyConfig)
         : networkPolicy_->observe(*luid, policyConfig);
+    if (!observed && role == SlotRole::Standby) {
+        const auto plan = networkPolicy_->currentPayloadPlan(*luid);
+        if (plan && plan->role == WindowsWireGuardNetworkPlanRole::ProbeStandby) {
+            // IP Helper can publish a new SkipAsSource row as Deprecated
+            // before WireGuardNT finishes making the interface operational.
+            for (unsigned attempt = 0; attempt < 3U && !observed && !canceled(); ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                observed = networkPolicy_->observeStandby(*luid, policyConfig);
+            }
+            if (!observed && !canceled() && networkPolicy_->retireStandbyProbePayload(*luid, policyConfig, excludedGuids))
+                observed = networkPolicy_->observeStandby(*luid, policyConfig);
+        }
+    }
     if (!observed) {
         return cleanupLocal(WindowsWireGuardAdapterError::ObservationFailure);
     }
@@ -1458,6 +1480,9 @@ WindowsWireGuardAdapterResult WindowsWireGuardNtAdapter::promoteStandby(
 {
     try {
         std::scoped_lock lock(mutex_);
+        if (!networkPolicy_->nativePayloadPolicySupported()) {
+            return {.error = WindowsWireGuardAdapterError::BackendUnavailable};
+        }
         Slot* slot = findSlotLocked(handle);
         if (slot == nullptr || slot->adapter == nullptr ||
             !slot->luid.has_value() || !slot->configuration.has_value() ||
@@ -1509,6 +1534,9 @@ WindowsWireGuardAdapterResult WindowsWireGuardNtAdapter::resumeActive(
 {
     try {
         std::scoped_lock lock(mutex_);
+        if (!networkPolicy_->nativePayloadPolicySupported()) {
+            return {.error = WindowsWireGuardAdapterError::BackendUnavailable};
+        }
         Slot* slot = findSlotLocked(handle);
         if (slot == nullptr || slot->adapter == nullptr ||
             !slot->luid.has_value() || !slot->configuration.has_value() ||
@@ -1793,7 +1821,8 @@ WindowsWireGuardAdapterHealth WindowsWireGuardNtAdapter::healthLocked(
                 {diagnostics::Field::Success, 0U},
                 {diagnostics::Field::HardFailure, 1U},
             });
-            return {.hardFailure = true, .peerStatisticsAvailable = false};
+            return {.hardFailure = true, .error = WindowsWireGuardAdapterError::ObservationFailure,
+                .peerStatisticsAvailable = false};
         }
         WindowsWireGuardAdapterHealth result{
             .engineHealthy = true,

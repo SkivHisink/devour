@@ -88,7 +88,8 @@ if(NOT DEVOUR_TARGET_MOBILE)
     if(WIN32)
         target_sources(Devour PRIVATE
             "${CMAKE_CURRENT_LIST_DIR}/CrashCapture.cpp"
-            "${CMAKE_CURRENT_LIST_DIR}/CrashCapture.h")
+            "${CMAKE_CURRENT_LIST_DIR}/CrashCapture.h"
+            "${CMAKE_CURRENT_LIST_DIR}/WindowsGuiProcessHardening.cpp")
         # Rounded window corners on Windows 11 (DwmSetWindowAttribute);
         # file version of the machine-wide openvpn.exe (GetFileVersionInfoW).
         target_link_libraries(Devour PRIVATE dwmapi version advapi32 dbghelp)
@@ -107,6 +108,7 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/cli-launcher/DevourCliMain.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/cli-launcher/DevourCliArguments.h"
         )
+        target_include_directories(devour-cli PRIVATE "${CMAKE_SOURCE_DIR}/src")
         target_compile_features(devour-cli PRIVATE cxx_std_20)
         target_compile_definitions(devour-cli PRIVATE DEVOUR_CLI_VERSION="${PROJECT_VERSION}")
         set_target_properties(

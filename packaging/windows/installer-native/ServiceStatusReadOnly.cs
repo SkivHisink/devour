@@ -1,12 +1,25 @@
 using System;using System.Runtime.InteropServices;
 public static class DevourServiceStatusReadOnly {
- [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string m,string d,uint a);
- [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr m,string n,uint a);
+ [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenSCManagerW(string m,string d,uint a);
+ [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenServiceW(IntPtr m,string n,uint a);
  [DllImport("advapi32.dll")] static extern bool QueryServiceStatusEx(IntPtr h,int c,byte[] b,uint n,out uint needed);
  [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr h);
  public static int Read(){IntPtr m=OpenSCManagerW(null,null,1);if(m==IntPtr.Zero)return 11;IntPtr h=IntPtr.Zero;try{h=OpenServiceW(m,"DevourVpnAgent",4);uint n;byte[] b=new byte[36];if(h==IntPtr.Zero||!QueryServiceStatusEx(h,0,b,36,out n))return 11;uint win=BitConverter.ToUInt32(b,12),code=BitConverter.ToUInt32(b,16);return win==1066&&(code&0xFFFFFF00U)==0x52420000U&&(code&255)>0&&(code&255)<=15?(int)(code&255):11;}finally{if(h!=IntPtr.Zero)CloseServiceHandle(h);CloseServiceHandle(m);}}
  public static uint ReadPid(){return ReadPid("DevourVpnAgent");}
  public static uint ReadPid(string name){if(name!="DevourVpnAgent"&&name!="DevourAmneziaWireGuardTunnel"&&name!="DevourAmneziaWireGuardReserveTunnel")throw new ArgumentException("Service name is not owned");IntPtr m=OpenSCManagerW(null,null,1);if(m==IntPtr.Zero)return 0;IntPtr h=IntPtr.Zero;try{h=OpenServiceW(m,name,4);uint n;byte[] b=new byte[36];return h!=IntPtr.Zero&&QueryServiceStatusEx(h,0,b,36,out n)?BitConverter.ToUInt32(b,28):0;}finally{if(h!=IntPtr.Zero)CloseServiceHandle(h);CloseServiceHandle(m);}}
+ public static int ReadRegistration(string name) {
+  if(name!="DevourVpnAgent"&&name!="DevourAmneziaWireGuardTunnel"&&name!="DevourAmneziaWireGuardReserveTunnel")
+   throw new ArgumentException("Service name is not owned");
+  IntPtr manager=OpenSCManagerW(null,null,1);
+  // An SCM failure cannot prove anything about an individual service.
+  if(manager==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  try {
+   IntPtr service=OpenServiceW(manager,name,4);
+   if(service==IntPtr.Zero)return Marshal.GetLastWin32Error();
+   CloseServiceHandle(service);
+   return 0;
+  } finally {CloseServiceHandle(manager);}
+ }
 }
 
 // Fixed-service configuration capture/restore for installer compensation.

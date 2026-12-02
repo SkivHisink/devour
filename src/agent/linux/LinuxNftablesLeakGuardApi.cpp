@@ -1,5 +1,6 @@
 #include "agent/linux/LinuxNftablesLeakGuardApi.h"
-#include "agent/linux/LinuxNftablesGuardHandover.h"
+#include "agent/linux/LinuxTrafficJournal.h"
+#include "agent/linux/LinuxNftGuardRetirement.h"
 
 #if defined(__linux__)
 
@@ -26,6 +27,8 @@ namespace {
 struct nft_ctx;
 
 constexpr unsigned int NftJsonOutputFlag = 1U << 4U;
+constexpr unsigned int NftHandleOutputFlag = 1U << 3U;
+constexpr unsigned int NftEchoWithHandleFlags = (1U << 3U) | (1U << 5U);
 constexpr std::size_t MaximumNftOutputBytes = 1024U * 1024U;
 constexpr std::string_view TablePrefix = "devour_";
 constexpr std::string_view OutputChain = "output";
@@ -115,7 +118,7 @@ public:
             unbufferError_ != nullptr && runBuffer_ != nullptr;
     }
 
-    [[nodiscard]] nft_ctx* createContext(const bool json) const noexcept
+    [[nodiscard]] nft_ctx* createContext(const bool json, const bool echo) const noexcept
     {
         if (!available()) {
             return nullptr;
@@ -130,8 +133,9 @@ public:
         }
         if (json) {
             setOutputFlags_(
-                context, getOutputFlags_(context) | NftJsonOutputFlag);
+                context, getOutputFlags_(context) | NftJsonOutputFlag | NftHandleOutputFlag);
         }
+        if (echo) setOutputFlags_(context, getOutputFlags_(context) | NftEchoWithHandleFlags);
         return context;
     }
 
@@ -182,9 +186,9 @@ class OwnedContext final {
 public:
     OwnedContext(
         std::shared_ptr<const NftablesLibrary> library,
-        const bool json) noexcept
+        const bool json, const bool echo = false) noexcept
         : library_(std::move(library))
-        , context_(library_ ? library_->createContext(json) : nullptr)
+        , context_(library_ ? library_->createContext(json, echo) : nullptr)
     {
     }
 
@@ -263,7 +267,7 @@ private:
     const auto iterator = object.find(key);
     return iterator == object.end() ||
         (iterator->is_string() &&
-         iterator->get<std::string>() == expected);
+         linuxNftUnmarkedComment(iterator->get_ref<const std::string&>()) == expected);
 }
 
 [[nodiscard]] bool isVerdict(
@@ -436,7 +440,7 @@ private:
             if (comment == rule.end() || !comment->is_string()) {
                 return false;
             }
-            const std::string value = comment->get<std::string>();
+            const std::string value(linuxNftUnmarkedComment(comment->get_ref<const std::string&>()));
             if (!comments.insert(value).second ||
                 !validateRuleExpressions(rule, value, plan, *endpoint)) {
                 return false;
@@ -454,48 +458,6 @@ private:
     };
 }
 
-[[nodiscard]] std::optional<std::string> buildInstallTransaction(
-    const LinuxWireGuardNetworkPlan& plan)
-{
-    const auto expectedSignature = signature(plan);
-    const auto endpoint = addressText(plan.endpoint.address);
-    if (!expectedSignature.has_value() || !endpoint.has_value()) {
-        return std::nullopt;
-    }
-    const std::string table = tableName(plan);
-    const std::string protocol =
-        plan.endpoint.address.family == WireGuardAddressFamily::Ipv4
-        ? "ip"
-        : "ip6";
-    std::string transaction;
-    transaction.reserve(1024U);
-    transaction += "create table inet " + table +
-        " { comment \"" + *expectedSignature + "\"; }\n";
-    transaction += "add chain inet " + table + " " +
-        std::string(OutputChain) +
-        " { type filter hook output priority " +
-        std::to_string(OutputPriority) +
-        "; policy accept; comment \"devour-vpn:v1:output\"; }\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) +
-        " oifname \"lo\" accept comment \"devour-vpn:v1:loopback\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) + " oifname \"" + plan.interfaceName +
-        "\" accept comment \"devour-vpn:v1:tunnel\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) + " " + protocol + " daddr " +
-        *endpoint + " udp dport " + std::to_string(plan.endpoint.port) +
-        " accept comment \"devour-vpn:v1:endpoint\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) + " meta mark " +
-        std::to_string(plan.firewallMark) +
-        " accept comment \"devour-vpn:v1:wireguard-mark\"\n";
-    transaction += "add rule inet " + table + " " +
-        std::string(OutputChain) +
-        " reject comment \"devour-vpn:v1:fail-closed\"\n";
-    return transaction;
-}
-
 class LinuxNftablesLeakGuardApi final :
     public ILinuxNftablesLeakGuardApi {
 public:
@@ -508,32 +470,39 @@ public:
     [[nodiscard]] bool install(
         const LinuxWireGuardNetworkPlan& plan) override
     {
+        return writeGuard(plan, singleSessionHandover_);
+    }
+
+    [[nodiscard]] bool repair(const LinuxWireGuardNetworkPlan& plan) override
+    {
+        return writeGuard(plan, false);
+    }
+
+private:
+    [[nodiscard]] bool writeGuard(const LinuxWireGuardNetworkPlan& plan, const bool handover)
+    {
         try {
-            const auto create = buildInstallTransaction(plan);
+            using namespace std::chrono_literals;
+            if (!isValidLinuxWireGuardNetworkPlan(plan)) return false;
+            const auto marker = signature(plan);
             OwnedContext inventory(library_, true);
-            OwnedContext context(library_, false);
-            if (!isValidLinuxWireGuardNetworkPlan(plan) ||
-                !create.has_value() || !inventory || !context ||
-                library_->run(inventory.get(), "list ruleset inet\n") != 0) {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            const auto generation = linuxNftGeneration(deadline);
+            if (!marker || !inventory || !generation || library_->run(inventory.get(), "list ruleset inet\n") != 0)
                 return false;
-            }
             const auto output = library_->output(inventory.get());
-            const auto retire = output
-                ? linuxNftablesGuardRemovalCommands(
-                    *output, tableName(plan), singleSessionHandover_)
-                : std::nullopt;
-            if (!retire || library_->run(context.get(), *retire + *create) != 0) {
-                return false;
-            }
-            // The delete/create batch commits atomically. If readback fails,
-            // preserve the new fail-closed guard for journal recovery; removing
-            // it here would expose the machine after a successful handover.
+            if (!output || !replaceLinuxNftGuard(LinuxNftGuardSpec{
+                    .table = tableName(plan), .interfaceName = plan.interfaceName, .marker = *marker,
+                    .rulePrefix = "devour-vpn:v1:", .markComment = "wireguard-mark", .priority = OutputPriority,
+                    .endpoint = plan.endpoint, .udp = true, .mark = plan.firewallMark},
+                    *output, handover, *generation, deadline)) return false;
             return observe(plan);
         } catch (...) {
             return false;
         }
     }
 
+public:
     [[nodiscard]] bool observe(
         const LinuxWireGuardNetworkPlan& plan) override
     {
@@ -557,92 +526,21 @@ public:
         }
     }
 
-    [[nodiscard]] bool remove(
-        const LinuxWireGuardNetworkPlan& plan) override
+    bool remove(const LinuxWireGuardNetworkPlan& plan) override
     {
         try {
-            if (!isValidLinuxWireGuardNetworkPlan(plan)) {
-                return false;
-            }
-            if (!observe(plan) && tableAbsent(plan)) {
-                return true;
-            }
-            const auto commands = tableOwnedRemovalCommands(plan);
-            if (!commands) {
-                return false;
-            }
-            OwnedContext context(library_, false);
-            if (!context) {
-                return false;
-            }
-            return library_->run(context.get(), *commands) == 0 &&
-                tableAbsent(plan);
+            if (!isValidLinuxWireGuardNetworkPlan(plan)) return false;
+            return linuxNftRetirementComplete(retireLinuxNftWithKernel(tableName(plan), [&]() -> std::optional<std::string> {
+                OwnedContext inventory(library_, true);
+                if (!inventory || library_->run(inventory.get(), "list ruleset inet\n") != 0) return std::nullopt;
+                return library_->output(inventory.get());
+            }, std::chrono::steady_clock::now() + std::chrono::seconds(2)));
         } catch (...) {
             return false;
         }
     }
 
 private:
-    [[nodiscard]] std::optional<std::string> tableOwnedRemovalCommands(
-        const LinuxWireGuardNetworkPlan& plan) const
-    {
-        const auto expectedSignature = signature(plan);
-        if (!expectedSignature.has_value()) {
-            return std::nullopt;
-        }
-        OwnedContext context(library_, true);
-        if (!context) {
-            return std::nullopt;
-        }
-        const std::string command =
-            "list table inet " + tableName(plan) + "\n";
-        if (library_->run(context.get(), command) != 0) {
-            return std::nullopt;
-        }
-        const auto output = library_->output(context.get());
-        if (!output.has_value() || !validateRuleset(*output, plan)) {
-            return std::nullopt;
-        }
-        // Delete by the handle read with this exact plan, never by a name
-        // that a newer profile or another owner may have replaced meanwhile.
-        return linuxNftablesGuardRemovalCommands(*output, tableName(plan));
-    }
-
-    [[nodiscard]] bool tableAbsent(
-        const LinuxWireGuardNetworkPlan& plan) const
-    {
-        OwnedContext context(library_, true);
-        if (!context) {
-            return false;
-        }
-        const std::string command = "list tables inet\n";
-        if (library_->run(context.get(), command) != 0) {
-            return false;
-        }
-        const auto output = library_->output(context.get());
-        if (!output.has_value()) {
-            return false;
-        }
-        const auto document = nlohmann::json::parse(
-            *output, nullptr, false);
-        if (document.is_discarded() || !document.is_object() ||
-            !document.contains("nftables") ||
-            !document["nftables"].is_array()) {
-            return false;
-        }
-        const std::string expected = tableName(plan);
-        return std::ranges::none_of(
-            document["nftables"], [&](const nlohmann::json& entry) {
-                if (!entry.is_object() || !entry.contains("table")) {
-                    return false;
-                }
-                const auto& table = entry["table"];
-                return table.is_object() &&
-                    jsonStringEquals(table, "family", "inet") &&
-                    jsonStringEquals(table, "name", expected);
-            });
-    }
-
     std::shared_ptr<const NftablesLibrary> library_;
     bool singleSessionHandover_{false};
 };
@@ -653,6 +551,59 @@ std::shared_ptr<ILinuxNftablesLeakGuardApi>
 makeLinuxNftablesLeakGuardApi(const bool singleSessionHandover)
 {
     return std::make_shared<LinuxNftablesLeakGuardApi>(singleSessionHandover);
+}
+
+namespace {
+
+[[nodiscard]] std::string markedLinuxJournalScript(const LinuxJournalCapture capture, const LinuxNftCreationIntent& intent)
+{
+    auto script = linuxJournalInstallScript(capture);
+    const auto replace = [&](const std::string& from, const std::string& to) {
+        const auto at = script.find(from);
+        if (at == std::string::npos || script.find(from, at + from.size()) != std::string::npos) return false;
+        script.replace(at, from.size(), to);
+        return true;
+    };
+    const std::string prefix = std::string(LinuxNftablesJournalMarker) + ':';
+    if (!replace("\"" + std::string(LinuxNftablesJournalMarker) + "\"", "\"" + intent.comment("table") + "\"")) return {};
+    for (const auto* rule : {"tunnel", "split", "dns"}) {
+        if (!replace("\"" + prefix + rule + "\"", "\"" + intent.comment(rule, prefix + rule) + "\"")) return {};
+    }
+    for (const auto* chain : {"output", "input"}) {
+        const auto start = std::string("add chain inet devour_journal ") + chain + " { ";
+        if (!replace(start, start + "comment \"" + intent.comment(chain, prefix + chain) + "\"; ")) return {};
+    }
+    return script;
+}
+
+} // namespace
+
+std::string configureLinuxJournalNft(const std::optional<LinuxJournalCapture> capture)
+{
+    static const auto library = std::make_shared<const NftablesLibrary>();
+    if (capture) {
+        const LinuxNftOwnershipLock ownership;
+        const auto intent = makeLinuxNftCreationIntent(std::string(LinuxNftablesJournalTable),
+            std::string(LinuxNftablesJournalMarker) + ':' + std::to_string(capture->tunnelIndex),
+            {"table", "output", "input", "tunnel", "split", "dns"});
+        OwnedContext context(library, false);
+        if (!context) return "nftables unavailable";
+        if (!ownership || !intent) return "nftables journal intent unavailable";
+        const auto commands = markedLinuxJournalScript(*capture, *intent);
+        if (commands.empty() || !recordLinuxNftCreationIntent(*intent)) return "nftables journal intent unavailable";
+        if (library->run(context.get(), commands) != 0)
+            return "nftables journal transaction failed";
+        if (!finalizeLinuxNftCreationIntent(*intent))
+            return "nftables journal creation receipt failed";
+        return {};
+    }
+
+    const auto debt = retireLinuxNftWithKernel(LinuxNftablesJournalTable, [&]() -> std::optional<std::string> {
+        OwnedContext inventory(library, true);
+        if (!inventory || library->run(inventory.get(), "list ruleset inet\n") != 0) return std::nullopt;
+        return library->output(inventory.get());
+    }, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    return linuxNftRetirementComplete(debt) ? std::string{} : "nftables devour_journal remains unverified";
 }
 
 } // namespace devour::agent

@@ -1,5 +1,5 @@
 #include "agent/windows/WindowsUpdateLaunch.h"
-#include "src/client_runtime/ClientOrchestrator.h"
+#include "ClientOrchestrator.h"
 #include "app/ResponsiveTunnelAgent.h"
 
 #include "app/ClientAccounts.h"
@@ -9,6 +9,10 @@
 #include "agent/ProtocolDescriptor.h"
 #include "agent/OpenVpnLanProfile.h"
 #include "agent/LocalAgentContract.h"
+#include "agent/linux/LinuxOwnerRelease.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "agent/linux/LinuxSystemBusAgentClient.h"
+#endif
 #include "agent/mobile/MobileVpnAgent.h"
 #include "client/AccessKey.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -92,6 +96,37 @@ constexpr bool ProtectionAuthorityRequiredForAdoption = true;
 #else
 constexpr bool ProtectionAuthorityRequiredForAdoption = false;
 #endif
+constexpr auto DesktopConnectionIntentKey = "runtime/desktopConnectionIntent";
+constexpr auto DesktopOwnerStopPendingKey = "runtime/desktopOwnerStopPending";
+constexpr auto DesktopOwnerStopAccepted = "cleanup_accepted";
+constexpr auto DesktopOwnerStopAcknowledged = "stop_acknowledged";
+// Three generation-bound exchanges (500 ms status + 1500 ms release),
+// two 250 ms stale-generation waits and 500 ms for local dispatch.
+constexpr auto DesktopOwnerStopExchangeBudget = 7s;
+
+template <typename Result, typename Completion>
+void dispatchBoundedAgentWork(QObject* context, std::function<Result()> work,
+    std::chrono::steady_clock::time_point deadline, Completion completion)
+{
+    std::packaged_task<Result()> task(std::move(work));
+    auto result = std::make_shared<std::future<Result>>(task.get_future());
+    try { std::thread(std::move(task)).detach(); }
+    catch (...) { completion(Result{}); return; }
+    auto* timer = new QTimer(context);
+    timer->setTimerType(Qt::PreciseTimer);
+    QObject::connect(timer, &QTimer::timeout, context, [timer, result, deadline, completion = std::move(completion)] {
+        const bool ready = result->wait_for(0ms) == std::future_status::ready;
+        if (!ready && std::chrono::steady_clock::now() < deadline) return;
+        timer->stop();
+        timer->deleteLater();
+        Result outcome{};
+        if (ready) {
+            try { outcome = result->get(); } catch (...) {}
+        }
+        completion(std::move(outcome));
+    });
+    timer->start(10);
+}
 
 // The Linux desktop agent keeps no session journal: a restarted agent only
 // cleans up its predecessor's engines and then reports a clean Disconnected
@@ -201,12 +236,13 @@ void traceConnectCommand(const unsigned result, const char* const reason) noexce
         leftPolicy.postOnlineRxStallMinTxBytes == rightPolicy.postOnlineRxStallMinTxBytes &&
         leftPolicy.postOnlineRxStallMinTxDelta == rightPolicy.postOnlineRxStallMinTxDelta &&
         leftPolicy.postOnlineRxStallMaxSampleGap == rightPolicy.postOnlineRxStallMaxSampleGap &&
-        leftPolicy.postOnlineRxStallMaxDemandGap == rightPolicy.postOnlineRxStallMaxDemandGap;
+        leftPolicy.postOnlineRxStallMaxDemandGap == rightPolicy.postOnlineRxStallMaxDemandGap &&
+        leftPolicy.preemptToPrimary == rightPolicy.preemptToPrimary;
 }
 
-// No profile bytes enter QString, diagnostics or persistent UI storage. The
-// explicitly selected file is opened once, inspected through that same handle,
-// and read directly into a bounded zeroing buffer on the LAN worker.
+// No profile bytes enter QString, diagnostics or persistent UI storage. Each
+// read opens the explicitly selected file, verifies the same handle, and reads
+// directly into a bounded zeroing buffer on the LAN worker.
 struct OpenVpnLanFileResult {
     profile::SecretBytes bytes;
     std::string error;
@@ -618,6 +654,8 @@ ClientOrchestrator::ClientOrchestrator(
             handleClientLifecycleChange);
     connect(clientLifecycle_.get(), &ClientLifecycleController::activationFinished,
         this, &ClientOrchestrator::setHomeActionError);
+    connect(clientLifecycle_.get(), &ClientLifecycleController::exitSwitchProgressChanged,
+        this, &ClientOrchestrator::exitSwitchProgressChanged);
     connect(clientLifecycle_.get(), &ClientLifecycleController::bootstrapFinished, this, [this] {
         lifecycleBootstrapFinished_ = true;
         startServiceSessionDiscovery();
@@ -632,6 +670,7 @@ ClientOrchestrator::ClientOrchestrator(
     configureUpdateDiscovery();
     windowsUsersController_ = std::make_unique<WindowsUsersController>(nullptr,this);
     healthTimer_.setInterval(1000);
+    healthTimer_.setTimerType(Qt::PreciseTimer);
     lifecycleChangeTimer_.setSingleShot(true);
     lifecycleChangeTimer_.setInterval(300);
     splitTunnelUpdateTimer_.setSingleShot(true);
@@ -643,6 +682,9 @@ ClientOrchestrator::ClientOrchestrator(
         &QTimer::timeout,
         this,
         &ClientOrchestrator::pollHealth);
+    connectionIntentRetryTimer_.setInterval(2000);
+    connectionIntentRetryTimer_.setSingleShot(true);
+    connect(&connectionIntentRetryTimer_, &QTimer::timeout, this, &ClientOrchestrator::retryConnectionIntent);
     networkChangeTimer_.setInterval(250);
     connect(
         &networkChangeTimer_,
@@ -719,6 +761,33 @@ QString ClientOrchestrator::selectedPoolProtocol() const
         if (agent::applicationSplitTunnelProtocolSupported(protocol.toStdString())) return protocol;
     }
     return {};
+}
+
+QString ClientOrchestrator::applicationRoutingProtocol() const
+{
+    const auto poolProtocol = [this] {
+        const auto selected = selectedPoolProtocol();
+        if (!selected.isEmpty() || !keyPool_) return selected;
+        for (const auto& key : keyPool_->keys()) {
+            if (key.toMap().value(QStringLiteral("protocol")).toString() == QStringLiteral("wg_adaptive"))
+                return QStringLiteral("wg_adaptive");
+        }
+        return QString{};
+    };
+    if (poolSourceActive_) return poolProtocol();
+    if (!managedProtocolPin_.isEmpty()) return managedProtocolPin_;
+    if (const auto active = activeProtocol(); !active.isEmpty()) return active;
+    std::unordered_set<std::string> eligible;
+    QString error;
+    if (!eligibleCandidateIdsForConstraints({}, eligible, error)) return poolProtocol();
+    QString fallback;
+    for (const auto& candidate : candidates_) {
+        if (!eligible.contains(candidate.id) ||
+            !agent::applicationSplitTunnelProtocolSupported(candidate.protocol, true)) continue;
+        if (candidate.protocol == "wg_adaptive") return QStringLiteral("wg_adaptive");
+        if (fallback.isEmpty()) fallback = QString::fromStdString(candidate.protocol);
+    }
+    return fallback.isEmpty() ? poolProtocol() : fallback;
 }
 
 void ClientOrchestrator::setAwaitingConfiguredAgent(const bool awaiting)
@@ -827,18 +896,26 @@ void ClientOrchestrator::applyOwnLocalNetworkRoster(QString keyId,QString deploy
     ownLocalNetworkRestartRequested_=connectionRequested_ || online();
     ownLocalNetworkRestageGeneration_=requestGeneration_;
     ownLocalNetworkRestageDeadline_=std::chrono::steady_clock::now()+std::chrono::seconds(45);
-    ownLocalNetworkRestageTimer_.start();
+    ownLocalNetworkRestageTimer_.start(100);
 }
 void ClientOrchestrator::rejectOwnLocalNetworkRoutes()
 {
-    ownLocalNetworkRoutesRejected_=true;ownLocalNetworkRestartRequested_=false;connectionRequested_=false;
+    ownLocalNetworkRoutesRejected_ = true;
     if (keyPool_) keyPool_->invalidateLocalNetworkRouteLease(selectedPoolKeyId_);
     if (reentryBlocked() || stopping()) {
         const auto key=selectedPoolKeyId_;
         QTimer::singleShot(100,this,[this,key] {if(poolSourceActive_ && ownLocalNetworkRoutesRejected_ && selectedPoolKeyId_==key) rejectOwnLocalNetworkRoutes();});
         return;
     }
-    core_->waitForNetwork();publishConnectionChange();
+    if (core_->activeCandidate()) core_->waitForNetwork();
+    if (connectionRequested_ && !selectedPoolKeyId_.isEmpty()) {
+        ownLocalNetworkRestartRequested_ = true;
+        ownLocalNetworkRestageKey_ = selectedPoolKeyId_;
+        ownLocalNetworkRestageGeneration_ = requestGeneration_;
+        ownLocalNetworkRestageDeadline_ = std::chrono::steady_clock::now() + 45s;
+        ownLocalNetworkRestageTimer_.start(3000);
+    }
+    publishConnectionChange();
 }
 void ClientOrchestrator::restageOwnLocalNetwork()
 {
@@ -849,7 +926,7 @@ void ClientOrchestrator::restageOwnLocalNetwork()
     if (!ownLocalNetworkRestageDeadline_ || std::chrono::steady_clock::now()>=*ownLocalNetworkRestageDeadline_) {
         ownLocalNetworkRestageKey_.clear();ownLocalNetworks_->routesApplied(false);rejectOwnLocalNetworkRoutes();return;
     }
-    if (reentryBlocked() || busy() || stopping() || poolConnectionPending()) {ownLocalNetworkRestageTimer_.start();return;}
+    if (reentryBlocked() || busy() || stopping() || poolConnectionPending()) {ownLocalNetworkRestageTimer_.start(100);return;}
     if (core_->activeCandidate()) {
         const auto expected=ownLocalNetworkRestageGeneration_;
         // Network-wait tears down the tunnel without ReleaseProtection. The
@@ -859,14 +936,14 @@ void ClientOrchestrator::restageOwnLocalNetwork()
         publishConnectionChange();
         if (expected!=ownLocalNetworkRestageGeneration_) {
             ownLocalNetworkRestartRequested_=false;
-            if (poolSourceActive_ && !ownLocalNetworkRestageKey_.isEmpty()) ownLocalNetworkRestageTimer_.start();
+            if (poolSourceActive_ && !ownLocalNetworkRestageKey_.isEmpty()) ownLocalNetworkRestageTimer_.start(100);
             return;
         }
         if (!poolSourceActive_) return;
-        ownLocalNetworkRestageTimer_.start();return;
+        ownLocalNetworkRestageTimer_.start(100);return;
     }
     if (keyPool_->busy()) {
-        ownLocalNetworkRestageTimer_.start();return;
+        ownLocalNetworkRestageTimer_.start(100);return;
     }
     const auto key=ownLocalNetworkRestageKey_;ownLocalNetworkRestageKey_.clear();
     pendingPoolKeyId_=key;poolConnectRequested_=ownLocalNetworkRestartRequested_;
@@ -878,7 +955,7 @@ void ClientOrchestrator::restageOwnLocalNetwork()
 bool ClientOrchestrator::canChangeConnectionSource() const noexcept
 {
     return !applicationResetBusy_ && !canDisconnect() && !busy() && !stopping() && !reentryBlocked() &&
-        !poolConnectionPending() && !serviceSessionDiscoveryPending() &&
+        !poolConnectionPending() && !serviceSessionDiscoveryPending() && !serviceStopCleanupPending() &&
         (!keyPool_ || !keyPool_->busy());
 }
 
@@ -888,11 +965,29 @@ bool ClientOrchestrator::connectPoolKey(const QString& keyId)
         !canChangeConnectionSource() || keyPool_->serverIdForKey(keyId).isEmpty()) return false;
     // Staging/underlay discovery can finish long after this explicit click.
     // Its automatic handoff must retain this authority, including while offline.
-    if (!captureInitialProtectionBaseline()) return false;
+    const auto generation = splitTunnelUpdateGeneration_;
+    if (!captureInitialProtectionBaseline()) {
+        if (!ProtectionAuthorityRequiredForAdoption || runtimeIntent_ ||
+            generation != splitTunnelUpdateGeneration_ || pendingCommand_ == PendingCommand::Stop) return false;
+        desktopConnectionIntentToRestore_.reset();
+        requestedPoolKey_ = keyId;
+        desktopIntentNeedsAuthority_ = true;
+        connectionRequested_ = true;
+        rememberDesktopConnectionIntent(keyId);
+        updateConnectionIntentRetry();
+        publishConnectionChange();
+        return true;
+    }
     if (!poolSourceActive_) retainedOperatorServers_ = operatorServerPresentation();
     if (!clientLifecycle_->setLocalSourceActive(true)) return false;
     pendingPoolKeyId_ = keyId;
+    requestedPoolKey_ = keyId;
     poolConnectRequested_ = true;
+    if (!runtimeIntent_) {
+        desktopConnectionIntentToRestore_.reset();
+        connectionRequested_ = true;
+        rememberDesktopConnectionIntent(keyId);
+    }
     keyPool_->setConnectionActive(true);
     clearHomeActionError();
     emit keyPoolChanged();
@@ -921,6 +1016,10 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
         selectedPoolKeyId_==keyId && selectedPoolServerId_==serverId && configuredProfile_ &&
         configuredProfile_->profileId==binding.profileId && configuredProfile_->deviceId==binding.deviceId &&
         configuredProfile_->manifestVersion<binding.manifestVersion;
+    if (ownLocalNetworkStagePending_ && !routeRestage) {
+        failPoolConnection(keyId);
+        return;
+    }
     const bool retainedProtection=routeRestage && agentAdapter_->isKillSwitchEnabled();
     pendingPoolKeyId_.clear();
     // Agent admission is already local. Never let a later operator signal
@@ -930,7 +1029,6 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
     selectedPoolServerId_ = serverId;
     // Keep the live request flag authoritative across service calls and state
     // notifications: a Stop delivered by a nested event loop clears it.
-    connectionRequested_ = routeRestage && poolConnectRequested_;
     ++requestGeneration_;
     const bool clean = !stopping() && !reentryBlocked() && !core_->activeCandidate() &&
         (routeRestage || (!serviceSessionPresent_ && state()==failover::ConnectionState::Disconnected &&
@@ -974,10 +1072,12 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
         candidates_ = std::move(candidates);
         policy_ = policy;
         configuredProfile_ = std::move(binding);
+        if (connectionRequested_) rememberDesktopConnectionIntent(keyId);
         ownLocalNetworkStagePending_=false;
         ownLocalNetworkRoutesRejected_=false;
         configuredExitRegion_.clear();
         configuredPersistentCore_ = false;
+        if (routeRestage) poolConnectRequested_ = false;
         const auto scope = failoverPersistenceRuntime_->networkScopeProvider->currentScope();
         if (failoverPersistenceRuntime_->controllerLease->tryAcquire() ==
                 failover::FailoverControllerLeaseStatus::Acquired &&
@@ -993,8 +1093,8 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
         if (poolConnectRequested_ && !awaitingConfiguredAgent_ && !routeRestage) {
             poolConnectRequested_ = false;
             if(runtimeIntent_) {if(runtimePoolPreparedCallback_)runtimePoolPreparedCallback_();}
-            else startConnection(false);
-        } else if (routeRestage && !awaitingConfiguredAgent_) poolConnectRequested_ = false;
+            else if (!core_->activeCandidate() && !core_->automaticRecoveryPending()) startConnection(false);
+        }
     } catch (...) {
         poolConnectRequested_ = false;
         ownLocalNetworkStagePending_=false;
@@ -1002,6 +1102,7 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
         // Admission already advanced durable authority. Failure to construct
         // its local binding cannot authorize recovery with the retired core.
         if (routeRestage) rejectOwnLocalNetworkRoutes();
+        updateConnectionIntentRetry();
         setHomeActionError(QStringLiteral("service_unavailable"));
         emit keyPoolChanged();
         emit routeDataChanged();
@@ -1016,17 +1117,31 @@ void ClientOrchestrator::failPoolConnection(const QString& keyId)
         QTimer::singleShot(50, this, [this, keyId] { failPoolConnection(keyId); });
         return;
     }
-    pendingPoolKeyId_.clear();
     poolConnectRequested_ = false;
+    const bool protectedRestage = std::exchange(ownLocalNetworkStagePending_, false);
+    if (!protectedRestage) {
+        // The rejected request belonged to the saved key. Revoke it before
+        // any notification or operator bootstrap can resume another source.
+        connectionRequested_ = false;
+        ++requestGeneration_;
+        initialProtectionRequestBaseline_.reset();
+        connectionAuthority_.reset();
+        clearDesktopConnectionIntent();
+        connectionIntentRetryTimer_.stop();
+    }
     if (ownLocalNetworks_) ownLocalNetworks_->routesApplied(false);
-    const bool protectedRestage=ownLocalNetworkStagePending_;
-    ownLocalNetworkStagePending_=false;
-    // A failed admission is never permission to connect with the previous
-    // source. An explicit return re-stages the subscription profile.
-    if (protectedRestage) rejectOwnLocalNetworkRoutes();
-    else retireConfiguredProfile();
-    if (!poolSourceActive_) (void)clientLifecycle_->setLocalSourceActive(false);
+    if (protectedRestage) {
+        rejectOwnLocalNetworkRoutes();
+    } else {
+        retireConfiguredProfile();
+        selectedPoolKeyId_.clear();
+        selectedPoolServerId_.clear();
+        setPoolSourceActive(false);
+        (void)clientLifecycle_->setLocalSourceActive(false);
+    }
+    pendingPoolKeyId_.clear();
     setHomeActionError(QStringLiteral("connect_failed"));
+    updateConnectionIntentRetry();
     emit keyPoolChanged();
     publishConnectionChange();
 }
@@ -1314,6 +1429,37 @@ void ClientOrchestrator::installOpenVpnComponent()
 #endif
 }
 
+void ClientOrchestrator::inspectOpenVpnLanFile(const QUrl& file)
+{
+    const auto generation = ++openVpnLanInspectionGeneration_;
+    openVpnLanProfileCaAndServerEkuOnly_ = false;
+    openVpnLanProfileInspecting_ = !file.isEmpty() && openVpnLanWorker_;
+    emit openVpnLanProfileInspectionChanged();
+    if (!openVpnLanProfileInspecting_) return;
+
+    QPointer<ClientOrchestrator> guard(this);
+    const bool queued = QMetaObject::invokeMethod(openVpnLanWorker_, [guard, file, generation] {
+        bool caAndServerEkuOnly = false;
+        try {
+            const auto input = readOpenVpnLanFile(file);
+            caAndServerEkuOnly = input.error.empty() && agent::openVpnLanProfileUsesCaAndServerEkuOnly(input.bytes);
+        } catch (...) {
+            // Inspection is advisory. Explicit Connect reports safe input errors.
+        }
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard, [guard, generation, caAndServerEkuOnly] {
+            if (!guard || guard->openVpnLanInspectionGeneration_ != generation) return;
+            guard->openVpnLanProfileInspecting_ = false;
+            guard->openVpnLanProfileCaAndServerEkuOnly_ = caAndServerEkuOnly;
+            emit guard->openVpnLanProfileInspectionChanged();
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
+    if (!queued) {
+        openVpnLanProfileInspecting_ = false;
+        emit openVpnLanProfileInspectionChanged();
+    }
+}
+
 void ClientOrchestrator::connectOpenVpnLanFile(
     const QUrl& file, const QString& routes, const QString& serverNameOverride)
 {
@@ -1427,8 +1573,8 @@ void ClientOrchestrator::applyOpenVpnLanResult(agent::OpenVpnLanStatus result, c
     openVpnLanStatusAttempted_ = true;
     // A missing/incompatible service should remain an actionable unknown
     // state, not blink back to "checking" every two seconds indefinitely.
-    activeOpenVpnLanIntervalMs_ = openVpnLanStatusKnown_ && openVpnLanStatus_.available
-        ? 2000 : 15000;
+    activeOpenVpnLanIntervalMs_ = openVpnLanStatusKnown_
+        ? (openVpnLanStatus_.available ? 2000 : 60000) : 15000;
     updateLocalPolling();
     openVpnLanBusy_ = false;
     emit openVpnLanChanged();
@@ -1453,7 +1599,10 @@ QString ClientOrchestrator::diagnosticsState() const
 
 QString ClientOrchestrator::connectionState() const
 {
+    if (serviceStopCleanupPending()) return QStringLiteral("StoppedWithCleanupPending");
+    if (desktopOwnerStopPending_) return stopping() ? QStringLiteral("Stopping") : QStringLiteral("StopUnconfirmed");
     if (pendingNormalReconnectRelease_) return QStringLiteral("Disconnected");
+    if (connectionRequested_ && !otherVpnName_.isEmpty() && !online()) return QStringLiteral("ForeignVpn");
     if (serviceStopProtectionRetained_ && !core_->activeCandidate())
         return QStringLiteral("OfflineProtected");
     if (serviceProtectionSuspended_) return protectionController_ && protectionController_->phase() == QStringLiteral("paused_open")
@@ -1513,6 +1662,34 @@ QString ClientOrchestrator::standbyState() const
     return QString::fromLatin1(standbyStateName(core_->standbyState()));
 }
 
+double ClientOrchestrator::standbyProofAgeMilliseconds() const noexcept
+{
+    const auto age = core_->standbyProofAgeMilliseconds();
+    return age ? static_cast<double>(*age) : -1.0;
+}
+
+QString ClientOrchestrator::standbyProofState() const
+{
+    if (standbyState() != QStringLiteral("Ready")) return QStringLiteral("unavailable");
+    return core_->standbyEgressVerified() ? QStringLiteral("verified") :
+        core_->standbyLastProofError() ? QStringLiteral("failed") : QStringLiteral("unverified");
+}
+
+QString ClientOrchestrator::standbyProofKind() const
+{
+    switch (core_->standbyProofKind()) {
+    case agent::EgressProofKind::Https: return QStringLiteral("https");
+    case agent::EgressProofKind::BoundUdpDns: return QStringLiteral("bound_udp_dns");
+    case agent::EgressProofKind::None: return QStringLiteral("none");
+    }
+    return QStringLiteral("none");
+}
+
+quint32 ClientOrchestrator::standbyLastProofError() const noexcept
+{
+    return core_->standbyLastProofError();
+}
+
 QString ClientOrchestrator::standbyUnavailableReason() const
 {
 #if defined(__ANDROID__)
@@ -1541,6 +1718,14 @@ QString ClientOrchestrator::standbyUnavailableReason() const
     return QString::fromLatin1(standbyUnavailableReasonCode(reason));
 }
 
+QString ClientOrchestrator::standbyErrorCode() const
+{
+#if defined(__ANDROID__)
+    return {};
+#else
+    return toQString(core_->standbyErrorCode());
+#endif
+}
 
 
 int ClientOrchestrator::standbyEligibleCandidateCount() const noexcept
@@ -1559,7 +1744,7 @@ int ClientOrchestrator::standbyEligibleCandidateCount() const noexcept
 
 bool ClientOrchestrator::online() const noexcept
 {
-    if (serviceProtectionSuspended_) return false;
+    if (serviceProtectionSuspended_ || serviceStopCleanupPending()) return false;
     return state() == failover::ConnectionState::Online
         || state() == failover::ConnectionState::Degraded;
 }
@@ -1567,6 +1752,11 @@ bool ClientOrchestrator::online() const noexcept
 bool ClientOrchestrator::egressCheckFailing() const noexcept
 {
     return egressCheckFailing_;
+}
+
+ClientOrchestrator::NameRulesDnsState ClientOrchestrator::nameRulesDnsState() const noexcept
+{
+    return static_cast<NameRulesDnsState>(core_->lastHealthSample().nameRulesDnsState);
 }
 
 double ClientOrchestrator::sessionReceivedBytes() const noexcept
@@ -1598,7 +1788,7 @@ bool ClientOrchestrator::automaticBackupAvailable() const noexcept
 
 bool ClientOrchestrator::busy() const noexcept
 {
-    if (pendingNormalReconnectRelease_) return false;
+    if (pendingNormalReconnectRelease_ || serviceStopCleanupPending()) return false;
     // A saved-key Connect retained until the network is usable is still a
     // connection attempt: Home must offer Cancel for it.
     if (applicationResetBusy_ || reconnectTeardownInProgress_ || poolConnectionPending() ||
@@ -1621,18 +1811,34 @@ bool ClientOrchestrator::busy() const noexcept
 
 bool ClientOrchestrator::stopping() const noexcept
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (protectionRecoveryMessage_ == RecoveryMessage::Running || ownerReleaseInFlight_) return true;
+#endif
     return pendingCommand_ == PendingCommand::Stop || stopInProgress_;
 }
 
 bool ClientOrchestrator::stopRetryAvailable() const noexcept
 {
-    return (serviceStopConfirmationExhausted_ || serviceSessionUnadopted_) && !stopping();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (linuxAgentRecoveryAvailable_) return !stopping();
+#endif
+    return (serviceStopConfirmationExhausted_ || serviceSessionUnadopted_) && !stopping() && !serviceStopCleanupPending();
+}
+
+int ClientOrchestrator::automaticReconnectSeconds() const noexcept
+{
+    if (!connectionRequested_ || stopping() || protectionBlocksConnectionWork()) return -1;
+    const auto remaining = core_->automaticRecoveryRemaining();
+    if (remaining) return static_cast<int>(std::chrono::ceil<std::chrono::seconds>(*remaining).count());
+    const int pending = connectionIntentRetryTimer_.remainingTime();
+    return pending < 0 ? -1 : (pending + 999) / 1000;
 }
 
 bool ClientOrchestrator::offlineProtected() const noexcept
 {
-    if (pendingNormalReconnectRelease_) return false;
+    if (pendingNormalReconnectRelease_ || desktopOwnerStopPending_) return false;
     return state() == failover::ConnectionState::OfflineProtected ||
+        (!online() && protectionController_ && protectionController_->offlineBlockingObserved()) ||
         (serviceStopProtectionRetained_ && !core_->activeCandidate());
 }
 
@@ -1657,7 +1863,7 @@ QString ClientOrchestrator::protectionState() const
 
 bool ClientOrchestrator::trafficProtected() const
 {
-    if (pendingNormalReconnectRelease_) return false;
+    if (pendingNormalReconnectRelease_ || serviceStopCleanupPending()) return false;
     // Only the fully verified state may drive a "you are protected" claim in
     // the UI. Degraded and unknown both fail closed here on purpose.
     return core_->protectionState() == failover::ProtectionState::Protected;
@@ -1674,7 +1880,7 @@ unsigned ClientOrchestrator::startBlockers() const noexcept
     if (stopping()) mask |= 4U;
     if (serviceSessionDiscoveryPending()) mask |= 8U;
     if (serviceSessionPresent_ && !manualCleanupRetry) mask |= 16U;
-    if (serviceProtectionSuspended_ && !manualCleanupRetry) mask |= 32U;
+    if ((serviceProtectionSuspended_ && !manualCleanupRetry) || serviceStopCleanupPending()) mask |= 32U;
     if (serviceStopProtectionRetained_) mask |= 64U;
     if (clientPolicyRestricted()) mask |= 128U;
     if (awaitingConfiguredAgent_) mask |= 256U;
@@ -1722,13 +1928,20 @@ bool ClientOrchestrator::serviceSessionDiscoveryPending() const noexcept
 
 bool ClientOrchestrator::canDisconnect() const noexcept
 {
-    return poolConnectRequested_ || poolConnectionPending() || serviceStopProtectionRetained_ || serviceSessionPresent_ || core_->canDisconnect() || connectionRequested_ || state() != failover::ConnectionState::Disconnected ||
+    if (serviceStopCleanupPending()) return false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (linuxAgentRecoveryAvailable_) return true;
+#endif
+    return offlineProtected() || poolConnectRequested_ || poolConnectionPending() || desktopConnectionIntentToRestore_ ||
+        serviceStopProtectionRetained_ || serviceSessionPresent_ || core_->canDisconnect() ||
+        connectionRequested_ || state() != failover::ConnectionState::Disconnected ||
         core_->protectionState() !=
             failover::ProtectionState::Unprotected;
 }
 
 bool ClientOrchestrator::canRetry() const noexcept
 {
+    if (serviceStopCleanupPending()) return false;
     const bool manualCleanupRetry = serviceStopConfirmationExhausted_ && !core_->activeCandidate();
     return !applicationResetBusy_ && (!serviceSessionUnadopted_ || manualCleanupRetry) && (!serviceProtectionSuspended_ || manualCleanupRetry) &&
         !clientPolicyRestricted() && !awaitingConfiguredAgent_ &&
@@ -1902,13 +2115,14 @@ void ClientOrchestrator::configureProtectionController(ProtectionControllerOptio
         clientLifecycle_.get(), &ClientLifecycleController::requestProtectionStatus);
     connect(protectionController_.get(), &ProtectionController::mutationRequested, this,
         [this](agent::ProtectionOperation operation, agent::ProtectionMutation mutation, QString key, quint64 context, quint64 sequence) {
-            const bool disablingBlocking = operation == agent::ProtectionOperation::SetMode &&
-                mutation.mode == agent::protection::ProtectionMode::NoBlocking;
+            const bool removesBlocking = operation == agent::ProtectionOperation::Release ||
+                (operation == agent::ProtectionOperation::SetMode &&
+                    mutation.mode == agent::protection::ProtectionMode::NoBlocking);
             // The dedicated authenticated protection lane does not re-enter
             // the failover core or mutate its tunnel view. Only removal of
             // our blocking may pass a slow connect; all other operations
             // retain the existing serialization and freshness checks.
-            if ((agentCallInFlight() || emittingFromCore_) && !disablingBlocking) {
+            if ((agentCallInFlight() || emittingFromCore_) && !removesBlocking) {
                 auto snapshot = agent::ProtectionSnapshot{};
                 snapshot.error = agent::protection::ProtectionError::Unavailable;
                 protectionController_->applyStatus(snapshot, context, sequence);
@@ -1960,8 +2174,12 @@ void ClientOrchestrator::refreshProtectionStatus()
 
 bool ClientOrchestrator::releaseOwnedProtection()
 {
+    if (desktopConnectionIntentEnabled_ && sessionControlClientFactory_) {
+        stop();
+        return true;
+    }
     if (runtimeIntent_ && !revokeRuntimeIntent(client_runtime::RuntimeOperationKind::Stop)) return false;
-    return protectionController_ && !agentCallInFlight() && protectionController_->requestRelease();
+    return protectionController_ && protectionController_->requestRelease();
 }
 
 
@@ -2013,6 +2231,15 @@ bool ClientOrchestrator::recoverOwnedProtection()
         timer->stop(); timer->deleteLater(); refreshProtectionStatus(); emit connectionChanged();
     });
     timer->start(100); emit connectionChanged(); return true;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    if (!sessionControlClientFactory_ || stopping()) return false;
+    protectionRecoveryMessage_ = RecoveryMessage::Running;
+    emit connectionChanged();
+    const bool restored = disconnectServiceAndConfirm();
+    protectionRecoveryMessage_ = restored ? RecoveryMessage::Restored : RecoveryMessage::Failed;
+    if (!restored) setHomeActionError(QStringLiteral("service_stop_unconfirmed"));
+    publishConnectionChange();
+    return restored;
 #else
     protectionRecoveryMessage_ = RecoveryMessage::Unavailable;
     emit connectionChanged(); return false;
@@ -2023,6 +2250,7 @@ void ClientOrchestrator::applyProtectionStatus(agent::ProtectionSnapshot snapsho
 {
     if (!protectionController_ || context != clientLifecycle_->subscriptionGeneration()) return;
     if (!protectionController_->applyStatus(snapshot, context, sequence)) return;
+    if (desktopOwnerStopPending_) return; // Stop settles on its authenticated status path.
     if (agent::validProtectionSnapshot(snapshot) && reconcileObservedServiceRelease(snapshot)) return;
     if (!snapshot.available || !agent::validProtectionSnapshot(snapshot)) return;
     if (!connectionRequested_ && serviceDisconnectError_ != DisconnectError::None) {
@@ -2073,10 +2301,13 @@ void ClientOrchestrator::applyProtectionStatus(agent::ProtectionSnapshot snapsho
             (serviceProtectionTransition_ || serviceProtectionSuspended_ || !connectionRequested_))) {
         if (!agentCallInFlight() && core_->adoptServiceOwnedCleanup(false, snapshot.phase == Phase::DisconnectedProtected)) {
             serviceProtectionSuspended_ = false; serviceProtectionTransition_ = false; servicePauseCacheAdopted_ = false;
-            connectionRequested_ = false; ++requestGeneration_; updateHealthPolling();
+            if (!ProtectionAuthorityRequiredForAdoption || runtimeIntent_) connectionRequested_ = false;
+            ++requestGeneration_;
+            updateHealthPolling();
         }
     } else if (snapshot.phase == Phase::RecoveryProtected || snapshot.phase == Phase::SafeModeProtected) {
-        serviceProtectionSuspended_ = true; healthTimer_.stop();
+        serviceProtectionSuspended_ = true;
+        updateHealthPolling();
     } else if (serviceProtectionTransition_ && snapshot.error != agent::protection::ProtectionError::None &&
         snapshot.phase == Phase::OnlineProtected) {
         serviceProtectionSuspended_ = false; serviceProtectionTransition_ = false; updateHealthPolling();
@@ -2141,9 +2372,14 @@ bool ClientOrchestrator::clientLifecycleBusy() const noexcept
     return !poolSourceActive_ && clientLifecycle_->busy();
 }
 
+int ClientOrchestrator::exitSwitchElapsedSeconds() const noexcept
+{
+    return poolSourceActive_ ? 0 : clientLifecycle_->exitSwitchElapsedSeconds();
+}
+
 bool ClientOrchestrator::clientServiceStarting() const noexcept
 {
-    return !poolSourceActive_ && (clientLifecycle_->serviceStarting() ||
+    return !serviceStopCleanupPending() && !poolSourceActive_ && (clientLifecycle_->serviceStarting() ||
         (clientProfileReady() && serviceSessionDiscoveryPending()));
 }
 
@@ -2403,6 +2639,8 @@ bool ClientOrchestrator::reconnectWithProtocol(
 #endif
     const auto reconnectGeneration = splitTunnelUpdateGeneration_;
     if (!disconnectForReconnect()) {
+        if (pendingProtectedReconnectRequest_ && !runtimeIntent_)
+            pendingReconnectRouteChange_ = [this, publicCatalogCode] { (void)setManagedProtocolPin(publicCatalogCode); };
         publishConnectionChange();
         return false;
     }
@@ -2523,7 +2761,7 @@ bool ClientOrchestrator::disconnectForReconnect()
     // This is an internal replacement, never an explicit owner Release.
     // Keep the reconnect distinct from stopping(): Stop during either nested
     // event loop must queue the real release and supersede this replacement.
-    if (reconnectTeardownInProgress_ ||
+    if (reconnectTeardownInProgress_ || pendingProtectedReconnectRequest_ ||
         (protectionController_ && protectionController_->busy())) {
         routePreferenceError_ = QStringLiteral("connection_locked");
         return false;
@@ -2548,7 +2786,6 @@ bool ClientOrchestrator::disconnectForReconnect()
             ? agent::protection::ProtectionMode::Strict : agent::protection::ProtectionMode::NoBlocking;
     protectedReconnectOrigin_ = {diagnosticsCoreEpoch_, core_->activeGeneration()};
     ++requestGeneration_;
-    connectionRequested_ = false;
     healthTimer_.stop();
     if (!emittingFromCore_) emit connectionChanged();
     if (!sessionControlClientFactory_) {
@@ -2572,6 +2809,8 @@ bool ClientOrchestrator::disconnectForReconnect()
     Outcome result;
     const bool runtimeControlConfirmed = runRuntimeControlNative("protected_reconnect", true, [&] {
         result = runAgentCall([this, authority] {
+        const diagnostics::RequestPurposeScope purpose(diagnostics::RecoveryRequestPurpose);
+        const diagnostics::RequestDeadlineScope deadline(diagnostics::SpanClock::now() + 5s);
         Outcome outcome;
         try {
             auto client = sessionControlClientFactory_();
@@ -2759,6 +2998,8 @@ bool ClientOrchestrator::reconnectWithEntryPool(const QStringList& entryCodes)
     // the teardown's nested loop wins over the reconnect.
     const auto reconnectGeneration = splitTunnelUpdateGeneration_;
     if (!disconnectForReconnect()) {
+        if (pendingProtectedReconnectRequest_ && !runtimeIntent_)
+            pendingReconnectRouteChange_ = [this, entryCodes] { (void)setEntryPool(entryCodes); };
         publishConnectionChange();
         return false;
     }
@@ -2791,11 +3032,18 @@ void ClientOrchestrator::startConnection(const bool explicitStart)
     }
 #endif
     if (applicationResetBusy_) { traceConnectCommand(1U, "application_reset_busy"); return; }
+    if (stopping() || serviceStopCleanupPending() || poolConnectionPending()) { traceConnectCommand(3U, "connection_operation_pending"); return; }
+    if (explicitStart && !runtimeIntent_ && ProtectionAuthorityRequiredForAdoption &&
+        sessionControlClientFactory_ && !connectionRequested_) {
+        setDesktopOwnerStopPending(false);
+        connectionRequested_ = true;
+        desktopIntentNeedsAuthority_ = true;
+        rememberDesktopConnectionIntent();
+        updateConnectionIntentRetry();
+    }
     // Ready is local profile authority. Before a new Connect, the first
     // background discovery must adopt any tunnel the service already owns.
     if (sessionControlClientFactory_ && !initialServiceDiscoveryFinished_) { traceConnectCommand(2U, "service_discovery_pending"); return; }
-    // A repeated click while Stop runs must never replace it with a Start.
-    if (stopping() || poolConnectionPending()) { traceConnectCommand(3U, "connection_operation_pending"); return; }
     if (ownLocalNetworkRouteBarrier()) {if(ownLocalNetworkRoutesRejected_ && ownLocalNetworkRestageKey_.isEmpty()) retry();return;}
     splitTunnelExplicitStop_ = false;
     const bool retryingCleanup = serviceStopConfirmationExhausted_;
@@ -2838,13 +3086,24 @@ void ClientOrchestrator::performStart(const bool explicitStart)
     if (runtimeIntent_ && !runtimeIntentCurrent()) return;
     if (runtimeIntent_ && explicitStart && !prepareRuntimeStart()) return;
     if (explicitStart) serviceRecoveryRequest_.reset();
-    if (!explicitStart && reconcileServiceReleaseBeforeRecovery()) return;
+    if (!explicitStart && core_->activeCandidate() && reconcileServiceReleaseBeforeRecovery()) return;
     invalidateReleaseObservation();
     mobileServiceAdoptionAllowed_ = true;
     if (sessionControlClientFactory_ && !initialServiceDiscoveryFinished_) {
         traceConnectCommand(2U, "service_discovery_pending");
         homeConnectionActionPending_ = false;
         return;
+    }
+    // The initial discovery still has first claim on a service-owned path.
+    // After admission, this explicit request owns the retry and persistence.
+    if (explicitStart) desktopConnectionIntentToRestore_.reset();
+    if (desktopIntentNeedsAuthority_) {
+        // This is user intent even when the current underlay/admission gate
+        // cannot yet admit a tunnel. A later retry uses the same owner fence.
+        if (!captureInitialProtectionBaseline()) return;
+        desktopIntentNeedsAuthority_ = false;
+        connectionRequested_ = true;
+        rememberDesktopConnectionIntent();
     }
     if (clientPolicyRestricted()) {
         traceConnectCommand(5U, "client_policy_restricted");
@@ -2868,13 +3127,9 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         traceConnectCommand(7U, "other_vpn");
         homeConnectionActionPending_ = false;
         setHomeActionError(QStringLiteral("other_vpn"));
-        if (canDisconnect()) {
-            // Whatever an earlier request still holds goes too: the other
-            // VPN has to keep working.
-            connectionRequested_ = false;
-            disconnectForForeignVpn();
-            updateHealthPolling();
-        }
+        if (core_->activeCandidate())
+            (void)runRuntimeConnectionWork([&] { core_->onForeignVpnDetected(); });
+        updateHealthPolling();
         publishConnectionChange();
         return;
     }
@@ -2891,13 +3146,9 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         publishConnectionChange();
         return;
     }
-    if (explicitStart && normalReconnectFreshStartRelease_ && sessionControlClientFactory_) {
-        const auto stopGeneration = splitTunnelUpdateGeneration_;
-        if (!confirmServiceStop()) { handleUnconfirmedServiceStop(); return; }
-        if (stopGeneration != splitTunnelUpdateGeneration_ || pendingCommand_ == PendingCommand::Stop) return;
-    }
     clientLifecycle_->setConnectionProofPending(true);
-    if (explicitStart && !captureInitialProtectionBaseline()) {
+    if (explicitStart && !(ProtectionAuthorityRequiredForAdoption && sessionControlClientFactory_ && !runtimeIntent_) &&
+        !captureInitialProtectionBaseline()) {
         clientLifecycle_->setConnectionProofPending(false);
         return;
     }
@@ -2913,17 +3164,23 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         if (applyQueuedStop()) return;
     }
     ++requestGeneration_;
+    const bool resuming = !explicitStart && connectionRequested_;
     connectionRequested_ = true;
+    rememberDesktopConnectionIntent();
     // Selecting/Connecting reach QML through the core's state observer
     // before its first blocking call, so Cancel is offered while it runs.
     traceConnectCommand(0U, "start_dispatch");
     clientLifecycle_->setConnectionProofPending(true);
-    (void)runRuntimeConnectionWork([&] { core_->connect(); });
+    (void)runRuntimeConnectionWork([&] {
+        if (resuming) core_->resumeAutomaticRecovery();
+        else core_->connect();
+    });
     diagnostics::DiagnosticSpan firstHealth(diagnostics::SpanPhase::ConnectToFirstHealth);
     if (applyQueuedStop()) {
         return;
     }
-    if (!otherVpnName_.isEmpty() && protectedReconnectPending_) disconnectForForeignVpn();
+    if (!ProtectionAuthorityRequiredForAdoption && !otherVpnName_.isEmpty() && protectedReconnectPending_)
+        disconnectForForeignVpn();
     firstHealth.finish();
     (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
     if (applyQueuedStop()) {
@@ -2935,6 +3192,9 @@ void ClientOrchestrator::performStart(const bool explicitStart)
 
 void ClientOrchestrator::stop()
 {
+    if (serviceStopCleanupPending()) return;
+    setDesktopOwnerStopPending(true);
+    cancelExitSwitch();
     if (runtimeIntent_ && !runtimeStopDispatch_) {
         (void)revokeRuntimeIntent(client_runtime::RuntimeOperationKind::Stop);
     }
@@ -2947,7 +3207,10 @@ void ClientOrchestrator::stop()
     pendingProtectedReconnectRequest_.reset();
     poolConnectRequested_ = false;
     connectionRequested_ = false;
+    clearDesktopConnectionIntent();
     ownLocalNetworkRestartRequested_=false;
+    ownLocalNetworkRestageKey_.clear();
+    ownLocalNetworkRestageTimer_.stop();
     ++ownLocalNetworkRestageGeneration_;
     // The user's Stop always cancels an internal split-tunnel restart, even
     // when that restart's own teardown is the Stop already running.
@@ -2964,8 +3227,19 @@ void ClientOrchestrator::stop()
     // needs no second one: that would renew the confirmation budget and skip
     // the retry backoff.
     if (stopping()) return;
+#if defined(__linux__) && !defined(__ANDROID__)
+    linuxExplicitStopPending_ = !ownerStopDeadline_;
+    linuxNetworkRestoreResult_.reset();
+#endif
     serviceStopConfirmationAttempts_ = 0U;
     serviceStopConfirmationExhausted_ = false;
+    if (desktopConnectionIntentEnabled_ && sessionControlClientFactory_) {
+        // Owner Release uses an independent control lane and can fence an
+        // older Connect without waiting for that operation's local reply.
+        desktopOwnerStopNeedsDispatch_ = true;
+        performStop();
+        return;
+    }
     if (serviceProtectionSuspended_ && !agentCallInFlight() && !emittingFromCore_) {
         performStop();
         return;
@@ -2981,6 +3255,16 @@ void ClientOrchestrator::stop()
     performStop();
 }
 
+void ClientOrchestrator::cancelExitSwitch()
+{
+    clientLifecycle_->cancelExitSwitch();
+}
+
+void ClientOrchestrator::setOwnerStopDeadline(const std::chrono::steady_clock::time_point deadline)
+{
+    if (!ownerStopDeadline_) ownerStopDeadline_ = deadline;
+}
+
 void ClientOrchestrator::setSessionControlClientFactory(SessionControlClientFactory factory)
 {
     // Installed once, before any IPC. Each explicit control operation owns a
@@ -2989,6 +3273,177 @@ void ClientOrchestrator::setSessionControlClientFactory(SessionControlClientFact
         sessionControlClientFactory_ = std::move(factory);
     if (!clientLifecycle_->configured() || lifecycleBootstrapFinished_)
         startServiceSessionDiscovery();
+}
+
+void ClientOrchestrator::enableDesktopConnectionIntent(const QString& settingsFile)
+{
+    desktopConnectionIntentEnabled_ = true;
+    desktopConnectionIntentSettingsFile_ = settingsFile;
+    const auto settings = settingsFile.isEmpty() ? std::make_unique<QSettings>()
+        : std::make_unique<QSettings>(settingsFile, QSettings::IniFormat);
+    const auto ownerStop = settings->value(QString::fromLatin1(DesktopOwnerStopPendingKey));
+    desktopOwnerStopAcknowledged_ = ownerStop.toString() == QString::fromLatin1(DesktopOwnerStopAccepted) ||
+        ownerStop.toString() == QString::fromLatin1(DesktopOwnerStopAcknowledged);
+    desktopOwnerStopPending_ = desktopOwnerStopAcknowledged_ || ownerStop.toBool();
+    desktopOwnerStopNeedsDispatch_ = desktopOwnerStopPending_ && !desktopOwnerStopAcknowledged_;
+    if (desktopOwnerStopPending_) {
+        // An older GUI may have left both records. Stop takes precedence.
+        settings->remove(QString::fromLatin1(DesktopConnectionIntentKey));
+        settings->sync();
+        serviceDisconnectError_ = DisconnectError::Unconfirmed;
+        setHomeActionError(QStringLiteral("service_stop_unconfirmed"));
+    }
+    const auto record = settings->value(QString::fromLatin1(DesktopConnectionIntentKey)).toMap();
+    DesktopConnectionIntent intent{
+        .profileId = record.value(QStringLiteral("profile")).toString(),
+        .deviceId = record.value(QStringLiteral("device")).toString(),
+        .poolKey = record.value(QStringLiteral("poolKey")).toString(),
+    };
+    if (!desktopOwnerStopPending_ && (!intent.poolKey.isEmpty() ||
+        (!intent.profileId.isEmpty() && !intent.deviceId.isEmpty()))) {
+        agent::protection::Generation authority;
+        const auto machine = record.value(QStringLiteral("machine")).toByteArray();
+        bool validGeneration = false;
+        authority.value = record.value(QStringLiteral("generation")).toULongLong(&validGeneration);
+        if (validGeneration && machine.size() == static_cast<qsizetype>(authority.machineSessionId.size())) {
+            std::memcpy(authority.machineSessionId.data(), machine.constData(), authority.machineSessionId.size());
+            intent.authority = authority;
+        }
+        desktopConnectionIntentToRestore_ = std::move(intent);
+    }
+    updateConnectionIntentRetry();
+}
+
+void ClientOrchestrator::rememberDesktopConnectionIntent(const QString& pendingPoolKey)
+{
+    if (!desktopConnectionIntentEnabled_ || !connectionRequested_ || desktopOwnerStopPending_) return;
+    const QString poolKey = pendingPoolKey.isEmpty() ? requestedPoolKey_ : pendingPoolKey;
+    const auto profile = configuredProfile_ ? configuredProfile_ : clientLifecycle_->connectionProfile();
+    if (!profile && poolKey.isEmpty()) return;
+    QVariantMap record{{QStringLiteral("poolKey"), poolKey}};
+    if (profile) {
+        record.insert(QStringLiteral("profile"), QString::fromStdString(profile->profileId));
+        record.insert(QStringLiteral("device"), QString::fromStdString(profile->deviceId));
+    }
+    if (connectionAuthority_ && !desktopIntentNeedsAuthority_) {
+        const auto& authority = *connectionAuthority_;
+        record.insert(QStringLiteral("machine"), QByteArray(
+            reinterpret_cast<const char*>(authority.machineSessionId.data()), authority.machineSessionId.size()));
+        record.insert(QStringLiteral("generation"), QVariant::fromValue<qulonglong>(authority.value));
+    }
+    const auto settings = desktopConnectionIntentSettingsFile_.isEmpty() ? std::make_unique<QSettings>()
+        : std::make_unique<QSettings>(desktopConnectionIntentSettingsFile_, QSettings::IniFormat);
+    settings->setValue(QString::fromLatin1(DesktopConnectionIntentKey), record);
+    settings->sync();
+}
+
+void ClientOrchestrator::clearDesktopConnectionIntent()
+{
+    desktopIntentNeedsAuthority_ = false;
+    requestedPoolKey_.clear();
+    pendingReconnectRouteChange_ = {};
+    desktopConnectionIntentToRestore_.reset();
+    if (!desktopConnectionIntentEnabled_ || desktopOwnerStopPending_) return;
+    const auto settings = desktopConnectionIntentSettingsFile_.isEmpty() ? std::make_unique<QSettings>()
+        : std::make_unique<QSettings>(desktopConnectionIntentSettingsFile_, QSettings::IniFormat);
+    settings->remove(QString::fromLatin1(DesktopConnectionIntentKey));
+    settings->sync();
+}
+
+void ClientOrchestrator::setDesktopOwnerStopPending(const bool pending, const bool cleanupAccepted, const bool acknowledged)
+{
+    const bool stopAcknowledged = cleanupAccepted || acknowledged;
+    if (!desktopConnectionIntentEnabled_ ||
+        (desktopOwnerStopPending_ == pending && desktopOwnerStopCleanupPending_ == cleanupAccepted &&
+         desktopOwnerStopAcknowledged_ == stopAcknowledged)) return;
+    desktopOwnerStopPending_ = pending;
+    desktopOwnerStopCleanupPending_ = cleanupAccepted;
+    desktopOwnerStopAcknowledged_ = stopAcknowledged;
+    if (!pending) desktopOwnerStopCleanup_ = agent::OwnerStopCleanup::None;
+    if (!pending || stopAcknowledged) desktopOwnerStopNeedsDispatch_ = false;
+    const auto settings = desktopConnectionIntentSettingsFile_.isEmpty() ? std::make_unique<QSettings>()
+        : std::make_unique<QSettings>(desktopConnectionIntentSettingsFile_, QSettings::IniFormat);
+    if (cleanupAccepted) settings->setValue(QString::fromLatin1(DesktopOwnerStopPendingKey),
+        QString::fromLatin1(DesktopOwnerStopAccepted));
+    else if (acknowledged) settings->setValue(QString::fromLatin1(DesktopOwnerStopPendingKey),
+        QString::fromLatin1(DesktopOwnerStopAcknowledged));
+    else if (pending) settings->setValue(QString::fromLatin1(DesktopOwnerStopPendingKey), true);
+    else settings->remove(QString::fromLatin1(DesktopOwnerStopPendingKey));
+    // Persist the revocation and the unfinished service handoff together
+    // before dispatching Release. A lost reply leaves enough state to resume Stop.
+    if (pending) settings->remove(QString::fromLatin1(DesktopConnectionIntentKey));
+    settings->sync();
+}
+
+void ClientOrchestrator::acceptPendingDesktopOwnerStop()
+{
+    setDesktopOwnerStopPending(true, true);
+    // The authenticated open status settles discovery. The Stop watermark
+    // still fences old work until the service can admit a fresh connection.
+    initialServiceDiscoveryFinished_ = true;
+    serviceProtectionSuspended_ = true;
+    serviceProtectionTransition_ = true;
+    serviceConnectionActive_ = false;
+    homeConnectionActionPending_ = false;
+    healthTimer_.stop();
+    emit homeActionErrorChanged();
+    publishConnectionChange();
+}
+
+void ClientOrchestrator::refreshPendingDesktopOwnerStop()
+{
+    if (desktopOwnerStopStatusInFlight_ || ownerReleaseInFlight_ || stopping()) return;
+    const auto factory = sessionControlClientFactory_;
+    if (!factory) return;
+    const auto request = requestGeneration_;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    desktopOwnerStopStatusInFlight_ = true;
+    dispatchBoundedAgentWork<agent::ProtectionSnapshot>(this, [factory, deadline] {
+        const diagnostics::RequestDeadlineScope scope(deadline);
+        try {
+            if (auto client = factory()) return client->protectionStatus();
+        } catch (...) { }
+        return agent::ProtectionSnapshot{};
+    }, deadline, [this, request](const agent::ProtectionSnapshot snapshot) {
+        desktopOwnerStopStatusInFlight_ = false;
+        if (request != requestGeneration_ || !desktopOwnerStopPending_ || stopping() ||
+            !snapshot.available || !agent::validProtectionSnapshot(snapshot)) return;
+
+        // A lost Release reply can still have reached the service. The
+        // watermark transfers cleanup ownership. Only a settled status can
+        // prove that the old routes and DNS no longer carry traffic.
+        const bool currentOwnerStop = snapshot.lastOwnerStop == snapshot.generation;
+        if (currentOwnerStop || desktopOwnerStopAcknowledged_) {
+            if (!serviceStopCleanupPending()) setDesktopOwnerStopPending(true, false, true);
+            const bool cleanupSettled = snapshot.error == agent::protection::ProtectionError::None &&
+                snapshot.ownerStopCleanup == agent::OwnerStopCleanup::None;
+            const bool observedOpen = snapshot.observed == agent::ProtectionObservation::Open ||
+                snapshot.observed == agent::ProtectionObservation::Absent;
+            // A NoBlocking preference does not prove that outstanding
+            // native cleanup left internet traffic open.
+            if (!internetReleaseProven(snapshot) || (!cleanupSettled && !observedOpen)) return;
+            if (cleanupSettled &&
+                !agentCallInFlight() && !emittingFromCore_ && adoptServiceReleaseSnapshot(snapshot)) {
+                finishServiceStop();
+                updateConfiguredProfile();
+                updateHealthPolling();
+            } else if (!serviceStopCleanupPending() || desktopOwnerStopCleanup_ != snapshot.ownerStopCleanup) {
+                desktopOwnerStopCleanup_ = snapshot.ownerStopCleanup;
+                acceptPendingDesktopOwnerStop();
+            }
+            return;
+        }
+        // Preserve a Stop clicked while the service was unavailable. The
+        // first authenticated observation dispatches it once.
+        if (std::exchange(desktopOwnerStopNeedsDispatch_, false)) performStop();
+    });
+}
+
+void ClientOrchestrator::quitDevour()
+{
+    if (stopping() && desktopOwnerStopPending_) return;
+    if (connectionRequested_ || desktopConnectionIntentToRestore_ || canDisconnect()) stop();
+    else clearDesktopConnectionIntent();
 }
 
 void ClientOrchestrator::startServiceSessionDiscovery()
@@ -3018,19 +3473,64 @@ void ClientOrchestrator::cancelPendingServiceConnect()
     cancellationInFlight_ = false;
 }
 
-ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerStop()
+ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerStop([[maybe_unused]] bool explicitRecoveryRetry)
 {
     if (pendingServiceStop_) return *pendingServiceStop_;
     if (!sessionControlClientFactory_ || ownerReleaseInFlight_) return {};
     ownerReleaseInFlight_ = true;
-    const auto factory = sessionControlClientFactory_;
     const auto context = clientLifecycle_->subscriptionGeneration();
-    const auto outcome = runRuntimeOwnerStop([factory]() -> ServiceStopOutcome {
+    const auto deadline = ownerStopDeadline_;
+    const bool desktopStop = desktopConnectionIntentEnabled_ && !deadline;
+    const auto waitDeadline = desktopStop
+        ? std::optional(std::chrono::steady_clock::now() + DesktopOwnerStopExchangeBudget) : deadline;
+    const auto outcome = runRuntimeOwnerStop(serviceOwnerStopWork(explicitRecoveryRetry, waitDeadline), waitDeadline);
+    ownerReleaseInFlight_ = false;
+    if (context != clientLifecycle_->subscriptionGeneration()) return {};
+    rememberServiceOwnerStopOutcome(outcome, context);
+    return outcome;
+}
+
+std::function<ClientOrchestrator::ServiceStopOutcome()> ClientOrchestrator::serviceOwnerStopWork(
+    [[maybe_unused]] bool explicitRecoveryRetry,
+    const std::optional<std::chrono::steady_clock::time_point> waitDeadline)
+{
+    const auto factory = sessionControlClientFactory_;
+    const auto deadline = ownerStopDeadline_;
+    const bool desktopStop = desktopConnectionIntentEnabled_ && !deadline;
+#if defined(__linux__) && !defined(__ANDROID__)
+    const bool explicitStop = std::exchange(linuxExplicitStopPending_, false);
+#endif
+    return [factory, deadline, desktopStop, waitDeadline
+#if defined(__linux__) && !defined(__ANDROID__)
+        , explicitRecoveryRetry, explicitStop
+#endif
+    ]() -> ServiceStopOutcome {
         ServiceStopOutcome result;
+        std::optional<diagnostics::RequestDeadlineScope> transportDeadline;
+        if (desktopStop) transportDeadline.emplace(*waitDeadline);
         try {
             auto client = factory();
             if (!client) return result;
             const auto suffix = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            if (deadline) {
+                // The Linux service has no typed protection machine. Confirm
+                // the acknowledged teardown on its own command lane without
+                // waiting for an unacknowledged Connect or health reply.
+                result.stage = 3U;
+                result.confirmed = agent::confirmLinuxOwnerRelease(*client, suffix, *deadline);
+                return result;
+            }
+#if defined(__linux__) && !defined(__ANDROID__)
+            auto* const linuxClient = explicitStop ? dynamic_cast<agent::LinuxSystemBusAgentClient*>(client.get()) : nullptr;
+            if (linuxClient) {
+                auto stopped = linuxClient->stopAndRestoreNetwork(suffix);
+                result.stage = stopped.stage;
+                result.session = std::move(stopped.session);
+                result.confirmed = stopped.confirmed;
+                result.linuxRestore = std::move(stopped.restore);
+                return result;
+            }
+#endif
             // Every explicit Stop starts on the independent protection lane,
             // including when a lost reply has ended the local serial call.
             result.stage = 4U;
@@ -3039,19 +3539,54 @@ ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerSt
                 for (unsigned attempt = 0U; attempt < 3U; ++attempt) {
                     if (!agent::validProtectionSnapshot(protection)) return result;
                     result.stage = 2U;
-                    const auto released = client->mutateProtection(agent::ProtectionOperation::Release,
+                    auto released = client->mutateProtection(agent::ProtectionOperation::Release,
                         {.expected = protection.generation},
                         "release-owned-protection:" + suffix + ":" + std::to_string(attempt));
-                    result.protectionError = released.error;
-                    if (released.error == agent::protection::ProtectionError::StaleGeneration ||
-                        released.error == agent::protection::ProtectionError::MachineBusy) {
+                    using Error = agent::protection::ProtectionError;
+                    if (released.error == Error::StaleGeneration || released.error == Error::MachineBusy) {
+                        result.protectionError = released.error;
                         if (attempt == 2U) return result;
                         std::this_thread::sleep_for(250ms);
                         protection = client->protectionStatusForOwnerRelease();
                         if (!protection.available) return result;
                         continue;
                     }
-                    result.confirmed = released.mode == protection.mode && internetReleaseProven(released);
+                    const auto matchesScope = [&](const agent::ProtectionSnapshot& snapshot) {
+                        return snapshot.available && agent::validProtectionSnapshot(snapshot) &&
+                            snapshot.mode == protection.mode &&
+                            snapshot.generation.machineSessionId == protection.generation.machineSessionId &&
+                            snapshot.generation.value >= protection.generation.value;
+                    };
+                    const auto currentOwnerStop = [&](const agent::ProtectionSnapshot& snapshot) {
+                        return matchesScope(snapshot) && snapshot.lastOwnerStop == snapshot.generation;
+                    };
+                    const bool cleanupInProgress = released.error == Error::DurableWriteRequired && matchesScope(released);
+                    if (desktopStop && waitDeadline && (cleanupInProgress || !released.available)) {
+                        // The legacy mutation reply omits the owner watermark.
+                        // Status proves the exact Stop while the GUI remains
+                        // Stopping. The service has already begun opening traffic.
+                        const auto expected = cleanupInProgress ? std::optional(released.generation) : std::nullopt;
+                        do {
+                            auto observed = client->protectionStatus();
+                            if (currentOwnerStop(observed) && (expected
+                                ? observed.generation == *expected
+                                : newerObservedOwnerStop(observed, protection.generation))) {
+                                released = std::move(observed);
+                                if (released.error != Error::DurableWriteRequired ||
+                                    released.ownerStopCleanup != agent::OwnerStopCleanup::Retrying) break;
+                            } else if (matchesScope(observed) && expected && observed.generation.value > expected->value) {
+                                break;
+                            }
+                            std::this_thread::sleep_until((std::min)(*waitDeadline,
+                                std::chrono::steady_clock::now() + 100ms));
+                        } while (std::chrono::steady_clock::now() + 100ms < *waitDeadline);
+                    }
+                    result.protectionError = released.error;
+                    const bool ownerStop = desktopStop && currentOwnerStop(released);
+                    result.cleanupAccepted = ownerStop && (released.error == Error::CleanupRequired ||
+                        released.error == Error::DurableWriteRequired || released.error == Error::RecoveryRequired);
+                    result.confirmed = released.mode == protection.mode && internetReleaseProven(released) &&
+                        (!desktopStop || released.error == Error::None);
                     if (result.confirmed) {
                         result.releasedProtection = released;
                         result.session = {};
@@ -3079,7 +3614,14 @@ ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerSt
                     value.state == agent::LocalAgentConnectionState::Disconnected && !value.selection;
             };
             result.stage = 1U;
-            result.session = retryBusy([&] { return client->disconnectSession("disconnect-session:" + suffix); });
+            std::string_view disconnectPrefix = "disconnect-session:";
+#if defined(__linux__) && !defined(__ANDROID__)
+            if (explicitRecoveryRetry) disconnectPrefix = agent::LinuxExplicitRecoveryDisconnectKeyPrefix;
+#endif
+            result.session = retryBusy([&] { return client->disconnectSession(std::string(disconnectPrefix) + suffix); });
+#if defined(__linux__) && !defined(__ANDROID__)
+            if (result.session.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode) return result;
+#endif
             result.stage = 2U;
             result.session = retryBusy([&] { return client->releaseProtection("release-protection:" + suffix); });
             if (!clean(result.session)) return result;
@@ -3088,10 +3630,18 @@ ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerSt
             result.confirmed = clean(result.session);
         } catch (...) { }
         return result;
-    });
-    ownerReleaseInFlight_ = false;
-    if (context != clientLifecycle_->subscriptionGeneration()) return {};
-    if (!outcome.confirmed) return outcome;
+    };
+}
+
+void ClientOrchestrator::rememberServiceOwnerStopOutcome(const ServiceStopOutcome& outcome, const quint64 context)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (outcome.linuxRestore) {
+        linuxNetworkRestoreResult_ = outcome.linuxRestore;
+        pendingServiceStop_ = outcome;
+    }
+#endif
+    if (!outcome.confirmed) return;
     // This worker never touches the agent/core being used by the older call.
     // Its receipt fences the service immediately; local handle retirement is
     // adopted only after that call has left its critical section.
@@ -3101,7 +3651,6 @@ ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::requestServiceOwnerSt
         projection.error = agent::protection::ProtectionError::None;
         (void)protectionController_->adoptExplicitOwnerRelease(projection, context);
     }
-    return outcome;
 }
 
 bool ClientOrchestrator::adoptServiceReleaseSnapshot(const agent::ProtectionSnapshot& snapshot)
@@ -3184,6 +3733,7 @@ bool ClientOrchestrator::reconcileObservedServiceRelease(const agent::Protection
     pendingProtectedReconnectRequest_.reset();
     connectionRequested_ = false;
     poolConnectRequested_ = false;
+    clearDesktopConnectionIntent();
     ++requestGeneration_;
     ++splitTunnelUpdateGeneration_;
     splitTunnelRestartPending_ = false;
@@ -3216,17 +3766,19 @@ bool ClientOrchestrator::reconcileServiceReleaseBeforeRecovery(const bool fromCo
     const auto request = requestGeneration_;
     const auto* target = core_.get();
     const auto coreEpoch = diagnosticsCoreEpoch_;
-    const auto splitGeneration = splitTunnelUpdateGeneration_;
     const auto factory = sessionControlClientFactory_;
     const auto snapshot = runAgentCall([factory] {
+        const diagnostics::RequestPurposeScope purpose(diagnostics::RecoveryRequestPurpose);
+        const diagnostics::RequestDeadlineScope deadline(diagnostics::SpanClock::now() + 2s);
         try { if (auto client = factory()) return client->protectionStatus(); } catch (...) { }
         return agent::ProtectionSnapshot{};
     });
-    // An explicit command or replacement delivered by the nested IPC loop
-    // supersedes this automatic decision just like a completed global Stop.
+    // A new request or binding supersedes this decision. A split-policy
+    // notification alone keeps its authority and the next Prepare reads the
+    // updated immutable policy.
     if (context != clientLifecycle_->subscriptionGeneration() || request != requestGeneration_ ||
         core_.get() != target || coreEpoch != diagnosticsCoreEpoch_ ||
-        splitGeneration != splitTunnelUpdateGeneration_ || pendingCommand_ != PendingCommand::None) return true;
+        pendingCommand_ != PendingCommand::None || (!connectionRequested_ && !poolConnectRequested_)) return true;
     return reconcileObservedServiceRelease(snapshot, fromCore);
 }
 
@@ -3237,18 +3789,18 @@ bool ClientOrchestrator::acceptNormalReconnectRelease(const agent::ProtectionSna
         snapshot.phase != agent::protection::ProtectionPhase::IdleOpen ||
         (snapshot.observed != agent::ProtectionObservation::Open &&
          snapshot.observed != agent::ProtectionObservation::Absent)) return false;
-    // The service owns the single Normal reconnect deadline. A released
-    // receipt ends that request even when a late Connect is still running.
+    // The service owns the single protection deadline. Its release receipt
+    // retires the expired epoch while the original user intent stays active.
     protectedReconnectPending_ = false;
+    protectedReconnectEpoch_.reset();
     pendingProtectedReconnectRequest_.reset();
-    connectionRequested_ = false;
+    initialProtectionRequestBaseline_ = snapshot.generation;
     homeConnectionActionPending_ = false;
     ++requestGeneration_;
     ++splitTunnelUpdateGeneration_;
     splitTunnelRestartPending_ = false;
     splitTunnelUpdateTimer_.stop();
     pendingNormalReconnectRelease_ = snapshot;
-    normalReconnectFreshStartRelease_ = true;
     serviceProtectionSuspended_ = true;
     serviceProtectionTransition_ = true;
     serviceStopProtectionRetained_ = false;
@@ -3344,8 +3896,24 @@ void ClientOrchestrator::queueReleaseObservation(const bool reconnect)
                             replay.reconnectEpoch->value > pending->mutation.expected.value)
                             state->observed = *replay.reconnectEpoch;
                     }
-                    if (!state->canceled.load(std::memory_order_acquire))
+                    if (!state->canceled.load(std::memory_order_acquire)) {
                         state->snapshot = client->protectionStatusForReconnect(state->observed);
+                        const auto current = state->snapshot.generation;
+                        if (!state->canceled.load(std::memory_order_acquire) && state->snapshot.available &&
+                            state->snapshot.error == agent::protection::ProtectionError::StaleGeneration &&
+                            current.machineSessionId == state->observed.machineSessionId &&
+                            current.value > state->observed.value) {
+                            // An automatic service teardown can advance the
+                            // retained epoch. Its current generation can prove
+                            // terminal release, but grants no reconnect epoch.
+                            auto terminal = client->protectionStatusForReconnect(current);
+                            if (terminal.generation == current && terminal.normalRequestReleased &&
+                                internetReleaseProven(terminal)) {
+                                state->observed = current;
+                                state->snapshot = std::move(terminal);
+                            }
+                        }
+                    }
                 } else {
                     const auto discovery = client->protectionStatusForOwnerRelease();
                     if (!state->canceled.load(std::memory_order_acquire) &&
@@ -3380,17 +3948,20 @@ void ClientOrchestrator::consumeReleaseObservation()
         state->request != requestGeneration_ || state->splitGeneration != splitTunnelUpdateGeneration_ ||
         pendingCommand_ == PendingCommand::Stop) return;
     if (state->reconnect) {
+        if (state->observed != state->expected &&
+            newerObservedOwnerStop(state->snapshot, connectionAuthority_.value_or(state->expected))) {
+            (void)reconcileObservedServiceRelease(state->snapshot);
+            return;
+        }
         (void)applyReconnectObservation(state->snapshot, state->observed, state->expected,
             state->context, state->request, state->splitGeneration, nullptr);
         return;
     }
-    // Exhausting local replacement candidates clears connectionRequested_,
-    // but its exact protected reconnect epoch can still carry a terminal
-    // service release. Only initial-request observation requires live intent.
+    // Initial-request and retained-reconnect observations each carry their
+    // own authenticated generation. An older receipt cannot retire a newer epoch.
     if (!connectionRequested_ || protectedReconnectPending_ || !initialProtectionRequestBaseline_ ||
         *initialProtectionRequestBaseline_ != state->expected) return;
-    // Owner discovery only nominates the exact generation independently read
-    // above. An older completed request cannot terminate a new Start.
+    // Owner discovery only nominates the exact generation independently read above.
     if (state->snapshot.generation.machineSessionId != state->expected.machineSessionId ||
         state->snapshot.generation.value <= state->expected.value || !state->snapshot.normalRequestReleased) return;
     (void)acceptNormalReconnectRelease(state->snapshot);
@@ -3430,7 +4001,25 @@ bool ClientOrchestrator::applyReconnectObservation(const agent::ProtectionSnapsh
             serviceConnectionActive_ = false;
             serviceSessionUnadopted_ = false;
             serviceStopProtectionRetained_ = protectedState;
+            serviceProtectionSuspended_ = false;
+            serviceProtectionTransition_ = false;
             routePreferenceError_.clear();
+            if (auto change = std::exchange(pendingReconnectRouteChange_, {}); change && connectionRequested_) {
+                const auto coreEpoch = diagnosticsCoreEpoch_;
+                change();
+                // A lost reply deferred both the route change and its
+                // replacement attempt. Resume the latter once the exact
+                // retained epoch is confirmed, as on the synchronous path.
+                QTimer::singleShot(0, this, [this, context, request, splitGeneration, coreEpoch, observedEpoch] {
+                    if (context == clientLifecycle_->subscriptionGeneration() && request == requestGeneration_ &&
+                        splitGeneration == splitTunnelUpdateGeneration_ && coreEpoch == diagnosticsCoreEpoch_ &&
+                        connectionRequested_ && protectedReconnectPending_ && protectedReconnectEpoch_ == observedEpoch &&
+                        !pendingProtectedReconnectRequest_ && pendingCommand_ == PendingCommand::None &&
+                        !stopping() && !core_->activeCandidate() && !core_->automaticRecoveryPending())
+                        startConnection(false);
+                });
+            }
+            updateHealthPolling();
             publishConnectionChange();
         }
     }
@@ -3460,6 +4049,8 @@ bool ClientOrchestrator::observeNormalReconnectRelease(bool* retainedProtectionC
         agent::protection::Generation epoch;
     };
     const auto observation = runAgentAdmission([factory, epoch, pending] {
+        const diagnostics::RequestPurposeScope purpose(diagnostics::RecoveryRequestPurpose);
+        const diagnostics::RequestDeadlineScope deadline(diagnostics::SpanClock::now() + 2s);
         auto exactEpoch = epoch;
         try {
             if (auto client = factory()) {
@@ -3598,6 +4189,9 @@ void ClientOrchestrator::settleNormalReconnectRelease()
     serviceProtectionSuspended_ = false;
     serviceProtectionTransition_ = false;
     servicePauseCacheAdopted_ = false;
+    serviceRecoveryRequest_.reset();
+    if (auto change = std::exchange(pendingReconnectRouteChange_, {}); change && connectionRequested_)
+        change();
     updateHealthPolling();
     publishConnectionChange();
 }
@@ -3634,6 +4228,14 @@ void ClientOrchestrator::refreshServiceSession()
 {
     if (!mobileApplicationActive_) return;
     if (!sessionControlClientFactory_) return;
+    if (desktopOwnerStopPending_) {
+        refreshPendingDesktopOwnerStop();
+        updateConnectionIntentRetry();
+        return;
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (ownerReleaseInFlight_) return;
+#endif
     if (agentCallInFlight() || emittingFromCore_ || pendingCommand_ == PendingCommand::Stop) {
         if (!initialServiceDiscoveryFinished_) QTimer::singleShot(50, this, [this] {
             if (!initialServiceDiscoveryFinished_) refreshServiceSession();
@@ -3656,17 +4258,38 @@ void ClientOrchestrator::refreshServiceSession()
         bool authorityPrefixPending{false};
     };
     const bool recoveringService = serviceRecoveryPending();
+    const bool restoringDesktopIntent = desktopConnectionIntentToRestore_.has_value();
     const auto recoveryRequest = requestGeneration_;
     const auto recoveryCoreEpoch = diagnosticsCoreEpoch_;
-    const bool acquiringIntent = !connectionRequested_ && !poolConnectRequested_ && !protectedReconnectPending_;
-    const auto discovery = runAgentCall([this, recoveringService, acquiringIntent] {
+    const bool acquiringIntent = (!connectionRequested_ || desktopIntentNeedsAuthority_) &&
+        !poolConnectRequested_ && !protectedReconnectPending_;
+    const auto discovery = runAgentCall([this, recoveringService, acquiringIntent, restoringDesktopIntent] {
+        std::optional<diagnostics::RequestDeadlineScope> recoveryDeadline;
+        if (recoveringService || restoringDesktopIntent)
+            recoveryDeadline.emplace(diagnostics::SpanClock::now() + 3s);
         try {
             auto client = sessionControlClientFactory_();
             if (client) {
+#if defined(__linux__) && !defined(__ANDROID__)
+                struct RestoreDeadline {
+                    agent::LinuxAgentClock::time_point previous;
+                    ~RestoreDeadline() { agent::linuxOwnerReleaseDeadline = previous; }
+                } restore{agent::linuxOwnerReleaseDeadline};
+                agent::linuxOwnerReleaseDeadline = (std::min)(restore.previous,
+                    agent::LinuxAgentClock::now() + agent::LinuxOwnerReleaseExchange);
+                // Read the independently published phase before a capability
+                // probe can wait on the native mutation lane.
+                auto session = client->sessionStatus();
+                if (session.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode ||
+                    session.adapterErrorCode == agent::LinuxStartupRecoveryPendingCode)
+                    return Discovery{.session = std::move(session)};
+                auto capabilities = client->capabilities();
+#else
                 auto capabilities = client->capabilities();
                 auto session = client->sessionStatus();
+#endif
                 agent::ProtectionSnapshot protection;
-                if (recoveringService || session.state == agent::LocalAgentConnectionState::Connected) {
+                if (recoveringService || restoringDesktopIntent || session.state == agent::LocalAgentConnectionState::Connected) {
                     // Keep the Connected discovery hint when this read throws
                     // too, so new-intent admission remains pending below.
                     try { protection = client->protectionStatus(); } catch (...) { }
@@ -3705,7 +4328,67 @@ void ClientOrchestrator::refreshServiceSession()
             emit routeDataChanged();
         }
     }
+    // Discovery pumps GUI events. A Connected reply sampled before Stop must
+    // never acquire authority or persist Connected when it finally returns.
+    if (desktopConnectionIntentEnabled_ &&
+        (desktopOwnerStopPending_ || requestGeneration_ != recoveryRequest)) return;
     const auto& result = discovery.session;
+    if (desktopConnectionIntentToRestore_ && discovery.protection.available &&
+        agent::validProtectionSnapshot(discovery.protection)) {
+        const auto& saved = *desktopConnectionIntentToRestore_;
+        const bool ownerStopped = discovery.protection.lastOwnerStop &&
+            (!saved.authority || newerObservedOwnerStop(discovery.protection, *saved.authority));
+        if (ownerStopped) clearDesktopConnectionIntent();
+        else if (result.succeeded() && discovery.protection.phase != agent::protection::ProtectionPhase::PausedOpen &&
+            (!saved.authority || saved.authority->machineSessionId == discovery.protection.generation.machineSessionId)) {
+            const bool connected = result.state == agent::LocalAgentConnectionState::Connected;
+            const bool matchingProfile = configuredProfile_ &&
+                configuredProfile_->profileId == saved.profileId.toStdString() &&
+                configuredProfile_->deviceId == saved.deviceId.toStdString();
+            const bool matchingLiveSelection = result.selection && matchingProfile &&
+                result.selection->profileId == configuredProfile_->profileId &&
+                result.selection->deviceId == configuredProfile_->deviceId;
+            const bool canRestore = saved.poolKey.isEmpty() ? matchingProfile && (!connected || matchingLiveSelection)
+                : !connected && keyPool_ && !keyPool_->serverIdForKey(saved.poolKey).isEmpty();
+            if (canRestore) {
+                requestedPoolKey_ = saved.poolKey;
+                connectionAuthority_ = saved.authority.value_or(discovery.protection.generation);
+                initialProtectionRequestBaseline_ = discovery.protection.generation;
+                desktopConnectionIntentToRestore_.reset();
+                connectionRequested_ = true;
+                ++requestGeneration_;
+                rememberDesktopConnectionIntent();
+                if (matchingLiveSelection) beginServiceRecovery();
+                updateConnectionIntentRetry();
+            }
+        }
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    const bool restoreProven = linuxNetworkRestoreResult_ &&
+        linuxNetworkRestoreResult_->status == agent::LinuxNetworkRestoreStatus::Restored;
+    const bool restorationIncomplete = linuxNetworkRestoreResult_ && !restoreProven;
+    const bool agentUnreachable = !discovery.capabilities.available && result.error == agent::LocalAgentError::Unavailable;
+    linuxAgentRecoveryAvailable_ = restorationIncomplete ||
+        result.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode || (!restoreProven && agentUnreachable);
+    if (protectionController_) protectionController_->setExternalRecoveryRequired(linuxAgentRecoveryAvailable_);
+    if (result.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode) {
+        serviceRecoveryRequest_.reset();
+        connectionRequested_ = false;
+        core_->retireAutomaticRecovery();
+        serviceSessionPresent_ = true; // Enables Stop while cleanup debt remains.
+        serviceConnectionActive_ = false;
+        serviceSessionUnadopted_ = true;
+        initialServiceDiscoveryFinished_ = true;
+        if (!restorationIncomplete) setHomeActionError(QStringLiteral("linux_startup_recovery_failed"));
+        updateHealthPolling();
+        publishConnectionChange();
+        return;
+    }
+    if (result.adapterErrorCode == agent::LinuxStartupRecoveryPendingCode) return;
+    if (result.succeeded() && restoreProven) linuxNetworkRestoreResult_.reset();
+    if (result.succeeded() && homeActionErrorCode_ == QStringLiteral("linux_startup_recovery_failed"))
+        clearHomeActionError();
+#endif
     if (reconcileObservedServiceRelease(discovery.protection)) {
         initialServiceDiscoveryFinished_ = true;
         return;
@@ -3735,7 +4418,7 @@ void ClientOrchestrator::refreshServiceSession()
         // with protection authority keeps its own recovery semantics.
         serviceRecoveryRequest_.reset();
         initialServiceDiscoveryFinished_ = true;
-        if (disconnectServiceAndConfirm()) {
+        if (disconnectServiceAndConfirm(false)) {
             updateConfiguredProfile();
             setHomeActionError(QStringLiteral("connect_failed"));
         } else {
@@ -3750,12 +4433,16 @@ void ClientOrchestrator::refreshServiceSession()
         (result.sessionError != agent::LocalAgentSessionError::None ||
             (discovery.protection.available && agent::validProtectionSnapshot(discovery.protection) &&
                 discovery.protection.error != agent::protection::ProtectionError::None));
-    if (terminalRestore && core_->adoptServiceOwnedCleanup(false, false)) {
-        // A completed failed restore is terminal for this GUI request. Keep
-        // it visible and permit an explicit new Connect; never turn it into
-        // automatic candidate recovery or an owner Stop against the journal.
+    const bool cleanServiceRestart = ProtectionAuthorityRequiredForAdoption && !runtimeIntent_ &&
+        recoveringService && serviceRecoveryPending() && connectionRequested_ && !core_->activeCandidate() &&
+        std::chrono::steady_clock::now() - serviceRecoveryStartedAt_ >= 6s &&
+        result.succeeded() && result.state == agent::LocalAgentConnectionState::Disconnected;
+    if ((terminalRestore || cleanServiceRestart) &&
+        core_->adoptServiceOwnedCleanup(false, discovery.protection.observed == agent::ProtectionObservation::Protected)) {
+        // A completed startup receipt settles the old handle. The original
+        // user request can retry an eligible candidate under the same fence.
         serviceRecoveryRequest_.reset();
-        connectionRequested_ = false;
+        if (!ProtectionAuthorityRequiredForAdoption || runtimeIntent_) connectionRequested_ = false;
         ++requestGeneration_;
         serviceSessionPresent_ = false;
         serviceConnectionActive_ = false;
@@ -3763,8 +4450,9 @@ void ClientOrchestrator::refreshServiceSession()
         serviceProtectionSuspended_ = false;
         serviceProtectionTransition_ = false;
         homeConnectionActionPending_ = false;
-        setHomeActionError(result.adapterErrorCode == "engine_start_failure"
-            ? QStringLiteral("engine_start_failure") : QStringLiteral("connect_failed"));
+        if (terminalRestore)
+            setHomeActionError(result.adapterErrorCode == "engine_start_failure"
+                ? QStringLiteral("engine_start_failure") : QStringLiteral("connect_failed"));
         initialServiceDiscoveryFinished_ = true;
         updateHealthPolling();
         publishConnectionChange();
@@ -3798,9 +4486,25 @@ void ClientOrchestrator::refreshServiceSession()
         publishConnectionChange();
         return;
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (requireNewLinuxCliSession_) {
+        // A snapshot can report a live session. The CLI requires its own
+        // admitted Connect before entering a hold. A transient IPC loss can
+        // still recover through health checks on its existing tunnel handle.
+        initialServiceDiscoveryFinished_ = true;
+        if (serviceConnectionActive_ && serviceConnectionRecoveryPending() && core_->activeCandidate()) {
+            (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
+            reconcileServiceRecoveryObservation();
+            updateHealthPolling();
+        }
+        if (!serviceRecoveryPending()) clientLifecycle_->retryInitialization();
+        publishConnectionChange();
+        return;
+    }
+#endif
     // A session the user stopped (cleanup not yet confirmed) is not adopted
     // back as a requested connection; only another explicit action retries.
-    if (serviceSessionPresent_ && ((!connectionRequested_ && !core_->activeCandidate()) ||
+    if (serviceSessionPresent_ && (((!connectionRequested_ || desktopIntentNeedsAuthority_) && !core_->activeCandidate()) ||
             (serviceRecoveryPending() && connectionRequested_)) &&
         !serviceStopConfirmationExhausted_) {
         const auto observedGeneration = discovery.protection.available && agent::validProtectionSnapshot(discovery.protection) &&
@@ -3827,7 +4531,10 @@ void ClientOrchestrator::refreshServiceSession()
             // The real bridge returns a new unexpired grace only after a
             // genuine selection/generation change. The same expired lifetime
             // keeps returning service_unavailable_timeout across adoption.
-            if (!sample.isOnline() && sample.errorCode != "service_unavailable") {
+            const bool nativeFailure = sample.hardFailure &&
+                sample.errorCode != "service_unavailable_timeout" &&
+                sample.errorCode != "native_health_unavailable_timeout";
+            if (!sample.isOnline() && !nativeFailure && sample.errorCode != "service_unavailable") {
                 serviceSessionUnadopted_ = true;
                 serviceConnectionActive_ = false;
                 initialServiceDiscoveryFinished_ = true;
@@ -3846,9 +4553,11 @@ void ClientOrchestrator::refreshServiceSession()
             serviceSessionUnadopted_ = false;
             serviceProtectionSuspended_ = false;
             serviceProtectionTransition_ = false;
-            const bool adoptingNewIntent = acquiringIntent && !connectionRequested_ && !poolConnectRequested_ &&
+            const bool adoptingNewIntent = acquiringIntent && (!connectionRequested_ || desktopIntentNeedsAuthority_) && !poolConnectRequested_ &&
                 !protectedReconnectPending_;
+            desktopConnectionIntentToRestore_.reset();
             connectionRequested_ = true;
+            desktopIntentNeedsAuthority_ = false;
             ++requestGeneration_;
             // Discovery refreshed the same intent's local handles. Carry its
             // recovery fence across this generation change until native proof.
@@ -3867,6 +4576,7 @@ void ClientOrchestrator::refreshServiceSession()
                 connectionAuthority_ = discovery.protection.available && agent::validProtectionSnapshot(discovery.protection) &&
                     discovery.protection.error == agent::protection::ProtectionError::None
                     ? std::optional(discovery.protection.generation) : std::nullopt;
+            rememberDesktopConnectionIntent();
             clearHomeActionError();
             (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
             reconcileServiceRecoveryObservation();
@@ -3880,12 +4590,17 @@ void ClientOrchestrator::refreshServiceSession()
 
 
 
-bool ClientOrchestrator::disconnectServiceAndConfirm()
+bool ClientOrchestrator::disconnectServiceAndConfirm([[maybe_unused]] const bool explicitStop)
 {
+    cancelExitSwitch();
     // This public entry point is a new explicit CLI/manual Stop. Automatic
     // retries use confirmServiceStop() without renewing the budget.
     serviceStopConfirmationAttempts_ = 0U;
     serviceStopConfirmationExhausted_ = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    linuxExplicitStopPending_ = explicitStop && !ownerStopDeadline_;
+    if (linuxExplicitStopPending_) linuxNetworkRestoreResult_.reset();
+#endif
     return confirmServiceStop();
 }
 
@@ -3903,11 +4618,21 @@ bool ClientOrchestrator::confirmServiceStop()
     connectionRequested_ = false;
     homeConnectionActionPending_ = false;
     healthTimer_.stop();
-    auto outcome = requestServiceOwnerStop();
-    if (agentCallInFlight() || emittingFromCore_) {
+    return completeServiceStopConfirmation(requestServiceOwnerStop(serviceStopConfirmationAttempts_ == 1U));
+}
+
+bool ClientOrchestrator::completeServiceStopConfirmation(ServiceStopOutcome outcome)
+{
+    const bool localBusy = agentCallInFlight() || emittingFromCore_;
+    if (localBusy && !desktopConnectionIntentEnabled_) {
         serviceDisconnectError_ = DisconnectError::Busy;
         return false;
     }
+    // A missing status is the only reason to defer one initial dispatch
+    // until service discovery. A lost mutation reply may already own Stop.
+    if (outcome.stage != 4U) desktopOwnerStopNeedsDispatch_ = false;
+    const bool nativeConfirmed = outcome.confirmed;
+    if (localBusy) outcome.confirmed = false;
     if (outcome.confirmed) {
         if (outcome.releasedProtection) {
             // Production owns the bridge behind a wrapper. A receipt that
@@ -3929,18 +4654,51 @@ bool ClientOrchestrator::confirmServiceStop()
         {diagnostics::Field::Error, static_cast<std::uint64_t>(outcome.session.sessionError)},
         {diagnostics::Field::ProtectionError, static_cast<std::uint64_t>(outcome.protectionError)},
     });
+    if (desktopConnectionIntentEnabled_ && outcome.cleanupAccepted)
+        setDesktopOwnerStopPending(true, false, true);
+    if (desktopConnectionIntentEnabled_ && nativeConfirmed && !outcome.confirmed) {
+        // The service owns the accepted Stop. Any still-running GUI work
+        // can only unwind and retire its old handles when it is quiescent.
+        acceptPendingDesktopOwnerStop();
+        return false;
+    }
     if (!outcome.confirmed) {
         // Stop intent also fences health/network-triggered recovery while
         // native confirmation or local cache settlement is being retried.
         serviceProtectionSuspended_ = true;
         serviceProtectionTransition_ = true;
         healthTimer_.stop();
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (outcome.linuxRestore && outcome.linuxRestore->status != agent::LinuxNetworkRestoreStatus::Restored) {
+            serviceDisconnectError_ = DisconnectError::LinuxRestore;
+            pendingServiceStop_.reset();
+        } else {
+            serviceDisconnectError_ = outcome.session.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode
+                ? DisconnectError::LinuxStartupRecoveryFailed : DisconnectError::Unconfirmed;
+        }
+#else
         serviceDisconnectError_ = DisconnectError::Unconfirmed;
+#endif
         return false;
     }
+    finishServiceStop();
+    return true;
+}
+
+void ClientOrchestrator::finishServiceStop()
+{
+    const bool wasCleanupPending = serviceStopCleanupPending();
     pendingCommand_ = PendingCommand::None;
     pendingServiceStop_.reset();
-    normalReconnectFreshStartRelease_ = false;
+    serviceDisconnectError_ = DisconnectError::None;
+    if (desktopOwnerStopPending_) {
+        setDesktopOwnerStopPending(false);
+        initialServiceDiscoveryFinished_ = true;
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    linuxAgentRecoveryAvailable_ = false;
+    if (protectionController_) protectionController_->setExternalRecoveryRequired(false);
+#endif
     pendingCommandTimer_.stop();
     cancellationRetryTimer_.stop();
     serviceStopConfirmationAttempts_ = 0U;
@@ -3954,15 +4712,30 @@ bool ClientOrchestrator::confirmServiceStop()
     servicePauseCacheAdopted_ = false;
     connectionFailure_.clear();
     otherVpnName_.clear();
+    const bool hadActionError = !homeActionErrorCode_.isEmpty();
     clearHomeActionError();
+    if (wasCleanupPending && !hadActionError) emit homeActionErrorChanged();
     publishConnectionChange();
-    return true;
 }
 
 void ClientOrchestrator::handleUnconfirmedServiceStop()
 {
     constexpr unsigned MaximumStopConfirmationAttempts = 3U;
-    if (serviceStopConfirmationAttempts_ < MaximumStopConfirmationAttempts) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (serviceDisconnectError_ == DisconnectError::LinuxStartupRecoveryFailed ||
+        serviceDisconnectError_ == DisconnectError::LinuxRestore) {
+        pendingCommand_ = PendingCommand::None;
+        pendingCommandTimer_.stop();
+        cancellationRetryTimer_.stop();
+        serviceStopConfirmationExhausted_ = true;
+        setHomeActionError(serviceDisconnectError_ == DisconnectError::LinuxRestore
+            ? QStringLiteral("service_stop_unconfirmed") : QStringLiteral("linux_startup_recovery_failed"));
+        updateHealthPolling();
+        publishConnectionChange();
+        return;
+    }
+#endif
+    if (!desktopConnectionIntentEnabled_ && serviceStopConfirmationAttempts_ < MaximumStopConfirmationAttempts) {
         // This schedules the next counted confirmation after its backoff;
         // it is not a new user Stop and must not send another Release now.
         queueCommand(PendingCommand::Stop, false);
@@ -3983,14 +4756,23 @@ void ClientOrchestrator::handleUnconfirmedServiceStop()
 
 void ClientOrchestrator::cancelConnection()
 {
+    if (serviceStopCleanupPending()) return;
+    cancelExitSwitch();
     if (runtimeIntent_) (void)revokeRuntimeIntent(client_runtime::RuntimeOperationKind::Cancel);
     serviceRecoveryRequest_.reset();
     protectedReconnectPending_ = false;
     protectedReconnectEpoch_.reset();
     pendingProtectedReconnectRequest_.reset();
     const bool poolIntentPending = poolConnectRequested_;
+    const bool wasRequested = connectionRequested_;
     poolConnectRequested_ = false;
     connectionRequested_ = false;
+    if (wasRequested || poolIntentPending) setDesktopOwnerStopPending(true);
+    clearDesktopConnectionIntent();
+    ownLocalNetworkRestartRequested_ = false;
+    ownLocalNetworkRestageKey_.clear();
+    ownLocalNetworkRestageTimer_.stop();
+    ++ownLocalNetworkRestageGeneration_;
     splitTunnelExplicitStop_ = true;
     ++splitTunnelUpdateGeneration_;
     splitTunnelRestartPending_ = false;
@@ -4004,7 +4786,7 @@ void ClientOrchestrator::cancelConnection()
     if (stopping()) return;
     serviceStopConfirmationAttempts_ = 0U;
     serviceStopConfirmationExhausted_ = false;
-    if (reentryBlocked()) {
+    if (reentryBlocked() && !(desktopConnectionIntentEnabled_ && sessionControlClientFactory_)) {
         queueCommand(PendingCommand::Stop);
         if (!emittingFromCore_) emit connectionChanged();
         cancelPendingServiceConnect();
@@ -4013,10 +4795,11 @@ void ClientOrchestrator::cancelConnection()
     // The attempt already ended (a press that began on CANCEL and was
     // released after it failed): nothing to stop, and the failure message
     // stays.
-    if (!canDisconnect()) {
+    if (!canDisconnect() && !desktopOwnerStopPending_) {
         if (poolIntentPending) publishConnectionChange();
         return;
     }
+    if (desktopConnectionIntentEnabled_) desktopOwnerStopNeedsDispatch_ = true;
     performStop();
 }
 
@@ -4027,9 +4810,33 @@ void ClientOrchestrator::performStop()
     // The face stays "Stopping" for the whole teardown; clicks meanwhile
     // neither start a connection nor queue another Stop.
     stopInProgress_ = true;
-    // The service call below runs a nested event loop: publish "Stopping"
-    // before it, so the button is already disabled while it waits.
     if (!emittingFromCore_) emit connectionChanged();
+    homeConnectionActionPending_ = false;
+    clearHomeActionError();
+    if (desktopConnectionIntentEnabled_ && sessionControlClientFactory_ && !runtimeIntent_ && !ownerStopDeadline_) {
+        ++serviceStopConfirmationAttempts_;
+        serviceDisconnectError_ = DisconnectError::None;
+        ++requestGeneration_;
+        connectionRequested_ = false;
+        healthTimer_.stop();
+        const auto context = clientLifecycle_->subscriptionGeneration();
+        const auto deadline = std::chrono::steady_clock::now() + DesktopOwnerStopExchangeBudget;
+        ownerReleaseInFlight_ = true;
+        dispatchBoundedAgentWork<ServiceStopOutcome>(this, serviceOwnerStopWork(true, deadline), deadline,
+            [this, context](ServiceStopOutcome outcome) {
+                ownerReleaseInFlight_ = false;
+                if (context == clientLifecycle_->subscriptionGeneration())
+                    rememberServiceOwnerStopOutcome(outcome, context);
+                else outcome = {};
+                if (completeServiceStopConfirmation(std::move(outcome))) {
+                    updateConfiguredProfile();
+                    updateHealthPolling();
+                } else if (!serviceStopCleanupPending()) handleUnconfirmedServiceStop();
+                stopInProgress_ = false;
+                if (!emittingFromCore_) emit connectionChanged();
+            });
+        return;
+    }
     struct Finish {
         ClientOrchestrator& controller;
         ~Finish()
@@ -4038,14 +4845,11 @@ void ClientOrchestrator::performStop()
             if (!controller.emittingFromCore_) emit controller.connectionChanged();
         }
     } finish{*this};
-    homeConnectionActionPending_ = false;
-    clearHomeActionError();
     if (sessionControlClientFactory_) {
-        if (!confirmServiceStop()) handleUnconfirmedServiceStop();
-        else {
+        if (confirmServiceStop()) {
             updateConfiguredProfile();
             updateHealthPolling();
-        }
+        } else if (!serviceStopCleanupPending()) handleUnconfirmedServiceStop();
         return;
     }
     if (serviceProtectionSuspended_ && protectionController_) {
@@ -4069,18 +4873,41 @@ void ClientOrchestrator::retry()
 {
     if (runtimeIntent_ && !runtimeIntentCurrent()) return;
     if (applicationResetBusy_) return;
-    if (stopping()) return;
+    if (stopping() || serviceStopCleanupPending()) return;
     if (poolSourceActive_ && (ownLocalNetworkStagePending_ || !ownLocalNetworkRestageKey_.isEmpty())) return;
     const auto ownMetadata=keyPool_?keyPool_->metadataForKey(selectedPoolKeyId_):std::nullopt;
     if (poolSourceActive_ && keyPool_ && ownLocalNetworks_ && ownMetadata && ownMetadata->localNetwork &&
         (ownLocalNetworkRoutesRejected_ || (!online() && !busy()))) {
-        bool changed=false;
-        if (!keyPool_->updateLocalNetworkRoutes(selectedPoolKeyId_,selectedPoolServerId_,{},0,changed)) return;
+        const auto key = selectedPoolKeyId_;
+        const auto server = selectedPoolServerId_;
+        const auto stopFence = splitTunnelUpdateGeneration_;
+        const auto retryStillCurrent = [&] {
+            return stopFence == splitTunnelUpdateGeneration_ && !stopping() && pendingCommand_ != PendingCommand::Stop &&
+                poolSourceActive_ && selectedPoolKeyId_ == key && selectedPoolServerId_ == server &&
+                !poolConnectionPending() && ownLocalNetworkRestageKey_.isEmpty();
+        };
+        if (!runtimeIntent_ && (!connectionRequested_ || desktopIntentNeedsAuthority_ || !connectionAuthority_) &&
+            !captureInitialProtectionBaseline()) return;
+        if (!retryStillCurrent()) return;
+
+        bool changed = false;
+        if (!keyPool_->updateLocalNetworkRoutes(key, server, {}, 0, changed) || !retryStillCurrent()) return;
+        // Admit the request for this key before staging. Stop clears the live
+        // request and the queued restage, even if a stage reply is still due.
+        ++requestGeneration_;
+        splitTunnelExplicitStop_ = false;
+        connectionRequested_ = true;
+        desktopIntentNeedsAuthority_ = false;
+        desktopConnectionIntentToRestore_.reset();
+        requestedPoolKey_ = key;
+        ownLocalNetworkRestageKey_ = key;
+        ownLocalNetworkRestartRequested_ = true;
+        ownLocalNetworkRestageGeneration_ = requestGeneration_;
+        ownLocalNetworkRestageDeadline_ = std::chrono::steady_clock::now() + 45s;
+        rememberDesktopConnectionIntent(key);
+        ownLocalNetworkRestageTimer_.start(100);
         ownLocalNetworks_->invalidateRoster();
-        ownLocalNetworkRestageKey_=selectedPoolKeyId_;ownLocalNetworkRestartRequested_=true;
-        ownLocalNetworkRestageGeneration_=requestGeneration_;
-        ownLocalNetworkRestageDeadline_=std::chrono::steady_clock::now()+std::chrono::seconds(45);
-        ownLocalNetworkRestageTimer_.start();return;
+        return;
     }
     splitTunnelExplicitStop_ = false;
     const bool retryingCleanup = serviceStopConfirmationExhausted_;
@@ -4127,17 +4954,27 @@ void ClientOrchestrator::performRetry()
     if (!otherVpnName_.isEmpty()) {
         homeConnectionActionPending_ = false;
         setHomeActionError(QStringLiteral("other_vpn"));
-        // A failed protected replacement keeps the original guard until Stop.
-        connectionRequested_ = false;
-        disconnectForForeignVpn();
+        if (ProtectionAuthorityRequiredForAdoption && !runtimeIntent_ && sessionControlClientFactory_) {
+            if (connectionRequested_ || captureInitialProtectionBaseline()) {
+                connectionRequested_ = true;
+                rememberDesktopConnectionIntent();
+            }
+            if (core_->activeCandidate())
+                (void)runRuntimeConnectionWork([&] { core_->onForeignVpnDetected(); });
+        } else {
+            connectionRequested_ = false;
+            disconnectForForeignVpn();
+        }
         updateHealthPolling();
         publishConnectionChange();
         return;
     }
     if (runtimeIntent_ && !runtimeIntentCurrent()) return;
-    if (!runtimeIntent_ && !captureInitialProtectionBaseline()) return;
+    if (!runtimeIntent_ && (!connectionRequested_ || desktopIntentNeedsAuthority_ || !connectionAuthority_) &&
+        !captureInitialProtectionBaseline()) return;
     ++requestGeneration_;
     connectionRequested_ = true;
+    rememberDesktopConnectionIntent();
     if (!configureMobileServiceFailover()) {
         connectionRequested_ = false;
         homeConnectionActionPending_ = false;
@@ -4149,7 +4986,8 @@ void ClientOrchestrator::performRetry()
     if (applyQueuedStop()) {
         return;
     }
-    if (!otherVpnName_.isEmpty() && protectedReconnectPending_) disconnectForForeignVpn();
+    if (!ProtectionAuthorityRequiredForAdoption && !otherVpnName_.isEmpty() && protectedReconnectPending_)
+        disconnectForForeignVpn();
     (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
     if (applyQueuedStop()) {
         return;
@@ -4158,9 +4996,23 @@ void ClientOrchestrator::performRetry()
     publishConnectionChange();
 }
 
+bool ClientOrchestrator::protectionBlocksConnectionWork() const
+{
+    if (desktopOwnerStopPending_) return true;
+    if (!serviceProtectionSuspended_) return false;
+    if (ProtectionAuthorityRequiredForAdoption && connectionRequested_ && !runtimeIntent_ &&
+        !pendingNormalReconnectRelease_ && !serviceProtectionTransition_ && protectionController_) {
+        const auto phase = protectionController_->phase();
+        if (phase == QStringLiteral("recovery_protected") || phase == QStringLiteral("safe_mode_protected"))
+            return false;
+    }
+    return true;
+}
+
 bool ClientOrchestrator::reentryBlocked() const noexcept
 {
-    return reconnectTeardownInProgress_ || agentCallInFlight() || emittingFromCore_ || serviceProtectionSuspended_;
+    return reconnectTeardownInProgress_ || agentCallInFlight() || emittingFromCore_ ||
+        protectionBlocksConnectionWork();
 }
 
 void ClientOrchestrator::queueCommand(const PendingCommand command, const bool requestOwnerStop)
@@ -4237,7 +5089,7 @@ void ClientOrchestrator::runPendingCommand()
 bool ClientOrchestrator::attemptAllowed()
 {
     if (runtimeIntent_ && !runtimeIntentCurrent()) return false;
-    if (pendingCommand_ == PendingCommand::Stop) {
+    if (pendingCommand_ == PendingCommand::Stop || desktopOwnerStopPending_) {
         return false;
     }
     if (pendingNormalReconnectRelease_) return false;
@@ -4264,6 +5116,7 @@ bool ClientOrchestrator::attemptAllowed()
     }
     const QString other = foreignVpnCarryingInternet();
     if (other.isEmpty()) {
+        otherVpnName_.clear();
         return true;
     }
     otherVpnName_ = other;
@@ -4275,6 +5128,7 @@ bool ClientOrchestrator::attemptAllowed()
 void ClientOrchestrator::installCoreHooks(
     failover::FailoverController& core)
 {
+    core.setServiceOwnerStopProbe([this] { return desktopOwnerStopPending_ && sessionControlClientFactory_; });
     core.setAttemptGate([this] { return attemptAllowed(); });
     core.setRecoveryDecisionInterceptor([this, target = &core] {
         if (core_.get() != target || pendingCommand_ == PendingCommand::Stop || !connectionRequested_) return true;
@@ -4284,6 +5138,7 @@ void ClientOrchestrator::installCoreHooks(
         return reconcileServiceReleaseBeforeRecovery(true);
     });
     core.setHealthDecisionInterceptor([this, target = &core](const failover::HealthSnapshot& sample) {
+        if (desktopOwnerStopPending_ || stopping()) return true;
         if (sample.isOnline() || core_.get() != target ||
             sample.errorCode == "service_unavailable" || sample.errorCode == "service_unavailable_timeout") return false;
         // Stop may finish inside the health call. In particular, cancelling a
@@ -4315,7 +5170,7 @@ void ClientOrchestrator::installCoreHooks(
     });
     core.setRetainProtectionOnRefusal([this] {return ownLocalNetworkRouteBarrier();});
     core.setCancelProbe([this] {
-        return (runtimeIntent_ && !runtimeIntentCurrent()) || pendingCommand_ == PendingCommand::Stop ||
+        return (runtimeIntent_ && !runtimeIntentCurrent()) || stopping() || desktopOwnerStopPending_ ||
             (standbyWorkStillCurrent_ && !standbyWorkStillCurrent_());
     });
     core.setStandbyWorkObserver([this, target = &core](const auto generation,
@@ -4334,6 +5189,7 @@ void ClientOrchestrator::installCoreHooks(
             bool& flag;
             ~Reset() { flag = false; }
         } reset{emittingFromCore_};
+        if (target->state() == failover::ConnectionState::Online) updateConnectionIntentRetry();
         recordPrimaryReadyNotification();
         emit connectionChanged();
     });
@@ -4348,19 +5204,22 @@ void ClientOrchestrator::queueStandbyWork(failover::FailoverController* target,
     const auto poolKey = selectedPoolKeyId_;
     const auto poolSource = poolSourceActive_;
     const auto coreEpoch = diagnosticsCoreEpoch_;
-    const auto current = [this, target, request, profile, poolKey, poolSource, coreEpoch, generation] {
+    const auto current = [this, target, request, profile, poolKey, poolSource, coreEpoch] {
         return (!runtimeIntent_ || runtimeIntentCurrent()) && core_.get() == target && diagnosticsCoreEpoch_ == coreEpoch &&
             requestGeneration_ == request && configuredProfile_ == profile &&
             selectedPoolKeyId_ == poolKey && poolSourceActive_ == poolSource &&
-            target->activeGeneration() == generation && connectionRequested_ &&
+            connectionRequested_ &&
             !stopping() && pendingCommand_ != PendingCommand::Stop;
     };
     // The primary-ready signal and its caller's final diagnostic complete
     // before this task starts discovery or creates any optional reserve.
     QTimer::singleShot(0, this, [this, target, current, generation, handle, requireEgressProof] {
-        if (!current() || reentryBlocked()) return;
+        if (!current() || target->activeGeneration() != generation || reentryBlocked()) return;
         {
             emittingFromCore_ = true;
+            // FailoverController checks the queued handle and generation before
+            // standby work and around reserve reads. A committed promotion
+            // advances that generation under this same request.
             standbyWorkStillCurrent_ = current;
             struct Reset {
                 ClientOrchestrator& controller;
@@ -4666,6 +5525,64 @@ void ClientOrchestrator::startClientLifecycle(const bool observational)
     clientLifecycle_->start(observational);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+QString ClientOrchestrator::linuxStartupRecoveryStatus()
+{
+    if (!sessionControlClientFactory_) return {};
+    const auto factory = sessionControlClientFactory_;
+    const auto result = runAgentCall([factory] {
+        struct RestoreDeadline {
+            agent::LinuxAgentClock::time_point previous;
+            ~RestoreDeadline() { agent::linuxOwnerReleaseDeadline = previous; }
+        } restore{agent::linuxOwnerReleaseDeadline};
+        agent::linuxOwnerReleaseDeadline = (std::min)(restore.previous,
+            agent::LinuxAgentClock::now() + agent::LinuxOwnerReleaseExchange);
+        auto client = factory();
+        return client ? client->sessionStatus() : agent::LocalAgentSessionResult{};
+    });
+    if (result.adapterErrorCode == agent::LinuxStartupRecoveryFailedCode)
+        return linuxStartupRecoveryFailureMessage();
+    if (result.adapterErrorCode == agent::LinuxStartupRecoveryPendingCode)
+        return tr("The VPN service is checking for leftover tunnel state.");
+    return {};
+}
+
+QString ClientOrchestrator::linuxStartupRecoveryFailureMessage()
+{
+    return tr("VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.");
+}
+
+QString ClientOrchestrator::linuxNetworkRestoreFailureMessage() const
+{
+    using enum agent::LinuxNetworkRestoreStatus;
+    if (!linuxNetworkRestoreResult_) return {};
+    switch (linuxNetworkRestoreResult_->status) {
+    case Restored: return {};
+    case Denied: return tr("Permission to restore internet access was denied.");
+    case Unavailable: return tr("The VPN network restoration service could not be reached.");
+    case Incomplete: {
+        QStringList remaining;
+        for (const auto& name : linuxNetworkRestoreResult_->remaining) remaining.push_back(QString::fromStdString(name));
+        return tr("Devour could not remove or verify these network objects: %1").arg(remaining.join(QStringLiteral(", ")));
+    }
+    }
+    return {};
+}
+
+QString ClientOrchestrator::linuxNetworkRestoreStatusCode() const
+{
+    using enum agent::LinuxNetworkRestoreStatus;
+    if (!linuxNetworkRestoreResult_) return {};
+    switch (linuxNetworkRestoreResult_->status) {
+    case Restored: return QStringLiteral("restored");
+    case Denied: return QStringLiteral("denied");
+    case Unavailable: return QStringLiteral("unavailable");
+    case Incomplete: return QStringLiteral("incomplete");
+    }
+    return {};
+}
+#endif
+
 void ClientOrchestrator::setMobileApplicationActive(const bool active)
 {
     if (mobileApplicationActive_ == active) return;
@@ -4855,6 +5772,7 @@ void ClientOrchestrator::shutdownForTesting()
     drainReleaseObservations();
     resetPrototypeForTesting();
     healthTimer_.stop();
+    connectionIntentRetryTimer_.stop();
     networkChangeTimer_.stop();
     networkEventRetryTimer_.stop();
     networkEventPending_ = false;
@@ -5253,6 +6171,18 @@ bool ClientOrchestrator::adoptMobileServiceSession()
 #endif
 }
 
+[[nodiscard]] static std::unordered_set<std::string> exitEntriesForPlan(
+    const std::optional<client::DeviceExits>& exits, const std::vector<failover::Candidate>& plan)
+{
+    if (!exits || !exits->available) return {};
+    const auto option = std::ranges::find(exits->options, exits->current, &client::ExitOption::code);
+    if (option == exits->options.end() || option->entries.empty() ||
+        std::ranges::all_of(plan, [&option](const auto& candidate) {
+            return std::ranges::find(option->entries, candidate.entryCode) != option->entries.end();
+        })) return {};
+    return {option->entries.begin(), option->entries.end()};
+}
+
 void ClientOrchestrator::handleClientLifecycleChange()
 {
     if (backgroundWorkSuspended_) return;
@@ -5285,7 +6215,7 @@ void ClientOrchestrator::updateConfiguredProfile()
     const bool authorityRefused = clientLifecycle_->state() == QStringLiteral("revoked") ||
         clientLifecycle_->error() == QStringLiteral("revoked");
     if (authorityRefused && runtimeIntent_) (void)revokeRuntimeIntent(client_runtime::RuntimeOperationKind::AdministratorStop);
-    if (authorityRefused && connectionRequested_) {
+    if (authorityRefused && connectionRequested_ && (!desktopConnectionIntentEnabled_ || runtimeIntent_)) {
         connectionRequested_ = false;
         ++requestGeneration_;
     }
@@ -5294,7 +6224,7 @@ void ClientOrchestrator::updateConfiguredProfile()
         clientLifecycle_->connectionCandidates().empty() ||
         !clientLifecycle_->connectionPolicy().has_value()) {
         if (configuredProfile_.has_value()) {
-            retireConfiguredProfile();
+            retireConfiguredProfile(authorityRefused);
             updateHealthPolling();
             publishConnectionChange();
         }
@@ -5309,7 +6239,33 @@ void ClientOrchestrator::updateConfiguredProfile()
         return;
     }
 
-    // A signed refresh may advance only the manifest revision or optional
+    const bool sameRoute = !localNetworkRoutesChanged && configuredProfile_ &&
+        configuredProfile_->profileId == profile.profileId && configuredProfile_->deviceId == profile.deviceId &&
+        configuredExitRegion_ == clientLifecycle_->connectionExitRegion();
+    auto* session = dynamic_cast<agent::ILocalAgentSessionControl*>(configuredAgent_.get());
+    if (sameRoute && core_->activeCandidate() && session && session->advanceProfile(profile)) {
+        candidates_ = clientLifecycle_->connectionCandidates();
+        policy_ = *clientLifecycle_->connectionPolicy();
+        configuredProfile_ = profile;
+        connectionValidityRenewalProfile_.reset();
+        exitEntries_ = exitEntriesForPlan(clientLifecycle_->exits(), candidates_);
+        exitConstraintPending_ = false;
+        std::optional<std::unordered_set<std::string>> eligible;
+        std::optional<std::unordered_set<std::string>> standbyEligible;
+        QString constraintError;
+        if (hasRouteConstraints() &&
+            !eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible.emplace(), constraintError)) {
+            eligible.reset();
+            routePreferenceError_ = constraintError;
+        }
+        if (hasStandbyRouteConstraints())
+            (void)standbyCandidateIdsForConstraints(standbyEligible.emplace(), standbyConstraintReason_);
+        core_->refreshConnectedPlan(candidates_, policy_, profile.manifestVersion,
+            std::move(eligible), std::move(standbyEligible));
+        return;
+    }
+
+    // Other backends may defer a signed refresh while the published active
     // candidates. The current session owns its already-validated lease. Keep
     // that unchanged healthy path until Stop/failure; a removed candidate,
     // device/profile replacement or exit change still replaces immediately.
@@ -5360,6 +6316,7 @@ void ClientOrchestrator::updateConfiguredProfile()
         installCoreHooks(*core);
         if (protectedReconnectPending_) core->retainProtectionForReconnect();
         if (connectionRequested_) {
+            core->inheritRecoveryHistory(*core_);
             core->waitForNetwork();
         } else {
             core->adoptRetainedProtection();
@@ -5375,6 +6332,7 @@ void ClientOrchestrator::updateConfiguredProfile()
         candidates_ = std::move(candidates);
         policy_ = policy;
         configuredProfile_ = profile;
+        rememberDesktopConnectionIntent();
         if (connectionValidityRenewalProfile_ && *connectionValidityRenewalProfile_ != profile)
             connectionValidityRenewalProfile_.reset();
         retainedOperatorServers_.clear();
@@ -5416,7 +6374,7 @@ void ClientOrchestrator::updateConfiguredProfile()
     }
 }
 
-void ClientOrchestrator::retireConfiguredProfile()
+void ClientOrchestrator::retireConfiguredProfile(const bool releaseProtection)
 {
     if (openVpnLanStatus_.connected) {
         // A new managed binding is a new parent even if its protocol remains
@@ -5427,12 +6385,15 @@ void ClientOrchestrator::retireConfiguredProfile()
     setAwaitingConfiguredAgent(true);
     configuredPersistentCore_ = false;
     configuredProfile_.reset();
+    networkMonitorOutageReported_ = false;
+    networkMonitorHealthySince_.reset();
     networkChangeTimer_.stop();
     // Retirement is final for this binding, unlike transient underlay loss:
     // cancel its queued/background retries so a revoked or superseded profile
     // can never reconnect through the abandoned controller.
     if (configuredAgent_) {
-        if (protectedReconnectPending_) (void)runRuntimeConnectionWork([&] { core_->disconnectProtected(); });
+        if (!releaseProtection && (connectionRequested_ || protectedReconnectPending_))
+            (void)runRuntimeConnectionWork([&] { core_->disconnectProtected(); });
         else (void)runRuntimeConnectionWork([&] { core_->disconnect(); });
     }
 }
@@ -5474,13 +6435,18 @@ bool ClientOrchestrator::activatePersistentCore(
         *failoverPersistenceRuntime_->stateStore,
         *failoverPersistenceRuntime_->sessionTimeSource);
     installCoreHooks(*core);
+    if (connectionRequested_) core->inheritRecoveryHistory(*core_);
     activeAgent_ = configuredAgent_.get();
     core_ = std::move(core);
     ++diagnosticsCoreEpoch_;
     agentAdapter_ = std::move(adapter);
     // Constraints first: they can only be set while Disconnected.
-    const bool constrained =
+    bool constrained =
         !hasRouteConstraints() || applyManagedProtocolConstraint();
+    if (!constrained && connectionRequested_) {
+        routePreferenceError_ = QStringLiteral("no_eligible_candidate");
+        constrained = core_->clearEligibleCandidateIds();
+    }
     (void)applyStandbyCandidateConstraint();
     // Protection the agent still holds stays visible and releasable here
     // too (see updateConfiguredProfile).
@@ -5493,9 +6459,10 @@ bool ClientOrchestrator::activatePersistentCore(
     configuredPersistentCore_ = true;
     if (adoptMobileServiceSession()) {
         (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
-    } else if (connectionRequested_ && (!runtimeIntent_ || runtimeIntentCurrent())) {
+    } else if (connectionRequested_ && !poolConnectRequested_ && !desktopIntentNeedsAuthority_ &&
+        (!sessionControlClientFactory_ || initialServiceDiscoveryFinished_) && (!runtimeIntent_ || runtimeIntentCurrent())) {
         if (!configureMobileServiceFailover()) return false;
-        (void)runRuntimeConnectionWork([&] { core_->connect(); });
+        (void)runRuntimeConnectionWork([&] { core_->resumeAutomaticRecovery(); });
         (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
     }
     return true;
@@ -5527,42 +6494,45 @@ void ClientOrchestrator::pollNetworkChanges()
         // UI-side network notifications cannot tear down that owner's TUN.
         updateHealthPolling();
     }
-    if (failoverPersistenceRuntime_ == nullptr ||
-        !failoverPersistenceRuntime_->valid() ||
-        !failoverPersistenceRuntime_->
-             networkChangeMonitor->healthy()) {
-        // Keep polling: the Windows monitor retries failed mandatory
-        // subscriptions with a bounded backoff. A transient registration
-        // failure must not require restarting the application to recover.
-        // Changes went unseen meanwhile, so recovery counts as a move.
-        catalogNetworkScope_ = std::string{};
-        if (configuredPersistentCore_ && !mobileOwned) {
-            if (reconcileServiceReleaseBeforeRecovery()) return;
-            core_->onNetworkUnavailable();
-            updateHealthPolling();
-            publishConnectionChange();
-        }
-        return;
-    }
-
-    if (failoverPersistenceRuntime_->
-            controllerLease->tryAcquire() !=
-        failover::FailoverControllerLeaseStatus::Acquired) {
-        if (configuredPersistentCore_ && !mobileOwned) {
-            if (reconcileServiceReleaseBeforeRecovery()) return;
-            core_->onNetworkUnavailable();
-            updateHealthPolling();
-            publishConnectionChange();
-        }
-        return;
-    }
-
     // An attempt in progress brings our own adapter up and down, and that is
     // all a network event raised meanwhile usually reports. Leave the events
     // pending and judge the network once the attempt has settled, so it
     // neither tears the attempt down nor restarts the request.
     if (configuredPersistentCore_ && busy()) {
+        networkMonitorHealthySince_.reset();
         return;
+    }
+
+    const bool monitorHealthy = failoverPersistenceRuntime_ && failoverPersistenceRuntime_->valid() &&
+        failoverPersistenceRuntime_->networkChangeMonitor->healthy();
+    const bool leaseAcquired = monitorHealthy &&
+        failoverPersistenceRuntime_->controllerLease->tryAcquire() == failover::FailoverControllerLeaseStatus::Acquired;
+    if (!leaseAcquired) {
+        networkMonitorHealthySince_.reset();
+        if (!monitorHealthy) catalogNetworkScope_ = std::string{};
+        if (configuredPersistentCore_ && !mobileOwned && !networkMonitorOutageReported_) {
+            if (reconcileServiceReleaseBeforeRecovery()) return;
+            // Report one loss per outage. The core owns its recovery
+            // backoff and continues testing reachability even if the
+            // notification subscription never comes back.
+            networkMonitorOutageReported_ = true;
+            core_->onNetworkUnavailable();
+            updateHealthPolling();
+            publishConnectionChange();
+        }
+        return;
+    }
+
+    if (networkMonitorOutageReported_) {
+        // Rearm only after healthy polling spans the initial reconnect
+        // backoff. A brief registration or lease recovery is still part of
+        // the same outage, regardless of the native connection result.
+        const auto now = clock_.now();
+        if (!networkMonitorHealthySince_) networkMonitorHealthySince_ = now;
+        if (now - *networkMonitorHealthySince_ >= 3s) {
+            networkMonitorOutageReported_ = false;
+            networkMonitorHealthySince_.reset();
+        }
     }
 
     const auto events =
@@ -5590,9 +6560,7 @@ void ClientOrchestrator::pollNetworkChanges()
         const auto foreign = foreignVpnCarryingInternet();
         if (!foreign.isEmpty()) {
             otherVpnName_ = foreign;
-            connectionRequested_ = false;
-            ++requestGeneration_;
-            disconnectForForeignVpn();
+            (void)runRuntimeConnectionWork([&] { core_->onForeignVpnDetected(); });
             homeConnectionActionPending_ = false;
             setHomeActionError(QStringLiteral("other_vpn"));
             updateHealthPolling();
@@ -5666,8 +6634,8 @@ void ClientOrchestrator::pollNetworkChanges()
 
 void ClientOrchestrator::pollHealth()
 {
-    if (backgroundWorkSuspended_ || !mobileApplicationActive_) return;
-    if (ownLocalNetworkRouteBarrier()) return;
+    if (backgroundWorkSuspended_ || !mobileApplicationActive_ || stopping() || desktopOwnerStopPending_) return;
+    if (ownLocalNetworkRouteBarrier() && !core_->automaticRecoveryPending()) return;
     // The next tick asks again; a sample taken under a running call would
     // re-enter the controller.
     if (reentryBlocked()) {
@@ -5679,9 +6647,7 @@ void ClientOrchestrator::pollHealth()
         const auto other = foreignVpnCarryingInternet();
         if (!other.isEmpty()) {
             otherVpnName_ = other;
-            connectionRequested_ = false;
-            ++requestGeneration_;
-            disconnectForForeignVpn();
+            (void)runRuntimeConnectionWork([&] { core_->onForeignVpnDetected(); });
             homeConnectionActionPending_ = false;
             setHomeActionError(QStringLiteral("other_vpn"));
             updateHealthPolling(); publishConnectionChange();
@@ -5712,6 +6678,7 @@ void ClientOrchestrator::pollHealth()
 void ClientOrchestrator::beginServiceRecovery() noexcept
 {
     serviceRecoveryRequest_ = requestGeneration_;
+    serviceRecoveryStartedAt_ = std::chrono::steady_clock::now();
     serviceRecoveryAgent_ = configuredAgent_.get();
     const auto* control = dynamic_cast<const agent::ILocalAgentSessionControl*>(configuredAgent_.get());
     serviceRecoveryAcceptedConnect_ = control ? control->acceptedConnectSequence() : 0U;
@@ -5763,7 +6730,9 @@ void ClientOrchestrator::reconcileServiceRecoveryObservation()
 
 void ClientOrchestrator::updateHealthPolling()
 {
+    const auto recoveryRemaining = core_->automaticRecoveryRemaining();
     if (backgroundWorkSuspended_) return;
+    updateConnectionIntentRetry();
     updateLocalPolling();
     const auto current = state();
     // A successful Connect can precede the first native readiness sample.
@@ -5771,9 +6740,13 @@ void ClientOrchestrator::updateHealthPolling()
     // Online cadence once it has its first positive proof.
     const bool awaitingFirstReadiness = connectionRequested_ &&
         (current == failover::ConnectionState::Selecting || current == failover::ConnectionState::Connecting);
-    const int interval = awaitingFirstReadiness ? 200 : 1000;
+    const int interval = recoveryRemaining
+        ? static_cast<int>(std::clamp(*recoveryRemaining,
+            std::chrono::milliseconds(1), std::chrono::milliseconds(1000)).count())
+        : awaitingFirstReadiness ? 200 : core_->confirmedEgressRecoveryPending() ? 250 : 1000;
     if (healthTimer_.interval() != interval) healthTimer_.setInterval(interval);
-    const bool shouldPoll = !ownLocalNetworkRouteBarrier() && !localPollingDormant() && !serviceProtectionSuspended_ && (
+    const bool shouldPoll = (!ownLocalNetworkRouteBarrier() || core_->automaticRecoveryPending()) &&
+        !localPollingDormant() && !protectionBlocksConnectionWork() && (
         current == failover::ConnectionState::Connecting ||
         current == failover::ConnectionState::Online ||
         current == failover::ConnectionState::Degraded ||
@@ -5783,6 +6756,63 @@ void ClientOrchestrator::updateHealthPolling()
     } else if (!shouldPoll && healthTimer_.isActive()) {
         healthTimer_.stop();
     }
+}
+
+void ClientOrchestrator::updateConnectionIntentRetry()
+{
+    if (!ProtectionAuthorityRequiredForAdoption || runtimeIntent_ || backgroundWorkSuspended_ ||
+        (!sessionControlClientFactory_ && requestedPoolKey_.isEmpty())) return;
+    const bool needsHandoff = desktopOwnerStopPending_ || desktopConnectionIntentToRestore_.has_value() ||
+        (connectionRequested_ && !core_->activeCandidate() && !core_->automaticRecoveryPending() &&
+            !poolConnectionPending() && ownLocalNetworkRestageKey_.isEmpty());
+    if (needsHandoff) {
+        if (!connectionIntentRetryTimer_.isActive()) connectionIntentRetryTimer_.start();
+    } else connectionIntentRetryTimer_.stop();
+}
+
+void ClientOrchestrator::retryConnectionIntent()
+{
+    if (backgroundWorkSuspended_ || (applicationResetBusy_ && !desktopOwnerStopPending_)) return;
+    if (stopping() || pendingCommand_ == PendingCommand::Stop) {
+        updateConnectionIntentRetry();
+        return;
+    }
+    if (desktopOwnerStopPending_) {
+        refreshPendingDesktopOwnerStop();
+    } else if (desktopConnectionIntentToRestore_) {
+        refreshServiceSession();
+    } else if (connectionRequested_ && !reentryBlocked() && !poolConnectionPending() &&
+        !core_->activeCandidate() && !core_->automaticRecoveryPending() &&
+        !pendingProtectedReconnectRequest_ && ownLocalNetworkRestageKey_.isEmpty()) {
+        if (serviceRecoveryPending()) {
+            // Give SCM time to recover the authenticated service. A live
+            // status can hand the request to a new core attempt below.
+            refreshServiceSession();
+        } else if (!requestedPoolKey_.isEmpty() && keyPool_ && !keyPool_->busy() &&
+            (!poolSourceActive_ || !configuredProfile_ || (awaitingConfiguredAgent_ && !configuredAgent_))) {
+            if (desktopIntentNeedsAuthority_) {
+                if (!captureInitialProtectionBaseline()) {
+                    updateConnectionIntentRetry();
+                    return;
+                }
+                desktopIntentNeedsAuthority_ = false;
+                rememberDesktopConnectionIntent();
+            }
+            if (!poolSourceActive_) retainedOperatorServers_ = operatorServerPresentation();
+            if (!clientLifecycle_->setLocalSourceActive(true)) {
+                updateConnectionIntentRetry();
+                return;
+            }
+            if (!connectionRequested_ || pendingCommand_ == PendingCommand::Stop) return;
+            pendingPoolKeyId_ = requestedPoolKey_;
+            poolConnectRequested_ = true;
+            keyPool_->stageForConnection(pendingPoolKeyId_);
+        } else if (!awaitingConfiguredAgent_ && !clientPolicyRestricted() &&
+            configureMobileServiceFailover()) {
+            startConnection(false);
+        } else if (!poolSourceActive_) handleClientLifecycleChange();
+    }
+    updateConnectionIntentRetry();
 }
 
 bool ClientOrchestrator::connectionActivity() const noexcept
@@ -5803,9 +6833,16 @@ void ClientOrchestrator::updateLocalPolling()
 {
     const bool dormant = localPollingDormant();
     constexpr int DormantInterval = 60000;
+#ifdef _WIN32
+    const bool hiddenOnline = !windowVisible_ && online() && !busy() && !stopping() &&
+        !serviceRecoveryPending() && !protectedReconnectPending_ && !desktopOwnerStopPending_;
+#else
+    constexpr bool hiddenOnline = false;
+#endif
     std::size_t timerIndex = 0U;
-    for (const auto& entry : {std::pair{&serviceDiscoveryTimer_, 2500},
-             {&openVpnLanTimer_, activeOpenVpnLanIntervalMs_}, {&protectionStatusTimer_, 1000},
+    for (const auto& entry : {std::pair{&serviceDiscoveryTimer_, hiddenOnline ? 10000 : 2500},
+             {&openVpnLanTimer_, hiddenOnline ? (std::max)(5000, activeOpenVpnLanIntervalMs_) : activeOpenVpnLanIntervalMs_},
+             {&protectionStatusTimer_, hiddenOnline ? 5000 : 1000},
              {&networkChangeTimer_, 250}, {&diagnosticsTimer_, activeDiagnosticsIntervalMs_}}) {
         auto& paused = mobilePausedPolling_[timerIndex++];
         if (!mobileApplicationActive_) {
@@ -5830,18 +6867,23 @@ void ClientOrchestrator::setWindowVisible(const bool visible)
 {
     if (windowVisible_ == visible) return;
     const bool wasDormant = localPollingDormant();
+#ifdef _WIN32
+    const bool reconcileOnReveal = wasDormant || online();
+#else
+    const bool reconcileOnReveal = wasDormant;
+#endif
     windowVisible_ = visible;
     updateLocalPolling();
     clientLifecycle_->setWindowVisible(visible);
     emit windowVisibleChanged();
     updateHealthPolling();
-    if (wasDormant && visible) {
+    if (visible && reconcileOnReveal) {
         // Observe service-owned state before a subsequent user command; these
         // are local requests and do not trigger unrelated server refreshes.
         refreshServiceSession();
         if (openVpnLanWorker_) refreshOpenVpnLanStatus();
         refreshProtectionStatus();
-        pollNetworkChanges();
+        if (wasDormant) pollNetworkChanges();
     }
 }
 
@@ -5870,7 +6912,7 @@ void ClientOrchestrator::drainNetworkEvent()
         if (!networkEventRetryTimer_.isActive()) networkEventRetryTimer_.start(100);
         return;
     }
-    if (serviceProtectionSuspended_ || (configuredPersistentCore_ && busy())) return;
+    if (protectionBlocksConnectionWork() || (configuredPersistentCore_ && busy())) return;
     networkEventPending_ = false;
     networkEventRetryTimer_.stop();
     pollNetworkChanges();
@@ -5878,39 +6920,29 @@ void ClientOrchestrator::drainNetworkEvent()
 
 void ClientOrchestrator::updateExitConstraint()
 {
-    std::unordered_set<std::string> entries;
-    if (!poolSourceActive_ && clientLifecycleConfigured()) {
-        const auto& exits = clientLifecycle_->exits();
-        if (exits.has_value() && exits->available) {
-            const auto option = std::ranges::find(
-                exits->options, exits->current, &client::ExitOption::code);
-            if (option != exits->options.end() && !option->entries.empty()) {
-                for (const auto& candidate : candidates_) {
-                    if (std::ranges::find(option->entries, candidate.entryCode) !=
-                        option->entries.end()) {
-                        entries.insert(candidate.entryCode);
-                    }
-                }
-                // Every entry of the plan reaches it: nothing to restrict.
-                if (std::ranges::all_of(candidates_, [&entries](const auto& candidate) {
-                        return entries.contains(candidate.entryCode);
-                    })) {
-                    entries.clear();
-                }
-            }
-        }
-    }
+    auto entries = !poolSourceActive_ && clientLifecycleConfigured()
+        ? exitEntriesForPlan(clientLifecycle_->exits(), candidates_) : std::unordered_set<std::string>{};
     if (entries == exitEntries_ && !exitConstraintPending_) {
         return;
     }
     exitEntries_ = std::move(entries);
     exitConstraintPending_ = true;
+    std::unordered_set<std::string> eligible;
+    QString constraintError;
+    if (hasRouteConstraints() &&
+        !eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible, constraintError)) {
+        routePreferenceError_ = constraintError;
+        if (connectionRequested_) core_->clearRecoveryCandidateConstraint();
+        (void)applyPendingExitConstraint();
+        return;
+    }
     if (state() != failover::ConnectionState::Disconnected) {
         // Connected through an entry that does not reach the chosen exit:
         // its traffic would leave through the previous one. Reconnect
         // through an entry that does.
         const auto* active = activeCandidate();
-        if (connectionRequested_ && active != nullptr && !exitEntries_.empty() &&
+        if (connectionRequested_ && active != nullptr && core_->activeCandidateStillPublished(candidates_) &&
+            !exitEntries_.empty() &&
             !exitEntries_.contains(active->entryCode)) {
             const auto generation = splitTunnelUpdateGeneration_;
             if (!disconnectForReconnect()) {
@@ -5949,13 +6981,9 @@ bool ClientOrchestrator::applyPendingExitConstraint()
         (void)applyStandbyCandidateConstraint();
         return true;
     }
-    // A selected entry pool or protocol pin is user intent. If the new exit
-    // cannot be reached through it, stay disconnected and report the conflict
-    // instead of reconnecting through an entry the user did not select.
-    exitConstraintPending_ = true;
     routePreferenceError_ = QStringLiteral("no_eligible_candidate");
     (void)applyStandbyCandidateConstraint();
-    return false;
+    return connectionRequested_ && core_->clearEligibleCandidateIds() && core_->eligibleCandidateCount() > 0U;
 }
 
 void ClientOrchestrator::refreshDisplayedTrafficSample() noexcept
@@ -6024,7 +7052,7 @@ void ClientOrchestrator::publishConnectionChange()
     }
     if (keyPool_) {
         keyPool_->setConnectionActive(applicationResetBusy_ || busy() || stopping() || poolConnectionPending());
-        keyPool_->setTunnelUp(canDisconnect());
+        keyPool_->setTunnelUp(core_->canDisconnect() || serviceSessionPresent_ || serviceStopProtectionRetained_);
     }
     (void)applyPendingExitConstraint();
     // These are cached controller/adapter observations, never an extra native
@@ -6060,14 +7088,13 @@ void ClientOrchestrator::publishConnectionChange()
           observed.second == failover::ProtectionState::Unprotected) ||
          (observed.first == failover::ConnectionState::OfflineProtected &&
           !core_->activeCandidate() && !core_->lastErrorCode().empty()))) {
-        // Nobody asked to stop (stop and cancel clear the request first):
-        // the request ran out of attempts and released protection. Say so,
-        // unless another VPN taking over already has its own message. Bounded
-        // background recovery keeps the original user's request alive.
+        // Pending recovery keeps the original user request alive while the
+        // controller waits for its next attempt or for an admission gate.
         const bool renewingRequestedProfile = connectionValidityRenewalProfile_ == configuredProfile_ &&
             connectionValidityRenewalProfile_.has_value() &&
             connectionValidityRenewalGeneration_ == requestGeneration_;
-        if (!serviceRecoveryPending() && !core_->automaticRecoveryPending() &&
+        if ((!ProtectionAuthorityRequiredForAdoption || runtimeIntent_) &&
+            !serviceRecoveryPending() && !core_->automaticRecoveryPending() &&
             !ownLocalNetworkBootstrapQueued_ && !renewingRequestedProfile) {
             connectionRequested_ = false;
             ++requestGeneration_;
@@ -6094,6 +7121,9 @@ void ClientOrchestrator::publishConnectionChange()
                 QStringLiteral("direct_lan_choice_unavailable"), QStringLiteral("direct_lan_snapshot_unavailable"),
                 QStringLiteral("split_policy_invalid"),
                 QStringLiteral("split_policy_update_failed"),
+                QStringLiteral("application_split_protocol_unavailable"),
+                QStringLiteral("application_split_amneziawg_unsupported"),
+                QStringLiteral("routing_rule_network_unsupported"),
                 QStringLiteral("unsupported_protocol"), QStringLiteral("capability_unavailable"),
                 QStringLiteral("endpoint_resolution_failure"), QStringLiteral("connect_deadline_exceeded"),
                 QStringLiteral("protocol_version_mismatch"), QStringLiteral("invalid_configuration"),
@@ -6201,6 +7231,7 @@ void ClientOrchestrator::publishConnectionChange()
     // disconnect command or falsely present a stale LAN snapshot as usable.
     if (openVpnLanWorker_) emit openVpnLanChanged();
     updateLocalPolling();
+    updateConnectionIntentRetry();
 }
 
 } // namespace devour::app

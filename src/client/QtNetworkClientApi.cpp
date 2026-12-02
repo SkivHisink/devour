@@ -1,4 +1,5 @@
 #include "client/QtNetworkClientApi.h"
+#include "profile/ServerDescriptionJson.h"
 
 #include "agent/LocalAgentContract.h"
 #include "client/AccessKey.h"
@@ -593,13 +594,13 @@ protected:
         });
 }
 
-[[nodiscard]] std::optional<std::string> signedMetadataEntityTag(const Json& document)
+[[nodiscard]] std::optional<std::string> signedMetadataEntityTag(
+    const Json& document, const bool rawUtf8)
 {
     try {
-        // The server hashes the complete signed JSON with sorted object keys,
-        // compact separators and ASCII Unicode escapes, independent of wire
-        // whitespace. Signature validation remains a separate core operation.
-        const auto canonical = document.dump(-1, ' ', true);
+        // Locations hash the full canonical UTF-8 document, including its
+        // signature. Other resources retain their existing canonical encoding.
+        const auto canonical = document.dump(-1, ' ', !rawUtf8);
         std::array<unsigned char, 32> digest{};
         unsigned int length = 0;
         if (EVP_Digest(canonical.data(), canonical.size(), digest.data(), &length,
@@ -1706,6 +1707,7 @@ public:
         const auto maximumDocumentBytes =
             resource == ClientSignedResource::Notices ? 768U * 1024U
             : resource == ClientSignedResource::Devices ? 256U * 1024U
+            : resource == ClientSignedResource::Locations ? 16384U
             : 64U * 1024U;
         auto response = perform("GET", path, context, {}, dpopProof,
             accessToken, etag, "application/json",
@@ -1731,7 +1733,9 @@ public:
             return {.error = problemError(response, context), .retryAfter = response.retryAfter};
         }
         const auto document = parseJson(response.body, configuration_.maximumJsonDepth);
-        const auto computedTag = document ? signedMetadataEntityTag(*document) : std::nullopt;
+        const auto computedTag = document
+            ? signedMetadataEntityTag(*document, resource == ClientSignedResource::Locations)
+            : std::nullopt;
         if (normalizedContentType(response.contentType) != "application/json" ||
             response.body.isEmpty() || !isSignedMetadataEntityTag(receivedTag) ||
             !computedTag || *computedTag != receivedTag) {
@@ -2192,18 +2196,21 @@ public:
 
     [[nodiscard]] ClientApiResult<DeviceExits> exitsResult(
         const HttpResponse& response,
-        const ClientRequestContext& context) const
+        const ClientRequestContext& context,
+        const bool selection = false) const
     {
         if (response.error != ClientApiError::None) {
             return {.error = response.error, .retryAfter = response.retryAfter};
         }
         // As for the subscription: any 404 means the operator offers no
         // choice, including a server that predates the capability.
-        if (response.status == 404) {
+        if (response.status == 404 && !selection) {
             return {.value = DeviceExits{}};
         }
         if (response.status != 200) {
-            return {.error = problemError(response, context), .retryAfter = response.retryAfter};
+            ClientApiResult<DeviceExits> result{.retryAfter = response.retryAfter};
+            result.error = problemError(response, context, &result.problemCode);
+            return result;
         }
         if (normalizedContentType(response.contentType) !=
                 "application/json" ||
@@ -2212,7 +2219,7 @@ public:
         }
         const auto document =
             parseJson(response.body, configuration_.maximumJsonDepth);
-        if (!document ||
+        if (!document || document->size() != 5U ||
             !hasRequiredKeys(
                 *document,
                 {"schema", "current", "choose_entry", "choose_exit",
@@ -2246,7 +2253,10 @@ public:
         }
         for (const auto& item : options) {
             ExitOption option;
-            if (!(lockedExits
+            const auto fields = (lockedExits ? 5U : perExitEntries ? 4U : 3U) +
+                (item.contains("description") ? 1U : 0U);
+            if (item.size() != fields ||
+                !(lockedExits
                         ? hasRequiredKeys(item, {"code", "region", "label", "entries", "locked"})
                         : perExitEntries
                         ? hasRequiredKeys(item, {"code", "region", "label", "entries"})
@@ -2257,7 +2267,8 @@ public:
                 !std::ranges::all_of(option.region, [](const char character) {
                     return character >= 'a' && character <= 'z';
                 }) ||
-                !readString(item, "label", 1U, 256U, option.label)) {
+                !readString(item, "label", 1U, 256U, option.label) ||
+                !profile::readServerDescription(item, option.description)) {
                 return {.error = ClientApiError::InvalidResponse};
             }
             const QString label = QString::fromUtf8(
@@ -2365,7 +2376,7 @@ public:
         return exitsResult(
             perform("POST", "/v1/exits", context, body, dpopProof,
                 accessToken, {}, "application/json"),
-            context);
+            context, true);
     }
 
     [[nodiscard]] ClientApiResult<EntryControlDiscovery> fetchEntryControl(
@@ -2855,9 +2866,11 @@ private:
         const ClientApiRequestControl& requestControl = {})
     {
         auto control = requestControl;
+        const bool exitSelection = method == "POST" && path == "/v1/exits";
         const bool completion = method == "POST" && (path == "/v1/enrollment/complete" ||
-            path == "/v1/exits" || (path.starts_with("/v1/pairing/") && path.ends_with("/complete")));
-        const auto budget = completion ? std::chrono::milliseconds(30000) : configuration_.requestDeadline;
+            (path.starts_with("/v1/pairing/") && path.ends_with("/complete")));
+        const auto budget = exitSelection ? std::chrono::milliseconds(ExitSwitchTimeout)
+            : completion ? std::chrono::milliseconds(30000) : configuration_.requestDeadline;
         const auto originalDeadline = std::chrono::steady_clock::now() + budget;
         if (!control.deadline || originalDeadline < *control.deadline) control.deadline = originalDeadline;
         if (operationControl_.deadline && *operationControl_.deadline < *control.deadline)
@@ -2866,9 +2879,16 @@ private:
 
         std::string currentProof(dpopProof);
         unsigned retries = 0U;
+        std::optional<HttpResponse> pendingExit;
         for (;;) {
             auto response = performOnce(method, path, context, body, currentProof, accessToken,
                 entityTag, accept, noticesLocale, subscriptionSchemaTwo, responseByteLimit, control);
+            if (response.error == ClientApiError::RequestTimeout && pendingExit) {
+                // A single exchange has a shorter budget than the selection.
+                // Continue with the last validated delay and logical request.
+                response = std::move(*pendingExit);
+                pendingExit.reset();
+            }
             if (response.error != ClientApiError::None || response.status < 400) return response;
             const auto error = problemError(response, context);
             const bool inProgress = error == ClientApiError::RequestInProgress;
@@ -2879,7 +2899,7 @@ private:
             if (error != ClientApiError::InvalidResponse) {
                 if (auto document = normalizedContentType(response.contentType) == "application/problem+json"
                         ? parseJson(response.body, configuration_.maximumJsonDepth) : std::nullopt; document) {
-                    for (const auto name : {"retry_after_sec", "retry_after"}) if (document->contains(name)) {
+                    for (const auto name : {"retry_after_sec", "retry_after_seconds", "retry_after"}) if (document->contains(name)) {
                         const auto bodyDelay = std::chrono::milliseconds(std::chrono::seconds(
                             document->at(name).get<std::uint64_t>()));
                         response.retryAfter = (std::max)(response.retryAfter.value_or(std::chrono::milliseconds(0)), bodyDelay);
@@ -2889,21 +2909,16 @@ private:
             const bool recovery = error == ClientApiError::ProvisioningFailed && response.retryAfter.has_value();
             // Optional mutations (diagnostics in particular) keep their
             // established one-attempt delivery contract.
-            if ((!inProgress && !transientChallenge && !recovery) || path == "/v1/diagnostics" ||
-                retries >= 30U || (recovery && retries >= 2U))
+            if (exitSelection ? (!inProgress || !response.retryAfter)
+                : ((!inProgress && !transientChallenge && !recovery) || path == "/v1/diagnostics" ||
+                    retries >= 30U || (recovery && retries >= 2U)))
                 return response;
             if (!currentProof.empty() && !context.freshDpopProof) return response;
 
-            std::uint64_t seconds = 1U;
-            if (auto document = normalizedContentType(response.contentType) == "application/problem+json"
-                    ? parseJson(response.body, configuration_.maximumJsonDepth) : std::nullopt; document) {
-                if (document->contains("retry_after_sec")) seconds = document->at("retry_after_sec").get<std::uint64_t>();
-                else if (document->contains("retry_after")) seconds = document->at("retry_after").get<std::uint64_t>();
-            }
             const auto minimumDelay = recovery ? std::chrono::milliseconds(1000U << retries)
                 : std::chrono::milliseconds(100);
             const auto delay = (std::max)(minimumDelay,
-                response.retryAfter.value_or(std::chrono::milliseconds(std::chrono::seconds(seconds))));
+                response.retryAfter.value_or(std::chrono::milliseconds(1000)));
             if (std::chrono::steady_clock::now() + delay >= *control.deadline) return response;
 
             QEventLoop loop;
@@ -2936,6 +2951,7 @@ private:
                 if (!fresh || !isDpopProof(*fresh) || *fresh == currentProof) return response;
                 currentProof = std::move(*fresh);
             }
+            if (exitSelection) pendingExit = std::move(response);
             ++retries;
         }
     }
@@ -2999,19 +3015,15 @@ private:
             QNetworkRequest::RedirectPolicyAttribute,
             QNetworkRequest::ManualRedirectPolicy);
         request.setMaximumRedirectsAllowed(0);
-        // Completing an enrollment creates a peer on every entry of the
-        // region and switching exits touches each of them, a few seconds per
-        // entry; both get the transport's 30 s ceiling instead of the
-        // ordinary deadline, which a four-entry activation exceeds.
+        // Keep each exit-switch exchange within the UDP helper's 30 s limit.
+        // perform() owns the longer deadline shared by all exit-switch polls.
         const bool pairingCompletion =
             method == "POST" && path.starts_with("/v1/pairing/") &&
             path.ends_with("/complete");
-        const bool longOperation = method == "POST" &&
-            (path == "/v1/enrollment/complete" || path == "/v1/exits" ||
-                pairingCompletion);
-        auto configuredBudget = longOperation
-            ? std::chrono::milliseconds(std::chrono::seconds(30))
-            : std::chrono::milliseconds(configuration_.requestDeadline);
+        const bool longExchange = method == "POST" &&
+            (path == "/v1/enrollment/complete" || path == "/v1/exits" || pairingCompletion);
+        const auto configuredBudget = longExchange ? std::chrono::milliseconds(30000)
+            : configuration_.requestDeadline;
         const auto absoluteDeadline = control.deadline
             ? (std::min)(*control.deadline, requestStarted + configuredBudget)
             : requestStarted + configuredBudget;
@@ -3076,7 +3088,10 @@ private:
                 QByteArray::number(static_cast<qulonglong>(
                     *configuration_.profileBootElapsedMilliseconds)));
         }
-        if ((path == "/v1/profile" || path == "/v1/exits" ||
+        if (path == "/v1/locations") {
+            request.setRawHeader("X-RB-Locations-Capabilities", "locations-v1");
+        }
+        if ((path == "/v1/profile" || path == "/v1/exits" || path == "/v1/locations" ||
                 path == "/v1/catalog") &&
             !configuration_.appVersion.empty()) {
             // Capability advertisement only: authentication remains DPoP.
@@ -3589,7 +3604,8 @@ private:
 
     [[nodiscard]] ClientApiError problemError(
         const HttpResponse& response,
-        const ClientRequestContext& context) const
+        const ClientRequestContext& context,
+        std::string* const problemCode = nullptr) const
     {
         // A trusted reverse proxy need not speak the application problem
         // schema. Infrastructure failures remain retryable with HTML, plain
@@ -3639,13 +3655,14 @@ private:
             requestId != context.requestId) {
             return ClientApiError::InvalidResponse;
         }
-        for (const auto name : {"retry_after_sec", "retry_after"}) if (document->contains(name)) {
+        for (const auto name : {"retry_after_sec", "retry_after_seconds", "retry_after"}) if (document->contains(name)) {
             const auto& retry = document->at(name);
             if (!retry.is_number_unsigned() ||
                 retry.get<std::uint64_t>() > 86400U) {
                 return ClientApiError::InvalidResponse;
             }
         }
+        if (problemCode) *problemCode = code;
         const auto error = mapProblemCode(code, response.status);
         // A trusted, request-bound permanent refusal must never enter the
         // background provisioning loop, even if the compatible body says 503.

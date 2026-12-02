@@ -170,7 +170,7 @@ std::atomic<std::uint64_t> ImageHashBytes{},ImageHashes{},ImageCacheHits{};
 [[nodiscard]] bool beforeDeadline(const std::optional<std::chrono::steady_clock::time_point>& deadline)
 {return !deadline || std::chrono::steady_clock::now()<*deadline;}
 [[nodiscard]] std::optional<std::string> hashImageHandle(HANDLE image,const ImageFileFacts& before,
-    const std::optional<std::chrono::steady_clock::time_point> deadline)
+    const std::optional<std::chrono::steady_clock::time_point> deadline, const bool observeAdmission = true)
 {
     if(!beforeDeadline(deadline))return std::nullopt;
     LARGE_INTEGER start{};if(!SetFilePointerEx(image,start,nullptr,FILE_BEGIN))return std::nullopt;
@@ -181,16 +181,21 @@ std::atomic<std::uint64_t> ImageHashBytes{},ImageHashes{},ImageCacheHits{};
         if(!beforeDeadline(deadline))return std::nullopt;
         DWORD read{};const auto wanted=static_cast<DWORD>((std::min<std::uint64_t>)(buffer.size(),before.size-total));
         if(!ReadFile(image,buffer.data(),wanted,&read,nullptr)||read==0U||read>wanted)return std::nullopt;
-        ImageHashBytes.fetch_add(read,std::memory_order_relaxed);total+=read;
-        if (processImageHashObservation) processImageHashObservation->bytesRead += read;
+        total+=read;
+        if (observeAdmission) {
+            ImageHashBytes.fetch_add(read,std::memory_order_relaxed);
+            if (processImageHashObservation) processImageHashObservation->bytesRead += read;
+        }
         if(EVP_DigestUpdate(digest.get(),buffer.data(),read)!=1)return std::nullopt;
     }
     const auto after=imageFileFacts(image);
     std::array<std::uint8_t,32U> bytes{};unsigned length{};
     if(!after||*after!=before||!beforeDeadline(deadline)||
         EVP_DigestFinal_ex(digest.get(),bytes.data(),&length)!=1||length!=bytes.size())return std::nullopt;
-    ImageHashes.fetch_add(1U,std::memory_order_relaxed);
-    if (processImageHashObservation) ++processImageHashObservation->hashes;
+    if (observeAdmission) {
+        ImageHashes.fetch_add(1U,std::memory_order_relaxed);
+        if (processImageHashObservation) ++processImageHashObservation->hashes;
+    }
     return encodeHex(bytes);
 }
 [[nodiscard]] std::optional<std::uint64_t> processCreation(HANDLE process)
@@ -291,6 +296,22 @@ public:
 };
 
 namespace {
+[[nodiscard]] bool tokenHasMediumIntegrity(const HANDLE token) noexcept
+{
+    struct IntegrityInformation {
+        TOKEN_MANDATORY_LABEL label{};
+        BYTE sidBuffer[SECURITY_MAX_SID_SIZE]{};
+    } integrity;
+    DWORD returned = 0U;
+    if (!GetTokenInformation(token, TokenIntegrityLevel, &integrity, sizeof(integrity), &returned) ||
+        returned < sizeof(integrity.label)) return false;
+    const auto sid = integrity.label.Label.Sid;
+    const SID_IDENTIFIER_AUTHORITY mandatoryAuthority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    return sid && IsValidSid(sid) && *GetSidSubAuthorityCount(sid) == 1U &&
+        std::ranges::equal(GetSidIdentifierAuthority(sid)->Value, mandatoryAuthority.Value) &&
+        *GetSidSubAuthority(sid, 0U) >= SECURITY_MANDATORY_MEDIUM_RID;
+}
+
 class HeldDiagnosticProcess final : public IDiagnosticActorLifetime {
 public:
     HeldDiagnosticProcess(UniqueHandle process, UniqueHandle token)
@@ -303,7 +324,9 @@ public:
             const auto error = GetLastError();
             return windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(7000), error);
         }
-        return result == WAIT_TIMEOUT;
+        // A retained caller may be offered the owner-only escape lane after
+        // the pinned runtime rotates. Recheck the live token on that path too.
+        return result == WAIT_TIMEOUT && tokenHasMediumIntegrity(token_.get());
     }
 private:
     UniqueHandle process_;
@@ -389,6 +412,7 @@ std::optional<AuthenticatedDiagnosticActor> captureAuthenticatedDiagnosticActor(
         HANDLE rawToken = nullptr;
         if (!OpenProcessToken(process.get(), TOKEN_QUERY, &rawToken)) return std::nullopt;
         UniqueHandle token(rawToken);
+        if (!tokenHasMediumIntegrity(token.get())) return std::nullopt;
         const auto actualSid = tokenUserSid(token.get());
         const auto imagePath = processImagePath(process.get());
         if (!actualSid || *actualSid != expectedUserSid || !imagePath) return std::nullopt;
@@ -513,6 +537,25 @@ static std::optional<std::string> fileSha256Bounded(
 
 std::optional<std::string> fileSha256(const std::filesystem::path& path)
 { return fileSha256Bounded(path, std::nullopt); }
+
+std::shared_ptr<void> holdWindowsVerifiedImage(const std::filesystem::path& path,
+    const std::string_view expectedSha256) noexcept
+{
+    try {
+        if (!isCanonicalSha256(expectedSha256)) return {};
+        UniqueHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (!file) return {};
+        const auto facts = imageFileFacts(file.get());
+        if (!facts) return {};
+        const auto digest = hashImageHandle(file.get(), *facts, std::nullopt, false);
+        if (!digest || !sha256Equals(*digest, expectedSha256)) return {};
+        return std::make_shared<UniqueHandle>(std::move(file));
+    } catch (...) {
+        return {};
+    }
+}
+
 WindowsProcessImageHashStatistics windowsProcessImageHashStatistics()
 {return processImageCache().statistics();}
 

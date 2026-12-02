@@ -169,6 +169,12 @@ std::optional<std::uint64_t> LinuxXrayRealityRuntime::interfaceLuid(
     return runtime_->interfaceIndex(handle);
 }
 
+std::optional<LinuxJournalUnderlay> LinuxXrayRealityRuntime::trafficJournalUnderlay(
+    const VpnInstanceHandle handle) const noexcept
+{
+    return runtime_->trafficJournalUnderlay(handle);
+}
+
 VpnAdapterHealth LinuxXrayRealityRuntime::health(
     const VpnInstanceHandle handle) noexcept
 {

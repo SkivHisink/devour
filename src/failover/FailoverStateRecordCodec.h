@@ -15,7 +15,7 @@ struct Record {
     PersistedFailoverState state;
 };
 
-// Preserves the existing RBFS0002 schema and context binding.
+// RBFS0002 records without the optional failed-entry trailer remain readable.
 [[nodiscard]] std::vector<std::uint8_t> serialize(
     const FailoverStateContext& context,
     const Record& record);

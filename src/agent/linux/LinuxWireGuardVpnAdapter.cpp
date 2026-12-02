@@ -126,6 +126,9 @@ VpnAdapterResult LinuxWireGuardVpnAdapter::destroy(
 VpnAdapterResult LinuxWireGuardVpnAdapter::destroyAll() noexcept
 {
     std::scoped_lock lock(mutex_);
+    if (active_ && !runtime_->reloadRecoveryJournal()) {
+        return {.error = VpnAdapterError::CleanupFailure};
+    }
     return destroyLocked();
 }
 
@@ -142,8 +145,7 @@ VpnAdapterResult LinuxWireGuardVpnAdapter::recover() noexcept
 {
     try {
         std::scoped_lock lock(mutex_);
-        active_.reset();
-        if (!runtime_->journalHealthy()) {
+        if (!runtime_->reloadRecoveryJournal()) {
             return {.error = VpnAdapterError::CleanupFailure};
         }
         for (const auto& interfaceName : runtime_->pendingInterfaces()) {
@@ -151,11 +153,11 @@ VpnAdapterResult LinuxWireGuardVpnAdapter::recover() noexcept
                 return {.error = VpnAdapterError::CleanupFailure};
             }
         }
-        return runtime_->journalHealthy() &&
-                !runtime_->recoveryRequired() &&
-                runtime_->pendingInterfaces().empty()
-            ? VpnAdapterResult{}
-            : VpnAdapterResult{VpnAdapterError::CleanupFailure};
+        if (!runtime_->journalHealthy() || runtime_->recoveryRequired() || !runtime_->pendingInterfaces().empty()) {
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        active_.reset();
+        return {};
     } catch (...) {
         return {.error = VpnAdapterError::CleanupFailure};
     }

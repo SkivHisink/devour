@@ -17,6 +17,7 @@ class ApplicationSplitDraft final : public QObject {
     Q_PROPERTY(bool routingAvailable READ routingAvailable NOTIFY changed)
     Q_PROPERTY(QString mode READ mode NOTIFY changed)
     Q_PROPERTY(QStringList entries READ entries NOTIFY changed)
+    Q_PROPERTY(QStringList unavailableEntries READ unavailableEntries NOTIFY changed)
     Q_PROPERTY(bool invalidStoredDraft READ invalidStoredDraft NOTIFY changed)
     Q_PROPERTY(bool mutationPending READ mutationPending NOTIFY mutationPendingChanged)
 
@@ -33,6 +34,7 @@ public:
     [[nodiscard]] bool routingAvailable() const noexcept { return routingAvailable_; }
     [[nodiscard]] QString mode() const { return mode_; }
     [[nodiscard]] QStringList entries() const { return entries_; }
+    [[nodiscard]] QStringList unavailableEntries() const;
     [[nodiscard]] bool invalidStoredDraft() const noexcept { return invalidStoredDraft_; }
     [[nodiscard]] bool mutationPending() const noexcept { return mutationPending_; }
 

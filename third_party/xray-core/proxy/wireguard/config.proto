@@ -31,4 +31,6 @@ message DeviceConfig {
   DomainStrategy domain_strategy = 7;
   bool is_client = 8;
   bool no_kernel_tun = 9;
+  // Device-wide AWG fields in Jc, Jmin, Jmax, S1-S4, H1-H4 order.
+  repeated uint32 amnezia_obfuscation = 10;
 }

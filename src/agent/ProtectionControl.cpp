@@ -37,6 +37,10 @@ bool validProtectionSnapshot(const ProtectionSnapshot& snapshot) noexcept
         isZeroSessionId(snapshot.lastOwnerStop->machineSessionId) ||
         snapshot.lastOwnerStop->machineSessionId != snapshot.generation.machineSessionId ||
         snapshot.lastOwnerStop->value > snapshot.generation.value)) return false;
+    if (snapshot.ownerStopCleanup > OwnerStopCleanup::EmergencySweepFailed ||
+        (snapshot.ownerStopCleanup != OwnerStopCleanup::None && (!snapshot.available ||
+            snapshot.lastOwnerStop != snapshot.generation || snapshot.error == ProtectionError::None ||
+            snapshot.normalRequestReleased || snapshot.reconnectEpoch))) return false;
     if (!snapshot.available && snapshot.lastOwnerStop &&
         (*snapshot.lastOwnerStop != snapshot.generation ||
             (snapshot.error != ProtectionError::MachineBusy && snapshot.error != ProtectionError::StaleGeneration) ||

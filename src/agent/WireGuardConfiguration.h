@@ -102,6 +102,9 @@ struct WireGuardPeerConfiguration {
     std::optional<std::string> endpointHostname;
     std::vector<WireGuardIpPrefix> allowedNetworks;
     std::uint16_t persistentKeepaliveSeconds{0U};
+    // Optional authenticated packet-header bytes. Only the Xray outbound
+    // consumes them; the native configuration readers refuse the extension.
+    std::optional<std::array<std::uint8_t, 3U>> reserved;
 };
 
 // Own-source routing authority is distinct from the authenticated operator
@@ -148,7 +151,10 @@ enum class WireGuardConfigurationError {
     InvalidAllowedNetwork,
     InvalidKeepalive,
     DuplicateValue,
+    InvalidReserved,
 };
+
+enum class WireGuardReservedPolicy { Refuse, Allow };
 
 struct WireGuardConfigurationResult {
     std::optional<WireGuardConfiguration> configuration{};
@@ -163,6 +169,10 @@ struct WireGuardConfigurationResult {
 
 [[nodiscard]] WireGuardConfigurationResult parseWireGuardConfiguration(
     const profile::SecretBytes& encoded) noexcept;
+
+[[nodiscard]] WireGuardConfigurationResult parseWireGuardConfiguration(
+    const profile::SecretBytes& encoded,
+    WireGuardReservedPolicy reservedPolicy) noexcept;
 
 [[nodiscard]] WireGuardConfigurationResult parseWireGuardConfigurationV1(
     const profile::SecretBytes& encoded) noexcept;

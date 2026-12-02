@@ -119,10 +119,10 @@ public:
     { return trap<std::optional<client::SubscriptionStatus>>(); }
     std::optional<client::DeviceExits> refreshExits() override
     { return trap<std::optional<client::DeviceExits>>(); }
-    std::optional<client::DeviceExits> selectExit(const std::string&) override
-    { return trap<std::optional<client::DeviceExits>>(); }
-    std::optional<client::DeviceExits> selectExitThroughEntry(const std::string&) override
-    { return trap<std::optional<client::DeviceExits>>(); }
+    client::ClientApiResult<client::DeviceExits> selectExit(const std::string&) override
+    { return trap<client::ClientApiResult<client::DeviceExits>>(); }
+    client::ClientApiResult<client::DeviceExits> selectExitThroughEntry(const std::string&) override
+    { return trap<client::ClientApiResult<client::DeviceExits>>(); }
     client::SignedProfileImportDocument offlineProfileRequest() override
     { return trap<client::SignedProfileImportDocument>(); }
     app::CatalogRefreshSnapshot refreshCatalog() override { return trap<app::CatalogRefreshSnapshot>(); }

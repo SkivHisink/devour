@@ -265,35 +265,32 @@ function Test-DevourAmneziaWireGuardBuildEvidence {
 }
 
 function Test-DevourXrayBuildEvidence {
-    param($Manifest,[switch]$AllowOwnerSingleEngineBuild)
-    if($null -eq $Manifest -or -not $AllowOwnerSingleEngineBuild){return $false}
-    # RXRY0004 has only a single-owner receipt. An old RXRY0003 audit cannot
-    # certify the new framed-stdin/EOF-close source or its rebuilt executable.
-    $expected=[ordered]@{
-        contract='RXRY0004';sourceDirectory='third_party/xray-core'
-        sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
-        signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD'
-        authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
-        symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';buildPriority='Idle'
-        goBuildCache='REUSED_EXISTING_CACHE_NOT_CLEANED'
-        goArchive='go1.26.6.windows-amd64.zip'
-        goArchiveSha256='5b6c5b556525810463b5c897b50dc7a82d6a3dc0bfaf55d990a7e9f31d6b2318'
-        configTransport='INHERITED_LENGTH_FRAMED_STDIN_PIPE'
-        processContainment='JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE';applicationRouting='XRAY_PROCESS_SPLIT_V1'
+    param($Manifest)
+    if ($null -eq $Manifest) { return $false }
+    $expected = [ordered]@{
+        contract = 'RXRY0004'
+        sourceDirectory = 'third_party/xray-core'
+        sourceTreeDigest = 'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3'
+        dependencyAmneziawgGoVersion = 'v3.0.1'
+        amneziawgGoSourceTreeDigest = '4a8a48648896df71c2200dbc8da1d29e08f543a5f7b3239071a7d7f911e7cded'
+        signature = 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD'
+        authenticode = 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD'
+        configTransport = 'INHERITED_LENGTH_FRAMED_STDIN_PIPE'
+        processContainment = 'JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE'
+        applicationRouting = 'XRAY_PROCESS_SPLIT_V1'
     }
-    foreach($entry in $expected.GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or $property.Value -isnot [string] -or $property.Value -cne $entry.Value){return $false}
+    foreach ($entry in $expected.GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or $property.Value -isnot [string] -or $property.Value -cne $entry.Value) { return $false }
     }
-    $openPgp=$Manifest.PSObject.Properties['goOpenPgpLinked']
-    if(-not $openPgp -or $null -ne $openPgp.Value){return $false}
-    foreach($entry in ([ordered]@{ownerBuildCount=1;buildParallelism=1;sourceTreeFiles=3730;goArchiveBytes=74954710}).GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or ($property.Value -isnot [int] -and $property.Value -isnot [long]) -or $property.Value -ne $entry.Value){return $false}
+    foreach ($entry in ([ordered]@{sourceTreeFiles=3815;amneziawgGoSourceTreeFiles=79}).GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or ($property.Value -isnot [int] -and $property.Value -isnot [long]) -or
+            $property.Value -ne $entry.Value) { return $false }
     }
-    foreach($entry in ([ordered]@{reproducibilityVerified=$false;ownerCpuLimitMax2=$true}).GetEnumerator()){
-        $property=$Manifest.PSObject.Properties[$entry.Key]
-        if(-not $property -or $property.Value -isnot [bool] -or $property.Value -ne $entry.Value){return $false}
+    foreach ($entry in ([ordered]@{goOpenPgpLinked=$false;reproducibilityVerified=$true}).GetEnumerator()) {
+        $property = $Manifest.PSObject.Properties[$entry.Key]
+        if (-not $property -or $property.Value -isnot [bool] -or $property.Value -ne $entry.Value) { return $false }
     }
     return $true
 }
@@ -1709,8 +1706,8 @@ if ($Package) {
             -LiteralPath $packagedXray[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($xrayHash -ne
-            'd50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd' -or
-            $packagedXray[0].Length -ne 35804672) {
+            '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35' -or
+            $packagedXray[0].Length -ne 36254720) {
             throw 'Packaged Xray executable failed the exact RXRY0004 byte/hash gate.'
         }
         $xrayRoot = $packagedXray[0].DirectoryName
@@ -1733,20 +1730,20 @@ if ($Package) {
         if ($manifestContract.contract -cne 'RXRY0004' -or
             $manifestContract.acceptance -cne
                 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or
-            -not (Test-DevourXrayBuildEvidence -Manifest $manifestContract -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild) -or
+            -not (Test-DevourXrayBuildEvidence -Manifest $manifestContract) -or
             $manifestContract.sourceDirectory -cne 'third_party/xray-core' -or
             $manifestContract.sourceTreeDigest -cne
-                '2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904' -or
-            $manifestContract.sourceTreeFiles -ne 3730 -or
+                'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3' -or
+            $manifestContract.sourceTreeFiles -ne 3815 -or
             $manifestContract.goExecutableSha256 -cne
                 '5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103' -or
             $manifestContract.executableSha256 -cne $xrayHash -or
-            $manifestContract.goModBytes -ne 2026 -or
-            $manifestContract.goSumBytes -ne 14167 -or
+            $manifestContract.goModBytes -ne 2073 -or
+            $manifestContract.goSumBytes -ne 14362 -or
             $manifestContract.goModSha256 -cne
-                '41fe9d8813caefc68dd7abebd4a1a6ae54283c96943d650ccc418c1ed5c9a07a' -or
+                '1539aee97266902f76407439a8e5ba04bd9a012f4e96bfe3f180606b53f75ef3' -or
             $manifestContract.goSumSha256 -cne
-                '725284cd11ee35039dbec59b4a86f595a6441aec1d3cfadde11e509641822284' -or
+                '4342f460b89baf4148e183025dc08282b4f9b0865b434a30aff697787a54e04c' -or
             $manifestContract.dependencyGrpcVersion -cne 'v1.83.2' -or
             $manifestContract.dependencyCryptoVersion -cne 'v0.56.0' -or
             $manifestContract.wintunSha256 -cne

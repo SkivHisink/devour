@@ -54,6 +54,7 @@ public final class DevourVpnService extends VpnService {
     private static final long OPERATION_WAKE_TIMEOUT_MS = 60_000L;
 
     private final Object lifecycleLock = new Object();
+    private final DevourTrafficJournal trafficJournal = new DevourTrafficJournal(this);
     private ParcelFileDescriptor ownedTunnel;
     private DevourRunningPacketEngine packetEngine;
     private DevourRunningPacketEngine pendingEngine;
@@ -598,6 +599,7 @@ public final class DevourVpnService extends VpnService {
             // A destruction without a completed Stop/failure transition may
             // be process/service loss. Keep its occupied marker fail closed.
             closeTunnelLocked(false);
+            trafficJournal.disable();
             removeForegroundLocked();
             publishStopped = !terminalStatePublished;
             terminalStatePublished = true;
@@ -717,6 +719,7 @@ public final class DevourVpnService extends VpnService {
         synchronized (lifecycleLock) {
             if (generation != activationGeneration || terminalStatePublished) return;
             DevourVpnServiceContract.markActiveTunnel();
+            trafficJournal.setEngine(observedEngine);
             observeEngineTerminationLocked(packetEngine, generation);
             updateMaintenanceLocked();
             if (!(packetEngine instanceof DevourNativePacketEngine) || tunnelMux == null) {
@@ -764,6 +767,7 @@ public final class DevourVpnService extends VpnService {
                         // revisit an old maintenance backoff later.
                         nextReserveAttemptAt = 0L;
                         DevourVpnServiceContract.markRecoveringTunnel();
+                        trafficJournal.setEngine(0);
                     }
                     if (promoteReserveLocked(generation)) return;
                     // Holding this TUN blocks direct fallback even when every
@@ -1259,6 +1263,7 @@ public final class DevourVpnService extends VpnService {
         observeEngineTerminationLocked(promoted, generation);
         ownedPlan.index = reserveIndex;
         observedEngine = reserveEngineId;
+        trafficJournal.setEngine(observedEngine);
         reserveEngine = null;
         reserveIndex = -1;
         reserveEngineId = 0;
@@ -1737,6 +1742,7 @@ public final class DevourVpnService extends VpnService {
     }
 
     private void closeTunnelLocked(boolean releaseReusableLease) {
+        trafficJournal.setEngine(0);
         DevourMobileProtocolHandoff.Validity cleanLease = activeValidity;
         pauseMaintenanceLocked();
         for (PowerManager.WakeLock wake : operationWakeLocks) {
@@ -1795,6 +1801,8 @@ public final class DevourVpnService extends VpnService {
         }
         if (releaseReusableLease) releaseReusableLeaseLocked(cleanLease);
     }
+
+    byte[] trafficJournal(long since, int toggle) { return trafficJournal.query(since, toggle); }
 
     private void releaseReusableLeaseLocked(DevourMobileProtocolHandoff.Validity cleanLease) {
         // A controlled engine failure/Stop may try another candidate with the

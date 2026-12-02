@@ -10,6 +10,14 @@
 #include <iostream>
 #include <stdexcept>
 #ifdef _WIN32
+#include "app/ResponsiveTunnelAgent.h"
+#include "app/WindowsDesktopQuit.h"
+#include <QProcess>
+#include <QSettings>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <utility>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,8 +32,149 @@
 using namespace devour::app;
 void expect(bool value,const char* reason){if(!value)throw std::runtime_error(reason);}
 QString name(){return QStringLiteral("Devour.Test.GuiHealth.")+QUuid::createUuid().toString(QUuid::Id128);}
+
+#ifdef _WIN32
+namespace {
+int quitChild(const QString& endpoint, const QString& settingsFile, const QString& scenario)
+{
+    using namespace std::chrono_literals;
+    const bool idle = scenario == QStringLiteral("idle");
+    const bool confirmedStop = scenario == QStringLiteral("confirmed");
+    bool dropFirstReply = scenario == QStringLiteral("pending");
+    bool confirmationScheduled = false;
+    QLocalServer server;
+    server.setSocketOptions(QLocalServer::UserAccessOption);
+    if (!server.listen(endpoint)) return 3;
+    bool stopping = false;
+    WindowsDesktopQuit quit([&] {
+        // Model the durable local Stop intent followed by a separate
+        // protection exchange while the ordinary Connect RPC is still held.
+        QSettings settings(settingsFile, QSettings::IniFormat);
+        settings.setValue(QStringLiteral("ownerStop"), true);
+        settings.sync();
+        stopping = !idle;
+    }, [&] { return stopping; });
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
+        while (auto* peer = server.nextPendingConnection()) {
+            if (std::exchange(dropFirstReply, false)) {
+                // The old pipe can disappear before a relaunch reads the ACK.
+                peer->abort();
+                peer->deleteLater();
+                continue;
+            }
+            serveGuiInstanceHealth(peer, [&](GuiInstanceRequest) {
+                if (quit.pending() && confirmedStop && !std::exchange(confirmationScheduled, true)) {
+                    QTimer::singleShot(50, &quit, [&] {
+                        stopping = false;
+                        quit.finishIfStopped();
+                    });
+                }
+                return quit.pending() ? GuiInstanceHealth::Closing : GuiInstanceHealth::Starting;
+            });
+        }
+    });
+    QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, [] {
+        std::cout << "graceful-quit" << std::endl;
+    });
+    std::atomic<bool> rpcEntered{idle};
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &quit, [&] {
+        if (!rpcEntered.load()) return;
+        poll.stop();
+        quit.request();
+        std::cout << "quit-requested" << std::endl;
+        if (scenario == QStringLiteral("repeat")) {
+            QTimer::singleShot(200, &quit, [&] { quit.request(); });
+        }
+    });
+    poll.start(1);
+    if (!idle) QTimer::singleShot(0, &quit, [&] {
+        runAgentCall([&] {
+            rpcEntered.store(true);
+            std::this_thread::sleep_for(150s);
+        });
+    });
+    return QCoreApplication::exec();
+}
+
+void quitDuringHeldRpcAndRelaunch()
+{
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "Quit fixture directory creates");
+    const auto settingsFile = temporary.filePath(QStringLiteral("intent.ini"));
+    const auto executable = QCoreApplication::applicationFilePath();
+    for (const auto& scenario : {QStringLiteral("idle"), QStringLiteral("confirmed"),
+                                QStringLiteral("pending"), QStringLiteral("repeat")}) {
+        const bool repeatQuit = scenario == QStringLiteral("repeat");
+        const bool idle = scenario == QStringLiteral("idle");
+        QFile::remove(settingsFile);
+        const auto endpoint = name();
+        QProcess child;
+        child.start(executable, {QStringLiteral("--quit-child"), endpoint, settingsFile, scenario});
+        expect(child.waitForStarted(3000), "Quit fixture process starts");
+        QElapsedTimer startup;
+        startup.start();
+        QByteArray output;
+        while (!output.contains("quit-requested") && startup.elapsed() < 3000) {
+            if (!child.bytesAvailable()) child.waitForReadyRead(100);
+            output += child.readAllStandardOutput();
+            if (child.state() == QProcess::NotRunning && !child.bytesAvailable()) break;
+        }
+        expect(output.contains("quit-requested"), "Quit fixture completed owner Stop dispatch");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        auto handoff = GuiInstanceHandoff::Missing;
+        if (!idle) {
+            handoff = requestGuiInstanceHealth(endpoint, GuiInstanceRequest::Show, 150);
+            expect(handoff == (scenario == QStringLiteral("pending")
+                ? GuiInstanceHandoff::Unresponsive : GuiInstanceHandoff::Closing),
+                "relaunch observes Closing or an early disconnect on the real pipe");
+            handoff = awaitGuiInstanceHandoff(endpoint, handoff);
+        }
+        const bool finished = child.state() == QProcess::NotRunning || child.waitForFinished(250);
+        if (!finished) {
+            child.kill();
+            child.waitForFinished();
+        }
+        expect(finished, repeatQuit ? "a second Quit did not expedite abandonment" :
+            "Quit was pinned by the held RPC beyond the GUI exit budget");
+        expect(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+            "bounded Quit exits successfully");
+        expect(elapsed.elapsed() < (repeatQuit ? 1500 : 2150),
+            "the full Quit elapsed time stayed within its budget");
+        output += child.readAllStandardOutput();
+        expect(output.contains("graceful-quit") == idle,
+            "idle Quit takes normal Qt teardown and held RPCs do not unwind Qt");
+        expect(QSettings(settingsFile, QSettings::IniFormat).value(QStringLiteral("ownerStop")).toBool(),
+            "Quit exits only after the negative intent has been synced");
+        expect(handoff == GuiInstanceHandoff::Missing &&
+            requestGuiInstanceHealth(endpoint, GuiInstanceRequest::Show, 100) == GuiInstanceHandoff::Missing,
+            "the dying instance releases its endpoint within the same bounded handoff");
+        const auto exitElapsed = elapsed.elapsed();
+        QProcess replacement;
+        replacement.start(executable, {QStringLiteral("--quit-relaunch"), endpoint});
+        expect(replacement.waitForStarted(3000) && replacement.waitForFinished(3000) &&
+            replacement.exitStatus() == QProcess::NormalExit && replacement.exitCode() == 0,
+            "an immediate relaunch can bind the same GUI instance endpoint");
+        std::cout << "PASS Quit " << scenario.toStdString() << " and relaunch in "
+            << exitElapsed << " ms (prior instance exit)" << std::endl;
+    }
+}
+} // namespace
+#endif
+
 int main(int argc,char** argv){
     QCoreApplication application(argc,argv);
+#ifdef _WIN32
+    const auto arguments = application.arguments();
+    if (arguments.size() == 5 && arguments[1] == QStringLiteral("--quit-child"))
+        return quitChild(arguments[2], arguments[3], arguments[4]);
+    if (arguments.size() == 3 && arguments[1] == QStringLiteral("--quit-relaunch")) {
+        QLocalServer replacement;
+        replacement.setSocketOptions(QLocalServer::UserAccessOption);
+        return replacement.listen(arguments[2]) ? 0 : 3;
+    }
+#endif
     try{
         expect(requestGuiInstanceHealth(name(),GuiInstanceRequest::Show,100)==GuiInstanceHandoff::Missing,"missing endpoint is typed separately");
 #ifdef _WIN32
@@ -82,7 +231,10 @@ int main(int argc,char** argv){
             expect(elapsed.elapsed()<1500,"whole handoff deadline stays bounded");
             expect(server.isListening(),"health failure never unlinks or replaces a live endpoint");
         }
-        std::cout<<"PASS real local sockets: missing/ready/starting/recovery/closing, explicit restart, bad/no ACK, bounded deadline; no GUI or installed process\n";
+#ifdef _WIN32
+        quitDuringHeldRpcAndRelaunch();
+#endif
+        std::cout<<"PASS local sockets: instance health, bounded handoff and Quit during a held RPC; no installed process\n";
         return 0;
     }catch(const std::exception& error){std::cerr<<"FAIL "<<error.what()<<'\n';return 1;}
 }

@@ -26,7 +26,8 @@ struct Fixture {
         sample.rxBytes = 100U; sample.txBytes = 100U;
         expect(!observe(), "first native observation triggered failure");
     }
-    bool observe() { return detector.observe(policy, generation, handle, owned, sample, now); }
+    bool observe()
+    { return detector.observe(policy, generation, handle, owned, sample, now) != PeerRxStallEvidence::None; }
     bool step(const std::chrono::seconds seconds = 5s, const std::uint64_t bytes = 256U)
     { now += seconds; sample.txBytes += bytes; return observe(); }
     void almost()
@@ -171,6 +172,32 @@ void freshNativePeerResponseDominatesPayloadSilence()
         expect(f.step(), "actual native response loss did not arm a new independent demand window");
     }
 }
+
+void inconclusiveProbeSparseDemandHasBoundedReplyWindow()
+{
+    Fixture f;
+    const auto observeInconclusive = [&] {
+        return f.detector.observe(f.policy, f.generation, f.handle, f.owned,
+            f.sample, f.now, false, true);
+    };
+    for (int second = 0; second < 20; ++second) {
+        f.now += 1s;
+        f.sample.txBytes += 32U;
+        expect(observeInconclusive() == PeerRxStallEvidence::None,
+            "idle control traffic counted as unanswered demand");
+    }
+    f.now += 1s;
+    f.sample.txBytes += 384U;
+    expect(observeInconclusive() == PeerRxStallEvidence::None, "demand got no time to receive a reply");
+    f.now += 3s;
+    expect(observeInconclusive() == PeerRxStallEvidence::None, "reply window expired early");
+    f.now += 1s;
+    expect(observeInconclusive() == PeerRxStallEvidence::SustainedDemand,
+        "sparse demand with inconclusive probes failed to reach recovery");
+    f.now += 1s;
+    ++f.sample.rxBytes;
+    expect(observeInconclusive() == PeerRxStallEvidence::None, "RX progress did not cancel the short window");
+}
 } // namespace
 
 int main()
@@ -179,7 +206,8 @@ int main()
         defaultsAndBoundaries(); idleSparseBurstAndKeepalive(); progressTimeAndCounterResets();
         identityAndArming(); arithmeticAndDiagnostics();
         freshNativePeerResponseDominatesPayloadSilence();
-        std::cout << "Post-online peer RX stall tests passed (six scenario groups)\n";
+        inconclusiveProbeSparseDemandHasBoundedReplyWindow();
+        std::cout << "Post-online peer RX stall tests passed (seven scenario groups)\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

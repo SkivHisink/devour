@@ -7,7 +7,9 @@
 #include "profile/SecretBytes.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -15,6 +17,37 @@
 #include <string_view>
 
 namespace devour::agent {
+
+// Keep startup log readiness responsive and bound the read delay once the
+// child goes quiet. The pumps still avoid an uncancellable blocking pipe read.
+class WindowsUserspaceLogBackoff final {
+public:
+    [[nodiscard]] std::chrono::milliseconds idle() noexcept
+    {
+        const auto delay = next_;
+        if (next_ < Maximum) next_ *= 2;
+        return delay;
+    }
+
+    void received() noexcept { next_ = Initial; }
+
+private:
+    static constexpr std::chrono::milliseconds Initial{25};
+    static constexpr std::chrono::milliseconds Maximum{200};
+    std::chrono::milliseconds next_{Initial};
+};
+
+enum class WindowsEnginePrivileges { ExistingAdapter, WintunDeviceInstallation };
+
+// Returns the native Win32 error, or zero. The child retains the service
+// identity for device ACLs, starts suspended, and receives only the listed
+// startup handles. There is no unrestricted launch fallback.
+[[nodiscard]] std::uint32_t createRestrictedWindowsEngineProcess(
+    WindowsEnginePrivileges privileges, const std::filesystem::path& executable,
+    wchar_t* commandLine, std::uint32_t creationFlags,
+    void* startupInformation, void* processInformation) noexcept;
+
+[[nodiscard]] bool configureWindowsEngineJob(void* job, bool killOnClose = true) noexcept;
 
 enum class WindowsUserspaceSlot : std::uint8_t { Primary = 0U, Reserve = 1U };
 

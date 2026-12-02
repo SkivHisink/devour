@@ -654,11 +654,13 @@ bool ClientOrchestrator::runRuntimeControlNative(const std::string_view boundary
 }
 
 ClientOrchestrator::ServiceStopOutcome ClientOrchestrator::runRuntimeOwnerStop(
-    const std::function<ServiceStopOutcome()>& work)
+    std::function<ServiceStopOutcome()> work,
+    const std::optional<std::chrono::steady_clock::time_point> deadline)
 {
     ServiceStopOutcome result;
     const bool confirmed=runRuntimeControlNative("owner_stop",true,[&] {
-        result=runAgentCancellation(work);
+        result = deadline ? runAgentCancellationUntil(std::move(work), *deadline)
+                          : runAgentCancellation(work);
         return result.confirmed;
     });
     if (!confirmed) result.confirmed=false;

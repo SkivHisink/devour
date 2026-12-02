@@ -87,6 +87,8 @@ for cls in ["DevourWireGuardNativeBridge", "DevourAmneziaWireGuardNativeBridge"]
         required.append("Java_app_devour_client_" + cls + "_" + method)
 for method in ["nativeStart", "nativeHealthy", "nativeClose"]:
     required.append("Java_app_devour_client_DevourUserspaceNativeBridge_" + method)
+for method in ["nativeSelect", "nativeDrain"]:
+    required.append("Java_app_devour_client_DevourTrafficJournal_" + method)
 exported = set(re.findall(r"^\S+\s+\S+\s+(\S+)$", symbols, re.M))
 missing = sorted(set(required) - exported)
 if any(symbol in exported for symbol in ["wgTurnOn", "awgTurnOn", "wgGetConfig", "wgVersion"]):
@@ -121,7 +123,7 @@ for name in ["stage-combined-go.py", "augment-combined-go.py", "build-combined-g
              "record-combined-go-provenance.py", "device_test.go.template", "fd_test.go.template"]:
     path = ROOT / "scripts/android" / name
     adapters[path.relative_to(ROOT).as_posix()] = sha(path)
-for folder in ["wgapi", "awgapi", "singapi", "trafficjni", "tunmux"]:
+for folder in ["wgapi", "awgapi", "singapi", "trafficjni", "tunmux", "packetjournal"]:
     staged.update(inventory(WORK / folder))
 staged.update(inventory(WORK / "_fdtests"))
 for name in ["main.go", "go.mod", "go.sum", "base-receipt.json"]:

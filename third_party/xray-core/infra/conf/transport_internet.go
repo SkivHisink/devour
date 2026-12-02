@@ -520,8 +520,10 @@ type Masquerade struct {
 }
 
 type HysteriaConfig struct {
-	Version int32  `json:"version"`
-	Auth    string `json:"auth"`
+	Version             int32  `json:"version"`
+	Auth                string `json:"auth"`
+	DevourLeafPinSha256 string `json:"devourLeafPinSha256"`
+	DevourDeferSni      bool   `json:"devourDeferSni"`
 
 	Congestion *string    `json:"congestion"`
 	Up         *Bandwidth `json:"up"`
@@ -536,6 +538,17 @@ func (c *HysteriaConfig) Build() (proto.Message, error) {
 	if c.Version != 2 {
 		return nil, errors.New("version != 2")
 	}
+	var leafPin []byte
+	if c.DevourLeafPinSha256 != "" {
+		var err error
+		leafPin, err = hex.DecodeString(c.DevourLeafPinSha256)
+		if err != nil || len(leafPin) != 32 {
+			return nil, errors.New("invalid Hysteria leaf certificate SHA-256 pin")
+		}
+	}
+	if c.DevourDeferSni && len(leafPin) == 0 {
+		return nil, errors.New("Hysteria deferred SNI requires a leaf certificate pin")
+	}
 
 	if c.Congestion != nil || c.Up != nil || c.Down != nil || c.UdpHop != nil {
 		errors.LogWarning(context.Background(), "congestion & up & down & udphop move to finalmask/quicParams")
@@ -548,6 +561,8 @@ func (c *HysteriaConfig) Build() (proto.Message, error) {
 	config := &hysteria.Config{}
 	config.Version = c.Version
 	config.Auth = c.Auth
+	config.DevourLeafPinSha256 = leafPin
+	config.DevourDeferSni = c.DevourDeferSni
 	config.UdpIdleTimeout = c.UdpIdleTimeout
 	config.MasqType = c.Masquerade.Type
 	config.MasqFile = c.Masquerade.Dir
@@ -1861,6 +1876,12 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		})
 	}
 	if c.HysteriaSettings != nil {
+		if c.HysteriaSettings.DevourLeafPinSha256 != "" || c.HysteriaSettings.DevourDeferSni {
+			if config.ProtocolName != "hysteria" || !strings.EqualFold(c.Security, "tls") ||
+				c.TLSSettings == nil || c.TLSSettings.ServerName == "" {
+				return nil, errors.New("Hysteria leaf certificate pin requires TLS and an explicit server name")
+			}
+		}
 		hs, err := c.HysteriaSettings.Build()
 		if err != nil {
 			return nil, errors.New("Failed to build Hysteria config.").Base(err)

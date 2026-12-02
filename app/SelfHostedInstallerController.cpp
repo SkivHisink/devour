@@ -4,8 +4,6 @@
 #include "client/Libssh2SelfHostedInstallRemote.h"
 
 #include <QPointer>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QUuid>
 #include <algorithm>
 #include <chrono>
@@ -77,9 +75,6 @@ void SelfHostedInstallerController::reset()
     remoteMayHaveChanged_ = false;
     succeeded_ = false;
     importedKeys_ = 0;
-    preparedWireGuardMode_ = false;
-    publicServerMetadata_.clear();
-    prerequisite_.clear();
     fingerprint_.clear();
     target_.clear();
     stage_.clear();
@@ -90,24 +85,8 @@ void SelfHostedInstallerController::reset()
 bool SelfHostedInstallerController::start(const QString& ip, int sshPort, const QString& login,
     QString password, const QString& domain, bool vless, bool shadowsocks, bool vmess, bool trojan)
 {
-    return startInternal(ip, sshPort, login, std::move(password), domain, vless,
-        shadowsocks, vmess, trojan, client::SelfHostedInstallMode::FreshXray, false);
-}
-
-bool SelfHostedInstallerController::startPreparedWireGuard(const QString& ip, int sshPort,
-    const QString& login, QString password, bool enableDefaultIsolation)
-{
-    return startInternal(ip, sshPort, login, std::move(password), {}, false, false, false, false,
-        client::SelfHostedInstallMode::PreparedWireGuardLan, enableDefaultIsolation);
-}
-
-bool SelfHostedInstallerController::startInternal(const QString& ip, int sshPort, const QString& login,
-    QString password, const QString& domain, bool vless, bool shadowsocks, bool vmess, bool trojan,
-    client::SelfHostedInstallMode mode, bool enableDefaultIsolation)
-{
     if (busy_) { password.fill(QChar(0)); return false; }
     reset();
-    preparedWireGuardMode_ = mode == client::SelfHostedInstallMode::PreparedWireGuardLan;
     const auto reject = [&](const QString& code) {
         password.fill(QChar(0));
         error_ = code;
@@ -123,8 +102,6 @@ bool SelfHostedInstallerController::startInternal(const QString& ip, int sshPort
     request.plan = {.serverId = newId(), .ipv4 = ip.trimmed().toStdString(),
         .sshPort = static_cast<std::uint16_t>(sshPort), .login = login.trimmed().toStdString()};
     request.plan.domain = domain.trimmed().toLower().toStdString();
-    request.plan.mode = mode;
-    request.plan.enableDefaultIsolation = enableDefaultIsolation;
     const auto add = [&](bool selected, client::SelfHostedInstallProtocol protocol, std::uint16_t port) {
         if (selected) request.plan.selections.push_back({protocol, newId(), port});
     };
@@ -243,25 +220,9 @@ void SelfHostedInstallerController::finish(const std::shared_ptr<Work>& work)
 {
     if (work_ != work) return;
     remoteMayHaveChanged_ = work->result.remoteMayHaveChanged;
-    prerequisite_ = QString::fromStdString(work->result.prerequisite);
     stage_ = QStringLiteral("complete");
     error_ = QString::fromLatin1(client::selfHostedInstallErrorCode(work->result.error));
     if (work->stop.stop_requested()) error_ = QStringLiteral("cancelled");
-    else if (work->result.succeeded() && work->result.preparedServer) {
-        const auto& server = *work->result.preparedServer;
-        const auto key = QByteArray(reinterpret_cast<const char*>(server.serverPublicKey.data()), 32).toBase64();
-        // This is a public descriptor for importing each device's independently
-        // prepared configuration. It contains no VPN or DPoP private material.
-        publicServerMetadata_ = QString::fromUtf8(QJsonDocument(QJsonObject{{"version", 1},
-            {"deploymentId", QString::fromStdString(server.deploymentId)},
-            {"entryCode", QString::fromStdString(server.entryCode)},
-            {"controlIpv4", QString::fromStdString(server.controlIpv4)}, {"controlPort", 8462},
-            {"serverPublicKey", QString::fromLatin1(key)},
-            {"endpointIpv4", QString::fromStdString(server.endpointIpv4)},
-            {"endpointPort", static_cast<int>(server.endpointPort)}}).toJson(QJsonDocument::Compact));
-        succeeded_ = true;
-        error_.clear();
-    }
     else if (work->result.succeeded()) {
         stage_ = QStringLiteral("import");
         const bool saved = pool_.persistMutation([&](auto& catalog) {

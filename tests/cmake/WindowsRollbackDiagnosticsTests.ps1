@@ -1,10 +1,10 @@
 ﻿# Actual rollback/mapper/log/decoder, fake SCM and registry only. Synthetic bytes.
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param([Parameter(Mandatory)][string]$SourceDirectory,[string]$BinaryDirectory=(Join-Path $SourceDirectory 'out/build/desktop-windows-release'))
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 . (Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1')
 # Use the exact already-built helper; never run a source-tree loader,
 # compile C#, or access installed services, registry or WFP.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
+$fixtureHelper=Join-Path $BinaryDirectory 'installer-native'
 $fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 if(-not $fixturePin.Success){throw 'Built fixture loader has no immutable assembly pin'}
@@ -95,7 +95,7 @@ foreach($node in $fixtureLogAst.FindAll({param($n)$n -is [Management.Automation.
 }
 Assert-R10 ([DevourDiagnosticFixtureLog]::Root -ceq $InstallRoot) 'Log test projection boundary changed'
 Assert-R10 ($fixtureLogFunctions -gt 0) 'Log ancestor projection boundary changed'
-$decoder=Join-Path $SourceDirectory 'out/build/desktop-windows-release/devour_windows_msi_guard_boundary_tests.exe'
+$decoder=Join-Path $BinaryDirectory 'devour_windows_msi_guard_boundary_tests.exe'
 foreach($code in @('RB_AGENT_IMAGE_ACCESS','RB_AGENT_ADMISSION')){
  foreach($outcome in @('Restored','Incomplete','BeforeTransactionRestored','BeforeTransactionIncomplete','RestoredBackupRetained')){
   $script:rollbackDebtReads=0

@@ -36,6 +36,8 @@ public:
         const WireGuardEndpoint& endpoint,
         std::uint16_t mtu,
         profile::SecretBytes yamlConfiguration) override;
+    [[nodiscard]] VpnInstanceResult startConfigured(
+        std::string_view candidateId, Hysteria2Configuration configuration) override;
     [[nodiscard]] VpnAdapterResult stop(
         VpnInstanceHandle handle) noexcept override;
     [[nodiscard]] VpnAdapterResult stopAll() noexcept override;
@@ -47,6 +49,8 @@ public:
         VpnInstanceHandle handle) const noexcept override;
     [[nodiscard]] std::optional<std::uint64_t> interfaceLuid(
         VpnInstanceHandle handle) const noexcept override;
+    [[nodiscard]] std::optional<LinuxJournalUnderlay> trafficJournalUnderlay(
+        VpnInstanceHandle handle) const noexcept;
     [[nodiscard]] VpnAdapterHealth health(
         VpnInstanceHandle handle) noexcept override;
 

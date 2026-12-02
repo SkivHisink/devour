@@ -1,5 +1,7 @@
 #pragma once
 
+#include "agent/EgressProofKind.h"
+#include "agent/NameRulesDnsState.h"
 #include "agent/TrafficJournal.h"
 #include "agent/AgentEncryptionIdentity.h"
 #include "agent/ConnectionDiagnosticContract.h"
@@ -47,6 +49,11 @@ enum class LocalAgentError {
     // Read-only pre-intent admission: retained same-principal split policy
     // requires one explicit Off update before an otherwise unchanged Connect.
     SplitPolicyRecoveryRequired,
+    // Windows WireGuard routes cannot select a transport protocol.
+    RoutingRuleNetworkUnsupported,
+    ApplicationSplitAmneziaWireGuardUnsupported,
+    RoutingRulesApplyFailed,
+    RoutingRulesRollbackFailed,
 };
 
 inline constexpr std::size_t MaximumAgentUnavailableReasonBytes = 32U;
@@ -77,6 +84,10 @@ struct LocalAgentCapabilities {
     bool inverseSplitTunnelAvailable{false};
     // Separate optional negotiation; older services never grant process routing.
     bool applicationSplitTunnelAvailable{false};
+    // Absent with legacy agents. A present empty list grants no protocols.
+    std::optional<std::vector<std::string>> applicationSplitTunnelProtocols;
+    bool liveRoutingRulesAvailable{false};
+    LocalAgentError liveRoutingRulesAdmissionError{LocalAgentError::None};
 };
 
 struct OperatorEgressProbe {
@@ -230,14 +241,18 @@ struct SplitTunnelIpv6Prefix {
 };
 
 // Device routing rules (ROADMAP 18/19, "rules mode"): an ordered, first-match
-// list in the Xray routing vocabulary. The TUN captures every destination and
-// the engine chooses the entry, the physical interface or a sink per rule.
-// Only engines that route by destination inside the process honour it (Xray
-// family); other engines refuse a rules policy instead of ignoring it.
+// list in the Xray routing vocabulary. Xray applies it in-process. On Windows,
+// WireGuard and AmneziaWG enforce it through routes, WFP, and agent DNS.
 enum class RoutingRuleAction : std::uint8_t {
     Direct = 1,
     Proxy = 2,
     Block = 3,
+};
+
+enum class RoutingRuleNetwork : std::uint8_t {
+    Any = 0,
+    Tcp = 1,
+    Udp = 2,
 };
 
 inline constexpr std::size_t MaximumRoutingRules = 64U;
@@ -252,6 +267,7 @@ struct RoutingRule {
     std::vector<std::string> domains;
     // Xray IP matchers: canonical IPv4/IPv6 address or CIDR, "geoip:<code>".
     std::vector<std::string> ips;
+    RoutingRuleNetwork network{RoutingRuleNetwork::Any};
 
     [[nodiscard]] bool operator==(const RoutingRule&) const noexcept = default;
 };
@@ -267,9 +283,9 @@ struct SplitTunnelPolicy {
     // selects the corresponding outbound.
     SplitTunnelMode applicationsMode{SplitTunnelMode::Off};
     std::vector<std::string> executables;
-    // Rules mode. Exclusive with the legacy selectors above (mode Off, no
-    // prefixes/domains/applications). `routingFinal` handles traffic no rule
-    // matched: Proxy or Direct, never Block.
+    // Rules mode excludes site selectors. Windows capture can retain an
+    // application-only policy so disabling rules restores those selectors.
+    // `routingFinal` handles traffic no rule matched: Proxy or Direct.
     bool routingRulesEnabled{false};
     RoutingRuleAction routingFinal{RoutingRuleAction::Proxy};
     std::vector<RoutingRule> routingRules;
@@ -280,7 +296,7 @@ struct SplitTunnelPolicy {
 [[nodiscard]] bool isValidRoutingDomainMatcher(std::string_view matcher) noexcept;
 [[nodiscard]] bool isValidRoutingIpMatcher(std::string_view matcher) noexcept;
 [[nodiscard]] bool isValidRoutingRules(const SplitTunnelPolicy& policy) noexcept;
-// Rules mode needs an engine that routes by destination in-process.
+// Rules mode needs a destination-routing backend on the target platform.
 [[nodiscard]] bool routingRulesProtocolSupported(std::string_view protocol) noexcept;
 
 // Canonical selectors, no duplicates or overlaps. Exclude ranges are IPv4-only;
@@ -298,6 +314,10 @@ struct SplitTunnelPolicy {
 [[nodiscard]] bool isValidSplitTunnelDomain(std::string_view domain) noexcept;
 [[nodiscard]] bool inverseSplitTunnelProtocolSupported(std::string_view protocol) noexcept;
 [[nodiscard]] bool applicationSplitTunnelProtocolSupported(std::string_view protocol) noexcept;
+[[nodiscard]] bool applicationSplitTunnelProtocolSupported(
+    std::string_view protocol, bool captureExtensions) noexcept;
+[[nodiscard]] bool applicationSplitTunnelProtocolAdvertised(
+    const LocalAgentCapabilities& capabilities, std::string_view protocol) noexcept;
 [[nodiscard]] bool isValidSplitTunnelExecutable(std::string_view path) noexcept;
 
 struct LocalAgentSessionSelection {
@@ -430,8 +450,12 @@ struct LocalAgentHealthSnapshot {
     std::uint8_t handshakeAgeBucket{0U};
     // sample() already checks the exact interface/request and freshness.
     bool probeFresh{false};
+    std::optional<std::uint32_t> probeAgeMilliseconds;
+    std::uint32_t lastProofError{0U};
+    EgressProofKind proofKind{EgressProofKind::None};
     // Only a fresh, bound, authenticated operator response can announce this.
     std::string actualExitRegion;
+    LocalAgentNameRulesDnsState nameRulesDnsState{LocalAgentNameRulesDnsState::Unavailable};
 
     [[nodiscard]] bool operator==(
         const LocalAgentHealthSnapshot&) const noexcept = default;
@@ -480,6 +504,8 @@ struct LocalAgentStandbyCapabilities {
 [[nodiscard]] bool localAgentStandbyPairSupported(
     const LocalAgentStandbyCapabilities& capabilities,
     std::string_view activeProtocol, std::string_view reserveProtocol) noexcept;
+
+inline constexpr std::string_view StandbyProfileSuperseded = "standby_profile_superseded";
 
 struct LocalAgentStandbyStatus {
     LocalAgentStandbyState state{
@@ -644,6 +670,7 @@ public:
         SplitTunnelPolicy policy);
 
     [[nodiscard]] virtual LocalAgentStandbyHealthResult standbyHealth();
+    virtual void refreshStandbyEgressProof(const LocalAgentTunnelIdentity&) {}
 
     [[nodiscard]] virtual LocalAgentPromotionResult promoteStandby(
         LocalAgentTunnelIdentity expectedActive,

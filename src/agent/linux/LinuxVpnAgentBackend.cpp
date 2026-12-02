@@ -4,6 +4,7 @@
 #include "agent/ProtocolConfiguration.h"
 #include "agent/ProfileValidityProof.h"
 #include "agent/TrafficJournal.h"
+#include "agent/linux/LinuxAgentIpcContract.h"
 #include "agent/linux/LinuxDeviceRoutingRules.h"
 #include "agent/linux/LinuxProfileIdentifier.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -117,34 +118,45 @@ void recordCommandResult(const LocalAgentCommand command,
 
 } // namespace
 
+bool LinuxRecoveryResult::complete() const noexcept
+{
+    return journalTable == LinuxRecoveryState::Absent && std::ranges::all_of(adapters, [](const auto& item) {
+        return item.adapter == LinuxRecoveryState::Absent && item.guard == LinuxRecoveryState::Absent;
+    });
+}
+
 LinuxVpnAgentBackend::LinuxVpnAgentBackend(
     std::shared_ptr<const AgentEncryptionIdentityMaterial> identity,
     std::shared_ptr<VpnAdapterRegistry> adapters,
     std::shared_ptr<IProfileValidityClock> clock,
     std::shared_ptr<ILinuxProfileValidityStore> validityStore,
-    std::shared_ptr<ILinuxTunnelRouteApi> tunnelRouteApi)
+    std::shared_ptr<ILinuxTunnelRouteApi> tunnelRouteApi,
+    std::unique_ptr<LinuxJournalObserver> journalObserver,
+    ObserveJournalSession observeJournalSession,
+    const StartupRecovery startupRecovery, const std::chrono::milliseconds startupRecoveryBudget)
     : identity_(std::move(identity))
     , adapters_(std::move(adapters))
     , clock_(profileClock(std::move(clock), identity_))
     , validityState_(clock_, std::move(validityStore))
     , tunnelRouteApi_(std::move(tunnelRouteApi))
+    , journalObserver_(std::move(journalObserver))
+    , observeJournalSession_(std::move(observeJournalSession))
+    , startupRecoveryBudget_(startupRecoveryBudget)
 {
     if (!identity_ || !isValidAgentEncryptionIdentityMaterial(*identity_) ||
         !adapters_ || adapters_->registrations().empty()) {
         throw std::invalid_argument("invalid Linux VPN agent backend");
     }
-    diagnostics::record(Event::RecoveryStarted);
-    recoveryFailed_ = !recoverAdapters() || !validityState_.healthy();
-    // This agent restores no session and Linux has no internet-block setting:
-    // a leak guard left by a crashed predecessor (re-armed by the recovery
-    // above) protects nothing. It must not keep the machine offline after a
-    // crash or reboot. A failed release stays retryable through owner Stop.
-    if (!recoveryFailed_ && !adapters_->releaseProtection().succeeded()) {
-        std::fprintf(stderr, "Devour Linux startup protection release failed\n");
-    }
-    diagnostics::record(Event::RecoveryResult, {{Field::Success, !recoveryFailed_}});
+    for (const auto& registration : adapters_->registrations()) recovery_.adapters.push_back({registration.engine});
+    recoveryFailed_ = !validityState_.healthy();
+    validityCleanupScheduled_ = recoveryFailed_;
+    scheduleRecoveryUnlocked();
     recordSessionStateUnlocked();
-    watchdog_ = std::thread([this] { watchValidity(); });
+    if (startupRecovery == StartupRecovery::Immediate) {
+        startupRecoveryDeadline_.store(LinuxAgentClock::now() + startupRecoveryBudget_);
+        recoverResourcesUnlocked();
+        startRecovery();
+    }
 }
 
 LinuxVpnAgentBackend::~LinuxVpnAgentBackend()
@@ -152,9 +164,48 @@ LinuxVpnAgentBackend::~LinuxVpnAgentBackend()
     static_cast<void>(shutdown());
 }
 
+void LinuxVpnAgentBackend::startRecovery(std::function<void()> startupRecovered, const bool startupPrerequisitesMet)
+{
+    if (startupRecoveryStarted_) return;
+    startupRecovered_ = std::move(startupRecovered);
+    startupPrerequisitesMet_ = startupPrerequisitesMet;
+    if (startupRecoveryDeadline_.load() == LinuxAgentClock::time_point::max())
+        startupRecoveryDeadline_.store(LinuxAgentClock::now() + startupRecoveryBudget_);
+    watchdog_ = std::thread([this] { watchValidity(); });
+    startupRecoveryStarted_ = true;
+}
+
+LinuxStartupRecoveryPhase LinuxVpnAgentBackend::startupRecoveryPhase() const noexcept
+{
+    auto phase = startupRecoveryPhase_.load();
+    if (phase == LinuxStartupRecoveryPhase::Pending && LinuxAgentClock::now() >= startupRecoveryDeadline_.load()) {
+        if (startupRecoveryPhase_.compare_exchange_strong(phase, LinuxStartupRecoveryPhase::Failed))
+            return LinuxStartupRecoveryPhase::Failed;
+    }
+    return phase;
+}
+
+bool LinuxVpnAgentBackend::startupRecoveryRetirementDue() const noexcept
+{
+    return startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed &&
+        LinuxAgentClock::now() - startupRecoveryDeadline_.load() >= LinuxStartupRecoveryFailureNotice;
+}
+
+void LinuxVpnAgentBackend::setConnectRetired(std::function<void()> retired)
+{
+    std::scoped_lock lock(mutex_);
+    connectRetired_ = std::move(retired);
+}
+
 LocalAgentWireResponse LinuxVpnAgentBackend::handle(
     const std::string& uniqueSender,
     LocalAgentWireRequest request)
+{
+    return connect(uniqueSender, std::move(request), {});
+}
+
+LocalAgentWireResponse LinuxVpnAgentBackend::connect(
+    const std::string& uniqueSender, LocalAgentWireRequest request, const AdmitConnect& admit)
 {
     const auto command = request.command;
     if (command == LocalAgentCommand::StageProfile || command == LocalAgentCommand::ConnectSession ||
@@ -162,7 +213,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handle(
         diagnostics::record(Event::ConnectionCommand, {{Field::Command, static_cast<std::uint64_t>(command)}});
     }
     try {
-        auto response = handleRequest(uniqueSender, std::move(request));
+        auto response = handleRequest(uniqueSender, std::move(request), admit);
         recordCommandResult(command, response);
         return response;
     } catch (...) {
@@ -174,7 +225,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handle(
 
 LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
     const std::string& uniqueSender,
-    LocalAgentWireRequest request)
+    LocalAgentWireRequest request, const AdmitConnect& admit)
 {
     std::unique_lock lock(mutex_);
     enforceValidityUnlocked();
@@ -197,7 +248,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         });
         const auto sample = sampleProfileValidityCapabilities(*clock_);
         response.capabilities = LocalAgentCapabilities{
-            .available = !recoveryFailed_ && !protocols.empty(),
+            .available = !recoveryRequired() && !protocols.empty(),
             .protocolVersion = LocalAgentProtocolVersion,
             .maximumRequestBytes = MaximumAgentRequestBytes,
             .supportedProtocols = std::move(protocols),
@@ -216,18 +267,15 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
     case LocalAgentCommand::StageProfile:
         return handleStage(uniqueSender, std::move(request));
     case LocalAgentCommand::ConnectSession:
-        return handleConnect(uniqueSender, std::move(request));
+        return handleConnect(uniqueSender, std::move(request), admit);
     case LocalAgentCommand::DisconnectSession:
-        return handleDisconnect(std::move(request));
+        return handleDisconnect(uniqueSender, std::move(request));
     case LocalAgentCommand::ReleaseProtection:
         if (!validOperationKey(request.context.idempotencyKey, "release-protection:") ||
-            recoveryFailed_ || active_ || !pending_.empty()) {
+            active_ || !pending_.empty()) {
             response.error = LocalAgentError::Rejected;
         } else {
-            const auto released = adapters_->releaseProtection();
-            response.session = released.succeeded() ? disconnectedSession() :
-                sessionFailure(LocalAgentSessionError::CleanupFailure,
-                               "linux_protection_release_failed");
+            response.session = releaseIdleProtection();
         }
         return response;
     case LocalAgentCommand::SessionStatus:
@@ -246,7 +294,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         response.error = LocalAgentError::CapabilityUnavailable;
         return response;
     case LocalAgentCommand::TrafficJournal:
-        return handleTrafficJournal(lock, std::move(request));
+        return handleTrafficJournal(std::move(request));
     case LocalAgentCommand::ProtectionStatus:
         // No typed protection machine on Linux: an explicit, authenticated
         // refusal lets the owner's Stop use the legacy disconnect/release
@@ -257,7 +305,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         break;
     }
 
-    if (recoveryFailed_) {
+    if (recoveryRequired()) {
         response.health = LocalAgentHealthResult{
             .error = LocalAgentError::None,
             .sessionError = LocalAgentSessionError::RecoveryRequired,
@@ -281,7 +329,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
     const VpnAdapterHealth native = binding.adapter->health(binding.handle);
     lock.lock();
     enforceValidityUnlocked();
-    if (stopped_ || recoveryFailed_ || !active_ || generation != activeGeneration_ ||
+    if (stopped_ || recoveryRequired() || !active_ || generation != activeGeneration_ ||
         active_->selection != binding.selection || active_->handle != binding.handle ||
         active_->adapter != binding.adapter || validityError_ != LocalAgentSessionError::None) {
         response.health = LocalAgentHealthResult{
@@ -317,7 +365,7 @@ bool LinuxVpnAgentBackend::acknowledge(
 {
     std::scoped_lock lock(mutex_);
     enforceValidityUnlocked();
-    if (stopped_) {
+    if (stopped_ || recovering_) {
         return false;
     }
     const auto pending = pending_.find(uniqueSender);
@@ -347,6 +395,7 @@ bool LinuxVpnAgentBackend::acknowledge(
         }
         active_ = std::move(pending->second.instance);
         ++activeGeneration_;
+        refreshTrafficJournalUnlocked();
         diagnosticCleanup_.reset();
     }
     pending_.erase(pending);
@@ -370,12 +419,13 @@ void LinuxVpnAgentBackend::abandon(
             !pending->second.instance->adapter
                  ->destroy(pending->second.instance->handle)
                  .succeeded()) {
-            recoveryFailed_ = true;
+            scheduleRecoveryUnlocked();
             pending->second.validityError = LocalAgentSessionError::CleanupFailure;
             recordCleanupUnlocked(false);
             return;
         }
         if (pending->second.kind == PendingKind::Connect) {
+            if (connectRetired_) connectRetired_();
             recordCleanupUnlocked(true);
         }
         pending_.erase(pending);
@@ -386,6 +436,10 @@ void LinuxVpnAgentBackend::abandon(
 
 bool LinuxVpnAgentBackend::shutdown() noexcept
 {
+    if (!startupRecoveryStarted_) {
+        // Startup did not acquire the name or start native recovery.
+        return true;
+    }
     {
         std::scoped_lock stopLock(watchdogMutex_);
         watchdogStop_.store(true, std::memory_order_release);
@@ -394,10 +448,13 @@ bool LinuxVpnAgentBackend::shutdown() noexcept
     if (watchdog_.joinable()) {
         watchdog_.join();
     }
+    if (!startupPrerequisitesMet_) return true;
     try {
         std::scoped_lock lock(mutex_);
         stopped_ = true;
-        bool succeeded = validityState_.observe();
+        const bool journalStopped = !journalObserver_ || journalObserver_->shutdown();
+        TrafficJournal::instance().setEnabled(false);
+        bool succeeded = validityState_.observe() && journalStopped;
         for (auto& [sender, operation] : pending_) {
             static_cast<void>(sender);
             if (operation.kind == PendingKind::Connect &&
@@ -437,7 +494,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleStage(
 {
     LocalAgentWireResponse response;
     response.requestId = request.context.requestId;
-    if (recoveryFailed_ || !pending_.empty() ||
+    if (recoveryRequired() || !pending_.empty() ||
         !request.stageProfile.has_value() ||
         request.context.idempotencyKey !=
             stageProfileIdempotencyKey(*request.stageProfile) ||
@@ -481,11 +538,11 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleStage(
 
 LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
     const std::string& uniqueSender,
-    LocalAgentWireRequest request)
+    LocalAgentWireRequest request, const AdmitConnect& admit)
 {
     LocalAgentWireResponse response;
     response.requestId = request.context.requestId;
-    if (recoveryFailed_) {
+    if (recoveryRequired()) {
         response.session = sessionFailure(
             LocalAgentSessionError::RecoveryRequired,
             "linux_runtime_recovery_required");
@@ -516,7 +573,9 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         return response;
     }
     if (active_.has_value()) {
-        if (active_->selection == *request.sessionSelection) {
+        // SessionStatus can observe a surviving tunnel. Only the sender that
+        // admitted it can obtain a successful replay of its Connect.
+        if (active_->sender == uniqueSender && active_->selection == *request.sessionSelection) {
             LocalAgentSessionResult result;
             result.state = LocalAgentConnectionState::Connected;
             result.selection = active_->selection;
@@ -554,7 +613,8 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
             return response;
         }
     }
-    if (routingRules && !routingRulesProtocolSupported(candidate->protocol)) {
+    const auto* descriptor = findProtocolDescriptor(candidate->protocol);
+    if (routingRules && (!descriptor || descriptor->engine != ProtocolEngineKind::XrayReality)) {
         response.session = sessionFailure(
             LocalAgentSessionError::CandidateUnavailable,
             "routing_rules_protocol_unavailable");
@@ -571,13 +631,18 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
             "linux_credential_envelope_unavailable");
         return response;
     }
+    const auto ownerUid = admit ? admit() : std::nullopt;
+    if (admit && !ownerUid) {
+        LinuxDeviceRoutingRules::set(std::nullopt);
+        response.error = LocalAgentError::Unavailable;
+        return response;
+    }
     const VpnInstanceResult created = adapter->create(
         *candidate, std::move(*opened.plaintext));
     if (!created.created()) {
         // Fixed numbers only: the client sees just "adapter_failure".
-        const auto* failedDescriptor = findProtocolDescriptor(candidate->protocol);
         std::fprintf(stderr, "Devour Linux adapter create failed: engine=%u error=%u\n",
-            failedDescriptor ? static_cast<unsigned int>(failedDescriptor->engine) + 1U : 0U,
+            descriptor ? static_cast<unsigned int>(descriptor->engine) + 1U : 0U,
             static_cast<unsigned int>(created.error));
         response.session = sessionFailure(
             created.error == VpnAdapterError::CleanupFailure
@@ -585,7 +650,9 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
                 : LocalAgentSessionError::AdapterFailure,
             adapterErrorCode(created.error));
         if (created.error == VpnAdapterError::CleanupFailure) {
-            recoveryFailed_ = true;
+            scheduleRecoveryUnlocked();
+        } else if (connectRetired_) {
+            connectRetired_();
         }
         return response;
     }
@@ -604,10 +671,12 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         }
         const bool destroyed = adapter->destroy(created.handle).succeeded();
         if (!destroyed) {
-            recoveryFailed_ = true;
+            scheduleRecoveryUnlocked();
             validityError_ = afterCreate;
             active_ = ActiveInstance{
-                *request.sessionSelection, adapter, created.handle};
+                *request.sessionSelection, adapter, created.handle, uniqueSender, ownerUid};
+        } else if (connectRetired_) {
+            connectRetired_();
         }
         recordCleanupUnlocked(destroyed);
         response.session = sessionFailure(
@@ -627,6 +696,8 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         .selection = *request.sessionSelection,
         .adapter = std::move(adapter),
         .handle = created.handle,
+        .sender = uniqueSender,
+        .ownerUid = ownerUid,
     };
     diagnosticCleanup_.reset();
     pending_.emplace(uniqueSender, std::move(pending));
@@ -634,42 +705,64 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
 }
 
 LocalAgentWireResponse LinuxVpnAgentBackend::handleDisconnect(
-    LocalAgentWireRequest request)
+    const std::string& uniqueSender, LocalAgentWireRequest request)
 {
     LocalAgentWireResponse response;
     response.requestId = request.context.requestId;
-    if (!validOperationKey(
-            request.context.idempotencyKey, "disconnect-session:")) {
+    const auto& key = request.context.idempotencyKey;
+    const bool heldDisconnect = validOperationKey(key, LinuxHeldDisconnectKeyPrefix);
+    if (!heldDisconnect && !validOperationKey(key, LinuxDisconnectKeyPrefix) &&
+        !validOperationKey(key, LinuxExplicitRecoveryDisconnectKeyPrefix)) {
         response.error = LocalAgentError::InvalidRequest;
+        return response;
+    }
+    if (heldDisconnect && active_ && active_->sender != uniqueSender) {
+        response.error = LocalAgentError::Rejected;
         return response;
     }
     if (!pending_.empty()) {
         response.error = LocalAgentError::Rejected;
         return response;
     }
-    if (!active_.has_value()) {
-        response.session = disconnectedSession();
+    if (recovering_) {
+        response.session = ownerReleaseStatusUnlocked();
         return response;
     }
-    if (!active_->adapter->destroy(active_->handle).succeeded()) {
-        recoveryFailed_ = true;
-        recordCleanupUnlocked(false);
-        response.session = sessionFailure(
-            LocalAgentSessionError::CleanupFailure,
-            "linux_runtime_disconnect_failed");
-        return response;
+    if (active_.has_value()) {
+        const bool journalAbsent = retireTrafficJournalUnlocked();
+        if (!active_->adapter->destroy(active_->handle).succeeded()) {
+            scheduleRecoveryUnlocked();
+            recordCleanupUnlocked(false);
+            response.session = sessionFailure(
+                LocalAgentSessionError::CleanupFailure,
+                "linux_runtime_disconnect_failed");
+            return response;
+        }
+        active_.reset();
+        LinuxDeviceRoutingRules::set(std::nullopt);
+        recordCleanupUnlocked(journalAbsent);
+        if (!journalAbsent) {
+            scheduleRecoveryUnlocked();
+            response.session = ownerReleaseStatusUnlocked();
+            return response;
+        }
     }
-    active_.reset();
-    LinuxDeviceRoutingRules::set(std::nullopt);
-    // Destinations of the ended session never outlive it.
-    TrafficJournal::instance().clear();
-    recordCleanupUnlocked(true);
+    if (connectRetired_) connectRetired_();
     response.session = disconnectedSession();
     return response;
 }
 
+LocalAgentSessionResult LinuxVpnAgentBackend::releaseIdleProtection()
+{
+    if (!recovering_) {
+        const bool journalAbsent = retireTrafficJournalUnlocked();
+        const bool guardsAbsent = adapters_->releaseProtection().succeeded();
+        if (!journalAbsent || !guardsAbsent) scheduleRecoveryUnlocked();
+    }
+    return ownerReleaseStatusUnlocked();
+}
+
 LocalAgentWireResponse LinuxVpnAgentBackend::handleTrafficJournal(
-    std::unique_lock<std::mutex>& lock,
     LocalAgentWireRequest request)
 {
     LocalAgentWireResponse response;
@@ -682,27 +775,67 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleTrafficJournal(
     if (request.trafficJournalQuery->setEnabled.has_value()) {
         journal.setEnabled(*request.trafficJournalQuery->setEnabled);
     }
-    if (journal.enabled() && active_.has_value() && !recoveryFailed_) {
-        // Engine output is read when health is sampled; sample now so the
-        // page shows the latest connections instead of the last health poll.
-        const auto binding = *active_;
-        lock.unlock();
-        static_cast<void>(binding.adapter->health(binding.handle));
-        lock.lock();
-    }
+    refreshTrafficJournalUnlocked();
     response.trafficJournal = journal.snapshot(
         request.trafficJournalQuery->since, trafficJournalNowMilliseconds());
     return response;
 }
 
+void LinuxVpnAgentBackend::refreshTrafficJournalUnlocked() noexcept
+{
+    auto& journal = TrafficJournal::instance();
+    try {
+        if (!journal.enabled() || !active_ || recoveryRequired() || stopped_) {
+            if (journalObserver_) journalObserver_->refresh(std::nullopt);
+            else journal.setState(TrafficJournalState::NotConnected);
+            return;
+        }
+        const auto* candidate = selectedCandidate(active_->selection);
+        const auto* descriptor = candidate ? findProtocolDescriptor(candidate->protocol) : nullptr;
+        if (!descriptor || !active_->ownerUid) {
+            static_cast<void>(retireTrafficJournalUnlocked());
+            journal.setState(TrafficJournalState::Unavailable, "Linux traffic journal session binding unavailable");
+            return;
+        }
+        if (journalObserver_ && observeJournalSession_) {
+            const auto index = active_->adapter->interfaceLuid(active_->handle).value_or(0U);
+            auto binding = observeJournalSession_(descriptor->engine, activeGeneration_,
+                index <= std::numeric_limits<std::uint32_t>::max() ? static_cast<std::uint32_t>(index) : 0U,
+                active_->handle);
+            if (binding) {
+                binding->ownerUid = active_->ownerUid;
+                journalObserver_->refresh(std::move(binding));
+                return;
+            }
+        }
+        static_cast<void>(retireTrafficJournalUnlocked());
+        journal.setState(TrafficJournalState::Unavailable, "Linux traffic journal observer unavailable");
+    } catch (...) {
+        static_cast<void>(retireTrafficJournalUnlocked());
+        journal.setState(TrafficJournalState::Unavailable, "Linux traffic journal binding failed");
+    }
+}
+
+bool LinuxVpnAgentBackend::retireTrafficJournalUnlocked() noexcept
+{
+    auto& journal = TrafficJournal::instance();
+    journal.setState(TrafficJournalState::NotConnected);
+    const bool absent = !journalObserver_ || journalObserver_->retire();
+    journal.clear();
+    return absent;
+}
+
 LocalAgentSessionResult LinuxVpnAgentBackend::statusUnlocked() const
 {
-    if (recoveryFailed_) {
+    if (recoveryRequired()) {
         return sessionFailure(
             LocalAgentSessionError::RecoveryRequired,
             "linux_runtime_recovery_required");
     }
     if (!active_.has_value()) {
+        if (std::ranges::any_of(pending_, [](const auto& entry) { return entry.second.instance.has_value(); })) {
+            return sessionFailure(LocalAgentSessionError::HealthUnavailable, "linux_connect_awaiting_ack");
+        }
         if (validityError_ != LocalAgentSessionError::None) {
             return sessionFailure(validityError_, "linux_profile_validity");
         }
@@ -725,7 +858,7 @@ std::optional<LocalAgentTunnelRoute> LinuxVpnAgentBackend::tunnelRouteUnlocked(s
         }
         return std::nullopt;
     };
-    if (recoveryFailed_ || stopped_ || !active_ || !pending_.empty()) {
+    if (recoveryRequired() || stopped_ || !active_ || !pending_.empty()) {
         return refuse(1U);
     }
     if (!stagedProfile_ || !tunnelRouteApi_ || !lease_ ||
@@ -784,7 +917,7 @@ std::optional<LocalAgentTunnelRoute> LinuxVpnAgentBackend::tunnelRouteUnlocked(s
     if (!observed) {
         return refuse(7U);
     }
-    if (!stillHealthy || observed->interfaceId != *index || stopped_ || recoveryFailed_ || !active_ ||
+    if (!stillHealthy || observed->interfaceId != *index || stopped_ || recoveryRequired() || !active_ ||
         activeGeneration_ != generation || !pending_.empty() ||
         active_->selection != binding || active_->handle != handle ||
         validityError_ != LocalAgentSessionError::None || !exactInstance()) {
@@ -842,14 +975,108 @@ bool LinuxVpnAgentBackend::validateStage(
         });
 }
 
-bool LinuxVpnAgentBackend::recoverAdapters() noexcept
+LinuxRecoveryResult LinuxVpnAgentBackend::recoveryResult() const
 {
-    try {
-        return adapters_->recoverAll().succeeded() &&
-            !adapters_->hasInstances();
-    } catch (...) {
-        return false;
+    std::scoped_lock lock(mutex_);
+    return recovery_;
+}
+
+LocalAgentSessionResult LinuxVpnAgentBackend::ownerReleaseStatusUnlocked() const
+{
+    if (stopped_ || recovering_ || !recovery_.complete() || active_ || !pending_.empty())
+        return sessionFailure(LocalAgentSessionError::RecoveryRequired, "linux_runtime_recovery_required");
+    return disconnectedSession();
+}
+
+LocalAgentSessionResult LinuxVpnAgentBackend::releaseOwnerResources(const bool begin)
+{
+    std::scoped_lock lock(mutex_);
+    if (begin && !stopped_) {
+        scheduleRecoveryUnlocked();
+        recoverResourcesUnlocked();
     }
+    return ownerReleaseStatusUnlocked();
+}
+
+LocalAgentSessionResult LinuxVpnAgentBackend::releaseUnownedProtection()
+{
+    std::scoped_lock lock(mutex_);
+    if (stopped_ || active_ || !pending_.empty()) return ownerReleaseStatusUnlocked();
+    return releaseIdleProtection();
+}
+
+void LinuxVpnAgentBackend::scheduleRecoveryUnlocked() noexcept
+{
+    if (recovering_) return;
+    recovering_ = true;
+    nextRecovery_ = LinuxAgentClock::time_point{};
+    recoveryBackoff_ = std::chrono::milliseconds(250);
+    recovery_.journalTable = LinuxRecoveryState::Pending;
+    for (auto& resource : recovery_.adapters) resource = {resource.engine};
+    diagnostics::record(Event::RecoveryStarted);
+}
+
+void LinuxVpnAgentBackend::recoverResourcesUnlocked() noexcept
+{
+    if (!recovering_ || !startupPrerequisitesMet_ || LinuxAgentClock::now() < nextRecovery_ ||
+        startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed) return;
+    const auto report = [](LinuxRecoveryState& state, const bool absent, const char* name, const unsigned engine) {
+        const auto current = absent ? LinuxRecoveryState::Absent : LinuxRecoveryState::Failed;
+        if (current != state) {
+            std::fprintf(stderr, "Devour Linux recovery: resource=%s engine=%u result=%s\n",
+                name, engine, absent ? "absent" : "cleanup_failed");
+            state = current;
+        }
+    };
+    if (recovery_.journalTable != LinuxRecoveryState::Absent)
+        report(recovery_.journalTable, retireTrafficJournalUnlocked(), "inet/devour_journal", 0U);
+
+    const auto registrations = adapters_->registrations();
+    bool adaptersAbsent = true;
+    for (std::size_t index = 0; index < registrations.size(); ++index) {
+        if (startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed) return;
+        auto& state = recovery_.adapters[index];
+        const auto& adapter = registrations[index].adapter;
+        if (state.adapter != LinuxRecoveryState::Absent) {
+            bool absent = false;
+            try {
+                absent = (adapter->instances().empty() || adapter->destroyAll().succeeded()) &&
+                    adapter->recover().succeeded() && adapter->instances().empty();
+            } catch (...) {
+            }
+            report(state.adapter, absent, "adapter", static_cast<unsigned>(state.engine) + 1U);
+        }
+        adaptersAbsent = adaptersAbsent && state.adapter == LinuxRecoveryState::Absent;
+        // Release only this engine's guard once its native state is gone,
+        // even if other engines still have outstanding recovery work.
+        if (state.adapter == LinuxRecoveryState::Absent && state.guard != LinuxRecoveryState::Absent &&
+            startupRecoveryPhase() != LinuxStartupRecoveryPhase::Failed)
+            report(state.guard, adapter->releaseProtection().succeeded(),
+                "guard", static_cast<unsigned>(state.engine) + 1U);
+    }
+    if (adaptersAbsent) {
+        active_.reset();
+        pending_.clear();
+        stagedProfile_.reset();
+        lease_.reset();
+        LinuxDeviceRoutingRules::set(std::nullopt);
+    }
+    recovering_ = !recovery_.complete();
+    if (recovering_) {
+        nextRecovery_ = LinuxAgentClock::now() + recoveryBackoff_;
+        recoveryBackoff_ = (std::min)(recoveryBackoff_ * 2, std::chrono::milliseconds(2000));
+    } else {
+        if (connectRetired_) connectRetired_();
+        auto pending = startupRecoveryPhase();
+        if (pending == LinuxStartupRecoveryPhase::Pending && startupRecovered_) {
+            startupRecovered_();
+            pending = startupRecoveryPhase();
+        }
+        if (pending == LinuxStartupRecoveryPhase::Pending)
+            startupRecoveryPhase_.compare_exchange_strong(pending, LinuxStartupRecoveryPhase::Ready);
+    }
+    diagnostics::record(Event::RecoveryResult, {{Field::Success, !recovering_}});
+    recordSessionStateUnlocked();
 }
 
 void LinuxVpnAgentBackend::enforceValidityUnlocked() noexcept
@@ -857,10 +1084,13 @@ void LinuxVpnAgentBackend::enforceValidityUnlocked() noexcept
     try {
         const auto previousValidity = validityError_;
         const bool durable = validityState_.observe();
+        const bool lostValidityStore = !durable && !validityCleanupScheduled_;
         if (!durable) {
+            validityCleanupScheduled_ = true;
             recoveryFailed_ = true;
             validityError_ = LocalAgentSessionError::ClockUntrusted;
         }
+        if (recovering_) return;
         for (auto& [sender, operation] : pending_) {
             static_cast<void>(sender);
             auto error = !durable ? LocalAgentSessionError::ClockUntrusted :
@@ -897,9 +1127,10 @@ void LinuxVpnAgentBackend::enforceValidityUnlocked() noexcept
                 if (operation.instance->adapter
                         ->destroy(operation.instance->handle).succeeded()) {
                     operation.instance.reset();
+                    if (connectRetired_) connectRetired_();
                     recordCleanupUnlocked(true);
                 } else {
-                    recoveryFailed_ = true;
+                    scheduleRecoveryUnlocked();
                     recordCleanupUnlocked(false);
                 }
             }
@@ -926,11 +1157,14 @@ void LinuxVpnAgentBackend::enforceValidityUnlocked() noexcept
                 if (error != LocalAgentSessionError::None) {
                     validityError_ = error;
                 }
+                const bool journalAbsent = retireTrafficJournalUnlocked();
                 if (active_->adapter->destroy(active_->handle).succeeded()) {
                     active_.reset();
-                    recordCleanupUnlocked(true);
+                    if (journalAbsent && connectRetired_) connectRetired_();
+                    recordCleanupUnlocked(journalAbsent);
+                    if (!journalAbsent) scheduleRecoveryUnlocked();
                 } else {
-                    recoveryFailed_ = true;
+                    scheduleRecoveryUnlocked();
                     recordCleanupUnlocked(false);
                 }
             }
@@ -939,10 +1173,11 @@ void LinuxVpnAgentBackend::enforceValidityUnlocked() noexcept
                 stagedProfile_->manifestVersion) == LocalAgentSessionError::ClockUntrusted) {
             validityError_ = LocalAgentSessionError::ClockUntrusted;
         }
+        if (lostValidityStore) scheduleRecoveryUnlocked();
     } catch (...) {
-        // Adapters retain their handles for the next watchdog cleanup attempt.
-        recoveryFailed_ = true;
+        scheduleRecoveryUnlocked();
     }
+    refreshTrafficJournalUnlocked();
     recordSessionStateUnlocked();
 }
 
@@ -951,9 +1186,9 @@ void LinuxVpnAgentBackend::recordSessionStateUnlocked() noexcept
     const auto* candidate = active_ ? selectedCandidate(active_->selection) : nullptr;
     const auto* descriptor = candidate ? findProtocolDescriptor(candidate->protocol) : nullptr;
     const auto protocol = descriptor ? static_cast<std::uint64_t>(descriptor->engine) + 1U : 0U;
-    const auto state = recoveryFailed_ ? LocalAgentConnectionState::CleanupRequired :
+    const auto state = recoveryRequired() ? LocalAgentConnectionState::CleanupRequired :
         active_ ? LocalAgentConnectionState::Connected : LocalAgentConnectionState::Disconnected;
-    const auto error = recoveryFailed_ ? LocalAgentSessionError::RecoveryRequired : validityError_;
+    const auto error = recoveryRequired() ? LocalAgentSessionError::RecoveryRequired : validityError_;
     const auto fingerprint = (static_cast<std::uint64_t>(state) << 32U) | static_cast<std::uint64_t>(error);
     if (diagnosticState_ != fingerprint) {
         diagnosticState_ = fingerprint;
@@ -977,16 +1212,17 @@ void LinuxVpnAgentBackend::recordCleanupUnlocked(const bool succeeded) noexcept
 void LinuxVpnAgentBackend::watchValidity() noexcept
 {
     while (!watchdogStop_.load(std::memory_order_acquire)) {
+        if (startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed) return;
+        {
+            std::scoped_lock lock(mutex_);
+            enforceValidityUnlocked();
+            recoverResourcesUnlocked();
+        }
         {
             std::unique_lock waitLock(watchdogMutex_);
             watchdogWake_.wait_for(waitLock, std::chrono::milliseconds(250),
                 [this] { return watchdogStop_.load(std::memory_order_acquire); });
         }
-        if (watchdogStop_.load(std::memory_order_acquire)) {
-            return;
-        }
-        std::scoped_lock lock(mutex_);
-        enforceValidityUnlocked();
     }
 }
 

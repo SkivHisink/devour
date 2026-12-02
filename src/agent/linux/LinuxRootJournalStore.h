@@ -60,13 +60,13 @@ struct LinuxRootJournalKeyLoad {
 class LinuxRootJournalStore final {
 public:
     [[nodiscard]] LinuxRootJournalRecordLoad load(
-        const std::string& name) const;
+        const std::string& name, bool waitForLock = true) const;
     [[nodiscard]] LinuxRootJournalStoreError save(
         const std::string& name,
-        std::span<const std::uint8_t> sealedRecord) const;
+        std::span<const std::uint8_t> sealedRecord, bool waitForLock = true) const;
     [[nodiscard]] LinuxRootJournalStoreError remove(
-        const std::string& name) const;
-    [[nodiscard]] LinuxRootJournalKeyLoad loadOrCreateKey() const;
+        const std::string& name, bool waitForLock = true) const;
+    [[nodiscard]] LinuxRootJournalKeyLoad loadOrCreateKey(bool waitForLock = true) const;
 };
 
 [[nodiscard]] std::string_view linuxRootJournalStoreErrorCode(

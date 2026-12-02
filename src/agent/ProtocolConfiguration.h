@@ -48,6 +48,12 @@ validateProtocolConfiguration(
     const AgentProfileCandidate& candidate,
     const profile::SecretBytes& plaintext) noexcept;
 
+[[nodiscard]] ProtocolConfigurationResult
+validateProtocolConfiguration(
+    const AgentProfileCandidate& candidate,
+    const profile::SecretBytes& plaintext,
+    WireGuardReservedPolicy reservedPolicy) noexcept;
+
 [[nodiscard]] std::string_view protocolConfigurationErrorCode(
     ProtocolConfigurationError error) noexcept;
 

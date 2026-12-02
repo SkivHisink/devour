@@ -10,6 +10,7 @@ AppButton {
     property bool busy: false
     property bool retryAvailable: false
     property bool startAvailable: true
+    property string unavailableLabel: ""
     // Mobile still accepts a tap when admission is unavailable so the native
     // controller can refresh local readiness or explain the refusal.
     property bool allowUnavailablePress: false
@@ -160,7 +161,7 @@ AppButton {
                         : control.retryAvailable
                           ? qsTr("RETRY")
                         : !control.startAvailable
-                          ? qsTr("UNAVAILABLE")
+                          ? (control.unavailableLabel || qsTr("UNAVAILABLE"))
                         : qsTr("START")
                 color: Theme.background
                 font.pixelSize: Theme.fontLabel

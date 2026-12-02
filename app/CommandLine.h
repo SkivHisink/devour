@@ -48,7 +48,7 @@ struct CommandLineRequest {
     int holdSeconds{60};
     // --connect --until-stopped: stay connected (the full client runtime keeps
     // renewing and failing over, as in the window) until SIGINT/SIGTERM/SIGHUP
-    // or, on Windows, until the stdin pipe of the devour-cli launcher closes.
+    // or until the lifetime pipe of the devour-cli launcher closes.
     // The same always-disconnect cleanup then releases the leak guard.
     bool holdUntilStopped{false};
     QString error;
@@ -73,5 +73,12 @@ void printCommandLineHelp();
 [[nodiscard]] int runCommandLine(
     const CommandLineRequest& request,
     ApplicationController& controller);
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// The Linux executable calls this before creating Qt or controller workers.
+[[nodiscard]] bool armLinuxConnectionOwner();
+// Preserve the CLI result if a shutdown join reaches the process deadline.
+void setHeldCommandExitCode(int result) noexcept;
+#endif
 
 } // namespace devour::app

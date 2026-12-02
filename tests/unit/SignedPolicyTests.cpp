@@ -238,6 +238,52 @@ void reject(const Json& value, const SignedPolicyError error, const bool resign 
         "; expected: " + std::string(signedPolicyErrorCode(error)));
     expect(context.store.calls == 0U, "invalid document changed durable floor");
 }
+void signedLocationsDescriptionsMatchBotCanonicalBytes()
+{
+    const auto vector = fixture("server-description-locations-vector.json");
+    const auto document = vector.at("input");
+    auto unsignedDocument = document;
+    unsignedDocument.erase("signature");
+    expect(unsignedDocument.dump() == vector.at("unsigned_bytes").get<std::string>() &&
+        hexDigest(unsignedDocument.dump()) == vector.at("unsigned_sha256").get<std::string>(),
+        "locations signing bytes or digest differ from the bot");
+    expect(document.dump() == vector.at("signed_bytes").get<std::string>() &&
+        hexDigest(document.dump()) == vector.at("signed_sha256").get<std::string>(),
+        "locations ETag input or digest differs from the bot");
+
+    const auto accept = [](const Json& value) {
+        Context context;
+        SignedPolicyTrustService trust(context.policy, context.keys, context.store, context.clock);
+        const auto result = trust.acceptLocations(value.dump(2, ' ', true), DeviceId);
+        expect(context.store.calls == (result ? 1U : 0U), "invalid locations advanced the signed floor");
+        return result;
+    };
+    const auto accepted = accept(document);
+    expect(accepted && accepted->at("ams").size() == 3U &&
+        accepted->at("ams").at("ja") == document.at("locations").at(0).at("description").at("ja").get<std::string>(),
+        "bot signature or unknown description language was lost");
+    auto tampered = document;
+    tampered["locations"][0]["description"]["en"] = "Changed";
+    expect(!accept(tampered), "description was excluded from signature verification");
+
+    const auto signLocations = [](const Json& value) {
+        auto signedValue = sign(value);
+        signedValue["signature"]["canonicalization"] = "robbot-json-v1";
+        return signedValue;
+    };
+    auto legacy = document;
+    legacy["locations"][0].erase("description");
+    const auto old = accept(signLocations(legacy));
+    expect(old && old->at("ams").empty(), "legacy signed locations changed");
+    for (const Json& invalid : std::vector<Json>{
+            "text", {{"ru", "text"}}, {{"en", std::string(49U, 'x')}},
+            {{"en", "x\xc2\x80"}}, {{"en", "x\xc2\x9b"}}, {{"en", "x\xc2\x9f"}}}) {
+        auto bad = document;
+        bad["locations"][0]["description"] = invalid;
+        expect(!accept(signLocations(bad)), "signed locations accepted an invalid description");
+    }
+}
+
 void pythonGoldenCompatibility()
 {
     const auto doc = config(); const auto meta = fixture("client-config-golden-meta.json");
@@ -685,6 +731,7 @@ int main()
 {
     const std::vector<std::pair<std::string,std::function<void()>>> tests{
         {"independent Python signed fixture compatibility",pythonGoldenCompatibility},
+        {"signed locations descriptions match the bot",signedLocationsDescriptionsMatchBotCanonicalBytes},
         {"signature and key trust fail closed",signatureAndTrustFailClosed},
         {"strict envelope and nested shape",strictEnvelopeAndNestedShapes},
         {"duplicate JSON keys and parser bounds",duplicateKeysAndParserBounds},

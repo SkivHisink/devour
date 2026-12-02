@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 
+#include "agent/EgressProofKind.h"
 #include "agent/LocalAgentContract.h"
 #include "agent/windows/WindowsOperatorEgressProbe.h"
 #include "agent/WireGuardConfiguration.h"
@@ -65,6 +66,7 @@ struct WindowsTunnelHealthProbeRequest {
     bool interfaceBoundStandby{false};
     std::vector<WireGuardIpAddress> dnsServers;
     std::optional<OperatorEgressProbe> operatorEgressProbe;
+    bool fastOutageDetection{false};
 
     [[nodiscard]] bool operator==(
         const WindowsTunnelHealthProbeRequest&) const noexcept = default;
@@ -121,6 +123,8 @@ struct WindowsTunnelProbeHttpsVerdict {
     // Schannel path a WindowsTunnelProbeCompatibilityTlsStage << 32 with the
     // last handshake status in the low byte.
     std::uint64_t secureFailureFlags{0U};
+    std::uint32_t nativeTlsError{0U};
+    bool intercepted{false};
 };
 
 enum class WindowsTunnelProbeCompatibilityTlsStage : std::uint8_t {
@@ -190,6 +194,15 @@ struct WindowsTunnelProbeLocalPrefix {
 // later can still publish before the connect watchdog's cutoff.
 inline constexpr std::chrono::seconds WindowsTunnelProbeEstablishmentRetry{2};
 inline constexpr std::chrono::seconds WindowsTunnelProbeOnlineInterval{5};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveInterval{1800};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveBudget{1800};
+inline constexpr std::chrono::milliseconds WindowsStandbyProbeBudget{2300};
+inline constexpr std::chrono::seconds WindowsStandbyProbeInterval{35};
+inline constexpr std::chrono::seconds WindowsStandbyProofMaxAge{45};
+
+[[nodiscard]] std::optional<std::uint32_t> windowsProbeAgeMilliseconds(
+    std::chrono::steady_clock::time_point observedAt,
+    std::chrono::steady_clock::time_point now) noexcept;
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeCycleTimeout{5000};
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeDnsTimeout{1500};
 
@@ -248,6 +261,7 @@ public:
         std::chrono::steady_clock::time_point deadline, std::stop_token stop) noexcept = 0;
     virtual std::size_t receive(std::span<std::uint8_t>,
         std::chrono::steady_clock::time_point deadline, std::stop_token stop) noexcept = 0;
+    [[nodiscard]] virtual std::uint32_t lastError() const noexcept { return 0U; }
     virtual ~IWindowsTunnelProbeCompatibilitySocket() = default;
 };
 
@@ -324,20 +338,16 @@ struct WindowsTunnelProbeEndpointDetail {
     std::uint32_t httpStatus{0U};
     std::uint8_t binding{0U};
     WindowsTunnelProbeExitRegion exitRegion{WindowsTunnelProbeExitRegion::Unknown};
-    // The bound UDP DNS proof, per resolver tried in order: 0 when it
-    // answered, else the socket error (WSAETIMEDOUT for no answer in time,
-    // WindowsTunnelProbeProofUnanswered for none that matched).
-    std::uint8_t proofResolvers{0U};
-    std::array<std::uint32_t, 4U> proofResults{};
+    std::optional<WindowsDiagnosticNativeReason> udpProofResult;
     std::uint8_t skippedForeignRoutes{0U};
     // WindowsTunnelProbeHttpsVerdict::secureFailureFlags of the HTTPS check.
     std::uint64_t httpsSecureFailureFlags{0U};
+    std::uint32_t httpsNativeTlsError{0U};
+    bool tlsIntercepted{false};
 
     [[nodiscard]] bool operator==(
         const WindowsTunnelProbeEndpointDetail&) const noexcept = default;
 };
-
-inline constexpr std::uint32_t WindowsTunnelProbeProofUnanswered = 1U;
 
 struct WindowsTunnelProbeEndpointObservation {
     bool dnsHealthy{false};
@@ -346,6 +356,7 @@ struct WindowsTunnelProbeEndpointObservation {
     WindowsTunnelProbeEndpointDetail detail{};
     bool inconclusive{false};
     std::string actualExitRegion;
+    EgressProofKind proofKind{EgressProofKind::None};
 };
 
 class IWindowsTunnelProbeNativeApi {
@@ -393,6 +404,10 @@ struct WindowsTunnelProbeInversePolicy {
     // from the fixed public connectivity endpoint allowlist.
     std::function<bool(std::uint64_t, const OperatorEgressProbe&,
         std::span<const WireGuardIpAddress>)> ensureOperatorRoutes;
+    // An active native name-rule leg advertises loopback to Windows. Bound
+    // diagnostic probes use the profile resolvers of that same leg.
+    std::function<std::optional<std::vector<WireGuardIpAddress>>(std::uint64_t)> routingRulesUpstreams;
+    std::function<bool(std::string_view, const WireGuardIpAddress&)> routingRulesTunnelTarget;
 };
 
 class WindowsSystemTunnelProbeNativeApi final
@@ -438,14 +453,19 @@ struct WindowsTunnelHealthProbeSnapshot {
     // count as independent failures. Zero means no attributable cycle.
     std::uint64_t sequence{0U};
     std::size_t consecutiveFailures{0U};
+    std::optional<std::uint32_t> probeAgeMilliseconds;
+    std::uint32_t lastProofError{0U};
     // No applicable origin remained because a foreign split VPN owns it.
     // This is neither a successful TCP proof nor a failed health cycle.
     bool inconclusive{false};
     std::string actualExitRegion;
+    EgressProofKind proofKind{EgressProofKind::None};
 };
 
 class IWindowsTunnelHealthProbe {
 public:
+    virtual void refresh(const WindowsTunnelHealthProbeRequest&) noexcept {}
+    [[nodiscard]] virtual bool validatePolicyChange(const WindowsTunnelHealthProbeRequest&) { return true; }
     [[nodiscard]] virtual bool arm(
         const WindowsTunnelHealthProbeRequest& request) = 0;
 
@@ -460,6 +480,8 @@ public:
 class WindowsTunnelHealthProbe final
     : public IWindowsTunnelHealthProbe {
 public:
+    void refresh(const WindowsTunnelHealthProbeRequest&) noexcept override;
+    [[nodiscard]] bool validatePolicyChange(const WindowsTunnelHealthProbeRequest&) override;
     WindowsTunnelHealthProbe(
         WindowsTunnelHealthProbeConfiguration configuration,
         std::shared_ptr<IWindowsTunnelProbeNativeApi>

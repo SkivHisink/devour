@@ -26,7 +26,12 @@ namespace {
 #else
         const auto nativePath = path.toStdString();
 #endif
-        started = diagnostics::start({.directory = nativePath, .role = diagnostics::Role::Client});
+        started = diagnostics::start({.directory = nativePath, .role = diagnostics::Role::Client,
+#ifdef _WIN32
+            .maximumFileBytes = diagnostics::WindowsClientDiagnosticFileBytes,
+            .decisionFileBytes = diagnostics::WindowsDecisionFileBytes,
+#endif
+        });
     }
     if (!started) {
         // Never forward native errors, paths or arbitrary Qt messages to logs.

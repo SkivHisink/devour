@@ -54,10 +54,16 @@ class ApplicationController final : public ClientOrchestrator {
         READ activeProtocolName
         NOTIFY connectionChanged)
     Q_PROPERTY(QString standbyState READ standbyState NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyProofState READ standbyProofState NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyProofKind READ standbyProofKind NOTIFY connectionChanged)
+    Q_PROPERTY(double standbyProofAgeMilliseconds READ standbyProofAgeMilliseconds NOTIFY connectionChanged)
+    Q_PROPERTY(quint32 standbyLastProofError READ standbyLastProofError NOTIFY connectionChanged)
+    Q_PROPERTY(ClientOrchestrator::NameRulesDnsState nameRulesDnsState READ nameRulesDnsState NOTIFY connectionChanged)
     Q_PROPERTY(
         QString standbyUnavailableReason
         READ standbyUnavailableReason
         NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyErrorCode READ standbyErrorCode NOTIFY connectionChanged)
     Q_PROPERTY(
         QString standbyRouteSummary
         READ standbyRouteSummary
@@ -90,6 +96,7 @@ class ApplicationController final : public ClientOrchestrator {
     Q_PROPERTY(bool busy READ busy NOTIFY connectionChanged)
     Q_PROPERTY(bool stopping READ stopping NOTIFY connectionChanged)
     Q_PROPERTY(bool stopRetryAvailable READ stopRetryAvailable NOTIFY connectionChanged)
+    Q_PROPERTY(int automaticReconnectSeconds READ automaticReconnectSeconds NOTIFY connectionChanged)
     Q_PROPERTY(
         bool offlineProtected
         READ offlineProtected
@@ -144,6 +151,8 @@ class ApplicationController final : public ClientOrchestrator {
     Q_PROPERTY(QString openVpnLanState READ openVpnLanState NOTIFY openVpnLanChanged)
     Q_PROPERTY(QString openVpnLanError READ openVpnLanError NOTIFY openVpnLanChanged)
     Q_PROPERTY(QStringList openVpnLanRoutes READ openVpnLanRoutes NOTIFY openVpnLanChanged)
+    Q_PROPERTY(bool openVpnLanProfileCaAndServerEkuOnly READ openVpnLanProfileCaAndServerEkuOnly NOTIFY openVpnLanProfileInspectionChanged)
+    Q_PROPERTY(bool openVpnLanProfileInspecting READ openVpnLanProfileInspecting NOTIFY openVpnLanProfileInspectionChanged)
     // The OpenVPN component behind the additional tunnels: "installed",
     // "missing", "legacy" (an old standalone OpenVPN is in the way),
     // "installing" or "install_failed"; "unsupported" off Windows.
@@ -282,6 +291,7 @@ class ApplicationController final : public ClientOrchestrator {
         QVariantMap exits
         READ exits
         NOTIFY clientLifecycleChanged)
+    Q_PROPERTY(int exitSwitchElapsedSeconds READ exitSwitchElapsedSeconds NOTIFY exitSwitchProgressChanged)
 
 public:
     using ClientOrchestrator::ClientOrchestrator;

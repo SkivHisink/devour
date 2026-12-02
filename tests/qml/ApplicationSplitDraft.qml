@@ -200,6 +200,16 @@ TestCase {
         compare(splitTest.splitTunnel.applicationDraft.entries.length, 1)
     }
 
+    function test_unavailableApplicationShowsItsWarningAndKeepsTheSavedRow() {
+        const path = splitTest.missingExecutable()
+        addPath(path)
+        compare(splitTest.splitTunnel.applicationDraft.entries[0], path)
+        verify(control("applicationSplitUnavailable0").visible)
+        compare(control("applicationSplitUnavailable0").text, "Executable unavailable. This application is skipped.")
+        verify(control("applicationSplitRemove0").enabled)
+        assertInert()
+    }
+
     function test_settingsSummaryAndEmptySitesReflectApplicationUnion() {
         const settings = createTemporaryObject(rootSettingsPageComponent, testCase)
         verify(settings !== null)

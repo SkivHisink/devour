@@ -36,6 +36,7 @@ class State final : public IWindowsInversePolicyState {
 public:
     WindowsInversePolicyLoad current{WindowsInversePolicyLoadStatus::Missing, {}};
     bool writeAllowed{true}; unsigned writes{0U};
+    bool failReadbackOnce{false};
     std::function<void()> onSave;
     WindowsInversePolicyLoad load() override { return current; }
     bool save(const WindowsInversePolicyRecord& record) override
@@ -43,7 +44,8 @@ public:
         ++writes;
         if (onSave) onSave();
         if (!writeAllowed) return false;
-        current = {WindowsInversePolicyLoadStatus::Loaded, record}; return true;
+        current = {WindowsInversePolicyLoadStatus::Loaded, record};
+        return !std::exchange(failReadbackOnce, false);
     }
 };
 WireGuardIpPrefix address(const std::uint8_t last = 8U)
@@ -109,6 +111,61 @@ struct Fixture {
         });
     }
 };
+
+void liveRoutingPolicyCommitsOnlyAfterDataplaneAndRetainsOldAuthorityOnFailure()
+{
+    Fixture f;
+    expect(f.service->restore(), "restore fixture");
+    expect(f.policy->bindConnection({}, f.actor.principalKey(), f.actor.authorizationEpoch()), "bind active owner");
+    f.modeChangeAllowed = false;
+    const SplitTunnelPolicy on{.routingRulesEnabled = true,
+        .routingRules = {{.action = RoutingRuleAction::Block, .ips = {"192.168.77.66"}}}};
+    auto dataplane = f.policy->snapshot();
+    auto reserve = dataplane;
+    bool failStage = false;
+    const WindowsInversePolicyService::LiveRoutingRulesApply apply = [&](const auto& old, const auto& next, const auto& commit) {
+        expect(dataplane == old && reserve == old && f.policy->snapshot() == old,
+            "authority or reserve advanced before the new dataplane");
+        if (failStage) return LocalAgentError::RoutingRulesApplyFailed;
+        dataplane = next;
+        reserve = next;
+        if (commit()) return LocalAgentError::None;
+        dataplane = old;
+        reserve = old;
+        return LocalAgentError::RoutingRulesApplyFailed;
+    };
+    const auto verify = [&](const auto& expected) {
+        expect(dataplane == expected && reserve == expected &&
+            f.policy->matchesConnection(expected, f.actor.principalKey(), f.actor.authorizationEpoch()) &&
+            f.service->snapshot().policy == expected && f.state->current.record.policy == expected,
+            "live routing authority, primary and reserve disagree");
+    };
+    expect(f.service->apply(f.actor, on, true, apply) == LocalAgentError::None, "enable live rules");
+    verify(on);
+    auto reordered = on;
+    reordered.routingRules.insert(reordered.routingRules.begin(), {.action = RoutingRuleAction::Direct,
+        .ips = {"192.168.77.0/24"}});
+    expect(f.service->apply(f.actor, reordered, true, apply) == LocalAgentError::None, "replace ordered rules");
+    verify(reordered);
+    failStage = true;
+    expect(f.service->apply(f.actor, on, true, apply) == LocalAgentError::RoutingRulesApplyFailed, "typed stage failure");
+    verify(reordered);
+    failStage = false;
+    f.state->writeAllowed = false;
+    expect(f.service->apply(f.actor, {}, true, apply) == LocalAgentError::RoutingRulesApplyFailed, "typed durable failure");
+    verify(reordered);
+    f.state->writeAllowed = true;
+    f.state->failReadbackOnce = true;
+    expect(f.service->apply(f.actor, {}, true, apply) == LocalAgentError::RoutingRulesApplyFailed,
+        "fault after durable replacement must be rolled back");
+    verify(reordered);
+    const auto foreign = DiagnosticActorTestFixture::make(2U, f.lifetime);
+    expect(f.service->apply(foreign, {}, true, apply) == LocalAgentError::Rejected, "foreign owner cannot disable live policy");
+    expect(f.service->apply(f.actor, {}, true, apply) == LocalAgentError::None, "disable live rules");
+    verify(SplitTunnelPolicy{});
+    expect(f.service->apply(f.actor, on, true, apply) == LocalAgentError::None, "re-enable live rules");
+    verify(on);
+}
 
 void codecRejectsInvalidAuthority()
 {
@@ -181,6 +238,36 @@ void applicationCodecIsStrictAndReadsLegacySites()
         "disabling applications could not retain an ordinary excluded-site policy");
 }
 
+void routingRulesCodecRetainsTransportAndBlockAuthority()
+{
+    WindowsInversePolicyRecord record;
+    record.principal[0] = 7U;
+    record.policy.routingRulesEnabled = true;
+    record.policy.routingRules = {
+        {.action = RoutingRuleAction::Block, .ips = {"203.0.113.17"}, .network = RoutingRuleNetwork::Tcp},
+        {.action = RoutingRuleAction::Proxy, .domains = {"full:example.test"}, .network = RoutingRuleNetwork::Udp},
+        {.action = RoutingRuleAction::Block, .ips = {"2001:db8::/32"}},
+    };
+    const auto encoded = encodeWindowsInversePolicyRecord(record);
+    expect(encoded && decodeWindowsInversePolicyRecord(*encoded) == record,
+        "retained routing rules lost their Block action or transport network");
+    const auto json = nlohmann::json::parse(*encoded);
+    expect(json["routing_rules"][1][2].size() == 3U, "legacy Any record shape changed");
+    auto legacy = json;
+    legacy["routing_rules"][1][0].erase(3U);
+    legacy["routing_rules"][1][1].erase(3U);
+    auto expectedLegacy = record;
+    expectedLegacy.policy.routingRules[0].network = RoutingRuleNetwork::Any;
+    expectedLegacy.policy.routingRules[1].network = RoutingRuleNetwork::Any;
+    expect(decodeWindowsInversePolicyRecord(legacy.dump()) == expectedLegacy,
+        "older routing record did not default to Any");
+    auto malformed = json;
+    malformed["routing_rules"][1][0][3] = 3U;
+    expect(!decodeWindowsInversePolicyRecord(malformed.dump()), "unknown network restored as authority");
+    malformed["routing_rules"][1][0][3] = "tcp";
+    expect(!decodeWindowsInversePolicyRecord(malformed.dump()), "non-integer network restored as authority");
+}
+
 void applicationOnlyPoliciesStageBeforeAtomicGuardAndDns()
 {
     for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
@@ -204,7 +291,8 @@ void applicationOnlyPoliciesStageBeforeAtomicGuardAndDns()
             "application-only selection invented destination defaults or missed actual app policy");
         const auto calls = f.applicationCalls;
         expect(f.service->apply(f.actor, selected, false) == LocalAgentError::None &&
-            f.applicationCalls == calls, "Connect rewrote already admitted executable identities");
+            f.applicationCalls == calls + 1U && f.state->current.record.policy == selected,
+            "Connect failed to refresh already admitted executable paths without replacing their authority");
         expect(f.service->apply(f.actor, {}, false) == LocalAgentError::Rejected,
             "old client implicit Off released application protection");
         expect(f.service->apply(DiagnosticActorTestFixture::make(2U, f.lifetime), {}) == LocalAgentError::Rejected,
@@ -924,6 +1012,21 @@ void durableConnectedRestoreDoesNotBindUntilSelectorActivationSucceedsAndCanRetr
         }
     }
 }
+
+void admittedReconnectRefreshesApplicationImagesWithoutRewritingPreferencesOrDns()
+{
+    Fixture f;
+    const auto selected = applications(SplitTunnelMode::Exclude);
+    expect(f.service->restore() && f.service->apply(f.actor, selected, true) == LocalAgentError::None,
+        "application refresh fixture");
+    const auto writes = f.state->writes;
+    const auto dns = f.dnsCalls;
+    f.operations.clear();
+    expect(f.service->apply(f.actor, selected, false) == LocalAgentError::None &&
+        f.operations == std::vector<std::string>{"applications", "protect"} && f.state->writes == writes &&
+        f.dnsCalls == dns && f.service->snapshot().policy == selected,
+        "an admitted Connect reused stale app identities or rewrote unrelated policy");
+}
 }
 
 int main()
@@ -939,6 +1042,8 @@ int main()
     RUN(dnsNeverEscapesBeforePersistenceAndProtection); RUN(failuresRetainCompleteRecoverablePolicy);
     RUN(retainedAddressCapAndPolicyEdits); RUN(stoppedMaintenanceReleasesOwnedDnsBeforeGuard);
     RUN(privateTunnelDnsAnswersRemainSelectedAndDurable); RUN(applicationCodecIsStrictAndReadsLegacySites);
+    RUN(routingRulesCodecRetainsTransportAndBlockAuthority);
+    RUN(liveRoutingPolicyCommitsOnlyAfterDataplaneAndRetainsOldAuthorityOnFailure);
     RUN(applicationOnlyPoliciesStageBeforeAtomicGuardAndDns); RUN(applicationFailuresRetainRecoverableAuthorityAndOldGuard);
     RUN(applicationOwnerSurvivesGuiAndServiceRestart); RUN(applicationCapabilityRequiresNativeStagingAndDisconnectedEdits);
     RUN(durableOffAdmissionDoesNotWaitForNativeMaintenanceRecovery); RUN(durableOffWithNoPrincipalAdmitsExplicitOwnerWithoutNativeWork);
@@ -954,6 +1059,7 @@ int main()
     RUN(durableConnectedRestoreBindsExactSavedOwnerWithoutGuiOrPreferenceWriteInBothSiteDirections);
     RUN(durableConnectedRestoreRefusesChangedAuthorityAndStoppedFenceBeforeNativeEffects);
     RUN(durableConnectedRestoreDoesNotBindUntilSelectorActivationSucceedsAndCanRetry);
+    RUN(admittedReconnectRefreshesApplicationImagesWithoutRewritingPreferencesOrDns);
 #undef RUN
     std::cout << "Windows inverse policy service tests: " << passed << '/' << total
         << " passed (injected storage/native/DNS only)\n";

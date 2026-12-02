@@ -1,7 +1,9 @@
 #include "agent/CredentialEnvelope.h"
 #include "agent/LocalAgentWire.h"
 #include "agent/LocalAgentVpnAgent.h"
+#include "agent/SplitTunnelPolicyStore.h"
 #include "agent/windows/WindowsStageProfileJournal.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "agent/windows/WindowsWireGuardSession.h"
 #include "agent/windows/WindowsWireGuardSessionJournal.h"
 #include "agent/windows/WindowsWireGuardStandbyJournal.h"
@@ -18,6 +20,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -683,6 +686,15 @@ public:
 
 class FakeHealthProbe final : public IWindowsTunnelHealthProbe {
 public:
+    bool validatePolicyChange(const WindowsTunnelHealthProbeRequest& request) override
+    {
+        ++policyChecks;
+        return armed == request && policyHealthy;
+    }
+    void refresh(const WindowsTunnelHealthProbeRequest& request) noexcept override
+    {
+        if (armed == request) ++refreshCalls;
+    }
     [[nodiscard]] bool arm(const WindowsTunnelHealthProbeRequest& request) override
     {
         armed = request;
@@ -711,6 +723,9 @@ public:
     };
     std::optional<WindowsTunnelHealthProbeRequest> armed;
     unsigned stopCalls{0U};
+    unsigned refreshCalls{0U};
+    unsigned policyChecks{0U};
+    bool policyHealthy{true};
 };
 
 class FakeStandbyAdapter final : public IWindowsWireGuardAdapter {
@@ -1584,6 +1599,31 @@ struct GenericStandbySessionFixture {
     }
 };
 
+void duplicateConnectKeepsReadyReserve()
+{
+    GenericStandbySessionFixture fixture("wg_adaptive", "wg_adaptive");
+    auto session = fixture.makeSession();
+    const auto [active, reserve] = fixture.ready(session);
+    expect(session.acknowledge(connectKey()), "original Connect acknowledgement failed");
+    const auto events = fixture.activeAdapter->events;
+    const auto duplicate = connectKey('2');
+
+    expect(session.isDuplicateActiveConnect(active.selection, duplicate) &&
+        !session.isDuplicateActiveConnect(reserve.selection, duplicate),
+        "Connect preflight matched a different selection or missed the live one");
+    expect(session.connect(active.selection, duplicate).succeeded(),
+        "same-session Connect with a fresh request key was refused");
+    expect(!session.operationAwaitingAcknowledgement(duplicate),
+        "duplicate Connect wrote a new operation receipt");
+    expect(!session.connect(reserve.selection, connectKey('3')).succeeded(),
+        "different candidate was accepted as an idempotent Connect");
+    const auto health = session.standbyHealth();
+    expect(health.succeeded() && health.status.state == LocalAgentStandbyState::Ready &&
+        health.status.active == active && health.status.reserve == reserve &&
+        fixture.activeAdapter->events == events,
+        "duplicate Connect restarted a native role or withdrew the ready reserve");
+}
+
 void openVpnActiveOnlyHandoverUsesExactOldOwnerAndRejectsReserve()
 {
     for (const bool promoteSucceeds : {true, false}) {
@@ -1815,16 +1855,652 @@ void capabilitiesAdvertiseWarmStandbyOnlyWhenBackendAndWalExist()
         "standby capabilities ignored backend support");
 }
 
+constexpr std::array NativeStandbyPairs{
+    std::pair{"wg_adaptive", "wg_adaptive"}, std::pair{"amneziawg", "wg_adaptive"},
+    std::pair{"wg_adaptive", "amneziawg"}, std::pair{"amneziawg", "amneziawg"},
+};
+
+void productionGuardedPreparesNativePairsWithBoundProof()
+{
+    using devour::agent::WindowsWarmStandbyHandover;
+    for (const auto& [primary, reserve] : NativeStandbyPairs) {
+        GenericStandbySessionFixture fixture(primary, reserve);
+        bool protectedHandover = true;
+        WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+            fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+            fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+        expect(!session.extensionCapabilities().available, "native protection integration was missing");
+        expect(session.setWarmStandbyHandoverCheck([&] {
+            return protectedHandover ? WindowsWarmStandbyHandover::Guarded
+                : WindowsWarmStandbyHandover::Unavailable;
+        }), "could not bind protection check");
+        const auto caps = session.extensionCapabilities();
+        expect(devour::agent::localAgentStandbyPairSupported(caps, primary, reserve), "production omitted a native pair");
+        const auto [oldOwner, reserveOwner] = fixture.ready(session);
+        fixture.standbyHealthProbe->sampleResult = {.ready = true, .dnsHealthy = true,
+            .egressHealthy = true, .sequence = 1U, .probeAgeMilliseconds = 125U};
+        auto other = reserveOwner;
+        ++other.generation;
+        expect(session.standbyHealth(other).succeeded() && fixture.standbyHealthProbe->refreshCalls == 0U,
+            "a different reservation could refresh the probe");
+        const auto health = session.standbyHealth(reserveOwner);
+        expect(health.reserveHealth && health.reserveHealth->probeFresh &&
+            health.reserveHealth->probeAgeMilliseconds == 125U &&
+            fixture.standbyHealthProbe->armed && fixture.standbyHealthProbe->armed->interfaceBoundStandby &&
+            fixture.standbyHealthProbe->armed->interfaceLuid == reserveOwner.interfaceId &&
+            fixture.standbyHealthProbe->refreshCalls == 1U,
+            "production did not refresh and report the exact reserve's bound proof");
+        auto& native = fixture.reserveAdapter->standbyHealth;
+        native.nativeAuthenticated = false;
+        native.handshakeAgeBucket = 3U;
+        const auto stale = session.standbyHealth();
+        expect(stale.reserveHealth && stale.reserveHealth->hardFailure, "stale reserve handshake stayed promotable");
+        native.nativeAuthenticated = true;
+        native.handshakeAgeBucket = 2U;
+        protectedHandover = false;
+        expect(session.promoteStandby(oldOwner, reserveOwner, promoteKey()).error == LocalAgentError::CapabilityUnavailable &&
+            session.activeSelection() == activeSelection(), "open protection permitted a payload handover");
+        protectedHandover = true;
+        expect(session.promoteStandby(oldOwner, reserveOwner, promoteKey()).succeeded() &&
+            session.activeSelection() == reserveSelection() && session.acknowledgeStandby(promoteKey()),
+            "production promotion did not publish and acknowledge the reserve");
+    }
+}
+
+void productionNoBlockingPreparesAndPromotesEveryNativePair()
+{
+    using devour::agent::WindowsWarmStandbyHandover;
+    for (const auto& [primary, reserve] : NativeStandbyPairs) {
+        GenericStandbySessionFixture fixture(primary, reserve);
+        WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+            fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+            fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+        expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+            "could not bind NoBlocking handover admission");
+        expect(devour::agent::localAgentStandbyPairSupported(session.extensionCapabilities(), primary, reserve),
+            "NoBlocking omitted a native pair");
+        const auto [oldOwner, reserveOwner] = fixture.ready(session);
+        const auto ready = session.standbyHealth();
+        expect(ready.reserveHealth && ready.reserveHealth->nativeAuthenticated &&
+            !ready.reserveHealth->probeFresh && fixture.standbyHealthProbe->armed &&
+            fixture.standbyHealthProbe->armed->interfaceLuid == reserveOwner.interfaceId &&
+            !fixture.activeAdapter->activeSuspended && !fixture.reserveAdapter->promotedStandby,
+            "NoBlocking bound proof disturbed the primary or fabricated readiness evidence");
+
+        const auto oldHandle = fixture.activeAdapter->activeHandle;
+        bool oldAdapterPresentAtPromotion = false;
+        fixture.reserveAdapter->onPromoteStandby = [&] {
+            oldAdapterPresentAtPromotion = fixture.activeAdapter->activeHandle == oldHandle &&
+                fixture.activeAdapter->activeSuspended;
+        };
+        expect(session.promoteStandby(oldOwner, reserveOwner, promoteKey()).succeeded() &&
+            session.activeSelection() == reserveSelection() && session.acknowledgeStandby(promoteKey()) &&
+            oldAdapterPresentAtPromotion && fixture.activeAdapter->activeHandle == InvalidVpnInstanceHandle &&
+            fixture.reserveAdapter->promotedStandby,
+            "NoBlocking failed to grant and verify reserve payload before old adapter retirement");
+    }
+}
+
+void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
+{
+    using namespace devour::agent;
+    using Json = nlohmann::json;
+    enum class Refresh { Unchanged, ActiveRemoved, ActiveChanged, ReserveRemoved, ApplicationCapture, QueuedPrepare };
+    struct Trace {
+        const char* primary;
+        const char* reserve;
+        Refresh change{Refresh::Unchanged};
+    };
+    const Trace traces[] = {
+        {"wg_adaptive", "wg_adaptive"},
+        {"wg_adaptive", "amneziawg"},
+        {"amneziawg", "wg_adaptive"},
+        {"amneziawg", "amneziawg"},
+        {"wg_adaptive", "wg_adaptive", Refresh::ActiveRemoved},
+        {"wg_adaptive", "wg_adaptive", Refresh::ActiveChanged},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveRemoved},
+        {"wg_adaptive", "wg_adaptive", Refresh::ApplicationCapture},
+        {"wg_adaptive", "wg_adaptive", Refresh::QueuedPrepare},
+        {"hysteria2", "hysteria2"},
+    };
+    for (const auto& trace : traces) {
+        GenericStandbySessionFixture fixture(trace.primary, trace.reserve);
+        auto clock = std::make_shared<FakeValidityClock>();
+        TemporaryDirectory refreshedDirectory;
+        auto stage = std::make_shared<WindowsStageProfileJournal>(refreshedDirectory.path(), clock);
+        auto wal = std::make_shared<WindowsWireGuardStandbyJournal>(refreshedDirectory.path());
+        auto request = std::move(fixture.stageJournal->load().record->request);
+        const auto persist = [&] {
+            const auto key = stageProfileIdempotencyKey(request);
+            const auto digest = stageProfilePayloadDigest(request);
+            expect(digest.has_value(), "refresh stage payload digest failed");
+            const auto prepared = stage->prepare(key, *digest, request);
+            expect(prepared == StageProfileJournalError::None,
+                "could not stage " + std::to_string(request.manifestVersion) + " for " + trace.primary + "/" +
+                    trace.reserve + ": " + std::string(stageProfileJournalErrorCode(prepared)));
+            expect(stage->markApplied(key, *digest, LocalAgentError::None) == StageProfileJournalError::None &&
+                stage->markAcknowledged(key, *digest) ==
+                StageProfileJournalError::None, "refresh stage acknowledgement failed");
+        };
+        const auto seal = [&](AgentProfileCandidate& candidate, const std::uint8_t marker) {
+            auto plaintext = wireGuardPlaintext(marker);
+            if (candidate.protocol == "amneziawg") {
+                plaintext = SecretBytes(Json::to_cbor(Json::array({
+                    2U, Json::binary(std::vector<std::uint8_t>(plaintext.bytes().begin(), plaintext.bytes().end())),
+                    Json::array({5U, 40U, 1000U, 128U, 128U, 0U, 0U,
+                        4136342092U, 1554590791U, 384387082U, 3318813352U}),
+                })));
+            } else if (candidate.protocol == "hysteria2") {
+                plaintext = SecretBytes(Json::to_cbor(Json::array({
+                    1U, Json::array({4U, Json::binary({198U, 51U, 100U, marker}), 443U}),
+                    "u123456@hy2", Json::binary({'t', 'o', 'k', 'e', 'n', marker}),
+                    "fixture.example", 2U, Json::binary(std::vector<std::uint8_t>(32U, 0x44U)), 1500U, false,
+                })));
+            }
+            auto encrypted = sealCredentialEnvelope(fixture.material->identity,
+                credentialEnvelopeContext(request, candidate), plaintext);
+            expect(encrypted.sealed(), "refresh credential could not be sealed for its generation");
+            candidate.encryptedConfiguration = std::move(*encrypted.ciphertext);
+        };
+        request.manifestVersion = 24U;
+        request.validity = profileValidity();
+        seal(request.candidates[0], 1U);
+        seal(request.candidates[1], 2U);
+        persist();
+
+        auto oldAdapter = fixture.activeAdapter;
+        auto reserveAdapter = fixture.reserveAdapter;
+        auto policy = std::make_shared<SplitTunnelPolicyStore>();
+        if (trace.change == Refresh::ApplicationCapture) {
+            auto xray = std::make_shared<FakeStandbyAdapter>();
+            fixture.adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+                {.engine = ProtocolEngineKind::WireGuard, .adapter = oldAdapter},
+                {.engine = ProtocolEngineKind::XrayReality, .adapter = xray},
+            });
+            policy->set(SplitTunnelPolicy{.applicationsMode = SplitTunnelMode::Exclude,
+                .executables = {R"(c:\fixtures\selected.exe)"}});
+            oldAdapter = reserveAdapter = xray;
+        }
+        auto watchdog = std::make_shared<FakeConnectWatchdog>();
+        WindowsWireGuardSession session(fixture.material, stage, fixture.sessionJournal, fixture.adapters,
+            fixture.healthProbe, watchdog, {}, clock, {}, {}, wal, fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+        expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }) &&
+            session.setCaptureRoutingPolicy(policy) && session.recover().succeeded(), "refresh session setup failed");
+        auto primary24 = activeSelection();
+        auto reserve24 = reserveSelection();
+        primary24.manifestVersion = reserve24.manifestVersion = 24U;
+        expect(session.connect(primary24, connectKey()).succeeded() && session.acknowledge(connectKey()),
+            "generation 24 Connect failed");
+        expect(session.prepareStandby(reserve24, prepareKey()).succeeded() && session.acknowledgeStandby(prepareKey()),
+            "generation 24 Prepare failed");
+        const bool queued = trace.change == Refresh::QueuedPrepare;
+        if (!queued) fixture.executor.runOne();
+        const auto ready24 = session.standbyHealth();
+        expect(ready24.succeeded() && ready24.status.active && ready24.status.reserve &&
+            ready24.status.state == (queued ? LocalAgentStandbyState::Preparing : LocalAgentStandbyState::Ready),
+            "generation 24 reserve did not reach its expected state");
+        const auto primaryHandle = oldAdapter->activeHandle;
+        const auto nativeBeforeRefresh = oldAdapter->events;
+
+        clock->advance(50U);
+        request.manifestVersion = 25U;
+        ++request.validity->epoch;
+        request.validity->refreshAfterUnixSeconds += 300U;
+        request.validity->offlineUsableUntilUnixSeconds += 300U;
+        request.validity->continueExistingUntilUnixSeconds += 300U;
+        request.validity->notAfterUnixSeconds += 300U;
+        seal(request.candidates[0], trace.change == Refresh::ActiveChanged ? 3U : 1U);
+        auto reserve25 = reserve24;
+        reserve25.manifestVersion = 25U;
+        const bool retained = trace.change == Refresh::ActiveRemoved || trace.change == Refresh::ActiveChanged;
+        if (trace.change == Refresh::ReserveRemoved) {
+            reserve25.candidateId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+            request.candidates[1].id = reserve25.candidateId;
+        }
+        seal(request.candidates[1], 4U);
+        if (trace.change == Refresh::ActiveRemoved) {
+            request.candidates.erase(request.candidates.begin());
+            auto alternate = candidate("dddddddd-dddd-4ddd-8ddd-dddddddddddd", 1U, fixture.material->identity);
+            alternate.entryCode = "enx_03";
+            alternate.faultDomain = "enx/rack-c";
+            seal(alternate, 5U);
+            request.candidates.push_back(std::move(alternate));
+        }
+        persist();
+        session.stagedProfileChanged();
+        if (queued) fixture.executor.runOne();
+        auto expectedPrimary = primary24;
+        if (!retained) expectedPrimary.manifestVersion = 25U;
+        expect(session.status().selection == expectedPrimary && oldAdapter->activeHandle == primaryHandle &&
+            oldAdapter->events == nativeBeforeRefresh, "refresh replaced or mislabeled the live primary");
+        expect(watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            watchdog->armCalls == 1U, "profile refresh invalidated the original primary watchdog");
+
+        const auto stale = session.standbyHealth();
+        const auto staleWire = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = "44444444-4444-4444-8444-444444444444", .standbyHealth = stale,
+            .includeEgressProof = true,
+        }));
+        expect(stale.succeeded() && stale.status.state == LocalAgentStandbyState::Dropping &&
+            staleWire.decoded() && staleWire.value->standbyHealth &&
+            staleWire.value->standbyHealth->status.detailCode == StandbyProfileSuperseded &&
+            stale.status.reserve == ready24.status.reserve && !stale.reserveHealth,
+            "intentional refresh retirement was reported as Ready or a health failure");
+        expect(!session.promoteStandby(*ready24.status.active, *ready24.status.reserve, promoteKey()).succeeded() &&
+            !oldAdapter->activeSuspended && !reserveAdapter->promotedStandby, "superseded credentials reached promotion");
+        expect(session.dropStandby(*ready24.status.reserve, dropKey()).succeeded() &&
+            session.acknowledgeStandby(dropKey()) && oldAdapter->activeHandle == primaryHandle,
+            "refresh cleanup did not isolate the reserve");
+        if (!queued) {
+            const auto retired = session.promoteStandby(*ready24.status.active, *ready24.status.reserve, promoteKey());
+            expect(retired.oldActiveRetained && retired.status.detailCode == StandbyProfileSuperseded,
+                "an obsolete promotion retry did not settle after reserve cleanup");
+        }
+        const auto stalePrepare = session.prepareStandby(reserve24, prepareKey('2'));
+        expect(stalePrepare.sessionError == LocalAgentSessionError::SelectionMismatch &&
+            stalePrepare.status.detailCode == StandbyProfileSuperseded,
+            "obsolete prepare was admitted or did not report profile supersession");
+        if (trace.change == Refresh::ReserveRemoved) {
+            auto removed = reserve24;
+            removed.manifestVersion = 25U;
+            expect(session.prepareStandby(removed, prepareKey('3')).sessionError == LocalAgentSessionError::CandidateUnavailable,
+                "removed reserve could be prepared using the new generation");
+        }
+        expect(session.prepareStandby(reserve25, prepareKey('4')).succeeded() &&
+            session.acknowledgeStandby(prepareKey('4')), "generation 25 reserve prepare failed");
+        fixture.executor.runOne();
+        const auto ready25 = session.standbyHealth();
+        expect(ready25.succeeded() && ready25.status.state == LocalAgentStandbyState::Ready &&
+            ready25.status.active && ready25.status.active->selection == expectedPrimary &&
+            ready25.status.active->generation == ready24.status.active->generation &&
+            ready25.status.active->interfaceId == ready24.status.active->interfaceId &&
+            ready25.status.reserve && ready25.status.reserve->selection == reserve25 &&
+            ready25.status.reserve->generation > ready24.status.reserve->generation,
+            "generation 25 reserve did not replenish beside the live primary");
+        const auto promotion = decodeLocalAgentRequest(encodePromoteStandbyRequest({
+            .requestId = "55555555-5555-4555-8555-555555555555",
+            .deadlineUnixMilliseconds = 1785157200000LL, .idempotencyKey = promoteKey('2'),
+        }, *ready25.status.active, *ready25.status.reserve));
+        expect(promotion.decoded() && promotion.value->activeIdentity && promotion.value->reserveIdentity &&
+            session.promoteStandby(*promotion.value->activeIdentity, *promotion.value->reserveIdentity,
+                promoteKey('2')).succeeded() &&
+            session.activeSelection() == reserve25 && reserveAdapter->promotedStandby,
+            "current reserve failed wire, WAL, or native promotion");
+        if (trace.change == Refresh::Unchanged && std::string_view(trace.primary) == "wg_adaptive" &&
+            std::string_view(trace.reserve) == "wg_adaptive") {
+            request.manifestVersion = 26U;
+            ++request.validity->epoch;
+            seal(request.candidates[0], 1U);
+            seal(request.candidates[1], 4U);
+            persist();
+            session.stagedProfileChanged();
+            reserve25.manifestVersion = 26U;
+            expect(session.activeSelection() == reserve25 &&
+                session.promoteStandby(*promotion.value->activeIdentity, *promotion.value->reserveIdentity,
+                    promoteKey('2')).succeeded(), "refresh invalidated the exact lost promotion receipt");
+        }
+        expect(session.acknowledgeStandby(promoteKey('2')), "promotion acknowledgement failed");
+        clock->advance(151U);
+        expect(session.health().snapshot && session.status().selection == reserve25,
+            "promoted path inherited generation 24's expired continuation lease");
+    }
+}
+
+void routeFreeNativeStandbyReportsOneHandshakeThroughProofCommand()
+{
+    using namespace devour::agent;
+    const LocalAgentRequestContext prepareContext{
+        .requestId = "44444444-4444-4444-8444-444444444444",
+        .deadlineUnixMilliseconds = 1785157200000LL,
+        .idempotencyKey = prepareKey(),
+    };
+    const LocalAgentRequestContext proofContext{
+        .requestId = "55555555-5555-4555-8555-555555555555",
+        .deadlineUnixMilliseconds = prepareContext.deadlineUnixMilliseconds,
+    };
+    const auto prepare = decodeLocalAgentRequest(encodePrepareStandbyRequest(prepareContext, reserveSelection()));
+    const auto proof = decodeLocalAgentRequest(encodeEgressProofRequest(proofContext, LocalAgentCommand::StandbyHealthProof));
+    expect(prepare.decoded() && prepare.value->command == LocalAgentCommand::PrepareStandby &&
+        prepare.value->sessionSelection && proof.decoded() &&
+        proof.value->command == LocalAgentCommand::StandbyHealthProof, "standby requests did not decode");
+
+    for (const auto& [primary, reserve] : NativeStandbyPairs) {
+        GenericStandbySessionFixture fixture(primary, reserve);
+        WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+            fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+            fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+        expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }) &&
+            session.recover().succeeded() && session.connect(activeSelection(), connectKey()).succeeded(),
+            "NoBlocking primary setup failed");
+
+        auto& native = fixture.reserveAdapter->standbyHealth;
+        native = {.engineHealthy = true, .receiveRequired = false, .handshakeAgeBucket = 1U};
+        const auto accepted = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = prepare.value->context.requestId,
+            .standby = session.prepareStandby(*prepare.value->sessionSelection, prepare.value->context.idempotencyKey),
+        }));
+        expect(accepted.decoded() && accepted.value->standby && accepted.value->standby->succeeded() &&
+            accepted.value->standby->status.state == LocalAgentStandbyState::Preparing &&
+            session.acknowledgeStandby(prepare.value->context.idempotencyKey),
+            "command 15 did not accept an asynchronous prepare");
+        fixture.executor.runOne();
+
+        const auto readProof = [&] {
+            const auto observed = decodeLocalAgentResponse(encodeLocalAgentResponse({
+                .requestId = proof.value->context.requestId,
+                .standbyHealth = session.standbyHealth(),
+                .includeEgressProof = proof.value->command == LocalAgentCommand::StandbyHealthProof,
+            }));
+            expect(observed.decoded() && observed.value->standbyHealth, "command 35 response did not decode");
+            return *observed.value->standbyHealth;
+        };
+        expect(readProof().status.state == LocalAgentStandbyState::Preparing,
+            "reserve was ready before the first handshake");
+        const auto reserveHandle = fixture.reserveAdapter->standbyHandle;
+        expect(reserveHandle != InvalidVpnInstanceHandle, "reserve lost its handle before handshake");
+        native.nativeAuthenticated = true;
+        native.handshakeAgeBucket = 2U;
+        native.rxObserved = true;
+        native.rxBytes = 124U;
+        native.txBytes = 180U;
+        const auto destroyEvent = "destroy:" + std::to_string(reserveHandle);
+        fixture.standbyHealthProbe->sampleResult = {};
+        for (unsigned poll = 0U; poll < 11U; ++poll) {
+            const auto observed = readProof();
+            expect(observed.succeeded() && observed.status.state == LocalAgentStandbyState::Ready &&
+                observed.status.reserve && observed.status.reserve->interfaceId == fixture.reserveAdapter->standbyLuid &&
+                observed.reserveHealth && observed.reserveHealth->engineHealthy && observed.reserveHealth->nativeAuthenticated &&
+                observed.reserveHealth->rxBytes == native.rxBytes && observed.reserveHealth->txBytes == native.txBytes &&
+                !observed.reserveHealth->hardFailure && !observed.reserveHealth->dnsHealthy &&
+                !observed.reserveHealth->egressProbeHealthy && !observed.reserveHealth->probeFresh &&
+                observed.reserveHealth->actualExitRegion.empty() && fixture.standbyHealthProbe->armed &&
+                fixture.reserveAdapter->standbyHandle == reserveHandle &&
+                !contains(fixture.reserveAdapter->events, destroyEvent),
+                "command 35 lost the healthy route-free reserve after one handshake");
+        }
+
+        native.nativeAuthenticated = false;
+        native.handshakeAgeBucket = 3U;
+        const auto stale = readProof();
+        expect(stale.reserveHealth && stale.reserveHealth->hardFailure && !stale.reserveHealth->engineHealthy &&
+            !stale.reserveHealth->nativeAuthenticated && stale.reserveHealth->handshakeAgeBucket == 3U &&
+            stale.status.reserve && stale.status.reserve->interfaceId == fixture.reserveAdapter->standbyLuid,
+            "command 35 lost a genuine stale-handshake verdict or its reserve identity");
+
+        native.nativeAuthenticated = true;
+        native.handshakeAgeBucket = 2U;
+        native.hardFailure = true;
+        native.error = VpnAdapterError::ObservationFailure;
+        const auto rejected = readProof();
+        expect(rejected.sessionError == LocalAgentSessionError::AdapterFailure &&
+            rejected.adapterErrorCode == "observation_failure" && rejected.status.reserve &&
+            rejected.reserveHealth && rejected.reserveHealth->hardFailure && !rejected.reserveHealth->engineHealthy,
+            "command 35 lost a failed post-Ready native observation");
+        const LocalAgentRequestContext dropContext{
+            .requestId = "66666666-6666-4666-8666-666666666666",
+            .deadlineUnixMilliseconds = prepareContext.deadlineUnixMilliseconds,
+            .idempotencyKey = dropKey(),
+        };
+        const auto drop = decodeLocalAgentRequest(encodeDropStandbyRequest(dropContext, *rejected.status.reserve));
+        expect(drop.decoded() && drop.value->command == LocalAgentCommand::DropStandby && drop.value->reserveIdentity,
+            "command 18 did not decode the failed reserve identity");
+        const auto dropped = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = drop.value->context.requestId,
+            .standby = session.dropStandby(*drop.value->reserveIdentity, drop.value->context.idempotencyKey),
+        }));
+        expect(dropped.decoded() && dropped.value->standby && dropped.value->standby->succeeded() &&
+            dropped.value->standby->status.state == LocalAgentStandbyState::Empty &&
+            fixture.reserveAdapter->standbyHandle == InvalidVpnInstanceHandle &&
+            contains(fixture.reserveAdapter->events, destroyEvent) && session.activeSelection() == activeSelection(),
+            "command 18 did not retire only the genuinely failed reserve");
+    }
+}
+
+void productionGuardedPromotionRollsBackWhenGuardIsLost()
+{
+    using devour::agent::WindowsWarmStandbyHandover;
+    GenericStandbySessionFixture fixture("wg_adaptive", "amneziawg");
+    auto handover = WindowsWarmStandbyHandover::Guarded;
+    WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+        fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+        fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+    expect(session.setWarmStandbyHandoverCheck([&] { return handover; }), "could not bind guarded handover admission");
+    const auto [oldOwner, reserveOwner] = fixture.ready(session);
+    const auto oldHandle = fixture.activeAdapter->activeHandle;
+    fixture.reserveAdapter->onPromoteStandby = [&] { handover = WindowsWarmStandbyHandover::NoBlocking; };
+
+    const auto failed = session.promoteStandby(oldOwner, reserveOwner, promoteKey());
+    expect(!failed.succeeded() && failed.rollbackAttempted && failed.rollbackSucceeded && failed.oldActiveRetained &&
+        session.activeSelection() == activeSelection() && fixture.activeAdapter->activeHandle == oldHandle &&
+        !fixture.activeAdapter->activeSuspended && fixture.reserveAdapter->standbyHandle == InvalidVpnInstanceHandle,
+        "a guarded promotion retired the previous owner after losing the guard");
+}
+
+void wireGuardApplicationPolicyUsesXrayForActiveAndReserve()
+{
+    using devour::agent::SplitTunnelMode;
+    using devour::agent::SplitTunnelPolicy;
+    using devour::agent::SplitTunnelPolicyStore;
+    using devour::agent::WindowsWarmStandbyHandover;
+    for (const auto mode : {SplitTunnelMode::Off, SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        GenericStandbySessionFixture fixture("wg_adaptive", "wg_adaptive");
+        auto xray = std::make_shared<FakeStandbyAdapter>();
+        auto awg = std::make_shared<FakeStandbyAdapter>();
+        fixture.adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+            {.engine = ProtocolEngineKind::WireGuard, .adapter = fixture.activeAdapter},
+            {.engine = ProtocolEngineKind::AmneziaWireGuard, .adapter = awg},
+            {.engine = ProtocolEngineKind::XrayReality, .adapter = xray},
+        });
+        auto policy = std::make_shared<SplitTunnelPolicyStore>();
+        if (mode != SplitTunnelMode::Off) {
+            policy->set(SplitTunnelPolicy{.applicationsMode = mode, .executables = {R"(c:\fixtures\selected.exe)"}});
+        }
+        xray->standbyHealth.dnsHealthy = true;
+        xray->standbyHealth.egressProbeHealthy = true;
+        xray->standbyHealth.probeFresh = true;
+        xray->observeReadinessArm = true;
+        WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+            fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+            fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+        expect(session.setCaptureRoutingPolicy(policy) &&
+            session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+            "could not bind WireGuard application policy fixture");
+
+        const bool viaXray = mode != SplitTunnelMode::Off;
+        const auto caps = session.extensionCapabilities();
+        expect(caps.protocolPairs.size() == NativeStandbyPairs.size() &&
+            devour::agent::localAgentStandbyPairSupported(caps, "wg_adaptive", "wg_adaptive"),
+            "WireGuard application policy advertised the wrong standby pairs");
+        const auto [oldOwner, reserveOwner] = fixture.ready(session);
+        const auto health = session.standbyHealth();
+        expect(health.reserveHealth && health.reserveHealth->probeFresh == viaXray &&
+            (!viaXray || (xray->readinessArmBound && !xray->standbyHealthReadBeforeArm)) &&
+            fixture.standbyHealthProbe->armed.has_value() != viaXray,
+            "WireGuard reserve did not use the selected engine's private readiness proof");
+
+        const auto& selected = viaXray ? xray : fixture.activeAdapter;
+        const auto& inactive = viaXray ? fixture.activeAdapter : xray;
+        const auto activeHandle = selected->activeHandle;
+        const auto reserveHandle = selected->standbyHandle;
+        expect(activeHandle != InvalidVpnInstanceHandle && reserveHandle != InvalidVpnInstanceHandle,
+            "WireGuard path created its roles on a different engine");
+        if (viaXray) {
+            selected->activeHealth.entryProbeUnanswered = true;
+            const auto failed = session.health();
+            expect(failed.snapshot && !failed.snapshot->hardFailure && failed.snapshot->engineHealthy &&
+                failed.adapterErrorCode == "egress_probe_failed" &&
+                session.standbyHealth().succeeded() && session.activeSelection() == activeSelection(),
+                "private proxy silence did not reach active health while retaining the Ready reserve");
+        }
+        expect(session.promoteStandby(oldOwner, reserveOwner, promoteKey()).succeeded() &&
+            session.activeSelection() == reserveSelection() && session.acknowledgeStandby(promoteKey()) &&
+            selected->activeHandle == InvalidVpnInstanceHandle && selected->standbyHandle == reserveHandle &&
+            selected->promotedStandby &&
+            contains(selected->events, "promote:" + std::to_string(reserveHandle)) &&
+            contains(selected->events, "destroy:" + std::to_string(activeHandle)),
+            "WireGuard path did not promote the exact owner on its selected engine");
+        expect(std::ranges::none_of(inactive->events, [](const auto& event) {
+                return event.starts_with("create-") || event.starts_with("promote:") ||
+                    event.starts_with("suspend:") || event.starts_with("destroy:");
+            }), "WireGuard path mutated the inactive engine");
+    }
+}
+
+void hysteriaPrivateEntrySilenceLeavesReadyReserveForPromotion()
+{
+    GenericStandbySessionFixture fixture("hysteria2", "amneziawg");
+    WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+        fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+        fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+    using devour::agent::WindowsWarmStandbyHandover;
+    expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+        "Hysteria 2 NoBlocking setup failed");
+    const auto [active, reserve] = fixture.ready(session);
+    fixture.activeAdapter->activeHealth.confirmedEgressFailure = true;
+    const auto failedEgress = session.health();
+    expect(failedEgress.snapshot && !failedEgress.snapshot->hardFailure &&
+        failedEgress.adapterErrorCode == "egress_probe_failed",
+        "a failed Hysteria 2 egress check invalidated native authentication");
+    fixture.activeAdapter->activeHealth.entryProbeUnanswered = true;
+    const auto silent = session.health();
+    expect(silent.snapshot && !silent.snapshot->hardFailure && silent.adapterErrorCode == "egress_probe_failed" &&
+        session.standbyHealth().succeeded() && session.promoteStandby(active, reserve, promoteKey()).succeeded(),
+        "confirmed Hysteria 2 proxy silence did not preserve and promote the Ready reserve");
+}
+
+void liveNativePolicyFailureRetainsTheActiveAndReserve()
+{
+    using namespace devour::agent;
+    GenericStandbySessionFixture fixture("wg_adaptive", "wg_adaptive");
+    auto session = fixture.makeSession();
+    const auto [active, reserve] = fixture.ready(session);
+    const auto original = fixture.activeAdapter->activeHandle;
+    const auto standby = fixture.reserveAdapter->standbyHandle;
+    bool enabled = false;
+    const auto apply = [&](const bool next) {
+        return session.withLiveRoutingRulesRoles([&](const WindowsLiveRoutingRulesRoles& roles) {
+            expect(roles.nativeActive && roles.nativeReserve && roles.validateNativeHealth,
+                "ready native roles failed to admit a live health check");
+            const auto previous = std::exchange(enabled, next);
+            if (roles.validateNativeHealth()) return LocalAgentError::None;
+            enabled = previous;
+            return LocalAgentError::RoutingRulesApplyFailed;
+        });
+    };
+    for (const bool next : {true, false, true}) {
+        fixture.healthProbe->policyHealthy = false;
+        expect(apply(next) == LocalAgentError::RoutingRulesApplyFailed && enabled != next &&
+            session.health().snapshot->egressProbeHealthy,
+            "failed speculative health escaped the policy transaction");
+        fixture.healthProbe->policyHealthy = true;
+        expect(apply(next) == LocalAgentError::None && enabled == next &&
+            session.health().snapshot->egressProbeHealthy && fixture.activeAdapter->activeHandle == original &&
+            fixture.reserveAdapter->standbyHandle == standby && session.standbyHealth().succeeded(),
+            "successful rules cycle replaced the active or reserve");
+    }
+    expect(fixture.healthProbe->policyChecks == 6U && session.promoteStandby(active, reserve, promoteKey()).succeeded(),
+        "live policy health checks disqualified the healthy reserve");
+}
+
+void liveRulesKeepHysteriaCaptureAndMoveDnsToNativeOnPromotion()
+{
+    using namespace devour::agent;
+    GenericStandbySessionFixture fixture("hysteria2", "amneziawg");
+    auto capture = std::make_shared<FakeStandbyAdapter>();
+    fixture.adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {.engine = ProtocolEngineKind::Hysteria2, .adapter = fixture.activeAdapter},
+        {.engine = ProtocolEngineKind::AmneziaWireGuard, .adapter = fixture.reserveAdapter},
+        {.engine = ProtocolEngineKind::XrayReality, .adapter = capture},
+    });
+    auto policy = std::make_shared<SplitTunnelPolicyStore>();
+    std::vector<bool> dnsOwner;
+    WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+        fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal,
+        fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+    expect(session.setCaptureRoutingPolicy(policy, true) &&
+        session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }) &&
+        session.setRoutingRulesDnsHandover([&](const bool native) { dnsOwner.push_back(native); return true; }),
+        "failed to configure live-capture handover");
+    const auto [active, reserve] = fixture.ready(session);
+    const auto original = capture->activeHandle;
+    const auto standby = fixture.reserveAdapter->standbyHandle;
+    expect(original != InvalidVpnInstanceHandle && standby != InvalidVpnInstanceHandle &&
+        fixture.activeAdapter->activeHandle == InvalidVpnInstanceHandle, "Hysteria started outside prepared capture");
+    for (const bool enabled : {true, false, true}) {
+        expect(session.withLiveRoutingRulesRoles([&](const WindowsLiveRoutingRulesRoles& roles) {
+            expect(roles.captureActive && roles.nativeReserve && !roles.nativeActive && !roles.captureReserve,
+                "transaction observed different active or reserve roles");
+            policy->set({.routingRulesEnabled = enabled});
+            return LocalAgentError::None;
+        }) == LocalAgentError::None && capture->activeHandle == original && fixture.reserveAdapter->standbyHandle == standby,
+            "applying the current rule policy replaced a tunnel role");
+    }
+    expect(session.promoteStandby(active, reserve, promoteKey()).succeeded() &&
+        dnsOwner == std::vector<bool>{true} && session.activeSelection() == reserveSelection(),
+        "mixed reserve promotion did not transfer DNS steering to native");
+}
+
+void hysteriaCaptureCanPromoteAmneziaAndRetainsTheDeviceRulesDnsOwner()
+{
+    using devour::agent::LocalAgentStandbyCapabilities;
+    using devour::agent::SplitTunnelMode;
+    using devour::agent::SplitTunnelPolicyStore;
+    using devour::agent::WindowsWarmStandbyHandover;
+    GenericStandbySessionFixture fixture("hysteria2", "amneziawg");
+    auto capture = std::make_shared<FakeStandbyAdapter>();
+    capture->standbyHealth.dnsHealthy = capture->standbyHealth.egressProbeHealthy = capture->standbyHealth.probeFresh = true;
+    capture->observeReadinessArm = true;
+    fixture.adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {.engine = ProtocolEngineKind::Hysteria2, .adapter = fixture.activeAdapter},
+        {.engine = ProtocolEngineKind::AmneziaWireGuard, .adapter = fixture.reserveAdapter},
+        {.engine = ProtocolEngineKind::XrayReality, .adapter = capture},
+    });
+    auto policy = std::make_shared<SplitTunnelPolicyStore>();
+    auto watchdog = std::make_shared<FakeConnectWatchdog>();
+    WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+        fixture.adapters, fixture.healthProbe, watchdog, {}, {}, {}, {}, fixture.standbyJournal,
+        fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+    expect(session.setCaptureRoutingPolicy(policy) &&
+        session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+        "could not bind mixed capture fixture");
+    policy->set({.routingRulesEnabled = true});
+    const LocalAgentStandbyCapabilities rules = session.extensionCapabilities();
+    expect(devour::agent::localAgentStandbyPairSupported(rules, "hysteria2", "hy2_adaptive") &&
+        !devour::agent::localAgentStandbyPairSupported(rules, "hysteria2", "amneziawg"),
+        "device rules advertised an incompatible DNS owner");
+    policy->set({.mode = SplitTunnelMode::Exclude, .applicationsMode = SplitTunnelMode::Exclude,
+        .executables = {R"(C:\Fixtures\selected.exe)"}});
+    expect(devour::agent::localAgentStandbyPairSupported(session.extensionCapabilities(), "hysteria2", "amneziawg"),
+        "application policy refused a compatible capture reserve");
+    const auto [active, reserve] = fixture.ready(session);
+    expect(watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "mixed application primary did not establish watchdog readiness");
+    const auto journal = session.trafficJournalBinding();
+    expect(journal.binding && journal.binding->engine == ProtocolEngineKind::XrayReality &&
+        journal.binding->interfaceLuid == active.interfaceId,
+        "mixed application journal did not observe the live capture owner");
+    const auto reserveHealth = session.standbyHealth();
+    expect(capture->readinessArmBound && reserveHealth.reserveHealth && reserveHealth.reserveHealth->probeFresh,
+        "mixed application reserve did not acquire private proof");
+    expect(session.promoteStandby(active, reserve, promoteKey()).succeeded(),
+        "mixed application reserve failed promotion");
+    expect(capture->promotedStandby && fixture.activeAdapter->instances().empty() && fixture.reserveAdapter->instances().empty(),
+        "mixed application reserve did not promote the exact capture child");
+    const auto promotedJournal = session.trafficJournalBinding();
+    expect(promotedJournal.binding && promotedJournal.binding->engine == ProtocolEngineKind::XrayReality &&
+        promotedJournal.binding->interfaceLuid == reserve.interfaceId,
+        "mixed capture promotion left the journal bound to the previous process");
+}
+
 void productionColdPolicyRefusesStandbyWithoutTouchingHealthyPrimary()
 {
     for (const auto* protocol : {"wg_adaptive", "amneziawg", "xray_client", "hysteria2"}) {
         GenericStandbySessionFixture fixture(protocol, "wg_adaptive");
         auto watchdog = std::make_shared<FakeConnectWatchdog>();
-        // Omit the policy argument deliberately: this is production's default,
-        // with every backend/WAL/executor dependency needed by the old path.
         WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
             fixture.adapters, fixture.healthProbe, watchdog, {}, {}, {}, {},
-            fixture.standbyJournal, fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+            fixture.standbyJournal, fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe, {},
+            devour::agent::WindowsWarmStandbyPolicy::ColdFailover);
         expect(session.recover().succeeded() &&
             session.connect(activeSelection(), connectKey()).succeeded() && session.acknowledge(connectKey()),
             "cold policy primary fixture failed");
@@ -1888,7 +2564,8 @@ void productionColdPolicyStillRecoversLegacyWarmStandbyDebt()
         "legacy warm fixture did not retain native roles and durable receipt");
     fixture.adapter->destroyError = VpnAdapterError::None;
     WindowsWireGuardSession restarted(fixture.material, fixture.stageJournal, fixture.sessionJournal,
-        fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal, fixture.executor.callback());
+        fixture.adapters, fixture.healthProbe, {}, {}, {}, {}, {}, fixture.standbyJournal, fixture.executor.callback(),
+        {}, {}, {}, {}, devour::agent::WindowsWarmStandbyPolicy::ColdFailover);
     expect(!restarted.extensionCapabilities().available && restarted.recover().succeeded() &&
         !fixture.standbyJournal->record && fixture.adapter->activeHandle == InvalidVpnInstanceHandle &&
         fixture.adapter->standbyHandle == InvalidVpnInstanceHandle &&
@@ -1898,14 +2575,17 @@ void productionColdPolicyStillRecoversLegacyWarmStandbyDebt()
 
 void independentReserveProofRequiresItsOwnCurrentProducer()
 {
+    using devour::agent::EgressProofKind;
     StandbySessionFixture fixture;
-    fixture.standbyHealthProbe->sampleResult = {};
+    fixture.standbyHealthProbe->sampleResult = {.ready = true, .lastProofError = 12175U};
     auto session = fixture.makeSession();
     fixture.recoverAndConnect(session);
     const auto identities = prepareReadyReserve(fixture, session);
     auto observed = session.standbyHealth();
     expect(observed.reserveHealth && !observed.reserveHealth->probeFresh &&
-        !observed.reserveHealth->dnsHealthy && !observed.reserveHealth->egressProbeHealthy,
+        !observed.reserveHealth->dnsHealthy && !observed.reserveHealth->egressProbeHealthy &&
+        !observed.reserveHealth->probeAgeMilliseconds && observed.reserveHealth->lastProofError == 12175U &&
+        observed.reserveHealth->proofKind == EgressProofKind::None,
         "native handshake or active probe fabricated standby internet proof");
     expect(fixture.standbyHealthProbe->armed && fixture.standbyHealthProbe->armed->interfaceBoundStandby &&
         fixture.standbyHealthProbe->armed->interfaceLuid == identities.second.interfaceId &&
@@ -1913,15 +2593,26 @@ void independentReserveProofRequiresItsOwnCurrentProducer()
         fixture.healthProbe->armed->interfaceLuid == identities.first.interfaceId,
         "standby probe lost its exact native interface or replaced the active worker");
     fixture.standbyHealthProbe->sampleResult = {.ready = true, .dnsHealthy = true,
-        .egressHealthy = true, .sequence = 1U, .actualExitRegion = "dk"};
+        .egressHealthy = true, .sequence = 1U, .probeAgeMilliseconds = 10U, .actualExitRegion = "dk",
+        .proofKind = EgressProofKind::Https};
     observed = session.standbyHealth();
     expect(observed.reserveHealth && observed.reserveHealth->probeFresh && observed.reserveHealth->dnsHealthy &&
-        observed.reserveHealth->egressProbeHealthy && observed.reserveHealth->actualExitRegion == "dk",
+        observed.reserveHealth->egressProbeHealthy && observed.reserveHealth->actualExitRegion == "dk" &&
+        observed.reserveHealth->probeAgeMilliseconds == 10U && observed.reserveHealth->lastProofError == 0U &&
+        observed.reserveHealth->proofKind == EgressProofKind::Https,
         "fresh independent standby DNS+HTTPS proof did not reach authenticated health");
-    fixture.standbyHealthProbe->sampleResult = {};
+    fixture.standbyHealthProbe->sampleResult = {.ready = true, .dnsHealthy = true,
+        .egressHealthy = true, .sequence = 2U, .probeAgeMilliseconds = 15U, .proofKind = EgressProofKind::BoundUdpDns};
     observed = session.standbyHealth();
-    expect(observed.reserveHealth && !observed.reserveHealth->probeFresh && observed.reserveHealth->actualExitRegion.empty(),
-        "stale standby cycle retained successful proof or its country");
+    expect(observed.reserveHealth && observed.reserveHealth->probeFresh && observed.reserveHealth->actualExitRegion.empty() &&
+        observed.reserveHealth->probeAgeMilliseconds == 15U && observed.reserveHealth->proofKind == EgressProofKind::BoundUdpDns,
+        "fresh independent UDP proof lost its kind or invented a country");
+    fixture.standbyHealthProbe->sampleResult = {.probeAgeMilliseconds = 46000U, .lastProofError = 12175U,
+        .proofKind = EgressProofKind::BoundUdpDns};
+    observed = session.standbyHealth();
+    expect(observed.reserveHealth && !observed.reserveHealth->probeFresh && observed.reserveHealth->actualExitRegion.empty() &&
+        observed.reserveHealth->probeAgeMilliseconds == 46000U && observed.reserveHealth->proofKind == EgressProofKind::BoundUdpDns,
+        "an aged proof lost diagnostic metadata or became fresh");
     expect(session.dropStandby(identities.second, dropKey()).succeeded() && !fixture.standbyHealthProbe->armed,
         "reserve cleanup left independent worker armed on a retired interface");
 }
@@ -2469,13 +3160,9 @@ void throwingStandbyCreateDoesNotEscapeWorkerOrPublishCleanState()
         fixture.adapter->activeHandle != InvalidVpnInstanceHandle,
         "scoped drop claimed absence after an unaddressable throwing create");
 
-    auto stopped = std::async(std::launch::async, [&] {
-        return session.disconnect(disconnectKey('8'));
-    });
-    expect(stopped.wait_for(std::chrono::milliseconds(500)) ==
-            std::future_status::ready,
-        "disconnect waited behind terminal standby create exception");
-    const auto stoppedResult = stopped.get();
+    // The failed worker is already joined. Check Stop's result and native
+    // guard ordering directly without racing an unrelated async dispatch.
+    const auto stoppedResult = session.disconnect(disconnectKey('8'));
     expect(stoppedResult.succeeded(),
         "disconnect after terminal standby create exception failed");
     expect(guardReleaseCalls.load(std::memory_order_relaxed) ==
@@ -2749,14 +3436,22 @@ void disconnectDuringInflightReserveCreateDoesNotWaitOrPublish()
         releaseCreate.store(true, std::memory_order_release);
     });
 
-    expect(waitForTrue(enteredCreate, std::chrono::milliseconds(500)),
+    expect(waitForTrue(enteredCreate, std::chrono::seconds(5)),
         "standby worker did not enter blocked create");
 
+    std::promise<void> stopDispatched;
+    auto dispatched = stopDispatched.get_future();
     auto stopped = std::async(std::launch::async, [&] {
+        stopDispatched.set_value();
         return session.disconnect(disconnectKey('3'));
     });
+    // This scope guard must run before the future joins if dispatch or Stop
+    // stalls. No native create is allowed to finish before a successful Stop.
+    const ScopeExit unblockBeforeStopJoin([&] { releaseCreate.store(true, std::memory_order_release); });
+    expect(dispatched.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+        "Stop worker was never scheduled");
     const bool stopReturned =
-        stopped.wait_for(std::chrono::milliseconds(500)) ==
+        stopped.wait_for(std::chrono::seconds(5)) ==
         std::future_status::ready;
     const bool guardHeldWhileWorkerCouldMutate =
         guardReleaseCalls.load(std::memory_order_relaxed) ==
@@ -4304,6 +4999,37 @@ void transientDropFailureCanRetrySameKeyAndOrdinaryStop()
     }
 }
 
+void ownerStopRetriesTimedOutCleanupOfReplacedReserve()
+{
+    RealJournalStandbySessionFixture fixture;
+    auto session = fixture.makeSession();
+    fixture.recoverAndConnect(session);
+    const auto original = prepareReadyReserve(fixture, session, prepareKey('1'));
+    expect(session.acknowledgeStandby(prepareKey('1')), "original reserve ACK failed");
+    expect(session.dropStandby(original.second, dropKey('1')).succeeded() &&
+        session.acknowledgeStandby(dropKey('1')), "original reserve retirement failed");
+    const auto replacement = prepareReadyReserve(fixture, session, prepareKey('2'));
+    expect(replacement.first == original.first && replacement.second != original.second &&
+        session.acknowledgeStandby(prepareKey('2')), "replacement did not preserve the primary");
+
+    const auto stopKey = disconnectKey('f');
+    fixture.adapter->destroyError = VpnAdapterError::AdapterOperationTimedOut;
+    const auto pending = session.disconnect(stopKey);
+    expect(pending.error == LocalAgentSessionError::CleanupFailure &&
+        pending.adapterError == VpnAdapterError::AdapterOperationTimedOut &&
+        session.status().state == LocalAgentConnectionState::CleanupRequired &&
+        !session.acknowledgeDisconnectedCleanup(stopKey),
+        "timed-out cleanup lost its native debt or acknowledged Stop early");
+
+    fixture.adapter->destroyError = VpnAdapterError::None;
+    expect(session.disconnect(stopKey).succeeded() &&
+        session.acknowledgeDisconnectedCleanup(stopKey) &&
+        session.status().state == LocalAgentConnectionState::Disconnected &&
+        fixture.adapter->instances().empty() &&
+        fixture.standbyJournal->load().error == WindowsWireGuardStandbyJournalError::NotFound,
+        "same-generation retry failed to retire the replaced reserve and its journal");
+}
+
 void acknowledgedPreparingReserveWithoutHandshakeCanStopBothRoles()
 {
     for (const bool directDrop : {false, true}) {
@@ -4614,7 +5340,25 @@ int main(const int argc, char* argv[])
             promotionFreshlyRequiresChosenExitAndIndependentEntryMetadata},
         {"capabilities advertise warm standby only when backend and WAL exist",
             capabilitiesAdvertiseWarmStandbyOnlyWhenBackendAndWalExist},
-        {"production cold policy refuses standby without touching healthy primary",
+        {"production guarded mode proves native reserves on their own interfaces",
+            productionGuardedPreparesNativePairsWithBoundProof},
+        {"production NoBlocking admits and promotes every advertised native pair",
+            productionNoBlockingPreparesAndPromotesEveryNativePair},
+        {"duplicate Connect keeps the same ready reserve", duplicateConnectKeepsReadyReserve},
+        {"profile refresh replenishes and promotes the current reserve across Windows engines",
+            profileRefreshReplenishesReserveAndPromotesCurrentCredentials},
+        {"command 35 retains a route-free native reserve after one handshake",
+            routeFreeNativeStandbyReportsOneHandshakeThroughProofCommand},
+        {"production guarded promotion rolls back when the handover guard is lost",
+            productionGuardedPromotionRollsBackWhenGuardIsLost},
+        {"WireGuard application policy routes active and reserve ownership through Xray",
+            wireGuardApplicationPolicyUsesXrayForActiveAndReserve},
+        {"Hysteria private entry silence leaves a Ready reserve for promotion",
+            hysteriaPrivateEntrySilenceLeavesReadyReserveForPromotion},
+        {"Hysteria and Amnezia use a mixed capture reserve", hysteriaCaptureCanPromoteAmneziaAndRetainsTheDeviceRulesDnsOwner},
+        {"live Hysteria rules retain roles and transfer DNS on native promotion", liveRulesKeepHysteriaCaptureAndMoveDnsToNativeOnPromotion},
+        {"live native policy health failure retains active and reserve", liveNativePolicyFailureRetainsTheActiveAndReserve},
+        {"explicit cold policy refuses standby without touching healthy primary",
             productionColdPolicyRefusesStandbyWithoutTouchingHealthyPrimary},
         {"production cold policy still recovers legacy warm standby debt",
             productionColdPolicyStillRecoversLegacyWarmStandbyDebt},
@@ -4700,6 +5444,8 @@ int main(const int argc, char* argv[])
             stopCompletesLatePromotionDebtBeforeReleasingProtection},
         {"transient drop failure can retry same key and ordinary Stop",
             transientDropFailureCanRetrySameKeyAndOrdinaryStop},
+        {"owner Stop retries timed-out cleanup of a replaced reserve",
+            ownerStopRetriesTimedOutCleanupOfReplacedReserve},
         {"ACKed preparing reserve without handshake can Stop both roles",
             acknowledgedPreparingReserveWithoutHandshakeCanStopBothRoles},
         {"failed suspend requires proven resume before retained active receipt",

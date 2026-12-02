@@ -8,7 +8,7 @@ broadcast discovery are not part of this native own source.
 
 ## Import and public authority
 
-The installer returns exactly this public descriptor shape:
+Import a public descriptor from the server administrator with this shape:
 
 ```json
 {"version":1,"deploymentId":"11111111-1111-4111-8111-111111111111","entryCode":"own","controlIpv4":"10.80.0.1","controlPort":8462,"serverPublicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","endpointIpv4":"203.0.113.27","endpointPort":51820}
@@ -121,11 +121,11 @@ until explicitly enabled with prepared boot/restore integration. Disabled LAN
 operations report isolation unavailable. The daemon's single exact INPUT rule
 admits only wg0 to its control IPv4/32 TCP8462 and is owned/removed precisely.
 
-Offline tests cover real registry/crypto composition with fake kernel runners,
-client transport and route gates, two synthetic devices, full/LAN member routes,
-protected restage/failures, runtime lease/replay/recovery and seven-language UI.
+Client offline tests cover transport and route gates, synthetic devices,
+full/LAN member routes, protected restage/failures, runtime lease/replay/recovery
+and seven-language UI.
 Real packet, Linux loader and Windows driver acceptance remains a supervisor
-deployment step on an isolated stand; see the item DEPLOYMENT.md.
+deployment step on an isolated stand.
 
 DPoP field semantics follow [RFC9449](https://www.rfc-editor.org/rfc/rfc9449.html).
 The native interface binding uses the input network-order / output host-order

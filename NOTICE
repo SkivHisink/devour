@@ -131,6 +131,10 @@ in this repository, not from upstream prebuilt executables:
   third_party/hysteria           Hysteria app/v2.12.1 (MIT)
   third_party/xray-core          Xray-core v26.3.27 (MPL-2.0)
 
+The Windows Xray capture build also vendors AmneziaWG-Go v3.0.1 (MIT) from
+the reviewed Windows AmneziaWG tunnel source. Its license is present beside
+the vendored Go packages.
+
 Each directory holds the exact upstream tagged source, the reviewed
 dependency-security overlay recorded under packaging/, and a `vendor/` tree
 with every Go module dependency under that module's own license (`go mod

@@ -2,6 +2,7 @@
 
 #include "agent/LocalAgentWire.h"
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticSpan.h"
 
 namespace devour::agent {
 
@@ -21,6 +22,27 @@ inline void recordWindowsSplitPolicyResult(const LocalAgentCommand command,
         {diagnostics::Field::AgentError, static_cast<std::uint64_t>(error)},
         {diagnostics::Field::Success, error == LocalAgentError::None},
     });
+}
+
+enum class WindowsRoutingRulesStep : unsigned {
+    RoleAdmission = 500U, Compile, ProjectDnsAnswers, RouteStaging,
+    WfpReplacement, RouteRetirement, AdapterDns, NativeReadback,
+    ResolverStart, ResolverStop, CommitAuthority, CaptureReplacement, Rollback, ActiveHealth,
+};
+
+inline LocalAgentError recordWindowsRoutingRulesFailure(const WindowsRoutingRulesStep step,
+    const LocalAgentError error = LocalAgentError::RoutingRulesApplyFailed) noexcept
+{
+    diagnostics::record(diagnostics::Event::AgentCommandResult, {
+        {diagnostics::Field::Operation, 760U},
+        {diagnostics::Field::Command, diagnostics::currentRequestTrace.command},
+        {diagnostics::Field::RequestCorrelation, diagnostics::currentRequestTrace.correlation},
+        {diagnostics::Field::RequestCorrelationHigh, diagnostics::currentRequestTrace.correlationHigh},
+        {diagnostics::Field::NativeSubstep, static_cast<unsigned>(step)},
+        {diagnostics::Field::AgentError, static_cast<unsigned>(error)},
+        {diagnostics::Field::Success, 0U},
+    });
+    return error;
 }
 
 } // namespace devour::agent

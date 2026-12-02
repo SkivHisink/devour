@@ -5,8 +5,11 @@
 #include "agent/OpenVpnClientConfig.h"
 #include "agent/OpenVpnLanProfile.h"
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsOpenVpnLogReadiness.h"
 #include "agent/windows/WindowsPipeIoRetention.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
+#include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include "diagnostics/DiagnosticLog.h"
 
 #define NOMINMAX
@@ -562,17 +565,13 @@ detail::WindowsOpenVpnProcessCreation detail::createWindowsOpenVpnProcess(
     const std::filesystem::path& executable, wchar_t* const commandLine,
     const std::uint32_t creationFlags, void* const startupInformation, void* const processInformation)
 {
-    if (!CreateProcessW(executable.c_str(), commandLine, nullptr, nullptr, TRUE, creationFlags,
-        nullptr, executable.parent_path().c_str(), static_cast<LPSTARTUPINFOW>(startupInformation),
-        static_cast<LPPROCESS_INFORMATION>(processInformation))) {
-        const auto nativeError = GetLastError();
-        return {.created = false, .systemError = nativeError};
-    }
-    return {.created = true};
+    const auto error = createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::ExistingAdapter, executable,
+        commandLine, creationFlags, startupInformation, processInformation);
+    return {.created = error == ERROR_SUCCESS, .systemError = error};
 }
 
 bool detail::allowWindowsOpenVpnManagedChildToFinish(void* const job) noexcept
-{ return job && configureKillJob(static_cast<HANDLE>(job), false); }
+{ return job && configureWindowsEngineJob(job, false); }
 
 bool detail::stopWindowsOpenVpnProcessGracefully(void* const process, void* const exitEvent,
     const std::chrono::milliseconds timeout) noexcept
@@ -661,11 +660,14 @@ struct WindowsSystemOpenVpnProcessApi::State {
         std::uint64_t token{0U};
         std::uint64_t interfaceLuid{0U};
         UniqueHandle process;
+        WindowsTrafficJournalOwnedProcess journalProcess;
         UniqueHandle job;
         UniqueHandle logRead;
         UniqueHandle exitEvent;
         UniqueHandle watcherProcess;
         UniqueHandle watcherJob;
+        std::shared_ptr<void> enginePath;
+        std::array<std::shared_ptr<void>, 4U> dependencyImages;
         bool resumed{false};
         std::atomic<bool> dco{false};
         std::atomic<bool> ready{false};
@@ -740,6 +742,7 @@ struct WindowsSystemOpenVpnProcessApi::State {
                 !TerminateProcess(record.process.get(), ERROR_PROCESS_ABORTED)) return false;
             if (WaitForSingleObject(record.process.get(), 1500U) != WAIT_OBJECT_0) return false;
         }
+        record.journalProcess.reset();
         record.logReader.request_stop();
         if (record.logReader.joinable()) {
             record.logReader.join();
@@ -938,7 +941,7 @@ WindowsSystemOpenVpnProcessApi::start(
     }
 
     UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
-    if (!job.valid() || !configureKillJob(job.get())) {
+    if (!job.valid() || !configureWindowsEngineJob(job.get())) {
         return failBeforeChild(WindowsOpenVpnStartStage::Job, GetLastError());
     }
     // The child holds a synchronize-only event reference so the named event
@@ -970,6 +973,18 @@ WindowsSystemOpenVpnProcessApi::start(
     auto record = std::make_unique<State::ProcessRecord>();
     record->readiness = std::make_unique<WindowsOpenVpnLogReadiness>(configuration.driver,
         configuration.lanOnly ? "DevourOpenVPNLAN" : "DevourOpenVPN", configuration.adapterGuid);
+    record->enginePath = holdWindowsProtectedPath(configuration.executablePath, false);
+    const auto image = record->enginePath ? holdWindowsVerifiedImage(configuration.executablePath,
+        configuration.expectedSha256) : nullptr;
+    if (!image) return failBeforeChild(WindowsOpenVpnStartStage::Validation, ERROR_INVALID_DATA);
+    record->dependencyImages = {
+        holdWindowsVerifiedImage(sibling(configuration, L"libcrypto-3-x64.dll"), configuration.expectedLibCryptoSha256),
+        holdWindowsVerifiedImage(sibling(configuration, L"libssl-3-x64.dll"), configuration.expectedLibSslSha256),
+        holdWindowsVerifiedImage(sibling(configuration, L"libpkcs11-helper-1.dll"), configuration.expectedPkcs11HelperSha256),
+        holdWindowsVerifiedImage(sibling(configuration, L"vcruntime140.dll"), configuration.expectedVcRuntimeSha256),
+    };
+    if (!std::ranges::all_of(record->dependencyImages, [](const auto& handle) { return bool(handle); }))
+        return failBeforeChild(WindowsOpenVpnStartStage::Validation, ERROR_INVALID_DATA);
     PROCESS_INFORMATION processInformation{};
     if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline)
         return failBeforeChild(WindowsOpenVpnStartStage::CreateProcess,
@@ -1018,6 +1033,9 @@ WindowsSystemOpenVpnProcessApi::start(
     if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline)
         return failedStart(WindowsOpenVpnStartStage::Resume,
             state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT);
+    record->journalProcess.attach(processInformation.dwProcessId);
+    if (configuration.trafficJournalEndpoint)
+        record->journalProcess.bindEndpoint(*configuration.trafficJournalEndpoint);
     if (!detail::allowWindowsOpenVpnManagedChildToFinish(record->job.get()) ||
         ResumeThread(primaryThread.get()) == static_cast<DWORD>(-1))
         return failedStart(WindowsOpenVpnStartStage::Resume, GetLastError());
@@ -1085,6 +1103,7 @@ WindowsSystemOpenVpnProcessApi::start(
                     record->tapNegotiation = negotiated;
                 }
                 record->interfaceLuid = *luid;
+                record->journalProcess.bindInterface(*luid);
                 WindowsOpenVpnProcessStart result{
                     .token = record->token,
                     .interfaceLuid = *luid,
@@ -1435,12 +1454,14 @@ VpnInstanceResult WindowsOpenVpnRuntime::startInternal(const std::string_view ca
         return {.error = releaseBootstrapLocked() ? VpnAdapterError::InvalidConfiguration : VpnAdapterError::CleanupFailure};
     }
 
+    const bool ipv6TcpTransport = configuration.transport == OpenVpnTransport::TcpTls &&
+        configuration.endpoint.address.address.family == WireGuardAddressFamily::Ipv6;
     if (!configuration_.lanOnly && !leakGuard_->install(
-            WindowsOpenVpnBootstrapLuid,
-            configuration.endpoint.address)) {
+            WindowsOpenVpnBootstrapLuid, configuration.endpoint.address, ipv6TcpTransport)) {
         return {.error = VpnAdapterError::NetworkGuardFailure};
     }
     auto processConfiguration = configuration_;
+    processConfiguration.trafficJournalEndpoint = configuration.endpoint.address;
     if (connectCancelled_.load())
         return {.error = releaseBootstrapLocked() ? VpnAdapterError::EngineStartFailure : VpnAdapterError::CleanupFailure};
     if (deadline) {
@@ -1493,7 +1514,7 @@ VpnInstanceResult WindowsOpenVpnRuntime::startInternal(const std::string_view ca
     if (!(configuration_.lanOnly ? networkPolicy_->prepareLanAdoptingAddresses(
                 started->interfaceLuid, networkConfiguration, configuration.transport == OpenVpnTransport::TcpTls,
                 started->lanGateway, viaPrimary)
-            : networkPolicy_->prepareAdoptingAddresses(started->interfaceLuid, networkConfiguration))) {
+            : networkPolicy_->prepareAdoptingAddresses(started->interfaceLuid, networkConfiguration, ipv6TcpTransport))) {
         const bool policyClean =
             networkPolicy_->rollback(started->interfaceLuid) &&
             networkPolicy_->release(started->interfaceLuid);
@@ -1507,7 +1528,7 @@ VpnInstanceResult WindowsOpenVpnRuntime::startInternal(const std::string_view ca
     }
     if (!(configuration_.lanOnly ? networkPolicy_->commitLan(started->interfaceLuid, networkConfiguration,
                 configuration.transport == OpenVpnTransport::TcpTls, started->lanGateway, viaPrimary)
-            : networkPolicy_->commit(started->interfaceLuid, networkConfiguration))) {
+            : networkPolicy_->commit(started->interfaceLuid, networkConfiguration, ipv6TcpTransport))) {
         const bool policyClean =
             networkPolicy_->rollback(started->interfaceLuid) &&
             networkPolicy_->release(started->interfaceLuid);

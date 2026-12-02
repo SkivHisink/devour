@@ -7,14 +7,18 @@
 
 namespace devour::failover {
 
-// Counter evidence is separate from native readiness. Fresh authenticated
-// native peer evidence dominates payload silence, including probe traffic.
+enum class PeerRxStallEvidence { None, SustainedDemand, FailedProbe };
+
+// A failed active-path probe can corroborate recent transmit demand and
+// peer silence before the last successful handshake expires.
 class PostOnlinePeerRxStall final {
 public:
-    [[nodiscard]] bool observe(
+    [[nodiscard]] PeerRxStallEvidence observe(
         const FailoverPolicy& policy, std::uint64_t generation,
         std::uint64_t ownedHandle, bool handleMatches,
-        const HealthSnapshot& snapshot, MonotonicTimePoint now) noexcept;
+        const HealthSnapshot& snapshot, MonotonicTimePoint now,
+        bool failedActiveProbeWithReadyReserve = false,
+        bool activeProbeInconclusive = false) noexcept;
     void reset() noexcept;
 
 private:
@@ -27,8 +31,13 @@ private:
         MonotonicTimePoint sampledAt{};
         std::optional<MonotonicTimePoint> demandSince;
         std::optional<MonotonicTimePoint> lastDemandAt;
+        std::optional<MonotonicTimePoint> probeFailureSince;
+        std::optional<MonotonicTimePoint> probeDemandAt;
+        std::optional<MonotonicTimePoint> inconclusiveDemandAt;
         std::uint64_t qualifiedBytes{0U};
         std::size_t qualifiedSamples{0U};
+        bool slowRequiresBaseline{false};
+        bool freshHandshake{false};
     };
     std::optional<Window> window_;
 };

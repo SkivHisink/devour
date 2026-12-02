@@ -6,6 +6,27 @@
 #include <utility>
 
 namespace devour::agent {
+namespace {
+
+VpnInstanceResult startXrayCandidate(IXrayRealityRuntime& runtime,
+    const AgentProfileCandidate& candidate, ProtocolConfigurationResult& validated, const bool standby)
+{
+    if (validated.hysteria2) {
+        validated.hysteria2->serviceIssued = candidate.entryCode != "local";
+        return runtime.startHysteria2(candidate.id, std::move(*validated.hysteria2), standby);
+    }
+    if (validated.amneziaWireGuard)
+        return runtime.startAmneziaWireGuard(candidate.id, std::move(*validated.amneziaWireGuard), standby);
+    if (validated.wireGuard)
+        return standby ? runtime.startWireGuardStandby(candidate.id, std::move(*validated.wireGuard))
+                       : runtime.startWireGuard(candidate.id, std::move(*validated.wireGuard));
+    if (validated.xrayReality)
+        return standby ? runtime.startStandby(candidate.id, std::move(*validated.xrayReality))
+                       : runtime.start(candidate.id, std::move(*validated.xrayReality));
+    return {.error = VpnAdapterError::InvalidConfiguration};
+}
+
+} // namespace
 
 XrayRealityAdapter::XrayRealityAdapter(
     std::shared_ptr<IXrayRealityRuntime> runtime)
@@ -25,13 +46,12 @@ VpnInstanceResult XrayRealityAdapter::create(
     const AgentProfileCandidate& candidate,
     profile::SecretBytes plaintext)
 {
-    auto validated = validateProtocolConfiguration(candidate, plaintext);
-    if (!validated.validated() || !validated.xrayReality.has_value()) {
+    auto validated = validateProtocolConfiguration(candidate, plaintext, WireGuardReservedPolicy::Allow);
+    if (!validated.validated()) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
     try {
-        auto started = runtime_->start(
-            candidate.id, std::move(*validated.xrayReality));
+        auto started = startXrayCandidate(*runtime_, candidate, validated, false);
         if (started.created() ||
             (started.handle == InvalidVpnInstanceHandle &&
              started.error != VpnAdapterError::None)) {
@@ -68,12 +88,12 @@ VpnInstanceResult XrayRealityAdapter::createStandby(
     if (!runtime_->supportsStandby()) {
         return {.error = VpnAdapterError::BackendUnavailable};
     }
-    auto validated = validateProtocolConfiguration(candidate, plaintext);
-    if (!validated.validated() || !validated.xrayReality.has_value()) {
+    auto validated = validateProtocolConfiguration(candidate, plaintext, WireGuardReservedPolicy::Allow);
+    if (!validated.validated()) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
     try {
-        auto result = runtime_->startStandby(candidate.id, std::move(*validated.xrayReality));
+        auto result = startXrayCandidate(*runtime_, candidate, validated, true);
         if (!result.created() && result.handle != InvalidVpnInstanceHandle) {
             if (!runtime_->stop(result.handle).succeeded()) {
                 result.error = VpnAdapterError::CleanupFailure;

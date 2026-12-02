@@ -71,7 +71,8 @@ namespace direct_lan_detail {
     const std::span<const MIB_IPFORWARD_ROW2> routes,
     const std::uint64_t underlayLuid,
     const std::span<const std::array<std::uint8_t, 16U>> excludedGuids,
-    const WindowsRasConnectionKind rasKind = WindowsRasConnectionKind::Unknown)
+    const WindowsRasConnectionKind rasKind = WindowsRasConnectionKind::Unknown,
+    const bool allOnLink = false)
 {
     if (!underlayLuid || excludedGuids.empty() || interfaces.size() > 1024U ||
         addresses.size() > 8192U || routes.size() > 8192U) return std::nullopt;
@@ -95,7 +96,8 @@ namespace direct_lan_detail {
         const auto bits = source->family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
         if (!row.OnLinkPrefixLength || row.OnLinkPrefixLength >= bits) continue;
         const auto prefix = direct_lan_detail::network(*source, row.OnLinkPrefixLength);
-        if (!direct_lan_detail::ordinaryUnicast(prefix.address) || !wireGuardIpPrefixIsLocalLan(prefix)) continue;
+        if (!direct_lan_detail::ordinaryUnicast(prefix.address) ||
+            (!allOnLink && !wireGuardIpPrefixIsLocalLan(prefix))) continue;
         const bool onLink = std::ranges::any_of(routes, [&](const auto& route) {
             if (route.InterfaceLuid.Value != underlayLuid || route.Loopback || !route.ValidLifetime ||
                 route.DestinationPrefix.PrefixLength != prefix.prefixLength) return false;
@@ -115,7 +117,7 @@ namespace direct_lan_detail {
 
 [[nodiscard]] inline std::optional<WindowsDirectLanPolicy> readWindowsDirectLanPolicy(
     const std::uint64_t underlayLuid,
-    const std::span<const std::array<std::uint8_t, 16U>> excludedGuids) noexcept
+    const std::span<const std::array<std::uint8_t, 16U>> excludedGuids, const bool allOnLink = false) noexcept
 {
     try {
         PMIB_IF_TABLE2 rawInterfaces = nullptr;
@@ -155,12 +157,12 @@ namespace direct_lan_detail {
             }
         const auto result = makeWindowsDirectLanPolicy({rawInterfaces->Table, rawInterfaces->NumEntries},
             {rawAddresses->Table, rawAddresses->NumEntries}, {rawRoutes->Table, rawRoutes->NumEntries},
-            underlayLuid, excludedGuids, rasKind);
+            underlayLuid, excludedGuids, rasKind, allOnLink);
         if (!result && rasRow && rasKind == WindowsRasConnectionKind::Unknown &&
             rasFailure.step != WindowsManagedAwgDiagnosticStep::None &&
             makeWindowsDirectLanPolicy({rawInterfaces->Table, rawInterfaces->NumEntries},
                 {rawAddresses->Table, rawAddresses->NumEntries}, {rawRoutes->Table, rawRoutes->NumEntries},
-                underlayLuid, excludedGuids, WindowsRasConnectionKind::Broadband))
+                underlayLuid, excludedGuids, WindowsRasConnectionKind::Broadband, allOnLink))
             windowsManagedAwgDiagnosticFailure(rasFailure.step, rasFailure.status);
         return result;
     } catch (...) { return std::nullopt; }
@@ -171,7 +173,7 @@ namespace direct_lan_detail {
 // default or a remembered interface from an earlier network.
 [[nodiscard]] inline std::optional<WindowsDirectLanPolicy> readWindowsDirectLanPolicyForEndpoint(
     const WireGuardEndpoint& endpoint,
-    const std::span<const std::array<std::uint8_t, 16U>> excludedGuids) noexcept
+    const std::span<const std::array<std::uint8_t, 16U>> excludedGuids, const bool allOnLink = false) noexcept
 {
     try {
         if (!direct_lan_detail::ordinaryUnicast(endpoint.address) || !endpoint.port || excludedGuids.empty())
@@ -243,7 +245,7 @@ namespace direct_lan_detail {
             windowsManagedAwgDiagnosticFailure(rejectedRoute.step, rejectedRoute.status);
             return std::nullopt;
         }
-        return readWindowsDirectLanPolicy(*selected, excludedGuids);
+        return readWindowsDirectLanPolicy(*selected, excludedGuids, allOnLink);
     } catch (...) { return std::nullopt; }
 }
 

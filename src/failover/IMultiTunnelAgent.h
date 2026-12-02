@@ -83,6 +83,12 @@ struct StandbySupportStatus {
         StandbyUnavailableReason::AgentUnsupported};
 };
 
+enum class CandidatePreference {
+    Incompatible,
+    Normal,
+    Preferred,
+};
+
 struct TunnelPromotionResult {
     bool promoted{false};
     std::string errorCode;
@@ -95,6 +101,11 @@ struct TunnelDescriptor {
     TunnelHandle handle{InvalidTunnelHandle};
     std::string candidateId;
     PathState state{PathState::Preparing};
+};
+
+struct ServiceStandbyDiscovery {
+    std::optional<TunnelDescriptor> reserve;
+    bool pending{false};
 };
 
 // Multi-tunnel replacement for `IVpnAgent`.
@@ -115,9 +126,24 @@ class IMultiTunnelAgent {
 public:
     [[nodiscard]] virtual TunnelAgentCapabilities capabilities() const = 0;
 
+    // Local policy and previously observed capabilities only. Selection may
+    // call this for every candidate before a primary dial, so it must not
+    // perform IPC or pump events. Prepare remains the admission authority.
+    [[nodiscard]] virtual CandidatePreference candidatePreference(const Candidate&) const
+    {
+        return CandidatePreference::Normal;
+    }
+
     // Bring up a tunnel WITHOUT moving user traffic onto it.
     [[nodiscard]] virtual TunnelPrepareResult prepare(
         const Candidate& candidate) = 0;
+
+    // A bounded offline pass for an established request may settle the old
+    // automatic disconnect's cleanup before preparing its replacement.
+    [[nodiscard]] virtual TunnelPrepareResult prepareForRecovery(const Candidate& candidate)
+    {
+        return prepare(candidate);
+    }
 
     // Whether this backend can maintain the supplied reserve candidate beside
     // its current active tunnel. This tests the actual active/reserve pair;
@@ -125,6 +151,13 @@ public:
     // not be used as a prerequisite for a mixed-protocol reserve.
     [[nodiscard]] virtual StandbySupportStatus standbySupport(
         const Candidate&) const
+    {
+        return {};
+    }
+
+    // A service can keep a reserve alive across a client restart. Observe
+    // that slot before selecting a candidate or declaring standby unsupported.
+    [[nodiscard]] virtual ServiceStandbyDiscovery discoverServiceStandby()
     {
         return {};
     }
@@ -174,6 +207,15 @@ public:
     // Release the instance and every resource it owns.
     virtual void destroy(TunnelHandle handle) = 0;
 
+    // Bounded automatic teardown. A true result means the backend takes
+    // responsibility for all roles, including verification of any remaining
+    // cleanup debt before a subsequent prepareForRecovery().
+    [[nodiscard]] virtual bool destroyForRecovery(TunnelHandle handle)
+    {
+        destroy(handle);
+        return false;
+    }
+
     // Release a reserve instance. Backends must opt in so a legacy
     // single-tunnel adapter cannot accidentally drop the active path through
     // this standby-only call.
@@ -183,6 +225,10 @@ public:
     }
 
     [[nodiscard]] virtual HealthSnapshot health(TunnelHandle handle) = 0;
+
+    // Schedule a fresh proof for this reserve identity. Network I/O runs on
+    // the agent's probe worker and subsequent health reads observe the result.
+    virtual void requestStandbyEgressProof(TunnelHandle) {}
 
     [[nodiscard]] virtual PathState pathState(
         TunnelHandle handle) const = 0;

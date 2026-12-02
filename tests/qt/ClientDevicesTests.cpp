@@ -116,7 +116,7 @@ void contractTests(){
 void runtimeTests(){
     QTemporaryDir directory;expect(directory.isValid(),"temp fixture");
 #ifdef _WIN32
-    const auto path=std::filesystem::path(directory.path().toStdWString());
+    const auto path=std::filesystem::path(directory.path().toStdWString()).make_preferred();
 #else
     const auto path=std::filesystem::path(directory.path().toStdString());
 #endif

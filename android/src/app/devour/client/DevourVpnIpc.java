@@ -115,7 +115,7 @@ final class DevourVpnIpc extends Binder {
                 int setEnabled = data.readInt();
                 if (data.dataAvail() != 0 || since < 0 || setEnabled < -1 || setEnabled > 1)
                     throw new SecurityException("traffic journal query");
-                response = DevourRoutingRules.journal(since, setEnabled);
+                response = service.trafficJournal(since, setEnabled);
             } else if (code == STOP) {
                 if (data.dataAvail() != 0) throw new SecurityException("trailing VPN stop");
                 service.stopFromOwner();

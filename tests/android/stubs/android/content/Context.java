@@ -67,6 +67,8 @@ public class Context {
     }
 
     public String getPackageName() { return "app.devour.client"; }
+    public android.content.pm.PackageManager getPackageManager() { return new android.content.pm.PackageManager(); }
+    public android.content.res.AssetManager getAssets() { return new android.content.res.AssetManager(); }
     public void startActivity(Intent intent) { }
     public Context getApplicationContext() { return this; }
     public boolean bindService(Intent intent, ServiceConnection connection, int flags) {

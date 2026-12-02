@@ -574,13 +574,17 @@ loadAgentEncryptionIdentity(
             .priority = static_cast<int>(candidate.priority),
             .faultDomain = candidate.faultDomain,
         });
-        if (!candidate.displayName.empty() || !candidate.city.empty()) {
-            connectionEntryLabels.try_emplace(
+        if (!candidate.displayName.empty() || !candidate.city.empty() || !candidate.description.empty()) {
+            auto [label, inserted] = connectionEntryLabels.try_emplace(
                 candidate.entryCode,
                 EntryDisplayLabel{
                     .displayName = candidate.displayName,
                     .city = candidate.city,
+                    .description = candidate.description,
                 });
+            if (!inserted && label->second.description.empty()) {
+                label->second.description = candidate.description;
+            }
         }
     }
     const failover::FailoverPolicy connectionPolicy =
@@ -1611,76 +1615,100 @@ public:
 
     [[nodiscard]] std::optional<client::DeviceExits> refreshExits() override
     {
-        return exitsRequest([this] { return lifecycle_.fetchExits(); }, std::nullopt);
+        auto result = exitsRequest([this] { return lifecycle_.fetchExits(); }, false);
+        if (!result.succeeded()) return std::nullopt;
+        return std::move(result.value);
     }
 
-    [[nodiscard]] std::optional<client::DeviceExits> selectExit(
+    [[nodiscard]] client::ClientApiResult<client::DeviceExits> selectExit(
         const std::string& code) override
     {
-        return exitsRequest(
-            [this, &code] { return lifecycle_.selectExit(code); }, code);
+        return exitsRequest([this, &code] { return lifecycle_.selectExit(code); }, true);
     }
 
     // Roadmap item 14: the list on screen came from the entry this tunnel
     // ends at (the API was unreachable), so the switch goes there and only
     // there. A switch is never sent to both the API and an entry.
-    [[nodiscard]] std::optional<client::DeviceExits> selectExitThroughEntry(
+    [[nodiscard]] client::ClientApiResult<client::DeviceExits> selectExitThroughEntry(
         const std::string& code) override
     {
         const ScopedApiTunnelRoute routeScope(api_);
         if (!captureApiTunnelRoute()) {
-            return std::nullopt;
+            return {.error = client::ClientApiError::TransportFailure};
         }
         const auto discovery = entryControlDiscovery();
         if (!discovery) {
-            return std::nullopt;
+            return {.error = client::ClientApiError::CapabilityUnavailable};
         }
-        auto switched = api_.entryControlExits(*discovery, std::string_view(code));
-        if (!switched.succeeded()) {
-            return std::nullopt;
-        }
-        return std::move(*switched.value);
+        return api_.entryControlExits(*discovery, std::string_view(code));
     }
 
     template <typename Request>
-    [[nodiscard]] std::optional<client::DeviceExits> exitsRequest(
-        Request&& request, const std::optional<std::string>& selection)
+    [[nodiscard]] client::ClientApiResult<client::DeviceExits> exitsRequest(
+        Request&& request, const bool selection)
     {
         const ScopedApiTunnelRoute routeScope(api_);
         if (!captureApiTunnelRoute()) {
-            return std::nullopt;
+            return {.error = client::ClientApiError::TransportFailure};
         }
-        auto failure = client::ClientApiError::None;
+        client::ClientApiResult<client::DeviceExits> result;
         if (!lifecycle_.hasUsableAccessToken()) {
             const auto session = lifecycle_.refreshSession();
             if (!session.succeeded()) {
-                failure = session.apiError == client::ClientApiError::None
+                result.error = session.apiError == client::ClientApiError::None
                     ? client::ClientApiError::InvalidResponse : session.apiError;
             }
         }
-        if (failure == client::ClientApiError::None) {
-            auto result = request();
+        if (result.error == client::ClientApiError::None) {
+            result = request();
             if (result.succeeded()) {
                 refreshEntryControlDiscovery();
-                return std::move(*result.value);
+                if (!selection && result.value->available) {
+                    fillExitDescriptionsFromLocations(*result.value);
+                }
+                return result;
             }
-            failure = result.error;
         }
         // Only the list falls back: while the API is unreachable, the entry
         // this tunnel ends at serves it (marked fromEntry). A switch through
         // the API is never repeated anywhere else.
-        const bool unreachable = failure == client::ClientApiError::TransportFailure ||
-            failure == client::ClientApiError::RequestTimeout ||
-            failure == client::ClientApiError::ServerUnavailable;
+        const bool unreachable = result.error == client::ClientApiError::TransportFailure ||
+            result.error == client::ClientApiError::RequestTimeout ||
+            result.error == client::ClientApiError::ServerUnavailable;
         const auto discovery = (!selection && unreachable) ? entryControlDiscovery() : std::nullopt;
-        if (!discovery) {
-            return std::nullopt;
+        if (discovery) return api_.entryControlExits(*discovery, std::nullopt);
+        return result;
+    }
+
+    void fillExitDescriptionsFromLocations(client::DeviceExits& exits)
+    {
+        if (std::ranges::none_of(exits.options, [](const auto& option) { return option.description.empty(); })) {
+            return;
         }
-        auto listed = api_.entryControlExits(*discovery, std::nullopt);
-        if (!listed.succeeded()) {
-            return std::nullopt;
+        const auto credentials = dependencies_.credentialStore->load();
+        if (!credentials.loaded()) return;
+        const auto response = lifecycle_.fetchSignedResource(client::ClientSignedResource::Locations, {});
+        if (!response.succeeded() || !response.value->available) return;
+
+        client::SignedPolicyTrustService trust(
+            {.currentClientVersion = currentVersion(), .deviceId = credentials.credentials->deviceId},
+            trustedSigningKeys(), *dependencies_.policyVersionStore, wallClock_);
+        std::optional<client::LocationDescriptions> descriptions;
+        const auto accept = [&] {
+            descriptions = trust.acceptLocations(response.value->document, credentials.credentials->deviceId);
+        };
+        if (dependencies_.storageMutationAdmission) {
+            if (!dependencies_.storageMutationAdmission(accept)) return;
+        } else {
+            accept();
         }
-        return std::move(*listed.value);
+        if (!descriptions) return;
+        for (auto& exit : exits.options) {
+            if (!exit.description.empty()) continue;
+            if (const auto found = descriptions->find(exit.code); found != descriptions->end()) {
+                exit.description = std::move(found->second);
+            }
+        }
     }
 
     [[nodiscard]] std::filesystem::path entryControlPath() const

@@ -4,6 +4,7 @@ import (
 	"os"
 	"sync"
 
+	"app.devour.client/a1-go-engines/packetjournal"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 )
 
@@ -16,7 +17,7 @@ type AmneziaPort struct {
 
 // AttachAmnezia returns an inactive Port usable as an AmneziaWG tun.Device.
 func (m *Mux) AttachAmnezia() (*AmneziaPort, error) {
-	port, err := m.Attach()
+	port, err := m.attach(packetjournal.AmneziaWG)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,58 @@
+--- a/vendor/github.com/apernet/sing-tun/tun_linux.go
++++ b/vendor/github.com/apernet/sing-tun/tun_linux.go
+@@ -32,6 +32,7 @@
+ 	tunWriter         N.VectorisedWriter
+ 	interfaceCallback *list.Element[DefaultInterfaceUpdateCallback]
+ 	options           Options
++	agentOwnsRouting  bool
+ 	ruleIndex6        []int
+ 	gsoEnabled        bool
+ 	gsoBuffer         []byte
+@@ -55,9 +56,10 @@
+ 			return nil, E.Errors(err, unix.Close(tunFd))
+ 		}
+ 		nativeTun = &NativeTun{
+-			tunFd:   tunFd,
+-			tunFile: os.NewFile(uintptr(tunFd), "tun"),
+-			options: options,
++			tunFd:            tunFd,
++			tunFile:          os.NewFile(uintptr(tunFd), "tun"),
++			options:          options,
++			agentOwnsRouting: runtime.GOOS == "linux" && os.Getenv("DEVOUR_AGENT_OWNS_ROUTING") == "1",
+ 		}
+ 		err = nativeTun.configure(tunLink)
+ 		if err != nil {
+@@ -293,6 +295,13 @@
+ 		return err
+ 	}
+ 
++	if t.agentOwnsRouting {
++		// Devour has already created the exclusively owned TUN. After the
++		// address and link setup above it installs journaled host policy.
++		_, err = os.Stderr.WriteString("Devour Linux TUN ready\n")
++		return err
++	}
++
+ 	if t.options.TableIndex == 0 {
+ 		for {
+ 			t.options.TableIndex = int(rand.Uint32())
+@@ -326,6 +335,9 @@
+ }
+ 
+ func (t *NativeTun) Close() error {
++	if t.agentOwnsRouting {
++		return common.Close(common.PtrOrNil(t.tunFile))
++	}
+ 	if t.interfaceCallback != nil {
+ 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
+ 	}
+@@ -807,6 +819,9 @@
+ }
+ 
+ func (t *NativeTun) setSearchDomainForSystemdResolved() {
++	if t.agentOwnsRouting {
++		return
++	}
+ 	ctlPath, err := exec.LookPath("resolvectl")
+ 	if err != nil {
+ 		return

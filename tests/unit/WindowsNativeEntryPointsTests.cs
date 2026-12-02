@@ -122,9 +122,10 @@ public static class WindowsNativeEntryPointsTests {
        if(relative=="packaging/windows/DevourMsiGuard.cpp"&&context.Contains("cfgmgr32.dll"))dll="cfgmgr32.dll";
        else if(relative=="src/agent/windows/WindowsForeignVpnClassifier.h"&&context.Contains("rasapi32.dll")&&
         (entry=="RasEnumConnectionsW"||entry=="RasGetProjectionInfoW"))dll="rasapi32.dll";
-       else if(relative=="src/agent/windows/WindowsInverseDnsNative.cpp"&&
+       else if((relative=="src/agent/windows/WindowsInverseDnsNative.cpp"||relative=="src/agent/windows/WindowsProfileDnsPolicy.cpp")&&
         (entry=="CreateTransaction"||entry=="CommitTransaction"))dll="KtmW32.dll";
-       else if(relative=="src/agent/windows/WindowsInverseDnsNative.cpp"&&entry=="DnsFlushResolverCache")dll="dnsapi.dll";
+       else if((relative=="src/agent/windows/WindowsInverseDnsNative.cpp"||relative=="src/agent/windows/WindowsProfileDnsPolicy.cpp")&&
+        entry=="DnsFlushResolverCache")dll="dnsapi.dll";
        else throw new InvalidDataException("Unclassified GetProcAddress in "+relative);
       }
       Console.WriteLine("SYSTEM\t"+relative+":"+Line(text,m.Index)+"\t"+dll+"!"+SystemExport(dll,entry,true,false));
@@ -135,6 +136,13 @@ public static class WindowsNativeEntryPointsTests {
      MatchCollection names=Regex.Matches(text,@"resolve<[^>]+>\s*\(\s*module\s*,\s*""([^""]+)""");Require(names.Count>0,"WG wrapper inventory empty");
      foreach(Match m in names){string entry=m.Groups[1].Value;if(wg!=null)Require(wg.Contains(entry),"WG export missing: "+entry);else Console.WriteLine("UNCONFIGURED optional WG DLL: "+entry);engineEntries++;}
      Require(Regex.Matches(text,@"GetProcAddress\s*\(\s*module\s*,\s*name\s*\)").Count==1,"WG dynamic wrapper changed");dynamic=1;
+    }
+    if(relative=="src/agent/windows/WindowsWireGuardRoutingRules.cpp"){
+     // WG/AWG regexp rules use the system ICU (icu.dll; icuin.dll on 1809).
+     MatchCollection names=Regex.Matches(text,@"find<[^>]+>\s*\(\s*""([^""]+)""");Require(names.Count>0,"ICU regex inventory empty");
+     foreach(Match m in names){string entry=m.Groups[1].Value;
+      Console.WriteLine("SYSTEM\t"+relative+":"+Line(text,m.Index)+"\ticu.dll!"+SystemExport("icu.dll",entry,true,false));lookups++;}
+     Require(Regex.Matches(text,@"GetProcAddress\s*\(\s*module_\s*,\s*name\s*\)").Count==1,"ICU dynamic wrapper changed");dynamic=1;
     }
     Require(calls==literals.Count+dynamic,"Unclassified dynamic GetProcAddress in "+relative);
    }

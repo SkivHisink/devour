@@ -91,6 +91,8 @@ struct WindowsProtectionCoordinatorConfig {
     // stale same-principal preference before ConnectIntent or engine effects.
     std::function<LocalAgentError(const AuthenticatedDiagnosticActor&, const SplitTunnelPolicy&)>
         validateConnectionSplitPolicy;
+    std::function<bool(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest&)>
+        isDuplicateActiveConnect;
     // Nonblocking executor notification after independent owner opening. The
     // service wakes its existing serialized cleanup timer; the 1500ms Stop
     // lane must never wait for native teardown or the machine operation lease.
@@ -123,6 +125,7 @@ struct WindowsProtectionCoordinatorSnapshot {
     protection::ProtectionError error{protection::ProtectionError::Unavailable};
     WindowsProtectionObservation observation{};
     bool automaticRestoreAdmissionPending{false};
+    OwnerStopCleanup ownerStopCleanup{OwnerStopCleanup::None};
     // op94/error: 1 applied, 2 owner Stop, 3 generation/identity, 4 pending
     // cleanup, 5 no requested connection, 6 pause/safe mode, 7 consumed restore,
     // 8 orderly stop, 9 admission pending, 10 native/proof failure.
@@ -300,8 +303,10 @@ public:
     ~WindowsProtectionCoordinator() override;
 
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot initialize();
-    // Service-only one-shot recovery. The expected generation fences a newer
-    // user action; durable attempt reservation precedes every engine resume.
+    // The service worker uses the generation captured when startup authority
+    // first becomes readable. The explicit generation overload fences stale
+    // restore work and is also exercised directly by offline fixtures.
+    [[nodiscard]] WindowsProtectionCoordinatorSnapshot retryStartupConnectionRestore();
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot restoreConnectionAfterUnexpectedRestart(
         const protection::Generation& expected);
     [[nodiscard]] bool recordOrderlyServiceStop();
@@ -311,7 +316,9 @@ public:
     // Service-only native environment work shares the IPC/timer machine lock.
     void runSerializedNative(const std::function<void()>& operation);
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot stopForService(bool systemShutdown);
+    [[nodiscard]] WindowsProtectionCoordinatorSnapshot recoverAfterRuntimeFailure();
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot snapshot() const;
+    [[nodiscard]] bool allowsNoBlockingWarmStandby() const noexcept;
     [[nodiscard]] WindowsProtectionReleasePermit releasePermit() const noexcept;
     [[nodiscard]] bool allowsNativeRelease(
         protection::ProtectionReleaseReason reason) const noexcept;
@@ -337,6 +344,8 @@ public:
         const std::function<LocalAgentWireResponse()>& legacy) override;
 
 private:
+    [[nodiscard]] WindowsProtectionCoordinatorSnapshot restoreConnectionAfterRestartLocked(
+        const protection::Generation& expected);
     struct PendingOwnerStop;
     struct PendingNormalTerminalCertificate;
     struct NegativePublicationState;
@@ -378,11 +387,14 @@ private:
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot nativeFailedRecoveryLocked(
         protection::ProtectionError error);
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot retainReconnectFailureLocked(protection::ProtectionError);
+    [[nodiscard]] bool serviceStopMayReleaseLocked() const noexcept;
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot releaseNormalInternetLocked(
         protection::ProtectionReleaseReason reason, protection::ProtectionError cause,
         bool preserveJournalAuthority = false);
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot retryOwnerReleaseCleanupLocked(bool requireNativeReset = true,
         bool allowBlockingRecovery = true);
+    [[nodiscard]] WindowsProtectionCoordinatorSnapshot runOwnerReleaseCleanupPassLocked(bool requireNativeReset,
+        bool allowBlockingRecovery);
     [[nodiscard]] LocalAgentWireResponse completePendingOwnerReleaseLocked(const AuthenticatedDiagnosticActor&,
         const LocalAgentWireRequest&, const protection::Generation&);
     void recordOwnerReleaseDebtLocked(unsigned leaf = 0U) const;
@@ -530,12 +542,11 @@ private:
     // Explicit Stop already opened owned WFP. Engine/journal retirement is a
     // separate debt and never authorizes rearming the selected blocking mode.
     bool ownerReleaseCleanupPending_{false};
-    // A transient post-Stop native reset should settle on the cleanup lane
-    // before the next Start. Two short retries retain every fresh proof; a
-    // persistent failure returns to the existing slow backoff. The budget is
-    // bound to the exact durable release generation, never a timer/TTL proof.
-    protection::Generation ownerReleaseResetRetryGeneration_{};
-    std::uint8_t ownerReleaseResetRetryAttempts_{0U};
+    // The failed-pass budget and outcome belong to one exact Stop generation.
+    protection::Generation ownerReleaseRetryGeneration_{};
+    std::uint8_t ownerReleaseFailedPasses_{0U};
+    OwnerStopCleanup ownerReleaseEscalation_{OwnerStopCleanup::None};
+    std::chrono::steady_clock::time_point nextOwnerReleaseCleanupRetry_{};
     // Stable numeric diagnostics for the last serialized cleanup attempt.
     // Predicate bits are emitted from existing state, without fresh native IO.
     enum class OwnerReleaseDebt : std::uint8_t {
@@ -547,8 +558,14 @@ private:
     protection::ProtectionError ownerReleaseDebtError_{protection::ProtectionError::None};
     WindowsProtectionStateStoreError ownerReleaseDebtStorage_{WindowsProtectionStateStoreError::None};
     std::chrono::steady_clock::time_point nextStartupRecoveryRetry_{};
+    std::chrono::steady_clock::time_point nextReconnectCleanup_{};
     std::uint8_t startupRecoveryAttempts_{0U};
     bool startupRecoveryComplete_{false};
+    std::optional<protection::Generation> startupRestoreGeneration_;
+    std::chrono::steady_clock::time_point nextStartupRestore_{};
+    std::optional<std::chrono::steady_clock::time_point> startupRestoreReadinessDeadline_;
+    std::chrono::seconds startupRestoreBackoff_{3};
+    std::chrono::steady_clock::time_point nextSafeModeAttempt_{};
     std::optional<std::chrono::steady_clock::time_point> normalUnreadyDeadline_;
     std::optional<protection::JournalRecord> normalLeaseAuthority_;
     // Last positively observed, durably authenticated live request. This is

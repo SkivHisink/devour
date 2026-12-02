@@ -3,6 +3,7 @@ module github.com/xtls/xray-core
 go 1.26.0
 
 require (
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.0.1
 	github.com/apernet/quic-go v0.59.1-0.20260217092621-db4786c77a22
 	github.com/cloudflare/circl v1.6.3
 	github.com/ghodss/yaml v1.0.1-0.20220118164431-d8423dcdf344

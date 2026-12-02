@@ -11,6 +11,7 @@ namespace devour::agent {
 // Public DTOs contain no principal, logon, process proof, journal path or clock anchor.
 enum class ProtectionOperation : std::uint8_t { SetMode = 1, Pause = 2, Resume = 3, Release = 4, Reattach = 5, DisconnectProtected = 6 };
 enum class ProtectionObservation : std::uint8_t { Unknown = 0, Absent = 1, Open = 2, Protected = 3 };
+enum class OwnerStopCleanup : std::uint8_t { None = 0, Retrying = 1, EmergencySweepCompleted = 2, EmergencySweepFailed = 3 };
 
 struct ProtectionMutation {
     protection::Generation expected;
@@ -45,6 +46,8 @@ struct ProtectionSnapshot {
     // grant after fresh clean/debt handoff admission. It carries no former
     // owner's status and must never be requested by automatic recovery.
     std::optional<protection::Generation> explicitStartAuthority;
+    // Both emergency outcomes retain cleanup debt. Neither grants a new Start.
+    OwnerStopCleanup ownerStopCleanup{OwnerStopCleanup::None};
 };
 
 [[nodiscard]] bool validProtectionMutation(ProtectionOperation, const ProtectionMutation&) noexcept;

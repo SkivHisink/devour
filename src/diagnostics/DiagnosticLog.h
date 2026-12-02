@@ -27,7 +27,7 @@ enum class Event : std::uint8_t {
     TunnelProbe,
     // HTTP/3 client API helper socket counters for the same operation ordinal.
     ApiUdpDiagnostics,
-    // Durable standby transition phase and elapsed time, without identifiers.
+    // Durable standby journal transitions and authenticated standby IPC outcomes.
     StandbyTransition,
     MemoryBudgetExceeded,
     // One authenticated local IPC, including failures; codes and counts only.
@@ -44,6 +44,9 @@ enum class Event : std::uint8_t {
     // Preflight/environment classifier input shape and numeric verdict.
     // Never adapter names, destination addresses or route contents.
     ForeignRouteAssessment,
+    PollSummary,
+    LanDnsDecision,
+    AutomaticStop,
 };
 enum class Field : std::uint8_t {
     Error, ApiError, ProfileError, ActivationError, AgentError, CatalogError,
@@ -115,28 +118,79 @@ enum class Field : std::uint8_t {
     // Raw PID-owned TCP rows are independent of the established LISTEN
     // predicate. Keep the native state visible, including unknown values.
     ListenerNativeState, ListenerIpv4PidRows, ListenerIpv6PidRows,
+    StandbyPhase, CandidateFingerprint, StandbyState, StandbyReason,
+    StandbyErrorCode, SessionError, TransportError,
+    ActiveManifestVersion, ReserveManifestVersion, StagedManifestVersion,
+    FromCandidateFingerprint, ToCandidateFingerprint, HealthWindowMilliseconds, ProbeAgeMilliseconds,
+    LanDnsReason, DnsSuffixCount,
+    AutomaticStopReason, LastProofError, ProofKind, TlsIntercepted,
 };
+
+// FNV-1a over a signed catalog candidate ID. Zero means unknown.
+[[nodiscard]] constexpr std::uint64_t candidateFingerprint(const std::string_view candidate) noexcept
+{
+    if (candidate.empty()) return 0U;
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const auto byte : candidate) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+enum class StandbyPhase : std::uint8_t { None, Prepare, Health, Proof, Drop, Promote, ProfileRefresh };
+enum class StandbyReason : std::uint8_t {
+    Completed, Preparing, Ready, ProofAvailable, ProofUnavailable, Empty,
+    TransportFailure, AdmissionFailure, SessionFailure, AdapterFailure,
+    MissingPayload, NativeFailure,
+    ProfileSuperseded, ActiveRebound, ActiveRetained,
+};
+// StandbyErrorCode stores this domain in the upper 16 bits and a typed code
+// from that domain in the lower 16 bits. A zero word means success.
+enum class StandbyErrorDomain : std::uint8_t {
+    Agent = 1U, Session, Adapter, Protection, Transport,
+};
+
+// Reserve preparation knows the protocol before the agent replies. This
+// scope passes only its numeric descriptor to that call's IPC diagnostics.
+inline thread_local std::uint64_t standbyDiagnosticProtocol{};
+class StandbyProtocolScope final {
+public:
+    explicit StandbyProtocolScope(const std::uint64_t protocol) noexcept
+        : previous_(standbyDiagnosticProtocol) { standbyDiagnosticProtocol = protocol; }
+    ~StandbyProtocolScope() { standbyDiagnosticProtocol = previous_; }
+    StandbyProtocolScope(const StandbyProtocolScope&) = delete;
+    StandbyProtocolScope& operator=(const StandbyProtocolScope&) = delete;
+private:
+    std::uint64_t previous_;
+};
+
 struct Value {
     Field field;
     std::uint64_t value;
 };
+inline constexpr std::size_t MaximumDiagnosticEventFields = 19U;
 // Four files retain at least three complete generations. At the supplied busy
 // trace rate (~2 MiB / 90 seconds), 96 MiB of complete agent history exceeds
-// one hour. Keep client defaults small and preserve every safety marker.
+// one hour. Windows clients retain the same ordinary trace capacity.
 inline constexpr std::uint64_t AgentDiagnosticFileBytes = 32U * 1024U * 1024U;
+inline constexpr std::uint64_t WindowsClientDiagnosticFileBytes = AgentDiagnosticFileBytes;
+inline constexpr std::uint64_t WindowsDecisionFileBytes = 8U * 1024U * 1024U;
 // Reusable client slots avoid unbounded PID-named history across restarts.
-// Each slot keeps current + three generations: 8 MiB per slot and 32 MiB
-// across all four client slots at defaults.
 inline constexpr std::size_t ClientDiagnosticFileSets = 4U;
 struct Options {
     std::filesystem::path directory;
     Role role{Role::Client};
     std::uint64_t maximumFileBytes{2U * 1024U * 1024U};
+    // On Windows, selected events use a second bounded series within the
+    // same slot, so steady polls cannot age out failover decisions.
+    std::uint64_t decisionFileBytes{0U};
 };
 struct Status {
     bool active{false};
     bool writeFailed{false};
     std::uint64_t dropped{0};
+    std::uint64_t nativeFlushes{0};
 };
 
 // Observation of successful writes only. The fixed ring belongs to this
@@ -147,7 +201,7 @@ inline constexpr std::size_t MaximumRecentLogPage = 128U;
 struct RecentLogCursor { std::uint64_t generation{}, sequence{}; };
 struct RecentLogEntry {
     Event event{};
-    std::array<Value, 16U> fields{};
+    std::array<Value, MaximumDiagnosticEventFields> fields{};
     std::size_t count{};
     std::uint64_t utcMilliseconds{}, monotonicMilliseconds{}, sequence{};
 };
@@ -162,8 +216,9 @@ struct RecentLogPage {
     std::size_t maximum = MaximumRecentLogPage) noexcept;
 
 // Starts a private, local, bounded rotating JSONL sink. Clients lease one of
-// four independent file sets; the agent retains its single legacy set. All
-// JSONL names match diagnostic-*.jsonl. Occupied slots, unsafe paths or storage
+// four independent file sets; the agent owns the first. All JSONL names match
+// diagnostic-*.jsonl, including the optional independent decision series.
+// Occupied slots, unsafe paths or storage
 // failure disable diagnostics, never VPN safety enforcement.
 [[nodiscard]] bool start(const Options& options) noexcept;
 void stop() noexcept;

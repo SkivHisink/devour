@@ -50,6 +50,15 @@ std::string_view tagForAction(const RoutingRuleAction action)
     return "proxy";
 }
 
+std::optional<RoutingRuleNetwork> importNetwork(const Json& rule)
+{
+    const auto network = rule.find("network");
+    if (network == rule.end()) return RoutingRuleNetwork::Any;
+    if (*network == "tcp") return RoutingRuleNetwork::Tcp;
+    if (*network == "udp") return RoutingRuleNetwork::Udp;
+    return std::nullopt;
+}
+
 // Xray domain value -> our canonical matcher. A bare Xray string is a
 // substring match, so it becomes keyword:.
 std::optional<std::string> importDomainValue(const std::string& raw)
@@ -105,13 +114,14 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
         bool unsupported = false;
         for (const auto& [key, value] : rule.items()) {
             static_cast<void>(value);
-            if (key != "type" && key != "domain" && key != "domains" && key != "ip" && key != "outboundTag" &&
+            if (key != "type" && key != "domain" && key != "domains" && key != "ip" && key != "network" && key != "outboundTag" &&
                 key != "ruleTag" && key != "balancerTag") unsupported = true;
         }
         const auto tag = rule.contains("outboundTag") && rule["outboundTag"].is_string()
             ? actionForTag(rule["outboundTag"].get<std::string>()) : std::nullopt;
-        if (unsupported || !tag) { ++result.skippedRules; continue; }
-        RoutingRule imported{.action = *tag};
+        const auto network = importNetwork(rule);
+        if (unsupported || !tag || !network) { ++result.skippedRules; continue; }
+        RoutingRule imported{.action = *tag, .network = *network};
         for (const auto* field : {"domain", "domains"}) {
             if (!rule.contains(field) || !rule[field].is_array()) continue;
             for (const auto& value : rule[field]) {
@@ -155,14 +165,20 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
 std::string exportRoutingRulesJson(const RoutingRulesDocument& document)
 {
     Json rules = Json::array();
+    int version = 1;
     for (const auto& rule : document.rules) {
         Json entry{{"type", "field"}, {"outboundTag", std::string(tagForAction(rule.action))}};
         if (!rule.domains.empty()) entry["domain"] = rule.domains;
         if (!rule.ips.empty()) entry["ip"] = rule.ips;
+        if (rule.network == RoutingRuleNetwork::Tcp) entry["network"] = "tcp";
+        if (rule.network == RoutingRuleNetwork::Udp) entry["network"] = "udp";
+        // Consumers that only implement version 1 must refuse a document
+        // with transport selectors rather than apply those rules to all traffic.
+        if (rule.network != RoutingRuleNetwork::Any) version = 2;
         rules.push_back(std::move(entry));
     }
     Json root{{"routing", {{"domainStrategy", "AsIs"}, {"rules", std::move(rules)}}},
-              {"devour", {{"version", 1}, {"final", std::string(tagForAction(document.final))}}}};
+              {"devour", {{"version", version}, {"final", std::string(tagForAction(document.final))}}}};
     return root.dump(2);
 }
 

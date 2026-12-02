@@ -20,6 +20,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "agent/windows/WindowsSplitApplicationIdentity.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -166,6 +167,17 @@ bool ApplicationSplitDraft::editable() const noexcept
 #endif
 }
 
+QStringList ApplicationSplitDraft::unavailableEntries() const
+{
+    QStringList result;
+#ifdef _WIN32
+    for (const auto& entry : entries_) {
+        if (!agent::windowsSplitApplicationId(entry.toUtf8().toStdString())) result.append(entry);
+    }
+#endif
+    return result;
+}
+
 void ApplicationSplitDraft::load()
 {
     const auto settings = openSettings(settingsFile_);
@@ -259,7 +271,11 @@ QString ApplicationSplitDraft::addExecutableFile(const QUrl& file)
 {
     if (const auto error = editError(); !error.isEmpty()) return error;
     if (!file.isValid() || !file.isLocalFile()) return QStringLiteral("invalid");
-    return addExecutable(longPathName(QDir::toNativeSeparators(file.toLocalFile())));
+    // QUrl considers UNC file URLs local. Check the drive-letter syntax
+    // before path expansion can ask Windows to resolve a remote share.
+    const QString path = normalizePath(file.toLocalFile());
+    if (path.isEmpty()) return QStringLiteral("invalid");
+    return addExecutable(longPathName(path));
 }
 
 QVariantList ApplicationSplitDraft::runningApplicationChoices(

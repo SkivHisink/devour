@@ -9,6 +9,7 @@ The record prevents a process restart, duplicate network notification or a
 second stale client process from silently resetting:
 
 - per-candidate cooldown;
+- the remaining cooldown for a failed entry and its fault domain;
 - the bounded automatic-switch window;
 - the last healthy candidate for the same network.
 
@@ -52,13 +53,22 @@ The v2 plaintext protected by the platform store contains:
 - `written_at.monotonic_milliseconds`;
 - zero to 40 unique `(candidate_id, cooldown_remaining_seconds)` entries;
 - zero to 64 automatic-switch ages in seconds;
-- optional `last_good_candidate_id`.
+- optional `last_good_candidate_id`;
+- an optional trailer with up to 40
+  `(entry_code, fault_domain, cooldown_remaining_seconds)` entries.
 
 `session_anchor_id` is exactly 64 lowercase hexadecimal characters. Durations
 are bounded to 24 hours structurally and are validated again against the signed
 manifest policy by `FailoverController`. Candidate references must exist in the
 currently accepted manifest. Unknown, duplicate, malformed or out-of-policy
 data fails closed.
+
+The trailer is omitted when there are no failed entries, preserving the bytes
+of an older record in that case. Older records carry no entry-wide failure
+evidence. An entry-wide cooldown applies on a match by entry code or nonempty
+fault domain. Its deadline uses the longer of the signed candidate cooldown
+and 30 minutes. Reconnecting by user request clears the candidate-level hints
+and preserves the entry-wide deadline.
 
 The implementation serializes a deterministic length-prefixed binary record.
 Windows protects it with current-user DPAPI, v2 context-bound optional entropy,

@@ -212,7 +212,9 @@ void frontend() {
     require(daemon && windowsAgentCallerCommandAllowed(*daemon,LocalAgentCommand::ConnectSession),"runtime Connect role missing");
     auto unpinned=facts(trust);unpinned.imageSha256=std::string(64,'e');
     require(!windowsAgentCallerRole(trust,unpinned),"arbitrary frontend obtained agent role");
-    for(unsigned command=0;command<=static_cast<unsigned>(LocalAgentCommand::ReconnectProtectionStatus);++command)
+    require(daemon && windowsAgentCallerCommandAllowed(*daemon, LocalAgentCommand::TrafficJournal) &&
+        !windowsAgentTrustCleanupCommand(LocalAgentCommand::TrafficJournal), "journal must require current caller trust");
+    for(unsigned command=0;command<=static_cast<unsigned>(LocalAgentCommand::TrafficJournal);++command)
         require(!windowsAgentCallerCommandAllowed(WindowsAgentCallerRole::Frontend,static_cast<LocalAgentCommand>(command)),
             "frontend privileged passthrough accepted");
     actualDispatch();receiptBinding();

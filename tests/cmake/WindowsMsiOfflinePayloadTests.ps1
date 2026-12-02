@@ -15,7 +15,11 @@ foreach($name in @('Get-DevourOfflineMsiFileMap','Resolve-RequiredLeaf','Get-Sha
     if(@($fn).Count -ne 1){throw "Missing actual function $name"};Invoke-Expression $fn.Extent.Text
 }
 if($ast.Extent.Text -match 'msiexec[.]exe|Start-Process'){throw 'Builder must never execute MSI actions'}
-$wix=Join-Path $SourceDirectory 'out/.codex-tmp/wix-4.0.4/wix.exe'
+$wixInputs=Join-Path $SourceDirectory 'out/inputs'
+if(-not(Test-Path -LiteralPath (Join-Path $wixInputs 'wix-4.0.4/wix.exe') -PathType Leaf)){
+    $wixInputs=Join-Path $SourceDirectory 'out/.codex-tmp'
+}
+$wix=Join-Path $wixInputs 'wix-4.0.4/wix.exe'
 if((Get-Sha256 $wix) -cne '1d8188b48ef69c5e5c2fd6c67ad42ae663bf8f71cc75509fd5d88f2fdc875523'){throw 'Unpinned WiX'}
 $temp=Join-Path $env:TEMP ('msi-offline-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp|Out-Null
@@ -36,7 +40,7 @@ $badAnchor=Join-Path $temp 'invalid-ui-search-anchor.wxs'
 $badLibrary=Join-Path $temp 'invalid-ui-search-anchor.wixlib'
 & $wix build $badAnchor -o $badLibrary *> (Join-Path $temp 'anchor-negative.log')
 if($LASTEXITCODE -ne 0){throw 'UI anchor regression fixture failed compilation'}
-$extensions=Join-Path $SourceDirectory 'out/.codex-tmp/wix-4.0.4-extensions/.wix/extensions'
+$extensions=Join-Path $wixInputs 'wix-4.0.4-extensions/.wix/extensions'
 $ui=Join-Path $extensions 'WixToolset.UI.wixext/4.0.4/wixext4/WixToolset.UI.wixext.dll'
 $util=Join-Path $extensions 'WixToolset.Util.wixext/4.0.4/wixext4/WixToolset.Util.wixext.dll'
 if((Get-Sha256 $ui) -cne '8a6491809b698edd9644945e5c739e1bf9d3315192e3885981c7be754afcb2ff' -or (Get-Sha256 $util) -cne 'de8aaf38656fac0642cb33d2a0534c34b43ab4eedaf695071cd02878e91199ac'){throw 'Unpinned actual WixUI/Util libraries'}
@@ -48,14 +52,19 @@ $bootstrap=Join-Path $temp 'link-bootstrap.wxs'
     <Property Id="INSTALL_ROOT" Secure="yes"/>
     <StandardDirectory Id="ProgramFiles64Folder"><Directory Id="INSTALL_ROOT" Name="Devour"><Directory Id="CM_DP_bin" Name="bin"/></Directory></StandardDirectory>
     <Icon Id="ProductIcon.ico" SourceFile="unused-fixture.ico"/>
-    <Feature Id="Fixture"><ComponentRef Id="DevourDesktopShortcutComponent"/><ComponentRef Id="DevourStartMenuShortcutComponent"/></Feature>
+    <Feature Id="Fixture"><ComponentRef Id="DevourDesktopShortcutComponent"/><ComponentRef Id="DevourStartMenuShortcutComponent"/><ComponentRef Id="DevourCliPathComponent"/></Feature>
     <ui:WixUI Id="WixUI_Minimal"/>
     <UIRef Id="WixUI_ErrorProgressText"/>
   </Package>
 </Wix>
 '@)
 $linked=Join-Path $temp 'production-ui.wixipl'
-$guardDefines=@('-d','DevourGuardDirectory=Devour','-d','DevourGuardFile=provision-agent.ps1','-d','DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27','-d',('DevourMsiGuardDll='+(Join-Path $SourceDirectory 'out/build/desktop-windows-release/devour_msi_guard.dll')))
+$binaryDirectory=(Get-Location).ProviderPath
+if(-not (Test-Path -LiteralPath (Join-Path $binaryDirectory 'CTestTestfile.cmake') -PathType Leaf)){
+    $binaryDirectory=Join-Path $SourceDirectory 'out/build/desktop-windows-release'
+}
+$guardDll=Resolve-RequiredLeaf (Join-Path $binaryDirectory 'devour_msi_guard.dll') 'Built MSI guard for the linked WiX checks'
+$guardDefines=@('-d','DevourGuardDirectory=Devour','-d','DevourGuardFile=provision-agent.ps1','-d','DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27','-d',('DevourMsiGuardDll='+$guardDll))
 & $wix build $bootstrap $fragment $rootFragment @guardDefines -arch x64 -ext $ui -ext $util -o $linked *> (Join-Path $temp 'linked-positive.log')
 if($LASTEXITCODE -ne 0){throw ('Actual WixUI post-link failed: '+[IO.File]::ReadAllText((Join-Path $temp 'linked-positive.log')))}
 $badGuard=Join-Path $temp 'invalid-root-guard-order.wxs'
@@ -106,17 +115,35 @@ $wordingTest=Join-Path $SourceDirectory 'tests/cmake/WindowsMsiWordingTablesTest
 & $pwsh -NoProfile -File $wordingTest -WixPath $wix -Linked $linked -Builder $script -Localization (Join-Path $SourceDirectory 'packaging/windows/devour-installer-en-us.wxl') *> (Join-Path $temp 'wording-tables.log')
 if($LASTEXITCODE -ne 0){throw ('Actual wording table regression failed: '+[IO.File]::ReadAllText((Join-Path $temp 'wording-tables.log')))}
 Write-Output ([IO.File]::ReadAllText((Join-Path $temp 'wording-tables.log')))
-foreach($fixture in @(
-    @('0.3.45','rel-canary-0.3.45-20261007-r45','6ed24ba973863901ee7ec1bf2631bae633fe467d73b0e804fc9f124f15ce5f5c'),
-    @('0.3.46','rel-canary-0.3.46-20261008-r46-round3-r1','83b585e3f031f92ae900d3a986d1dbb5880032c5e6b89114189a844fa7505ebc'))){
-    $release=Join-Path $SourceDirectory ('out/releases/'+$fixture[1]);$stem='Devour-'+$fixture[0]+'-Windows-AMD64'
-    $msi=Join-Path $release ($stem+'.msi');if((Get-Sha256 $msi) -cne $fixture[2]){throw 'Legacy fixture changed'}
-    $map=Get-DevourOfflineMsiFileMap $msi (Join-Path $temp ($fixture[0]+'-msi')) $wix
-    $zip=Join-Path $temp ($fixture[0]+'-zip');Expand-SafeZip (Join-Path $release ($stem+'.zip')) $zip
-    $expected=Get-RelativeFileMap (Resolve-SingleArchiveRoot $zip)
-    if($map.Count -ne $expected.Count){throw 'Legacy payload count mismatch'}
-    foreach($key in $expected.Keys){if(-not $map.ContainsKey($key) -or $map[$key].sha256 -cne $expected[$key].sha256 -or $map[$key].length -ne $expected[$key].length){throw "Legacy payload mismatch: $key"}}
-    Write-Output "Actual offline $($fixture[0]) MSI/ZIP comparison PASS ($($map.Count) files); no installer actions"
+# SHA-256 pins come from the shipped release receipts in
+# devour-tools/release-0.5.6/final-artifacts.json and release-0.5.7/final-artifacts.json.
+$fixtures=@(
+    @{ Version='0.5.7'; MsiSha256='b5f162fd8c5102cc02380f9eb612554ef7bbff5e3b064342f691a19f19bc7008'; ZipSha256='e8ed55ab9b8d0d81c680ec26696ef1b87bce2882bff50c1b88c82052c6cf9a8a'; AwaitingTestStation=$false },
+    @{ Version='0.5.6'; MsiSha256='bed1d90abfea4e0278bded36d2460724d5b5949b21e53d90bacc68e8599f081d'; ZipSha256='c13ca1e34e5cc68090ba646fd0d1e0edd8f3b2d6bad540e63b68119874cc3da9'; AwaitingTestStation=$true }
+)
+foreach($fixture in $fixtures){
+    $version=$fixture.Version
+    $release=Join-Path $SourceDirectory "out/releases/devour-$version-20261124"
+    $stem="Devour-$version-Windows-AMD64"
+    $msi=Join-Path $release "$stem.msi"
+    $zip=Join-Path $release "$stem.zip"
+    # The documented hold is only for an absent TestStation pair. A partial or
+    # changed pair still fails. Placing both authentic files enables the test.
+    if($fixture.AwaitingTestStation -and -not(Test-Path -LiteralPath $msi) -and -not(Test-Path -LiteralPath $zip)){
+        Write-Output "HOLD $version offline MSI/ZIP parity: supply both authentic TestStation artifacts under $release and rerun. Native upgrade and cached uninstall also remain TestStation gates."
+        continue
+    }
+    $msi=Resolve-RequiredLeaf $msi "Shipped $version MSI fixture"
+    $zip=Resolve-RequiredLeaf $zip "Shipped $version ZIP fixture"
+    if((Get-Sha256 $msi) -cne $fixture.MsiSha256){throw "Shipped $version MSI fixture SHA-256 changed"}
+    if((Get-Sha256 $zip) -cne $fixture.ZipSha256){throw "Shipped $version ZIP fixture SHA-256 changed"}
+    $map=Get-DevourOfflineMsiFileMap $msi (Join-Path $temp "$version-msi") $wix
+    $zipExtract=Join-Path $temp "$version-zip"
+    Expand-SafeZip $zip $zipExtract
+    $expected=Get-RelativeFileMap (Resolve-SingleArchiveRoot $zipExtract)
+    if($map.Count -ne $expected.Count){throw "Shipped $version payload count mismatch"}
+    foreach($key in $expected.Keys){if(-not $map.ContainsKey($key) -or $map[$key].sha256 -cne $expected[$key].sha256 -or $map[$key].length -ne $expected[$key].length){throw "Shipped $version payload mismatch: $key"}}
+    Write-Output "Actual offline $version MSI/ZIP comparison PASS ($($map.Count) files); no installer actions"
 }
 # Exercise the actual mapper with hostile decompiler output, without opening MSI.
 function Invoke-FakeWix {

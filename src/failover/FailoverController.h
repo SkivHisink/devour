@@ -67,6 +67,9 @@ public:
     // candidate.
     using CancelProbe = std::function<bool()>;
     void setCancelProbe(CancelProbe probe);
+    // The service owns teardown after an explicit desktop Stop. Abandon
+    // obsolete work without issuing automatic cleanup or setting protection.
+    void setServiceOwnerStopProbe(CancelProbe probe);
 
     // Called when the controller enters Selecting, Connecting, Switching or
     // Online, or starts Preparing a reserve, before the blocking work of that phase
@@ -81,8 +84,8 @@ public:
     void setHealthDecisionInterceptor(HealthDecisionInterceptor interceptor);
 
     // The service can invalidate the original Start while native work yields.
-    // A handled decision has already retired local intent; unwind without a
-    // terminal teardown/release against a possibly newer service session.
+    // A handled decision may be owner Stop or a transient supersession.
+    // Unwind without teardown/release against a possibly newer service session.
     using RecoveryDecisionInterceptor = std::function<bool()>;
     void setRecoveryDecisionInterceptor(RecoveryDecisionInterceptor interceptor);
     void retireAutomaticRecovery() noexcept
@@ -90,6 +93,10 @@ public:
         reconnectOnNetworkAvailable_ = false;
         nextAutomaticRecovery_.reset();
     }
+    // A replacement signed profile can change candidate IDs while the user
+    // still owns the same connection request.
+    void inheritRecoveryHistory(const FailoverController& previous);
+    void resumeAutomaticRecovery();
 
     // A UI queues optional reserve maintenance after publishing primary
     // readiness. The queued work must retain its request/profile fences and
@@ -103,9 +110,9 @@ public:
 
     // Explicit connect/retry starts a new request and successful-switch window,
     // clearing candidate cooldowns. Background recovery starts bounded passes
-    // only after backoff and retains successful-switch history. If every
-    // eligible entry is cooling, one oldest connectivity failure may be
-    // probed per pass; authentication/native/protection refusals stay cooling.
+    // only after backoff and retains successful-switch history. An established
+    // request without a payload can probe one cooling entry per pass when no
+    // ordinary candidate is available.
     void connect();
     void disconnect();
     // Replacement cleanup has no authority to release the current guard.
@@ -148,6 +155,9 @@ public:
     [[nodiscard]] bool setEligibleCandidateIds(
         std::unordered_set<std::string> candidateIds);
     [[nodiscard]] bool clearEligibleCandidateIds();
+    // Recover from a withdrawn preference using the current eligible signed
+    // plan while an existing request or active path is still owned.
+    void clearRecoveryCandidateConstraint() noexcept { eligibleCandidateIds_.reset(); }
     // The one live exception: a choice that keeps the tunnel in use (pinning
     // its own protocol, or dropping a pin). Accepted only while settled
     // Online/Degraded with no selection in flight, and only if the active
@@ -155,6 +165,9 @@ public:
     // Later failover and recovery then honour the new scope at once.
     [[nodiscard]] bool setEligibleCandidateIdsKeepingActive(
         std::optional<std::unordered_set<std::string>> candidateIds);
+    void refreshConnectedPlan(std::vector<Candidate>, const FailoverPolicy&, std::uint64_t manifestVersion,
+        std::optional<std::unordered_set<std::string>> eligible,
+        std::optional<std::unordered_set<std::string>> standbyEligible);
     [[nodiscard]] std::size_t eligibleCandidateCount() const noexcept;
     [[nodiscard]] bool setStandbyEligibleCandidateIds(
         std::unordered_set<std::string> candidateIds);
@@ -193,6 +206,14 @@ public:
     // UI's check-site hint); empty before the first one.
     [[nodiscard]] const HealthSnapshot& lastHealthSample() const noexcept;
     [[nodiscard]] StandbyState standbyState() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> standbyProofAgeMilliseconds() const noexcept;
+    [[nodiscard]] agent::EgressProofKind standbyProofKind() const noexcept
+    { return standbyCleanupDebt_ ? agent::EgressProofKind::None : standbyProofKind_; }
+    [[nodiscard]] bool standbyEgressVerified() const noexcept;
+    [[nodiscard]] std::uint32_t standbyLastProofError() const noexcept { return standbyLastProofError_; }
+    [[nodiscard]] bool confirmedEgressRecoveryPending() const noexcept
+    { return egressFailureConfirmed_ || promotedProofDeadline_.has_value(); }
+    void onForeignVpnDetected();
     [[nodiscard]] bool egressOptimizationInProgress() const noexcept
     { return egressOptimizationInProgress_; }
     [[nodiscard]] StandbyUnavailableReason
@@ -206,6 +227,8 @@ public:
     [[nodiscard]] std::size_t automaticSwitchesInWindow() const noexcept;
     [[nodiscard]] bool persistenceHealthy() const noexcept;
     [[nodiscard]] bool automaticRecoveryPending() const noexcept;
+    [[nodiscard]] std::optional<std::chrono::milliseconds> automaticRecoveryRemaining() const noexcept;
+    [[nodiscard]] bool recoveringEstablishedConnection() const;
     [[nodiscard]] const std::string& lastErrorCode() const noexcept;
 
     // What started the last automatic switch, and how many have started
@@ -218,6 +241,8 @@ public:
         ConsecutiveFailures,
         PromotedPathTimeout,
         ConfirmedProbeFailure,
+        CorroboratedPeerSilence,
+        PreferredPrimaryRecovered,
     };
     [[nodiscard]] SwitchReason lastSwitchReason() const noexcept { return lastSwitchReason_; }
     [[nodiscard]] std::uint64_t switchSequence() const noexcept { return switchSequence_; }
@@ -248,9 +273,34 @@ private:
     enum class SwitchDecision : std::uint8_t {
         Promote = 1U, ColdSwitch, ThresholdHold, DwellHold, BudgetBlocked,
         VetoBlocked, ProbePending, RetainLive, StatisticsUnknown, ReserveUnavailable,
-        EgressProofHold,
+        EgressProofHold, PromotionCommitted, PromotionFailed, ColdCandidate,
+        PromoteWithNativeEvidence, PromotedEgressVerified, PromotedEgressFailed, RepeatedEgressFailure,
     };
-    void recordSwitchDecision(SwitchDecision decision, bool startsSwitch = false) noexcept;
+    void recordSwitchDecision(SwitchDecision decision, bool startsSwitch = false,
+        std::optional<std::size_t> target = std::nullopt,
+        std::chrono::milliseconds duration = {}) noexcept;
+    std::optional<MonotonicTimePoint> egressFailureSince_;
+    std::optional<MonotonicTimePoint> softFailureSince_;
+    std::optional<TunnelHandle> egressRefreshRequestedFor_;
+    bool egressFailureConfirmed_{false};
+    struct EgressFailureEpisode {
+        std::string entryCode;
+        MonotonicTimePoint observedAt;
+        std::uint32_t proofError;
+        bool dnsHealthy;
+        std::optional<MonotonicTimePoint> holdUntil;
+    };
+    std::optional<EgressFailureEpisode> repeatedEgressFailure_;
+    std::optional<MonotonicTimePoint> promotedProofDeadline_;
+    struct SwitchDecisionLog {
+        SwitchDecision decision;
+        SwitchReason reason;
+        std::optional<std::size_t> from;
+        std::optional<std::size_t> to;
+        std::uint64_t generation;
+        MonotonicTimePoint at;
+    };
+    std::optional<SwitchDecisionLog> lastSwitchDecisionLog_;
     struct ActiveHealthEvaluation {
         bool online{false};
         bool statisticsUnknown{false};
@@ -278,16 +328,23 @@ private:
         Candidate candidate;
         std::optional<MonotonicTimePoint> cooldownUntil;
         std::optional<MonotonicTimePoint> standbyCooldownUntil;
-        bool connectivityRecoveryProbeEligible{false};
+        std::optional<MonotonicTimePoint> lastOfflineProbeAt;
+        bool retired{false};
     };
 
     // Bring up `candidate` and make it the traffic destination. Wraps the
     // prepare/activate pair so callers keep a single "connect" step.
     [[nodiscard]] AgentConnectResult establishTunnel(
-        const Candidate& candidate);
+        const Candidate& candidate, bool recovering);
 
-    // Release the tunnel currently carrying traffic, if any.
-    void tearDownActiveTunnel();
+    enum class AutomaticStopReason : std::uint8_t {
+        None, ColdSwitch, BudgetExhausted, PolicyVeto, ForeignVpn,
+        NetworkUnavailable, NetworkChanged, CandidateExhaustion, Replacement, Cancelled,
+    };
+    void recordAutomaticStop(AutomaticStopReason reason) const noexcept;
+    void disconnectProtected(AutomaticStopReason reason);
+    void tearDownActiveTunnel(AutomaticStopReason reason = AutomaticStopReason::None,
+        bool recovering = false);
     [[nodiscard]] bool tearDownStandbyTunnel();
 
     [[nodiscard]] HealthSnapshot activeTunnelHealth();
@@ -306,26 +363,36 @@ private:
     // Starts the user's request (connect/retry) or resumes it after a network
     // change. Only a user request resets the attempt budget.
     void beginRequest(bool userRequested);
+    void settleSupersededRecovery();
+    void resetAttemptPass();
     [[nodiscard]] bool protectedAttemptVetoed() const noexcept;
     void finishProtectedAttemptVeto(bool observeRetainedActive = false);
     [[nodiscard]] bool retainProtectionOnRefusal() const noexcept;
     [[nodiscard]] bool cancelRequested() const;
+    [[nodiscard]] bool serviceOwnerStopRequested() const;
     void enterBusyState(ConnectionState state);
     [[nodiscard]] bool attemptPermitted();
     [[nodiscard]] std::size_t attemptBudget() const noexcept;
     [[nodiscard]] AttemptOutcome attemptAvailableCandidate(
-        bool settleIfExhausted);
+        bool settleIfExhausted, bool probeCoolingEntry = false);
+    [[nodiscard]] std::optional<std::size_t> selectCoolingRecoveryCandidate() const;
+    [[nodiscard]] std::vector<std::optional<CandidatePreference>>
+    eligibleCandidatePreferences() const;
     [[nodiscard]] std::optional<std::size_t> selectCandidate(
         const std::vector<bool>& attempted) const;
     [[nodiscard]] bool markCandidateCoolingDown(
         std::size_t candidateIndex);
+    void coolDownFailedEntry(std::size_t candidateIndex);
+    [[nodiscard]] bool failedEntryCoolingDown(std::size_t candidateIndex, MonotonicTimePoint now) const;
+    void rememberFailedEntry(std::string_view entryCode, std::string_view faultDomain, MonotonicTimePoint until);
     void forgetLastGoodIf(std::size_t candidateIndex) noexcept;
     [[nodiscard]] bool clearCandidateCooldowns();
     void pruneSwitchBudget();
+    void rememberAutomaticSwitch(MonotonicTimePoint now);
     [[nodiscard]] bool retainHealthyCurrentPathAfterFailedReplacement(
         std::size_t candidateIndex);
     void enterOfflineProtected();
-    void finishTerminalFailure();
+    void finishTerminalFailure(AutomaticStopReason reason = AutomaticStopReason::CandidateExhaustion);
     void finishForeignVpnConflict(std::string errorCode);
     void handlePersistenceFailure();
     void scheduleAutomaticRecovery();
@@ -340,16 +407,17 @@ private:
     void requestStandbyMaintenance(bool requireEgressProof = false);
     void publishPrimaryReadyAndMaintainStandby();
     [[nodiscard]] std::optional<std::size_t>
-    selectStandbyCandidate();
+    selectStandbyCandidate(bool forPreemption = false);
     [[nodiscard]] bool observeStandbyHealth(bool requireEgressProof = false);
+    [[nodiscard]] bool reconciledStandbyCandidateEligible();
     [[nodiscard]] bool standbyHealthReady(
         const HealthSnapshot& snapshot) const noexcept;
     void markStandbyCoolingDown(std::size_t candidateIndex);
     [[nodiscard]] bool maybePromoteReadyStandby(
         StandbyUnavailableReason triggerReason, bool knownDeadPeer = false,
-        bool requireEgressProof = false);
+        bool requireEgressProof = false, bool allowNativeFallback = false);
     [[nodiscard]] bool readyStandbyAvailable() const noexcept;
-    [[nodiscard]] bool detectsPostOnlinePeerRxStall(
+    [[nodiscard]] PeerRxStallEvidence observePostOnlinePeerRx(
         const HealthSnapshot& snapshot,
         MonotonicTimePoint now);
     [[nodiscard]] bool restorePersistentState();
@@ -362,6 +430,12 @@ private:
         std::string_view candidateId) const noexcept;
 
     std::vector<CandidateRuntime> candidates_;
+    struct FailedEntry {
+        std::string entryCode;
+        std::string faultDomain;
+        MonotonicTimePoint until;
+    };
+    std::vector<FailedEntry> failedEntries_;
     FailoverPolicy policy_;
     IMultiTunnelAgent& agent_;
     const IClock& clock_;
@@ -378,8 +452,8 @@ private:
     std::uint64_t activeGeneration_{0U};
     std::size_t consecutiveFailures_{0};
     std::vector<MonotonicTimePoint> automaticSwitches_;
-    // Diagnostic optimizations have their own bounded attempt rate and never
-    // spend the native failover budget or cool the old active candidate.
+    // Error-only replies from older agents can authorize a rate-limited
+    // optimization when the reserve independently proves its egress.
     std::optional<MonotonicTimePoint> nextEgressPromotionAllowedAt_;
     bool egressOptimizationInProgress_{false};
     std::optional<std::size_t> lastGoodCandidateIndex_;
@@ -395,6 +469,7 @@ private:
     bool networkAvailable_{true};
     bool reconnectOnNetworkAvailable_{false};
     std::optional<MonotonicTimePoint> nextAutomaticRecovery_;
+    std::optional<MonotonicTimePoint> recoveryWorkStartedAt_;
     std::chrono::seconds automaticRecoveryDelay_{3};
     std::string lastErrorCode_;
     std::optional<std::unordered_set<std::string>>
@@ -406,12 +481,18 @@ private:
         StandbyUnavailableReason::AgentUnsupported};
     std::string standbyErrorCode_;
     std::optional<MonotonicTimePoint> standbyPrepareStartedAt_;
+    std::optional<MonotonicTimePoint> standbyProofObservedAt_;
+    agent::EgressProofKind standbyProofKind_{agent::EgressProofKind::None};
+    bool standbyEgressVerified_{false};
+    std::uint32_t standbyLastProofError_{0U};
+    bool standbyNativeFallbackReady_{false};
     std::optional<MonotonicTimePoint> nextStandbyPrepareAllowedAt_;
     bool standbyCleanupDebt_{false};
     AttemptGate attemptGate_;
     ProtectedAttemptVeto protectedAttemptVeto_;
     RetainProtectionOnRefusal retainProtectionOnRefusal_;
     CancelProbe cancelProbe_;
+    CancelProbe serviceOwnerStopProbe_;
     StateObserver stateObserver_;
     HealthDecisionInterceptor healthDecisionInterceptor_;
     RecoveryDecisionInterceptor recoveryDecisionInterceptor_;

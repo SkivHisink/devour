@@ -34,6 +34,7 @@ public:
     // Only an explicit request may replace this baseline. Legacy controls
     // have no reconnect admission state to update.
     virtual void setReconnectAuthority(std::optional<protection::Generation>) noexcept {}
+    [[nodiscard]] virtual bool advanceProfile(const LocalAgentVpnProfileBinding&) noexcept { return false; }
     // Local native-attempt lifetime: only an accepted Connect advances it.
     // Read-only adoption, including the same selection after presentation
     // cleanup, must preserve its original unavailable-health deadline.
@@ -89,6 +90,7 @@ public:
     [[nodiscard]] bool adoptProtectedDisconnect(const ProtectionSnapshot&) override;
     void cancelPendingConnect() noexcept override;
     void setReconnectAuthority(std::optional<protection::Generation> authority) noexcept override;
+    [[nodiscard]] bool advanceProfile(const LocalAgentVpnProfileBinding&) noexcept override;
     [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
     { return acceptedConnectSequence_.load(); }
     // Local snapshot only. Connect/Prepare transmit this value atomically;
@@ -97,10 +99,17 @@ public:
 
     [[nodiscard]] failover::TunnelAgentCapabilities
     capabilities() const override;
+    [[nodiscard]] failover::CandidatePreference candidatePreference(
+        const failover::Candidate& candidate) const override;
+    [[nodiscard]] failover::CandidatePreference candidatePreference(
+        const failover::Candidate& candidate, bool applicationPolicyActive) const;
     [[nodiscard]] failover::TunnelPrepareResult prepare(
+        const failover::Candidate& candidate) override;
+    [[nodiscard]] failover::TunnelPrepareResult prepareForRecovery(
         const failover::Candidate& candidate) override;
     [[nodiscard]] failover::StandbySupportStatus standbySupport(
         const failover::Candidate& candidate) const override;
+    [[nodiscard]] failover::ServiceStandbyDiscovery discoverServiceStandby() override;
     [[nodiscard]] failover::TunnelPrepareResult prepareStandby(
         const failover::Candidate& candidate) override;
     [[nodiscard]] failover::TunnelPromotionResult promoteStandby(
@@ -113,10 +122,12 @@ public:
     { return activate(handle); }
     void drain(failover::TunnelHandle handle) override;
     void destroy(failover::TunnelHandle handle) override;
+    [[nodiscard]] bool destroyForRecovery(failover::TunnelHandle handle) override;
     [[nodiscard]] bool dropStandby(
         failover::TunnelHandle handle) override;
     [[nodiscard]] failover::HealthSnapshot health(
         failover::TunnelHandle handle) override;
+    void requestStandbyEgressProof(failover::TunnelHandle handle) override;
     [[nodiscard]] failover::PathState pathState(
         failover::TunnelHandle handle) const override;
     [[nodiscard]] std::vector<failover::TunnelDescriptor>
@@ -128,6 +139,7 @@ public:
     lastSessionResult() const noexcept;
 
 private:
+    [[nodiscard]] std::string_view applicationProtocolError(std::string_view protocol) const noexcept;
     enum class Role {
         Active,
         Reserve,
@@ -159,6 +171,11 @@ private:
         SplitTunnelPolicy splitPolicy;
     };
 
+    struct PendingRecoveryDisconnect {
+        ProtectionMutation mutation;
+        std::string idempotencyKey;
+    };
+
     struct PendingStandbyDrop {
         failover::TunnelHandle handle{failover::InvalidTunnelHandle};
         LocalAgentTunnelIdentity reserve;
@@ -179,12 +196,16 @@ private:
         const failover::Candidate& candidate) const;
     [[nodiscard]] bool resolvePendingConnect();
     [[nodiscard]] bool resolvePendingDisconnect();
+    [[nodiscard]] bool matchesRecoverySelection(const LocalAgentSessionSelection&) const noexcept;
+    void retryStaleRecoveryDisconnect(const ProtectionSnapshot& authority);
+    void resolveRecoveryDisconnect();
     [[nodiscard]] bool resolvePendingReleaseProtection();
     [[nodiscard]] bool resolvePendingStandbyPrepare(bool dropFailedPrepare = true);
     void preservePendingStandbyPrepareRole();
     [[nodiscard]] bool resolvePendingStandbyDrop();
     [[nodiscard]] bool resolvePendingStandbyPromotion();
     [[nodiscard]] bool hasStandbyStopDebt() const noexcept;
+    void disconnect(bool requireInactiveSession);
     void reconcileStoppedStandby();
     void applyObservedState(
         const LocalAgentSessionResult& result);
@@ -230,15 +251,19 @@ private:
     // knows what readiness means for the active one.
     std::unordered_map<std::string, std::string> candidateProtocols_;
     SplitTunnelPolicy connectionSplitPolicy_;
+    std::optional<LocalAgentCapabilities> applicationSplitCapabilities_;
     std::optional<protection::Generation> reconnectAuthority_;
     std::optional<PendingConnect> pendingConnect_;
     std::optional<std::string> pendingDisconnectKey_;
+    std::optional<LocalAgentSessionSelection> recoveryCleanupSelection_;
+    std::optional<PendingRecoveryDisconnect> pendingRecoveryDisconnect_;
     std::optional<std::string> pendingReleaseProtectionKey_;
     std::optional<PendingStandbyPrepare> pendingStandbyPrepare_;
     std::optional<PendingStandbyDrop> pendingStandbyDrop_;
     std::optional<PendingStandbyPromotion> pendingStandbyPromotion_;
     std::optional<Instance> active_;
     std::optional<Instance> reserve_;
+    bool serviceStandbyDiscoveryPending_{false};
     std::vector<Instance> retired_;
     failover::TunnelHandle nextHandle_{1U};
     std::string lastStandbyError_;

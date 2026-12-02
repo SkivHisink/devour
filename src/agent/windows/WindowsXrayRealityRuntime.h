@@ -22,9 +22,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace devour::agent {
+
+using WindowsXrayEntry = std::variant<XrayRealityConfiguration, WireGuardConfiguration,
+    Hysteria2Configuration, AmneziaWireGuardConfiguration>;
 
 namespace detail {
 [[nodiscard]] bool allowWindowsXrayManagedChildToFinish(void* nativeJob) noexcept;
@@ -112,6 +116,8 @@ public:
         const WireGuardIpAddress& endpoint,
         std::span<const std::array<std::uint8_t, 16U>> excludedAdapterGuids)
         noexcept = 0;
+    [[nodiscard]] virtual std::vector<WireGuardIpPrefix> lanPrefixes(std::uint64_t,
+        std::span<const std::array<std::uint8_t, 16U>>) noexcept { return {}; }
     virtual ~IWindowsXrayUnderlayApi() = default;
 };
 
@@ -121,6 +127,8 @@ public:
         const WireGuardIpAddress& endpoint,
         std::span<const std::array<std::uint8_t, 16U>> excludedAdapterGuids)
         noexcept override;
+    [[nodiscard]] std::vector<WireGuardIpPrefix> lanPrefixes(std::uint64_t,
+        std::span<const std::array<std::uint8_t, 16U>>) noexcept override;
 };
 
 struct WindowsXrayProcessStart {
@@ -146,8 +154,13 @@ struct WindowsXrayProcessHealth {
     bool nativeEntryAuthenticated{false};
 };
 
+enum class WindowsXrayRoutingUpdate : std::uint8_t { Applied, Rejected, Uncertain };
+
 class IWindowsXrayProcessApi {
 public:
+    [[nodiscard]] virtual bool supportsLiveRoutingRules() const noexcept { return false; }
+    [[nodiscard]] virtual WindowsXrayRoutingUpdate replaceRoutingRules(std::uint64_t,
+        std::span<const std::uint8_t>) noexcept { return WindowsXrayRoutingUpdate::Rejected; }
     [[nodiscard]] virtual bool asynchronousRetirement() const noexcept { return false; }
     virtual void attachConnectDiagnostics() noexcept {}
     virtual void resetConnectCancellation() noexcept {}
@@ -179,6 +192,9 @@ class WindowsSystemXrayProcessApi final : public IWindowsXrayProcessApi {
 public:
     WindowsSystemXrayProcessApi();
     ~WindowsSystemXrayProcessApi() override;
+    [[nodiscard]] bool supportsLiveRoutingRules() const noexcept override { return true; }
+    [[nodiscard]] WindowsXrayRoutingUpdate replaceRoutingRules(std::uint64_t token,
+        std::span<const std::uint8_t> json) noexcept override;
     [[nodiscard]] bool asynchronousRetirement() const noexcept override { return true; }
 
     void resetConnectCancellation() noexcept override;
@@ -231,9 +247,17 @@ public:
     [[nodiscard]] VpnInstanceResult start(
         std::string_view candidateId,
         XrayRealityConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startWireGuard(
+        std::string_view candidateId, WireGuardConfiguration configuration) override;
     [[nodiscard]] bool supportsStandby() const noexcept override;
     [[nodiscard]] VpnInstanceResult startStandby(
         std::string_view candidateId, XrayRealityConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startWireGuardStandby(
+        std::string_view candidateId, WireGuardConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startHysteria2(
+        std::string_view candidateId, Hysteria2Configuration configuration, bool standby) override;
+    [[nodiscard]] VpnInstanceResult startAmneziaWireGuard(
+        std::string_view candidateId, AmneziaWireGuardConfiguration configuration, bool standby) override;
     [[nodiscard]] VpnAdapterResult armStandbyReadiness(
         VpnInstanceHandle handle, const VpnStandbyProbeContext& context) noexcept override;
     [[nodiscard]] VpnAdapterResult promoteStandby(VpnInstanceHandle handle) noexcept override;
@@ -257,9 +281,22 @@ public:
         VpnInstanceHandle handle) noexcept override;
 
 private:
-    enum class Role : std::uint8_t { Starting, Standby, Active, Suspended };
+    friend class WindowsXrayRealityRuntimePool;
+    enum class Role : std::uint8_t { Starting, Standby, Active, Suspended, FailedPromotion };
     [[nodiscard]] VpnInstanceResult startInternal(
-        std::string_view candidateId, XrayRealityConfiguration configuration, bool standby);
+        std::string_view candidateId, WindowsXrayEntry configuration, bool standby,
+        std::optional<WireGuardIpAddress> excludedEndpoint = std::nullopt);
+    [[nodiscard]] std::optional<WireGuardIpAddress> endpointAddress() const;
+    [[nodiscard]] VpnAdapterResult applyRoutingRules(const SplitTunnelPolicy& policy) noexcept;
+    [[nodiscard]] SplitTunnelPolicy appliedRoutingRules() const;
+    [[nodiscard]] std::vector<std::string> lanRoutingPrefixesLocked() const;
+    struct LanRoutingProjection {
+        std::vector<WireGuardIpPrefix> routes;
+        std::vector<WindowsRoutingRuleBlock> blocks;
+    };
+    [[nodiscard]] std::optional<LanRoutingProjection> projectLanRoutingLocked(const SplitTunnelPolicy&) const;
+    [[nodiscard]] bool updateDirectPermitLocked(SplitTunnelMode mode) noexcept;
+    [[nodiscard]] bool setUdpCaptureDirectModeLocked(SplitTunnelMode mode);
     [[nodiscard]] VpnInstanceResult failStartLocked(VpnAdapterError error) noexcept;
     [[nodiscard]] VpnAdapterHealth healthLocked();
     [[nodiscard]] bool standbyReadyLocked();
@@ -285,6 +322,14 @@ private:
     bool endpointLeaseHeld_{false};
     bool endpointPermitHeld_{false};
     bool payloadLegHeld_{false};
+    bool udpCaptureEntry_{false};
+    bool allowLan_{false};
+    bool routingStateUncertain_{false};
+    std::uint64_t underlayLuid_{0U};
+    SplitTunnelMode activeDirectMode_{SplitTunnelMode::Off};
+    SplitTunnelPolicy appliedRoutingPolicy_;
+    std::vector<std::uint8_t> appliedRoutingJson_;
+    LanRoutingProjection appliedLanRouting_;
     std::optional<WireGuardConfiguration> networkConfiguration_;
     std::shared_ptr<const WindowsUserspaceProxyAccess> proxy_;
     std::shared_ptr<const IWindowsUserspaceProcessWitness> processWitness_;

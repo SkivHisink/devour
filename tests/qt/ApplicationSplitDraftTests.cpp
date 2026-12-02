@@ -29,6 +29,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "agent/windows/WindowsSplitApplicationIdentity.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -87,6 +88,52 @@ void newDraftNeverClaimsRoutingAndDoesNotWriteOnRead()
         draft.addExecutable("C:\\Test\\app.exe") == "unavailable" &&
         draft.removeEntry(0) == "unavailable" && draft.clear() == "unavailable" && !QFile::exists(file),
         "unsupported platform mutated draft preferences");
+#endif
+}
+
+void reportsUnavailableExecutablePerAppAndRecognizesASquirrelUpdate()
+{
+    QTemporaryDir directory;
+    const auto file = fixtureFile(directory);
+    ApplicationSplitDraft draft(file);
+    if (!draft.editable()) return;
+    const auto makeImage = [&](const QString& name) {
+        const QFileInfo target(directory.filePath(name));
+        expect(QDir().mkpath(target.absolutePath()), "create executable fixture directory");
+        QFile image(target.absoluteFilePath());
+        expect(image.open(QIODevice::WriteOnly), "create executable fixture");
+        expect(image.write("fixture") == 7, "write executable fixture");
+    };
+    makeImage(QStringLiteral("app.exe"));
+    makeImage(QStringLiteral("AppData/Local/Desk/Update.exe"));
+    makeImage(QStringLiteral("AppData/Local/Desk/app-2.10.0/Desk.exe"));
+    makeImage(QStringLiteral("AppData/Local/Desk/app-3.0.0/Other.exe"));
+    makeImage(QStringLiteral("AppData/Local/Other/app-2.10.0/Desk.exe"));
+    makeImage(QStringLiteral("relocated/Desk/Update.exe"));
+    makeImage(QStringLiteral("relocated/Desk/app-2.10.0/Desk.exe"));
+    const auto present = ApplicationSplitDraft::canonicalExecutable(directory.filePath(QStringLiteral("app.exe")));
+    const auto missing = ApplicationSplitDraft::canonicalExecutable(directory.filePath(QStringLiteral("missing.exe")));
+    const auto oldVersion = ApplicationSplitDraft::canonicalExecutable(
+        directory.filePath(QStringLiteral("AppData/Local/Desk/app-2.9.0/Desk.exe")));
+    expect(draft.addExecutable(present).isEmpty() && draft.addExecutable(missing).isEmpty() &&
+            draft.addExecutable(oldVersion).isEmpty(), "save app warning fixture");
+    expect(draft.property("unavailableEntries").toStringList() == QStringList{missing},
+        "missing executable warning is absent or treats a Squirrel upgrade as missing");
+    expect(draft.entries() == QStringList{present, missing, oldVersion}, "runtime check rewrote saved executable paths");
+#ifdef _WIN32
+    const auto identity = [&](const QString& name) {
+        return devour::agent::windowsSplitApplicationId(ApplicationSplitDraft::canonicalExecutable(
+            directory.filePath(name)).toUtf8().toStdString());
+    };
+    const auto latest = identity(QStringLiteral("AppData/Local/Desk/app-2.10.0/Desk.exe"));
+    makeImage(QStringLiteral("AppData/Local/Desk/app-2.9.0/Desk.exe"));
+    expect(latest && identity(QStringLiteral("AppData/Local/Desk/app-2.9.0/Desk.exe")) == latest,
+        "new connect did not prefer the numerically newer executable while the old image remained on disk");
+    expect(!identity(QStringLiteral("AppData/Local/Other/app-2.9.0/Desk.exe")),
+        "a versioned path without the Squirrel updater marker acquired a new WFP identity");
+    const auto relocated = identity(QStringLiteral("relocated/Desk/app-2.10.0/Desk.exe"));
+    expect(relocated && identity(QStringLiteral("relocated/Desk/app-2.9.0/Desk.exe")) == relocated && relocated != latest,
+        "relocated LocalAppData could not use its own exact app-version identity");
 #endif
 }
 
@@ -430,6 +477,7 @@ int main(int argc, char** argv)
     const std::vector<std::pair<const char*, std::function<void()>>> tests{
         {"new draft is inactive and read-only until explicit editing", newDraftNeverClaimsRoutingAndDoesNotWriteOnRead},
         {"ordinary paths normalize and persist without routing", pathsNormalizePersistAndRemainInactive},
+        {"per-app unavailable warning and Squirrel refresh", reportsUnavailableExecutablePerAppAndRecognizesASquirrelUpdate},
         {"unsafe path syntax is rejected without persistence", unsafeAndAmbiguousPathFormsAreRejectedWithoutWriting},
         {"modes removal and clear preserve site preferences", strictModesRemovalAndClearPreserveSiteSettings},
         {"entry count and path length bounds", countAndPathLengthBoundsAreEnforced},
@@ -441,7 +489,9 @@ int main(int argc, char** argv)
     };
     std::size_t passed = 0;
     for (const auto& [name, test] : tests) {
-        try { test(); ++passed; std::cout << "[PASS] " << name << '\n'; }
+        QElapsedTimer timer;
+        timer.start();
+        try { test(); ++passed; std::cout << "[PASS] " << name << " (" << timer.elapsed() << " ms)" << std::endl; }
         catch (const std::exception& error) { std::cerr << "[FAIL] " << name << ": " << error.what() << '\n'; }
     }
     std::cout << passed << '/' << tests.size() << " tests passed\n";

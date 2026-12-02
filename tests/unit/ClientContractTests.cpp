@@ -78,6 +78,7 @@ void openApiVersionAndEndpointSetAreStable()
         "/v1/enrollment/challenge",
         "/v1/enrollment/complete",
         "/v1/exits",
+        "/v1/locations",
         "/v1/profile",
         "/v1/profile/reconcile",
         "/v1/public-configuration",

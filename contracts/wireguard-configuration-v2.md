@@ -78,6 +78,21 @@ encoding.
 The endpoint port is 1-65535. The parser deliberately leaves the address
 unresolved and retains the hostname only until one activation attempt.
 
+## Xray WireGuard reserved bytes
+
+For a Windows `wg_adaptive` candidate that uses Xray application routing, an
+issuer may append a sixth item to the peer array in either endpoint format.
+The item is a canonical CBOR byte string of exactly three bytes, including
+any zero bytes, and is covered by credential authentication. Omit the item
+for a standard WireGuard peer. The outer array and its local-network fields
+keep their existing encodings.
+
+Advertise and issue this extension only for clients that report application
+routing support for `wg_adaptive` and will use that engine. WireGuardNT,
+AmneziaWG, other native readers and saved-key admission reject this peer shape.
+Xray copies the three bytes into the reserved part of its outgoing packet
+headers.
+
 ## Windows activation and selection
 
 Every explicit adapter activation performs this sequence before creating or

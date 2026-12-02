@@ -167,6 +167,22 @@
         }
       }
     },
+    "serverDescription": {
+      "description": "Optional operator-written text for display. Use the UI language and fall back to English.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 8,
+      "required": ["en"],
+      "propertyNames": {"minLength": 2, "maxLength": 2, "pattern": "^[a-z]{2}$"},
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 48,
+        "not": {
+          "pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]|^[\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]|[\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]$"
+        }
+      }
+    },
     "candidate": {
       "type": "object",
       "additionalProperties": false,
@@ -236,6 +252,10 @@
           "maxLength": 64,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
           "description": "Optional operator-supplied entry city. Display only."
+        },
+        "description": {
+          "$ref": "#/$defs/serverDescription",
+          "description": "Entry description for a request proving client version 0.5.26 or newer."
         }
       }
     },

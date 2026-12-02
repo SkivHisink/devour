@@ -3,8 +3,11 @@
 #include "agent/ProfileValidityProof.h"
 #include "agent/TrafficJournal.h"
 #include "agent/linux/LinuxDeviceRoutingRules.h"
+#include "agent/linux/LinuxOwnerRelease.h"
 #include "agent/linux/LinuxVpnAgentBackend.h"
 #include "agent/linux/LinuxProfileIdentifier.h"
+#include "agent/linux/LinuxSealedRuntimeJournal.h"
+#include "agent/linux/LinuxStartupRecoveryRestart.h"
 #include "agent/linux/LinuxWireGuardVpnAdapter.h"
 #include "diagnostics/DiagnosticLog.h"
 
@@ -18,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -25,6 +29,13 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef DEVOUR_TEST_AGENT_PROCESS_RECOVERY
+#include <QCoreApplication>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <cstdlib>
+#endif
 
 namespace {
 
@@ -42,6 +53,29 @@ void expect(const bool condition, const std::string& message)
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void repeatedStartupRestartMarkerFailuresPreventAutomaticRetirement()
+{
+    using Reservation = LinuxStartupRestartReservation;
+    int noticeWrites = 0;
+    const auto persistFailure = [&](const bool writeSucceeds) {
+        return [&, writeSucceeds] {
+            ++noticeWrites;
+            return writeSucceeds;
+        };
+    };
+    for (int generation = 0; generation < 12; ++generation) {
+        expect(!confirmLinuxStartupRecoveryRestart(Reservation::Unavailable, persistFailure(true)),
+            "an unconfirmed restart reservation permitted a retirement");
+        expect(!confirmLinuxStartupRecoveryRestart(Reservation::Reserved, persistFailure(false)),
+            "an unconfirmed failure notice permitted a retirement");
+    }
+    expect(noticeWrites == 12, "a generation without a confirmed reservation wrote a failure notice");
+    expect(!confirmLinuxStartupRecoveryRestart(Reservation::AlreadyUsed, persistFailure(true)) && noticeWrites == 12,
+        "the replacement spent its predecessor's reservation again");
+    expect(confirmLinuxStartupRecoveryRestart(Reservation::Reserved, persistFailure(true)) && noticeWrites == 13,
+        "the initial generation lost its automatic restart after persisting the marker");
 }
 
 [[nodiscard]] SecretBytes wireGuardPlaintext()
@@ -190,16 +224,15 @@ void expect(const bool condition, const std::string& message)
     return request;
 }
 
-[[nodiscard]] LocalAgentWireRequest disconnectWireRequest()
+[[nodiscard]] LocalAgentWireRequest disconnectWireRequest(const std::string_view prefix = LinuxDisconnectKeyPrefix)
 {
     auto request = commandRequest(LocalAgentCommand::DisconnectSession);
     request.context.requestId = "66666666-6666-4666-8666-666666666666";
-    request.context.idempotencyKey =
-        "disconnect-session:77777777-7777-4777-8777-777777777777";
+    request.context.idempotencyKey = std::string(prefix) + "77777777-7777-4777-8777-777777777777";
     return request;
 }
 
-class FakeAdapter final : public IVpnAdapter {
+class FakeAdapter : public IVpnAdapter {
 public:
     VpnAdapterError recoverError{VpnAdapterError::None};
     std::size_t createCount{0U};
@@ -210,12 +243,18 @@ public:
     std::function<void()> afterCreate;
     bool destroyFails{false};
     bool healthy{true};
-    std::size_t releaseCount{0U};
+    std::atomic_size_t releaseCount{0U};
+    unsigned recoveryFailuresRemaining{0U};
+    unsigned guardFailuresRemaining{0U};
 
     VpnAdapterResult releaseProtection() noexcept override
     {
         if (active) {
             return {.error = VpnAdapterError::AlreadyActive};
+        }
+        if (guardFailuresRemaining > 0U) {
+            --guardFailuresRemaining;
+            return {.error = VpnAdapterError::CleanupFailure};
         }
         ++releaseCount;
         return {};
@@ -264,6 +303,10 @@ public:
     VpnAdapterResult recover() noexcept override
     {
         ++recoverCount;
+        if (recoveryFailuresRemaining > 0U) {
+            --recoveryFailuresRemaining;
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
         active.reset();
         return {.error = recoverError};
     }
@@ -352,6 +395,7 @@ class MemoryValidityStore final : public ILinuxProfileValidityStore {
 public:
     std::optional<std::vector<LinuxProfileValidityRecord>> load() override
     {
+        if (failLoad) return std::nullopt;
         return records;
     }
     bool save(const std::vector<LinuxProfileValidityRecord>& value) override
@@ -364,6 +408,7 @@ public:
     }
     std::vector<LinuxProfileValidityRecord> records;
     bool failSave{false};
+    bool failLoad{false};
 };
 
 [[nodiscard]] AgentProfileValidity validity()
@@ -421,13 +466,16 @@ struct BackendFixture {
     // counts only the commands each test sends.
     std::size_t startupReleaseCount{0U};
 
-    std::unique_ptr<LinuxVpnAgentBackend> backend()
+    std::unique_ptr<LinuxVpnAgentBackend> backend(
+        std::unique_ptr<LinuxJournalObserver> journal = {},
+        LinuxVpnAgentBackend::ObserveJournalSession journalBinding = {})
     {
         auto registry = std::make_shared<VpnAdapterRegistry>(
             std::vector<VpnAdapterRegistration>{
                 {ProtocolEngineKind::WireGuard, adapter},
             });
-        auto result = std::make_unique<LinuxVpnAgentBackend>(identity, registry, clock, validityStore, tunnelRouteApi);
+        auto result = std::make_unique<LinuxVpnAgentBackend>(identity, registry, clock, validityStore,
+            tunnelRouteApi, std::move(journal), std::move(journalBinding));
         startupReleaseCount = adapter->releaseCount;
         adapter->releaseCount = 0U;
         return result;
@@ -447,6 +495,139 @@ void startupReleasesPredecessorProtection()
     auto refused = failed.backend();
     expect(failed.startupReleaseCount == 0U,
            "startup released protection after a failed recovery");
+}
+
+class BlockingRecoveryAdapter final : public FakeAdapter {
+public:
+    VpnAdapterResult recover() noexcept override
+    {
+        if (first_) {
+            first_ = false;
+            entered.set_value();
+            resume.wait();
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        return FakeAdapter::recover();
+    }
+
+    std::promise<void> entered;
+    std::shared_future<void> resume;
+
+private:
+    bool first_{true};
+};
+
+void deferredStartupRemainsRecoveringAndReleasesGuardsPerEngine()
+{
+    using namespace std::chrono_literals;
+    BackendFixture fixture;
+    auto blocked = std::make_shared<BlockingRecoveryAdapter>();
+    std::promise<void> resume;
+    blocked->resume = resume.get_future().share();
+    auto entered = blocked->entered.get_future();
+    auto registry = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {ProtocolEngineKind::WireGuard, fixture.adapter},
+        {ProtocolEngineKind::AmneziaWireGuard, blocked},
+    });
+    LinuxVpnAgentBackend backend(fixture.identity, registry, fixture.clock, fixture.validityStore,
+        {}, {}, {}, LinuxVpnAgentBackend::StartupRecovery::Deferred);
+    expect(backend.startupRecoveryPending() && fixture.adapter->recoverCount == 0U &&
+        !backend.recoveryResult().complete(), "native cleanup ran before deferred startup acquired its bus name");
+
+    backend.startRecovery();
+    const bool enteredRecovery = entered.wait_for(2s) == std::future_status::ready;
+    const bool busWouldReplyBusy = backend.startupRecoveryPending();
+    const bool firstGuardReleased = fixture.adapter->releaseCount.load() == 1U;
+    const bool blockedGuardRetained = blocked->releaseCount.load() == 0U;
+    resume.set_value();
+    expect(enteredRecovery && busWouldReplyBusy && firstGuardReleased && blockedGuardRetained,
+        "a stalled second engine hid the startup state or blocked a proven first-engine guard release");
+    const auto deadline = LinuxAgentClock::now() + 5s;
+    while (backend.startupRecoveryPending() && LinuxAgentClock::now() < deadline)
+        std::this_thread::sleep_for(10ms);
+    expect(!backend.startupRecoveryPending() && backend.recoveryResult().complete() &&
+        fixture.adapter->releaseCount.load() == 1U && blocked->releaseCount.load() == 1U,
+        "deferred startup did not retry the outstanding engine and publish complete recovery");
+}
+
+void deferredStartupDisposalDoesNotEnterNativeCleanup()
+{
+    BackendFixture fixture;
+    fixture.adapter->active = VpnInstanceDescriptor{1U, CandidateId, 42U};
+    auto registry = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {ProtocolEngineKind::WireGuard, fixture.adapter},
+    });
+    {
+        LinuxVpnAgentBackend backend(fixture.identity, registry, fixture.clock, fixture.validityStore,
+            {}, {}, {}, LinuxVpnAgentBackend::StartupRecovery::Deferred);
+        expect(backend.startupRecoveryPending() && backend.shutdown(), "unstarted backend could not close");
+    }
+    expect(fixture.adapter->active && fixture.adapter->recoverCount == 0U &&
+        fixture.adapter->destroyCount == 0U && fixture.adapter->releaseCount == 0U,
+        "rejected startup entered native recovery before acquiring the bus name");
+}
+
+void incompleteMigrationKeepsSealedPlansInactive()
+{
+    using namespace std::chrono_literals;
+    BackendFixture fixture;
+    auto registry = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {ProtocolEngineKind::WireGuard, fixture.adapter},
+    });
+    LinuxVpnAgentBackend backend(fixture.identity, registry, fixture.clock, fixture.validityStore,
+        {}, {}, {}, LinuxVpnAgentBackend::StartupRecovery::Deferred, 100ms);
+    backend.startRecovery({}, false);
+    const auto deadline = LinuxAgentClock::now() + 2s;
+    while (backend.startupRecoveryPending() && LinuxAgentClock::now() < deadline)
+        std::this_thread::sleep_for(10ms);
+    expect(backend.startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed && backend.shutdown() &&
+        fixture.adapter->recoverCount == 0U && fixture.adapter->releaseCount.load() == 0U,
+        "an incomplete migration reached an adapter with a potentially stale sealed plan");
+}
+
+void replacementRetriesNativeAndGuardFailuresDespiteValidityDebt()
+{
+    using namespace std::chrono_literals;
+    class FaultGatedAdapter final : public FakeAdapter {
+    public:
+        VpnAdapterResult recover() noexcept override
+        {
+            return adapterFault.load() ? VpnAdapterResult{.error = VpnAdapterError::CleanupFailure} : FakeAdapter::recover();
+        }
+        VpnAdapterResult releaseProtection() noexcept override
+        {
+            return guardFault.load() ? VpnAdapterResult{.error = VpnAdapterError::CleanupFailure}
+                                     : FakeAdapter::releaseProtection();
+        }
+        std::atomic_bool adapterFault{true};
+        std::atomic_bool guardFault{true};
+    };
+    BackendFixture fixture;
+    fixture.validityStore->failLoad = true;
+    const auto adapter = std::make_shared<FaultGatedAdapter>();
+    fixture.adapter = adapter;
+    auto backend = fixture.backend();
+    const auto initial = backend->recoveryResult();
+    expect(initial.adapters[0].adapter == LinuxRecoveryState::Failed &&
+        initial.adapters[0].guard == LinuxRecoveryState::Pending && !initial.complete() &&
+        !backend->releaseOwnerResources(false).succeeded(), "adapter failure was reported as a clean release");
+    const auto start = LinuxAgentClock::now();
+    adapter->adapterFault.store(false);
+    while (backend->recoveryResult().adapters[0].guard != LinuxRecoveryState::Failed &&
+        LinuxAgentClock::now() - start < 5s) std::this_thread::sleep_for(10ms);
+    const auto guardDebt = backend->recoveryResult();
+    expect(guardDebt.adapters[0].adapter == LinuxRecoveryState::Absent &&
+        guardDebt.adapters[0].guard == LinuxRecoveryState::Failed &&
+        !backend->releaseOwnerResources(false).succeeded(), "guard-only debt was accepted as clean");
+    adapter->guardFault.store(false);
+    while (!backend->recoveryResult().complete() && LinuxAgentClock::now() - start < 5s)
+        std::this_thread::sleep_for(10ms);
+    expect(backend->recoveryResult().complete() &&
+        LinuxAgentClock::now() - start >= 500ms && backend->releaseOwnerResources(false).succeeded(),
+        "native and guard cleanup did not retry with observable backoff after validity storage failure");
+    const auto capabilities = backend->handle(Sender, commandRequest(LocalAgentCommand::Capabilities));
+    expect(capabilities.capabilities && !capabilities.capabilities->available,
+        "native cleanup reopened Connect with unavailable validity storage");
 }
 
 void semanticProfileIdentifiersKeepUuidContract()
@@ -576,6 +757,388 @@ void stageValidProfile(BackendFixture& fixture, LinuxVpnAgentBackend& backend)
                backend.acknowledge(Sender, id), "deadline fixture stage failed");
 }
 
+class RecoveryAuthorizer final : public ILinuxAgentAuthorizer {
+public:
+    [[nodiscard]] std::optional<std::uint32_t> senderUid(const std::string&) override { return 1001U; }
+    LinuxAgentAuthorizationResult authorize(const std::string& sender,
+        LinuxAgentAuthorizationAction, bool allowInteraction) override
+    {
+        return isCanonicalLinuxUniqueSender(sender) && !allowInteraction ? LinuxAgentAuthorizationResult::Authorized
+                                                     : LinuxAgentAuthorizationResult::Denied;
+    }
+};
+
+std::int64_t recoveryTestNow()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+constexpr char RecoveryCommandId[] = "98765432-4321-4321-8321-987654321abc";
+constexpr char ReleaseNonce[] = "98765432-4321-4321-8321-987654321abd";
+
+LocalAgentRequestContext recoveryTestContext(std::string key = {})
+{
+    return {RecoveryCommandId, recoveryTestNow() + LinuxOwnerReleaseRequestLifetime.count(), std::move(key)};
+}
+
+LocalAgentRequestContext ownerReleaseTestContext(const std::string& admission)
+{
+    return {ReleaseNonce, recoveryTestNow() + LinuxOwnerReleaseRequestLifetime.count(),
+        std::string(LinuxOwnerDisconnectKeyPrefix) + ReleaseNonce + ':' + admission};
+}
+
+#ifdef DEVOUR_TEST_AGENT_PROCESS_RECOVERY
+class FixtureFenceStore final : public ILinuxSealedRecordStore {
+public:
+    explicit FixtureFenceStore(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+    LinuxSealedRecordLoad load(const std::string& name) override
+    {
+        const auto path = directory_ / name;
+        if (!std::filesystem::exists(path)) return {.error = LinuxSealedRecordStoreError::NotFound};
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return {.error = LinuxSealedRecordStoreError::StorageFailure};
+        return {std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input), {})};
+    }
+
+    LinuxSealedRecordStoreError save(const std::string& name, const std::span<const std::uint8_t> record) override
+    {
+        std::ofstream output(directory_ / name, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+        return output.flush() ? LinuxSealedRecordStoreError::None : LinuxSealedRecordStoreError::StorageFailure;
+    }
+
+    LinuxSealedRecordStoreError remove(const std::string& name) override
+    {
+        std::error_code error;
+        std::filesystem::remove(directory_ / name, error);
+        return error ? LinuxSealedRecordStoreError::StorageFailure : LinuxSealedRecordStoreError::None;
+    }
+
+private:
+    std::filesystem::path directory_;
+};
+
+bool configureFixtureFence(LinuxPrivilegedAgentServiceConfiguration& configuration,
+    const std::filesystem::path& directory, const char busIdCharacter = 'a')
+{
+    return configureLinuxOwnerReleaseFenceStore(configuration, std::make_shared<FixtureFenceStore>(directory),
+        std::make_shared<const SecretBytes>(std::vector<std::uint8_t>(LinuxJournalKeyBytes, 12U)),
+        std::string(32U, busIdCharacter));
+}
+
+// Represent durable native resources as separate files so abrupt process exit
+// cannot clean them up with destructors. Only the replacement backend removes them.
+class PersistentTunnelAdapter final : public FakeAdapter {
+public:
+    explicit PersistentTunnelAdapter(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+    bool exists(const char* name) const { return std::filesystem::exists(directory_ / name); }
+
+    void install()
+    {
+        for (const auto name : {"guard", "nft", "tunnel"}) {
+            std::ofstream marker(directory_ / name);
+            expect(static_cast<bool>(marker << name << std::flush), "native resource fixture failed");
+        }
+    }
+
+    VpnAdapterResult recover() noexcept override
+    {
+        if (exists("hung")) {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+        }
+        if (exists("failed")) return {.error = VpnAdapterError::CleanupFailure};
+        const auto tunnelRemoved = remove("tunnel");
+        const auto nftRemoved = remove("nft");
+        if (!tunnelRemoved || !nftRemoved) return {.error = VpnAdapterError::CleanupFailure};
+        return FakeAdapter::recover();
+    }
+
+    VpnAdapterResult releaseProtection() noexcept override
+    {
+        if (exists("tunnel") || exists("nft") || !remove("guard")) {
+            return {.error = VpnAdapterError::CleanupFailure};
+        }
+        return FakeAdapter::releaseProtection();
+    }
+
+private:
+    bool remove(const char* name) const noexcept
+    {
+        std::error_code error;
+        std::filesystem::remove(directory_ / name, error);
+        return !error;
+    }
+
+    std::filesystem::path directory_;
+};
+
+constexpr auto FixtureStartupBudget = std::chrono::milliseconds(450);
+
+int startupRecoveryProcess(const std::filesystem::path& directory, const bool automaticRestart)
+{
+    using namespace std::chrono_literals;
+    BackendFixture fixture;
+    auto adapter = std::make_shared<PersistentTunnelAdapter>(directory);
+    auto registry = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {ProtocolEngineKind::WireGuard, adapter},
+    });
+    auto backend = std::make_shared<LinuxVpnAgentBackend>(fixture.identity, registry, fixture.clock,
+        fixture.validityStore, nullptr, nullptr, nullptr, LinuxVpnAgentBackend::StartupRecovery::Deferred,
+        FixtureStartupBudget);
+    LinuxPrivilegedAgentService service({}, std::make_shared<RecoveryAuthorizer>(), backend);
+    backend->startRecovery();
+    while (backend->startupRecoveryPhase() == LinuxStartupRecoveryPhase::Pending)
+        std::this_thread::sleep_for(5ms);
+    if (backend->startupRecoveryPhase() == LinuxStartupRecoveryPhase::Ready) {
+        const auto frame = encodeDisconnectSessionRequest(recoveryTestContext(
+            std::string(LinuxExplicitRecoveryDisconnectKeyPrefix) + RecoveryCommandId));
+        const auto reply = service.exchange(Sender, frame);
+        if (!reply.succeeded()) return 2;
+        const auto session = decodeLocalAgentResponse(*reply.frame);
+        return session.decoded() && session.value->session && session.value->session->succeeded() &&
+            service.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).succeeded() &&
+            !adapter->exists("tunnel") && !adapter->exists("nft") && !adapter->exists("guard") ? 0 : 3;
+    }
+    const auto read = service.startupRecoveryStatus(Sender, encodeSessionStatusRequest(recoveryTestContext()),
+        backend->startupRecoveryPhase());
+    if (!read.succeeded()) std::_Exit(4);
+    const auto failure = decodeLocalAgentResponse(*read.frame);
+    if (!failure.decoded() || !failure.value->health || failure.value->health->snapshot ||
+        failure.value->health->sessionError != LocalAgentSessionError::RecoveryFailure ||
+        failure.value->health->adapterErrorCode != LinuxStartupRecoveryFailedCode ||
+        !adapter->exists("guard")) std::_Exit(5);
+    std::cout << "startup_failed guard_retained" << std::endl;
+    while (!backend->startupRecoveryRetirementDue()) std::this_thread::sleep_for(5ms);
+    const auto reservation = automaticRestart
+        ? LinuxStartupRestartReservation::Reserved : LinuxStartupRestartReservation::AlreadyUsed;
+    if (confirmLinuxStartupRecoveryRestart(reservation, [] { return true; })) std::_Exit(LinuxAgentRecoveryExitCode);
+    // The exhausted generation can still accept a user command without
+    // waiting for its native worker. No command means no further exits.
+    std::string command;
+    std::getline(std::cin, command);
+    if (command != "disconnect") std::_Exit(6);
+    const auto retry = encodeDisconnectSessionRequest(recoveryTestContext(
+        std::string(LinuxExplicitRecoveryDisconnectKeyPrefix) + RecoveryCommandId));
+    std::_Exit(service.authorizeStartupRecoveryRetry(Sender, retry) ? LinuxAgentRecoveryExitCode : 7);
+}
+
+void boundedStartupRecoveryAndExplicitStop(const bool hung)
+{
+    using namespace std::chrono_literals;
+    const QTemporaryDir directory;
+    expect(directory.isValid(), "cannot create startup recovery fixture directory");
+    const std::filesystem::path path = directory.path().toStdWString();
+    const auto fault = path / (hung ? "hung" : "failed");
+    { std::ofstream marker(fault); marker << "fault"; }
+    PersistentTunnelAdapter(path).install();
+    const auto launch = [&](QProcess& process, const bool permit) {
+        process.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--startup-recovery"),
+            directory.path(), permit ? QStringLiteral("first") : QStringLiteral("replacement")});
+        expect(process.waitForStarted(5000), "startup recovery child did not start");
+    };
+    const auto observedFailureNotice = [](QProcess& process) {
+        const auto deadline = LinuxAgentClock::now() + 4s;
+        QByteArray output;
+        do {
+            output += process.readAllStandardOutput();
+            if (output.contains("startup_failed guard_retained")) return true;
+            if (process.state() == QProcess::NotRunning) break;
+            process.waitForReadyRead(100);
+        } while (LinuxAgentClock::now() < deadline);
+        std::cerr << "startup fixture did not report typed failure, child exit=" << process.exitCode() << " stderr="
+                  << process.readAllStandardError().toStdString() << '\n';
+        return false;
+    };
+    QProcess first;
+    const auto started = LinuxAgentClock::now();
+    launch(first, true);
+    expect(observedFailureNotice(first) &&
+        first.waitForFinished(4500) && first.exitCode() == LinuxAgentRecoveryExitCode && first.exitStatus() == QProcess::NormalExit,
+        "fault did not produce observable terminal status followed by exit 75");
+    const auto escalated = LinuxAgentClock::now() - started;
+    expect(escalated >= FixtureStartupBudget + LinuxStartupRecoveryFailureNotice &&
+        escalated < 5s && std::filesystem::exists(path / "guard"), "startup escalation missed its bound or removed protection");
+    QProcess replacement;
+    launch(replacement, false);
+    expect(observedFailureNotice(replacement) &&
+        !replacement.waitForFinished(2300) && std::filesystem::exists(path / "guard"),
+        "persistent fault caused another automatic retirement or silently dropped its guard");
+    expect(std::filesystem::remove(fault) && replacement.write("disconnect\n") == 11 &&
+        replacement.waitForFinished(4500) && replacement.exitCode() == LinuxAgentRecoveryExitCode,
+        "authorized Stop could not retire the exhausted generation");
+    QProcess recovered;
+    launch(recovered, false);
+    expect(recovered.waitForFinished(5000) && recovered.exitStatus() == QProcess::NormalExit &&
+        recovered.exitCode() == 0 && !std::filesystem::exists(path / "guard") &&
+        !std::filesystem::exists(path / "tunnel") && !std::filesystem::exists(path / "nft"),
+        "authorized replacement did not confirm a clean network");
+    std::cout << "[OBSERVE] startup " << (hung ? "hang" : "returned failure") << " escalated in "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(escalated).count()
+        << " ms; authorized retry confirmed native stand-ins and guard absent\n";
+}
+
+int stallCallForRecoveryTest(const std::filesystem::path& directory, const bool foreignHealth)
+{
+    using namespace std::chrono_literals;
+    BackendFixture fixture;
+    const auto adapter = std::make_shared<PersistentTunnelAdapter>(directory);
+    fixture.adapter = adapter;
+    const std::shared_ptr<LinuxVpnAgentBackend> backend = fixture.backend();
+    stageValidProfile(fixture, *backend);
+    LinuxPrivilegedAgentServiceConfiguration configuration;
+    if (!configureFixtureFence(configuration, directory)) std::_Exit(2);
+    LinuxPrivilegedAgentService service(std::move(configuration), std::make_shared<RecoveryAuthorizer>(), backend);
+    constexpr auto foreignSender = ":1.99";
+    LinuxPrivilegedAgentCall call;
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    const auto stall = [&] {
+        entered.set_value();
+        std::this_thread::sleep_for(120s);
+    };
+    const auto connect = encodeConnectSessionRequest(
+        recoveryTestContext(std::string("connect-session:") + RecoveryCommandId), selection());
+    if (foreignHealth) {
+        const auto response = service.exchange(Sender, connect);
+        if (!response.succeeded() ||
+            !service.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).succeeded()) std::_Exit(2);
+        adapter->install();
+        adapter->afterHealth = stall;
+    } else {
+        adapter->afterCreate = [&] {
+            adapter->install();
+            stall();
+        };
+    }
+    std::thread worker([&] {
+        if (foreignHealth) {
+            static_cast<void>(service.exchange(foreignSender, encodeSessionHealthRequest(recoveryTestContext())));
+        } else {
+            static_cast<void>(service.exchange(Sender, connect));
+        }
+        static_cast<void>(call.finish());
+    });
+    if (ready.wait_for(4s) != std::future_status::ready) std::_Exit(2);
+    const auto admission = service.connectAdmission(Sender, RecoveryCommandId);
+    if (admission.empty() || !service.connectAdmission(foreignSender, RecoveryCommandId).empty()) std::_Exit(3);
+    const auto stopFrame = [&] {
+        return encodeDisconnectSessionRequest(ownerReleaseTestContext(admission));
+    };
+    // Both senders pass PolicyKit. Neither a forged owner key nor an
+    // unrelated captured call grants the other sender retirement authority.
+    if (service.retireForOwnerRelease(foreignSender, stopFrame(), call) || !call.busy()) std::_Exit(3);
+    auto expired = ownerReleaseTestContext(admission);
+    expired.deadlineUnixMilliseconds = recoveryTestNow() - 1;
+    if (service.retireForOwnerRelease(Sender, encodeDisconnectSessionRequest(expired), call) ||
+        service.retireForOwnerRelease(Sender, encodeDisconnectSessionRequest(
+            recoveryTestContext(std::string("disconnect-session:") + RecoveryCommandId)), call)) std::_Exit(3);
+    if (service.retireForOwnerRelease(Sender, stopFrame(), call)) {
+        std::_Exit(LinuxAgentRecoveryExitCode);
+    }
+    std::_Exit(4);
+}
+
+void stalledCallIsRetiredBeforeReplacementConfirmsTeardown(const bool foreignHealth)
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir directory;
+    expect(directory.isValid(), "cannot create recovery fixture directory");
+    const auto started = LinuxAgentClock::now();
+    QProcess predecessor;
+    predecessor.start(QCoreApplication::applicationFilePath(),
+        {foreignHealth ? QStringLiteral("--stall-foreign-health") : QStringLiteral("--stall-connect"), directory.path()});
+    expect(predecessor.waitForStarted(5000) && predecessor.waitForFinished(20000), "stalled privileged process did not exit");
+    expect(predecessor.exitStatus() == QProcess::NormalExit && predecessor.exitCode() == LinuxAgentRecoveryExitCode,
+        "only the authorized retirement path may exit the predecessor, observed " +
+            std::to_string(predecessor.exitCode()) + " " + predecessor.readAllStandardError().toStdString());
+
+    BackendFixture fixture;
+    auto adapter = std::make_shared<PersistentTunnelAdapter>(directory.path().toStdWString());
+    expect(adapter->exists("tunnel") && adapter->exists("nft") && adapter->exists("guard"),
+        "the fixture did not leave all three resources behind on retirement");
+    fixture.adapter = adapter;
+    const std::shared_ptr<LinuxVpnAgentBackend> backend = fixture.backend();
+    const std::filesystem::path path = directory.path().toStdWString();
+    LinuxPrivilegedAgentServiceConfiguration configuration;
+    LinuxPrivilegedAgentServiceConfiguration foreignBus;
+    expect(configureFixtureFence(foreignBus, path, 'b') && !foreignBus.restoredFence,
+        "fence crossed D-Bus daemon identity");
+    expect(configureFixtureFence(configuration, path) && configuration.restoredFence &&
+        configuration.restoredFence->owner.sender == Sender &&
+        std::ranges::any_of(configuration.restoredFence->owner.nonce, [](auto byte) { return byte != 0; }),
+        "owner fence did not survive retirement");
+    const auto admission = linuxAdmissionNonce(configuration.restoredFence->owner);
+    LinuxPrivilegedAgentService replacement(std::move(configuration), std::make_shared<RecoveryAuthorizer>(), backend);
+    expect(replacement.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).error ==
+        LinuxPrivilegedAgentServiceError::AcknowledgementRejected, "replacement accepted the retired Connect acknowledgement");
+    constexpr auto manualRequestId = "98765432-4321-4321-8321-987654321abe";
+    const auto manualStop = encodeDisconnectSessionRequest({.requestId = manualRequestId,
+        .deadlineUnixMilliseconds = recoveryTestNow() + LinuxOwnerReleaseRequestLifetime.count(),
+        .idempotencyKey = std::string(LinuxExplicitRecoveryDisconnectKeyPrefix) + manualRequestId});
+    const auto manual = replacement.exchange(":1.98", manualStop);
+    const auto manualStatus = manual.succeeded() ? decodeLocalAgentResponse(*manual.frame)
+                                                : LocalAgentDecodeResult<LocalAgentWireResponse>{};
+    expect(manualStatus.decoded() && manualStatus.value->session && manualStatus.value->session->succeeded() &&
+        replacement.acknowledge(":1.98", encodeResponseAcknowledgement(manualRequestId)).succeeded(),
+        "authorized recovery Stop did not get clean proof while the restored owner fence awaited its ACK");
+    const auto frame = encodeDisconnectSessionRequest(ownerReleaseTestContext(admission));
+    expect(!replacement.exchange(":1.99", frame).succeeded(), "replacement accepted a non-owner's release");
+    expect(replacement.exchange(Sender, frame).succeeded(), "replacement did not answer release command");
+    const auto proof = replacement.acknowledge(Sender, encodeResponseAcknowledgement(ReleaseNonce));
+    expect(proof.succeeded(), "replacement did not acknowledge release proof");
+    const auto decoded = decodeLocalAgentResponse(*proof.frame);
+    expect(decoded.decoded() && decoded.value->session && decoded.value->session->succeeded() &&
+        decoded.value->session->state == LocalAgentConnectionState::Disconnected &&
+        !decoded.value->session->selection, "replacement did not prove a clean session in its ACK");
+    expect(!adapter->exists("tunnel") && !adapter->exists("nft") && !adapter->exists("guard"),
+        "replacement proof left a native resource behind");
+    expect(!replacement.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).succeeded(),
+        "the completed release receipt accepted an obsolete Connect ACK");
+    LinuxPrivilegedAgentServiceConfiguration afterAck;
+    expect(configureFixtureFence(afterAck, path) && !afterAck.restoredFence &&
+        afterAck.restoredReceipts.contains({Sender, ReleaseNonce}), "final ACK did not replace the durable fence with its receipt");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(LinuxAgentClock::now() - started);
+    expect(elapsed < LinuxOwnerReleaseBudget, "retirement and teardown exceeded 65 seconds");
+
+    // Simulate the next retirement with a new admission nonce. The next
+    // daemon can serve the old immutable receipt while the new owner is fenced.
+    LinuxAgentReleaseFence nextFence{{.sender = ":1.99", .nonce = {1U}}, LinuxAgentClock::now() + LinuxOwnerReleaseBudget};
+    expect(afterAck.saveReleaseState(nextFence, afterAck.restoredReceipts), "could not persist a later owner's fence");
+    LinuxPrivilegedAgentServiceConfiguration restarted;
+    expect(configureFixtureFence(restarted, path) && restarted.restoredFence &&
+        restarted.restoredFence->owner == nextFence.owner, "later owner's fence did not survive");
+    LinuxPrivilegedAgentService secondReplacement(std::move(restarted), std::make_shared<RecoveryAuthorizer>(), backend);
+    const auto historical = secondReplacement.replayOwnerRelease(
+        Sender, encodeResponseAcknowledgement(ReleaseNonce), true);
+    expect(historical && historical->frame == proof.frame, "replacement lost the prior owner's completed ACK");
+    expect(configureFixtureFence(foreignBus, path, 'b') && !foreignBus.restoredFence && foreignBus.restoredReceipts.empty(),
+        "completed proof crossed D-Bus daemon identity");
+    auto expiredReceipts = afterAck.restoredReceipts;
+    expiredReceipts.begin()->second = LinuxAgentClock::now() - 1s;
+    expect(afterAck.saveReleaseState(std::nullopt, expiredReceipts), "could not store expired proof fixture");
+    LinuxPrivilegedAgentServiceConfiguration expired;
+    expect(configureFixtureFence(expired, path) && expired.restoredReceipts.empty(),
+        "expired receipt survived state restoration");
+
+    std::cout << "[OBSERVE] 120-second " << (foreignHealth ? "foreign SessionHealth" : "owner Connect")
+        << " handler, predecessor exit=" << predecessor.exitCode()
+        << ", replacement teardown and acknowledged proof in " << elapsed.count() << " ms\n";
+}
+
+void ownerProcessDeadlineCoversShutdownJoin()
+{
+    using namespace std::chrono_literals;
+    QProcess owner;
+    owner.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--stall-owner-join")});
+    expect(owner.waitForStarted(5000) && owner.waitForFinished(5000) &&
+        owner.exitStatus() == QProcess::NormalExit && owner.exitCode() == 0,
+        "shutdown join outlived the owner deadline or changed its confirmed result");
+}
+#endif
+
 struct ActiveReplayFixture {
     BackendFixture fixture;
     std::unique_ptr<LinuxVpnAgentBackend> backend{fixture.backend()};
@@ -644,6 +1207,17 @@ void exactActiveReplayPreservesAcknowledgementAndInstance()
     f.expectHeld(false);
     expect(f.backend->acknowledge(":1.91", id), "exact active replay ACK failed");
     f.expectHeld();
+    const auto foreignConnect = f.backend->handle(":1.91", connectWireRequest());
+    const auto ownerConnect = f.backend->handle(Sender, connectWireRequest());
+    expect(foreignConnect.session && !foreignConnect.session->succeeded() &&
+               foreignConnect.session->sessionError == LocalAgentSessionError::SelectionMismatch &&
+               ownerConnect.session && ownerConnect.session->succeeded() &&
+               ownerConnect.session->selection == selection(),
+           "a matching Connect replay must distinguish the owner from a second sender");
+    expect(f.backend->handle(":1.91", disconnectWireRequest(LinuxHeldDisconnectKeyPrefix)).error ==
+               LocalAgentError::Rejected,
+           "a non-owner's failed held Connect could disconnect the original tunnel during cleanup");
+    f.expectHeld();
 
     // A route read holds an active-generation snapshot across native I/O.
     // Exact replay/ACK must not turn that same instance into a new generation.
@@ -666,7 +1240,7 @@ void exactActiveReplayPreservesAcknowledgementAndInstance()
            "pending active replay bypassed the existing Stop barrier");
     f.backend->abandon(":1.91", id);
     f.expectHeld();
-    const auto stopped = f.backend->handle(Sender, disconnectWireRequest());
+    const auto stopped = f.backend->handle(Sender, disconnectWireRequest(LinuxHeldDisconnectKeyPrefix));
     expect(stopped.session && stopped.session->succeeded() && !f.fixture.adapter->active &&
                f.fixture.adapter->destroyCount == 1U,
            "abandoned active replay lost the original Stop authority");
@@ -826,6 +1400,19 @@ void validityRejectsNewAndSlowConnections()
     expect(result.session && result.session->sessionError == LocalAgentSessionError::ProfileExpired &&
                slow.adapter->destroyCount == 1U && !slow.adapter->active,
            "slow adapter crossed deadline without cleanup");
+
+    BackendFixture storageFailure;
+    auto storageBackend = storageFailure.backend();
+    stageValidProfile(storageFailure, *storageBackend);
+    storageFailure.adapter->afterCreate = [&] {
+        storageFailure.validityStore->failSave = true;
+        storageFailure.clock->set(1100U, 100000U);
+    };
+    const auto expired = storageBackend->handle(Sender, connectWireRequest());
+    expect(expired.session && !expired.session->succeeded(), "storage-failed Connect succeeded");
+    awaitCleanup(storageFailure.adapter->releaseCount);
+    expect(storageBackend->releaseOwnerResources(false).succeeded(),
+        "storage failure detected during Connect stranded the predecessor guard");
 }
 
 void watchdogExpiresActiveAndPendingWithoutIpc()
@@ -1444,11 +2031,17 @@ void abandonedGenericConnectDestroysPreparedAdapter()
     const std::string connectId = connect.context.requestId;
     expect(backend->handle(Sender, std::move(connect)).session.has_value(),
            "abandon fixture connect failed");
+    const auto prepared = backend->handle(":1.92", commandRequest(LocalAgentCommand::SessionStatus));
+    expect(prepared.session && !prepared.session->succeeded(),
+        "a second caller received clean status while the native Connect was prepared");
     backend->abandon(Sender, connectId);
     expect(
         fixture.adapter->destroyCount == 1U &&
             !fixture.adapter->active.has_value(),
         "abandoned generic connect leaked an adapter");
+    const auto released = backend->releaseOwnerResources(true);
+    expect(released.succeeded() && fixture.adapter->releaseCount == 1U,
+        "owner disconnect did not release protection before acknowledgement");
 }
 
 class FakeWireGuardRuntime final : public ILinuxWireGuardRuntime {
@@ -1576,10 +2169,29 @@ void wireGuardWrapperOwnsRuntimeLifecycleAndHealth()
            "missing native ifindex retained committed WireGuard runtime");
 }
 
+class EmptySource final : public ILinuxJournalSource {
+public:
+    int open() noexcept override { return 0; }
+    LinuxJournalRead read(std::span<std::uint8_t>) noexcept override { return {}; }
+    void close() noexcept override {}
+};
+
 void deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped()
 {
+    std::atomic_bool tableInstalled{true};
+    auto& journal = TrafficJournal::instance();
+    auto observer = std::make_unique<LinuxJournalObserver>(journal, [&](const std::optional<LinuxJournalCapture> tunnelIndex) {
+        tableInstalled.store(tunnelIndex.has_value());
+        return std::string{};
+    }, std::make_unique<EmptySource>());
     BackendFixture fixture;
-    auto backend = fixture.backend();
+    auto backend = fixture.backend(std::move(observer),
+        [](const ProtocolEngineKind engine, const std::uint64_t generation,
+            const std::uint32_t index, VpnInstanceHandle) {
+            return LinuxJournalSession{engine, generation, index, 1U, 120U, 0U,
+                LinuxJournalUnderlay{.endpoint = {WireGuardIpAddress{.bytes = {198U, 51U, 100U, 1U}}, 51820U}}};
+        });
+    expect(!tableInstalled.load(), "stale journal table survived backend fixture startup");
     auto stage = stageWireRequest(fixture.identity->identity);
     const auto stageId = stage.context.requestId;
     expect(backend->handle(Sender, std::move(stage)).error == LocalAgentError::None &&
@@ -1622,33 +2234,36 @@ void deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped()
     expect(backend->handle(Sender, commandRequest(LocalAgentCommand::TrafficJournal)).error ==
                LocalAgentError::InvalidRequest, "journal without a query was answered");
     const auto enabled = backend->handle(Sender, journalRequest(true));
-    expect(enabled.trafficJournal && enabled.trafficJournal->enabled && enabled.trafficJournal->entries.empty() &&
+    expect(enabled.trafficJournal && enabled.trafficJournal->state == TrafficJournalState::NotConnected &&
+               enabled.trafficJournal->entries.empty() && !tableInstalled.load() &&
                backend->acknowledge(Sender, enabled.requestId), "journal switch was not applied");
 
-    const auto connected = backend->handle(Sender, connectWith(SplitTunnelPolicy{}));
+    const auto connected = backend->connect(Sender, connectWith(SplitTunnelPolicy{}), [] { return std::optional{1001U}; });
     expect(connected.session && connected.session->succeeded() && fixture.adapter->createCount == 1U &&
-               backend->acknowledge(Sender, connected.requestId) && !LinuxDeviceRoutingRules::current(),
+               !tableInstalled.load() && backend->acknowledge(Sender, connected.requestId) &&
+               tableInstalled.load() && !LinuxDeviceRoutingRules::current(),
            "full-tunnel connect with an explicit Off policy failed");
     const auto now = trafficJournalNowMilliseconds();
-    TrafficJournal::instance().observeXrayLine("x [Info] [7] app/dispatcher: sniffed domain: example.ru", now);
-    TrafficJournal::instance().observeXrayLine(
-        "x [Info] [7] app/dispatcher: Hit route rule: [u1] so taking detour [devour-direct] for [tcp:5.255.255.5:443]",
-        now);
+    journal.record({.unixMilliseconds = now, .network = "tcp", .destination = "203.0.113.5:443",
+        .domain = "example.ru", .rule = "split", .outbound = "direct", .app = "browser", .engine = "wireguard"});
     const auto read = backend->handle(Sender, journalRequest(std::nullopt));
     const auto readDecoded = decodeLocalAgentResponse(encodeLocalAgentResponse(read));
     expect(readDecoded.decoded() && readDecoded.value->trafficJournal &&
+               readDecoded.value->trafficJournal->state == TrafficJournalState::Recording &&
                readDecoded.value->trafficJournal->entries.size() == 1U &&
                readDecoded.value->trafficJournal->entries.front().domain == "example.ru" &&
                readDecoded.value->trafficJournal->entries.front().outbound == "direct" &&
+               readDecoded.value->trafficJournal->entries.front().engine == "wireguard" &&
                backend->acknowledge(Sender, read.requestId),
            "journal entry did not reach the GUI wire");
     const auto stopped = backend->handle(Sender, disconnectWireRequest());
     expect(stopped.session && stopped.session->state == LocalAgentConnectionState::Disconnected &&
                backend->acknowledge(Sender, stopped.requestId), "disconnect failed");
     const auto afterStop = backend->handle(Sender, journalRequest(std::nullopt));
-    expect(afterStop.trafficJournal && afterStop.trafficJournal->entries.empty(),
+    expect(afterStop.trafficJournal && afterStop.trafficJournal->entries.empty() && !tableInstalled.load() &&
+               afterStop.trafficJournal->state == TrafficJournalState::NotConnected,
            "ended session destinations outlived the session");
-    TrafficJournal::instance().setEnabled(false);
+    journal.setEnabled(false);
     const auto protection = backend->handle(Sender, commandRequest(LocalAgentCommand::ProtectionStatus));
     const auto protectionDecoded = decodeLocalAgentResponse(encodeLocalAgentResponse(protection));
     expect(protectionDecoded.decoded() && protectionDecoded.value->error == LocalAgentError::CapabilityUnavailable &&
@@ -1656,10 +2271,106 @@ void deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped()
            "ProtectionStatus was not an explicit Linux capability refusal");
 }
 
+void ownerFenceRetiresForeignStageAndRequiresJournalAbsenceAtAck()
+{
+    using namespace std::chrono_literals;
+    constexpr auto other = ":1.92";
+    constexpr auto third = ":1.93";
+    std::atomic_bool tableInstalled{false};
+    std::atomic_bool failDelete{false};
+    auto& journal = TrafficJournal::instance();
+    auto observer = std::make_unique<LinuxJournalObserver>(journal, [&](const std::optional<LinuxJournalCapture> tunnelIndex) {
+        if (!tunnelIndex && failDelete.load()) return std::string("fixture deletion failed");
+        tableInstalled.store(tunnelIndex.has_value());
+        return std::string{};
+    }, std::make_unique<EmptySource>());
+    BackendFixture fixture;
+    const std::shared_ptr<LinuxVpnAgentBackend> backend = fixture.backend(std::move(observer),
+        [](const ProtocolEngineKind engine, const std::uint64_t generation, const std::uint32_t index, VpnInstanceHandle) {
+            return LinuxJournalSession{engine, generation, index, 1U, 120U, 0U,
+                LinuxJournalUnderlay{.endpoint = {WireGuardIpAddress{.bytes = {198U, 51U, 100U, 1U}}, 51820U}}};
+        });
+    journal.setEnabled(true);
+    auto authorizer = std::make_shared<RecoveryAuthorizer>();
+    LinuxPrivilegedAgentService service({}, authorizer, backend);
+    auto stage = stageWireRequest(fixture.identity->identity);
+    stage.context.deadlineUnixMilliseconds = recoveryTestNow() + LinuxAgentRequestTimeout.count();
+    const auto stageFrame = encodeStageProfileRequest(stage.context, *stage.stageProfile);
+    const auto stageAck = encodeResponseAcknowledgement(stage.context.requestId);
+    expect(service.exchange(Sender, stageFrame).succeeded() && service.acknowledge(Sender, stageAck).succeeded(),
+        "owner could not stage its profile");
+    const auto connect = connectWireRequest();
+    const auto connectFrame = encodeConnectSessionRequest(
+        recoveryTestContext(connect.context.idempotencyKey), *connect.sessionSelection);
+    const auto connected = service.exchange(Sender, connectFrame);
+    expect(connected.succeeded() && service.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).succeeded() &&
+        tableInstalled.load(), "owner did not connect with journal enabled");
+    const auto stagedByOther = service.exchange(other, stageFrame);
+    expect(stagedByOther.succeeded() && decodeLocalAgentResponse(*stagedByOther.frame).value->error == LocalAgentError::None,
+        "foreign client did not prepare the exact held profile");
+    expect(authorizer->authorize(other, LinuxAgentAuthorizationAction::Disconnect, false) == LinuxAgentAuthorizationResult::Authorized,
+        "the non-owner must pass PolicyKit in this fixture");
+    const auto admission = service.connectAdmission(Sender, RecoveryCommandId);
+    expect(!admission.empty(), "admitted owner nonce is unavailable");
+    const auto stop = [&] { return encodeDisconnectSessionRequest(ownerReleaseTestContext(admission)); };
+    expect(service.exchange(other, stop()).error == LinuxPrivilegedAgentServiceError::AuthorizationFailure,
+        "authorized non-owner fenced another sender's session");
+    auto stale = ownerReleaseTestContext(admission);
+    stale.deadlineUnixMilliseconds = recoveryTestNow() - 1;
+    expect(service.exchange(Sender, encodeDisconnectSessionRequest(stale)).error == LinuxPrivilegedAgentServiceError::DeadlineRejected,
+        "stale owner release was accepted");
+    failDelete.store(true);
+    const auto started = LinuxAgentClock::now();
+    expect(service.exchange(Sender, stop()).succeeded(), "owner release exchange was refused");
+    const auto ack = encodeResponseAcknowledgement(ReleaseNonce);
+    expect(!service.acknowledge(other, stageAck).succeeded() && !service.acknowledge(other, ack).succeeded() &&
+        service.exchange(third, stageFrame).error == LinuxPrivilegedAgentServiceError::Conflict,
+        "foreign prepared ACK or a new Stage crossed the release fence");
+    const auto blocked = service.acknowledge(Sender, ack);
+    const auto debt = blocked.succeeded() ? decodeLocalAgentResponse(*blocked.frame) : LocalAgentDecodeResult<LocalAgentWireResponse>{};
+    expect(debt.decoded() && debt.value->health && debt.value->health->sessionError == LocalAgentSessionError::RecoveryRequired &&
+        backend->recoveryResult().journalTable == LinuxRecoveryState::Failed && tableInstalled.load(),
+        "owner ACK treated the retained inet devour_journal table as absent");
+
+    // Exchange still reports cleanup debt. Allow native retry while the final
+    // ACK is outstanding and verify that the ACK carries the updated state.
+    expect(service.exchange(Sender, stop()).succeeded(), "owner could not retry release");
+    failDelete.store(false);
+    while (!backend->recoveryResult().complete() && LinuxAgentClock::now() - started < 5s)
+        std::this_thread::sleep_for(10ms);
+    expect(service.exchange(third, connectFrame).error == LinuxPrivilegedAgentServiceError::Conflict,
+        "clean native state lifted the fence before the final ACK");
+    const auto completed = service.acknowledge(Sender, ack);
+    expect(completed.succeeded() && decodeLocalAgentResponse(*completed.frame).value->session->succeeded() &&
+        !tableInstalled.load() && backend->recoveryResult().journalTable == LinuxRecoveryState::Absent &&
+        LinuxAgentClock::now() - started < LinuxOwnerReleaseBudget, "final ACK did not prove prompt, complete release");
+    expect(!service.acknowledge(other, stageAck).succeeded() && service.exchange(third, stageFrame).succeeded(),
+        "lost ACK revived a retired operation or the final owner ACK did not reopen admission");
+}
+
 } // namespace
 
-int main()
+int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
+#ifdef DEVOUR_TEST_AGENT_PROCESS_RECOVERY
+    const QCoreApplication application(argc, argv);
+    const auto arguments = application.arguments();
+    if (arguments.size() == 4 && arguments[1] == QStringLiteral("--startup-recovery"))
+        return startupRecoveryProcess(arguments[2].toStdWString(), arguments[3] == QStringLiteral("first"));
+    if (arguments.size() == 3 && (arguments[1] == QStringLiteral("--stall-connect") ||
+        arguments[1] == QStringLiteral("--stall-foreign-health"))) {
+        return stallCallForRecoveryTest(arguments[2].toStdWString(), arguments[1] == QStringLiteral("--stall-foreign-health"));
+    }
+    if (arguments.size() == 2 && arguments[1] == QStringLiteral("--stall-owner-join")) {
+        using namespace std::chrono_literals;
+        static std::atomic<int> result{EXIT_FAILURE};
+        armLinuxOwnerProcessExit(LinuxAgentClock::now() + 500ms, result);
+        result.store(0, std::memory_order_release);
+        std::thread blocked([] { std::this_thread::sleep_for(120s); });
+        blocked.join();
+        return 2;
+    }
+#endif
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"semantic profile UUID versions and malformed refusals", semanticProfileIdentifiersKeepUuidContract},
         {"encrypted UUIDv5 wire lifecycle preserves authority", semanticUuidV5ProfileConnectsWithoutWeakeningAuthority},
@@ -1681,6 +2392,18 @@ int main()
         {"active replay rejects changed authority", activeReplayRejectsEveryChangedAuthority},
         {"active replay retains lease and failed ACK", activeReplayRetainsOriginalLeaseAndFailedAckBarrier},
         {"startup releases predecessor protection", startupReleasesPredecessorProtection},
+        {"deferred startup exposes recovery and releases guards per engine", deferredStartupRemainsRecoveringAndReleasesGuardsPerEngine},
+        {"unstarted backend disposal avoids native cleanup", deferredStartupDisposalDoesNotEnterNativeCleanup},
+        {"incomplete migration never rearms a sealed plan", incompleteMigrationKeepsSealedPlansInactive},
+        {"replacement retries native and guard cleanup despite validity debt", replacementRetriesNativeAndGuardFailuresDespiteValidityDebt},
+        {"persistent startup restart marker failure disallows retirement", repeatedStartupRestartMarkerFailuresPreventAutomaticRetirement},
+#ifdef DEVOUR_TEST_AGENT_PROCESS_RECOVERY
+        {"permanent startup failure escalates once and authorized retry proves cleanup", [] { boundedStartupRecoveryAndExplicitStop(false); }},
+        {"hung startup recovery escalates once and authorized retry proves cleanup", [] { boundedStartupRecoveryAndExplicitStop(true); }},
+        {"stalled Connect retirement and replacement teardown", [] { stalledCallIsRetiredBeforeReplacementConfirmsTeardown(false); }},
+        {"stalled foreign SessionHealth retirement and replacement teardown", [] { stalledCallIsRetiredBeforeReplacementConfirmsTeardown(true); }},
+        {"owner process deadline covers shutdown join", ownerProcessDeadlineCoversShutdownJoin},
+#endif
         {"explicit idle protection release", protectionReleaseRequiresExplicitIdleCommand},
         {"unsupported LAN commands preserve primary", unsupportedLanCommandsPreservePrimarySession},
         {"durable replay and clock tombstones", durableReplayAndClockTombstonesSurviveDaemonRestart},
@@ -1692,6 +2415,7 @@ int main()
         {"blocked health deadline revocation", blockedHealthDoesNotDelayDeadlineRevocation},
         {"private diagnostics independent expiry", diagnosticsCaptureIndependentExpiryWithoutProfileData},
         {"device routing rules and session-scoped journal", deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped},
+        {"owner fence retires foreign Stage and proves journal absence at ACK", ownerFenceRetiresForeignStageAndRequiresJournalAbsenceAtAck},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

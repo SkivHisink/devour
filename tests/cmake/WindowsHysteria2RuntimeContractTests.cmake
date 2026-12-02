@@ -37,7 +37,8 @@ read_required("CMakeLists.txt" cmake_source)
 read_required(
     "src/agent/windows/WindowsChildHandleList.h"
     child_handle_source)
-set(runtime_contract "${runtime_header}${runtime_source}${child_handle_source}")
+read_required("src/agent/windows/WindowsUserspaceRuntimeSupport.cpp" process_support)
+set(runtime_contract "${runtime_header}${runtime_source}${child_handle_source}${process_support}")
 foreach(required_runtime IN ITEMS
         WindowsHysteria2BootstrapLuid
         windowsHysteria2AdapterGuid
@@ -48,6 +49,9 @@ foreach(required_runtime IN ITEMS
         GetNamedPipeClientProcessId
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        JOB_OBJECT_UILIMIT_HANDLES
+        "createRestrictedWindowsEngineProcess\\(WindowsEnginePrivileges::WintunDeviceInstallation"
+        holdWindowsVerifiedImage
         CREATE_SUSPENDED
         WindowsChildHandleList
         "attributes[.]initialize"

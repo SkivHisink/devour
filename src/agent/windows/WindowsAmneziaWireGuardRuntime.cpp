@@ -6,6 +6,7 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsManagedAwgPhaseStore.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include "agent/windows/WindowsAmneziaWireGuardUapi.h"
@@ -851,8 +852,9 @@ bool WindowsSystemAmneziaWireGuardRuntimeApi::startServiceCancelable(
         if (!service) {
             return false;
         }
-        const auto image = fileSha256(helperPath_);
-        if (!image || !sha256Equals(*image, helperSha256_) || !validateExistingService(service.get(), helperCommand(helperPath_, serviceName))) return false;
+        const auto trustedPath = holdWindowsProtectedPath(helperPath_, false);
+        const auto image = trustedPath ? holdWindowsVerifiedImage(helperPath_, helperSha256_) : nullptr;
+        if (!image || !validateExistingService(service.get(), helperCommand(helperPath_, serviceName))) return false;
         SERVICE_STATUS_PROCESS status{};
         if (!queryServiceStatus(service.get(), status)) {
             return false;
@@ -1105,6 +1107,8 @@ WindowsSystemAmneziaWireGuardRuntimeApi::observe(
             .adapterGuid = observedGuid,
             .helperIdentityVerified = heldHelper && heldHelper->alive(),
             .heldHelper = std::move(heldHelper),
+            .handshakeAgeBucket = static_cast<std::uint8_t>(statistics->latestHandshakeSeconds == 0U ? 1U
+                : statistics->latestHandshakeSeconds > now ? 4U : authenticated ? 2U : 3U),
         };
     } catch (...) {
         recordAwgNativeObservationFailure(58U);
@@ -1406,6 +1410,7 @@ VpnAdapterHealth WindowsAmneziaWireGuardRuntime::health(
             .rxBytes = observation.rxBytes,
             .txBytes = observation.txBytes,
             .counterIdentity = observation.counterIdentity,
+            .handshakeAgeBucket = observation.handshakeAgeBucket,
         };
     } catch (...) {
         return {.hardFailure = true};

@@ -366,6 +366,59 @@ void accept(WindowsStageProfileJournal& journal, const StageProfileRequest& valu
         "unable to accept journal fixture");
 }
 
+void retiredManagedProfilesKeepTheirRollbackAndValidityFloor()
+{
+    TemporaryDirectory temporary;
+    const auto recipient = identity();
+    const auto clock = std::make_shared<FakeValidityClock>();
+    const auto agentRoot = temporary.path() / "agent";
+    {
+        WindowsStageProfileJournal journal(agentRoot, clock);
+        accept(journal, request(recipient, 10U, 1U, validity()));
+        auto other = request(recipient, 2U, 1U, validity());
+        other.profileId = "99999999-9999-4999-8999-999999999999";
+        accept(journal, other);
+        accept(journal, localRequest(recipient, 1U));
+    }
+
+    WindowsStageProfileJournal restarted(agentRoot, clock);
+    const auto prepare = [&](const StageProfileRequest& candidate) {
+        const auto operation = input(candidate);
+        return restarted.prepare(operation.key, operation.digest, candidate);
+    };
+    expect(prepare(request(recipient, 9U, 2U, validity())) == StageProfileJournalError::Conflict,
+        "retiring a managed profile discarded the agent's version floor");
+    expect(prepare(request(recipient, 10U, 2U, validity())) == StageProfileJournalError::Conflict,
+        "retiring a managed profile made its previous version first-seen again");
+    expect(prepare(request(recipient, 11U, 2U, validity(6U))) == StageProfileJournalError::Conflict,
+        "retiring a managed profile discarded the agent's epoch floor");
+    expect(prepare(request(recipient, 11U, 2U)) == StageProfileJournalError::Conflict,
+        "retiring a managed profile allowed a validity-free schema downgrade");
+
+    auto expired = validity();
+    expired.offlineUsableUntilUnixSeconds = 1000U;
+    expired.refreshAfterUnixSeconds = 990U;
+    expect(prepare(request(recipient, 11U, 2U, expired)) == StageProfileJournalError::InvalidRecord,
+        "the agent accepted a higher version after its offline validity window");
+    accept(restarted, request(recipient, 11U, 2U, validity()));
+
+    auto oldEnrollment = request(recipient, 10U, 2U, validity());
+    oldEnrollment.deviceId = "88888888-8888-4888-8888-888888888888";
+    expect(prepare(oldEnrollment) == StageProfileJournalError::Conflict,
+        "changing device enrollment reset the profile's version floor");
+
+    auto otherRollback = request(recipient, 1U, 2U, validity());
+    otherRollback.profileId = "99999999-9999-4999-8999-999999999999";
+    expect(prepare(otherRollback) == StageProfileJournalError::Conflict,
+        "replacing the local selection discarded its managed profile's floor");
+
+    auto corrupted = readAll(restarted.journalPath());
+    corrupted[corrupted.size() - 33U] ^= 0x01U;
+    writeAll(restarted.journalPath(), corrupted);
+    expect(prepare(request(recipient, 12U, 2U, validity())) == StageProfileJournalError::InvalidRecord,
+        "corrupt retired history was ignored and replaced");
+}
+
 void localSourcePersistsAndManagedFloorSurvivesSwitches()
 {
     TemporaryDirectory temporary;
@@ -1826,6 +1879,7 @@ int main()
     const std::vector<
         std::pair<std::string, std::function<void()>>>
         tests{
+            {"retired managed profiles keep rollback and validity floors", retiredManagedProfilesKeepTheirRollbackAndValidityFloor},
             {"probe hint replay retains durable digest and receipt", probeHintReplaysRetainStoredDigestAndReceipt},
             {"managed floor validity keeps colliding local source active", managedFloorValidityObservationKeepsCollidingLocalSourceActive},
             {"local-only servers have independent revisions", firstLocalSourceAndOtherServersHaveIndependentRevisions},

@@ -24,6 +24,7 @@ enum class SignedPolicyError {
 };
 
 enum class SignedEnvelopeMode { FreshOnly, AuthenticatedCache };
+using LocationDescriptions = std::map<std::string, profile::ServerDescription, std::less<>>;
 
 // Each caller supplies its own exact payload fields and validator. A generic
 // envelope never silently admits fields belonging to a different API resource.
@@ -127,6 +128,8 @@ public:
         profile::IManifestVersionStore& versionStore, const profile::IWallClock& clock);
     [[nodiscard]] ClientConfigAcceptance acceptClientConfig(std::string_view document);
     [[nodiscard]] ClientConfigAcceptance acceptCachedClientConfig(std::string_view document);
+    [[nodiscard]] std::optional<LocationDescriptions> acceptLocations(
+        std::string_view document, std::string_view deviceId);
     [[nodiscard]] SignedEnvelopeAcceptance acceptEnvelope(std::string_view document,
         const SignedEnvelopeContract& contract,
         SignedEnvelopeMode mode = SignedEnvelopeMode::FreshOnly);

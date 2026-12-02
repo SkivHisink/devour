@@ -32,6 +32,20 @@ foreach($f in $ProductionAst.EndBlock.Statements|Where-Object {$_ -is [Managemen
   $text=$text.Replace('[Security.Principal.WindowsIdentity]::GetCurrent()','(Get-R13Token)').Replace('[Security.Principal.WindowsPrincipal]::new($identity)','(Get-R13Principal)')
   $text=$text.Replace('[Diagnostics.Process]::new()','(New-R13Process)').Replace('$process.Start()','(Invoke-R13ProcessStart $process)').Replace('([IO.DirectoryInfo]::new($part)).Create($acl)','New-R13Directory $part $acl')
   $text=$text.Replace('[Microsoft.Win32.RegistryKey]::OpenBaseKey(', '[R13RegistryOs]::OpenBaseKey(')
+  $text=$text.Replace('[Microsoft.Win32.Registry]::LocalMachine','(New-R13RegistryKey)').Replace('[Diagnostics.Process]::GetProcesses()','(Get-R13ProcessInventory)')
+  if($f.Name -ceq 'Invoke-DevourBoundedCommand'){
+   # Model the retained host at its launch and completion boundaries. Injected
+   # failures at this effect are pre-launch refusals without retained debt.
+   $launch='    try {$result=Invoke-DevourRetainedNativeCommand $Executable $Arguments ($TimeoutSeconds*1000)}'
+   $finish='    Complete-DevourNativeOperation $result'
+   if(-not($text.Contains($launch) -and $text.Contains($finish))){throw 'Retained native host fixture boundary changed'}
+   $text=$text.Replace('    Initialize-DevourInstallerNative','')
+   $text=$text.Replace($launch,'    $completedCommand=Invoke-R13RetainedCommand $Executable $Arguments; try {$result=$completedCommand}')
+   $text=$text.Replace($finish,'    Confirm-R13CompletedCommand $result')
+  }
+  if($f.Name -cin @('Get-InstallRootProcesses','Get-ServiceProcesses')){
+   $text=$text.Replace('    Initialize-DevourInstallerNative','')
+  }
   foreach($exe in @('LocalPath','TapctlPath','Path','Executable','AgentTarget')){
    $text=$text.Replace('& $'+$exe+' ', 'Invoke-R13Executable $'+$exe+' ')
   }
@@ -41,8 +55,12 @@ foreach($f in $ProductionAst.EndBlock.Statements|Where-Object {$_ -is [Managemen
 # Production parameter defaults and constants (assignment only; no script body).
 foreach($p in $ProductionAst.ParamBlock.Parameters){$name=$p.Name.VariablePath.UserPath;$value=$null;if($p.DefaultValue){$value=& ([scriptblock]::Create($p.DefaultValue.Extent.Text))};if($p.Attributes.TypeName.FullName -contains 'switch'){$value=[Management.Automation.SwitchParameter]::new([bool]$value)};Set-Variable -Name $name -Value $value -Scope Script}
 foreach($a in $ProductionAst.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.AssignmentStatementAst]}){
- if($a.Left.Extent.Text -cmatch '^\$(?:Pinned|Legacy|ServiceName|AmneziaWireGuardServiceName|RegistryPath|PipeName|OpenVpnInterfaceAlias|OpenVpnLanInterfaceAlias|Script:Sid)'){. ([scriptblock]::Create($a.Extent.Text))}
+ if($a.Left.Extent.Text -cmatch '^\$(?:Pinned|Legacy|ServiceName|AmneziaWireGuard(?:Reserve)?ServiceName|RegistryPath|PipeName|OpenVpnInterfaceAlias|OpenVpnLanInterfaceAlias|Script:Sid)'){. ([scriptblock]::Create($a.Extent.Text))}
 }
+$script:CoordinatorInitialState=@($ProductionAst.EndBlock.Statements|Where-Object {
+ $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
+ $_.Left.Extent.Text -cmatch '^\$[Ss]cript:(?:LiveTransaction|PrivilegedPathHandles|PreparedPackageUpgrade|PreparedPackageUpgradePublished|FailureCleanupCandidate|LastVerifiedOwnedCleanupAgent|MsiTransaction|MsiBaselinePublished|LiveRuntimeMutationEntered|DevourRestoredWorkingService|DevourNativeOperationPending|DevourBaselineRefusalReason|OpenVpnUnavailableReason|DevourOptionalOpenVpnRecord)$'
+}|ForEach-Object {[scriptblock]::Create($_.Extent.Text)})
 $script:RowsTrace=[Collections.Generic.List[object]]::new();$script:Seen=@{};$script:FaultTarget='';$script:PrimaryRaised=$false;$script:R13FixtureRequestedFaults=@();$script:SecondaryTriggered=@();$script:R13FixturePrimaryKind='raw';$script:R13FixturePrimarySequence=-1;$script:R13FixtureInjections=[Collections.Generic.List[object]]::new();$script:CollectRawFrames=$true;$script:ReplayPrefix=$null;$script:ReplayTargetPrimitive='';$script:ReplayTargetSequence=-1;$script:ReplayTargetVerified=$false;$script:ReplayProtocolFailure=$null;$script:ReplayBoundaryIndex=0
 function Get-R13FixtureValue([string]$Name){
  $allowed=@('FixtureRoot','FilesRoot','InstallRoot','InstallAttemptId','ProductionAst','RowsTrace','Seen','ReplayBoundaryIndex','ReplayPrefix','ReplayTargetPrimitive','ReplayTargetSequence','ReplayTargetVerified','ReplayProtocolFailure','CollectRawFrames','FaultTarget','RefuseOwnedFallback','PrimaryRaised','InjectedOriginFailure','SecondaryTriggered','DevourAttemptPrimary','DevourChildAttemptStarted','R13FixtureInjections','R13FixturePrimarySequence')
@@ -132,20 +150,20 @@ function New-R13Process {
 function New-R13RegistryKey {
  $r=[pscustomobject]@{};$r|Add-Member ScriptMethod GetValueNames {return [string[]]@($script:Reg.Keys)};$r|Add-Member ScriptMethod GetValue {param($n,$d,$opts) return ,$script:Reg[$n]};$r|Add-Member ScriptMethod GetValueKind {param($n) if($n -ceq 'AllowedClientSids'){return [Microsoft.Win32.RegistryValueKind]::MultiString};if($n -cmatch '^Enable'){return [Microsoft.Win32.RegistryValueKind]::DWord};if($n -ceq 'WireGuardAdapterGuid'){return [Microsoft.Win32.RegistryValueKind]::Binary};return [Microsoft.Win32.RegistryValueKind]::String};$r|Add-Member ScriptMethod OpenSubKey {param($n) return $null};$r|Add-Member ScriptMethod Dispose {};return $r
 }
-function Test-Path {param([Alias('Path')][string]$LiteralPath,[string]$PathType) if($LiteralPath.StartsWith('HKLM:')){return $LiteralPath -ceq $RegistryPath -or $LiteralPath -like '*Services*'};if($PathType -ceq 'Leaf'){return [IO.File]::Exists($LiteralPath)};if($PathType -ceq 'Container'){return [IO.Directory]::Exists($LiteralPath)};return [IO.File]::Exists($LiteralPath)-or[IO.Directory]::Exists($LiteralPath)}
-function Get-ItemProperty {param([Alias('Path')][string]$LiteralPath,$Name,$ErrorAction) Os-Boundary 'Get-ItemProperty';if($LiteralPath -like '*Services*'){return [pscustomobject]@{ImagePath=$script:Service.ImagePath}};return [pscustomobject]$script:Reg}
+function Test-Path {param([Alias('Path')][string]$LiteralPath,[string]$PathType) if($LiteralPath.StartsWith('HKLM:')){return $LiteralPath -ceq $RegistryPath -or $LiteralPath -ceq ('HKLM:\SYSTEM\CurrentControlSet\Services\'+$ServiceName)};if($PathType -ceq 'Leaf'){return [IO.File]::Exists($LiteralPath)};if($PathType -ceq 'Container'){return [IO.Directory]::Exists($LiteralPath)};return [IO.File]::Exists($LiteralPath)-or[IO.Directory]::Exists($LiteralPath)}
+function Get-ItemProperty {param([Alias('Path')][string]$LiteralPath,$Name,$ErrorAction) Os-Boundary 'Get-ItemProperty';if($LiteralPath -like '*Services*'){return [pscustomobject]@{ImagePath=$script:Service.ImagePath;ObjectName='LocalSystem';Type=16}};return [pscustomobject]$script:Reg}
 function Get-Item {param([Alias('Path')][string]$LiteralPath) Os-Boundary 'Get-Item';if($LiteralPath.StartsWith('HKLM:')){return New-R13RegistryKey};$i=Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath;$length=if($i.PSIsContainer){0}else{$i.Length};if($script:Sizes.ContainsKey($i.Name)){$length=$Sizes[$i.Name]};return [pscustomobject]@{FullName=$i.FullName;Name=$i.Name;Length=$length;Attributes=$i.Attributes;PSIsContainer=$i.PSIsContainer;VersionInfo=[pscustomobject]@{ProductVersion=$(if($i.Name -ceq 'DevourVpnAgent.exe'){'0.3.48'}else{'0.3.49'});FileVersion='0.3.49'}}}
 function Get-ChildItem {param([Alias('Path')][string]$LiteralPath,$Filter,[switch]$File,[switch]$Force,$ErrorAction) return Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Filter $Filter -File:$File -Force:$Force -ErrorAction SilentlyContinue}
 function Resolve-Path {param([Alias('Path')][string]$LiteralPath) $r=[pscustomobject]@{Path=[IO.Path]::GetFullPath($LiteralPath);ProviderPath=[IO.Path]::GetFullPath($LiteralPath)};$r|Add-Member ScriptMethod ToString {return $this.Path} -Force;return $r}
 function Get-FileHash {param([Alias('Path')][string]$LiteralPath,$Algorithm) Os-Boundary 'Get-FileHash';$name=[IO.Path]::GetFileName($LiteralPath);if($script:Hashes.ContainsKey($name)){return [pscustomobject]@{Hash=$script:Hashes[$name]}};return Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256}
 function Get-AuthenticodeSignature {param([Alias('Path')][string]$LiteralPath) Os-Boundary 'Get-AuthenticodeSignature';if([IO.Path]::GetFileName($LiteralPath) -ceq 'wireguard.dll'){return $script:WireGuardSignature};$thumb=if([IO.Path]::GetFileName($LiteralPath) -ceq 'vcruntime140.dll'){$PinnedOpenVpnVcRuntimeSignerThumbprint}else{$PinnedOpenVpnSignerThumbprint};return [pscustomobject]@{Status='Valid';SignerCertificate=[pscustomobject]@{Thumbprint=$thumb;RawData=[byte[]]@(1)}}}
-function Get-Acl {param([Alias('Path')][string]$LiteralPath) Os-Boundary 'Get-Acl';if($LiteralPath.StartsWith('HKLM:')){return [Security.AccessControl.RegistrySecurity]::new()};$a=[Security.AccessControl.FileSecurity]::new();$a.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)');return $a}
-function Set-Acl {param([Alias('Path')][string]$LiteralPath,$AclObject) Os-Boundary 'Set-Acl'}
+function Get-Acl {param([Alias('Path')][string]$LiteralPath) Os-Boundary 'Get-Acl';if($LiteralPath.StartsWith('HKLM:')){$a=[Security.AccessControl.RegistrySecurity]::new();$a.SetSecurityDescriptorBinaryForm($script:RegistrySecurity);return $a};$a=[Security.AccessControl.FileSecurity]::new();$a.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)');return $a}
+function Set-Acl {param([Alias('Path')][string]$LiteralPath,$AclObject) Os-Boundary 'Set-Acl';if($LiteralPath.StartsWith('HKLM:')){$script:RegistrySecurity=$AclObject.GetSecurityDescriptorBinaryForm()}}
 function New-Item {param([Alias('LiteralPath')][string]$Path,$ItemType,[switch]$Force) Os-Boundary 'New-Item';if($Path.StartsWith('HKLM:')){return};[void][IO.Directory]::CreateDirectory($Path)}
-function New-ItemProperty {param([Alias('LiteralPath')][string]$Path,$Name,$PropertyType,$Value,[switch]$Force) Os-Boundary 'New-ItemProperty';$script:Reg[$Name]=$Value}
+function New-ItemProperty {param([Alias('LiteralPath')][string]$Path,$Name,$PropertyType,$Value,[switch]$Force) Os-Boundary 'New-ItemProperty';$script:Reg[$Name]=switch($PropertyType){'Binary'{,([byte[]]$Value)} 'MultiString'{,([string[]]$Value)} default{,$Value}}}
 function Remove-ItemProperty {param([Alias('LiteralPath')][string]$Path,$Name,$ErrorAction) Os-Boundary 'Remove-ItemProperty';[void]$script:Reg.Remove($Name)}
 function Remove-Item {param([Alias('Path')][string]$LiteralPath,[switch]$Recurse,[switch]$Force,$ErrorAction) Os-Boundary 'Remove-Item';if($LiteralPath.StartsWith('HKLM:')){$script:Reg=@{};return};if([IO.Directory]::Exists($LiteralPath)){[IO.Directory]::Delete($LiteralPath,[bool]$Recurse)}elseif([IO.File]::Exists($LiteralPath)){[IO.File]::Delete($LiteralPath)}}
-function Get-Service {param($Name,$ErrorAction) if($Name -ceq $AmneziaWireGuardServiceName){return $null};return $script:Service}
+function Get-Service {param($Name,$ErrorAction) if($Name -cin @($AmneziaWireGuardServiceName,$AmneziaWireGuardReserveServiceName)){return $null};return $script:Service}
 function Get-CimInstance {param($ClassName,$Filter,$ErrorAction) if($ClassName -ceq 'Win32_Service'){return [pscustomobject]@{Name=$ServiceName;ProcessId=0;PathName=$script:Service.ImagePath;State=$script:Service.Status;StartMode='Auto'}};return @()}
 function Stop-Service {param($Name,[switch]$Force,$ErrorAction) Os-Boundary 'Stop-Service';$script:Service.Status='Stopped'}
 function Start-Service {param($Name,$ErrorAction) Os-Boundary 'Start-Service';$script:Service.Status='Running'}
@@ -161,18 +179,38 @@ function Start-Process {param($FilePath,$ArgumentList,[switch]$Wait,[switch]$Pas
 $script:Bundle=Join-Path $FixtureRoot 'package';[void][IO.Directory]::CreateDirectory($Bundle)
 $script:ProvisionerSourcePath=Join-Path $Bundle 'provision-agent.ps1';[IO.File]::WriteAllText($ProvisionerSourcePath,'synthetic never executed provisioner marker')
 $PSScriptRoot=$Bundle;$PSCommandPath=$ProvisionerSourcePath
+Copy-Item (Join-Path $R13FixtureProductionDirectory 'scripts/windows/devour-install-diagnostics.ps1') (Join-Path $Bundle 'devour-install-diagnostics.ps1')
+foreach($fixtureLeaf in @('devour-installer-native.ps1','DevourInstallerNative.dll')){
+ [IO.File]::WriteAllText((Join-Path $Bundle $fixtureLeaf),'synthetic inert package dependency')
+}
 Copy-Item (Join-Path $R13FixtureProductionDirectory 'scripts/windows/devour-user-account.ps1') (Join-Path $Bundle 'devour-user-account.ps1')
-$hp=Join-Path $Bundle 'devour-user-account.ps1';$hs=[IO.File]::ReadAllText($hp).Replace('[DevourIndividualUserNative]::ProtectedRegistry($RegistryKey)','(Test-R13RegistryProof $RegistryKey)');[IO.File]::WriteAllText($hp,$hs,[Text.UTF8Encoding]::new($true))
+$hp=Join-Path $Bundle 'devour-user-account.ps1'
+$hs=[IO.File]::ReadAllText($hp).Replace('    Initialize-DevourInstallerNative','')
+$hs=$hs.Replace('[DevourIndividualUserNative]::ProtectedRegistry($RegistryKey)','(Test-R13RegistryProof $RegistryKey)')
+$hs=$hs.Replace('[DevourIndividualUserNative]::Observe($Sid)','(Get-R13IndividualUserEvidence $Sid)')
+[IO.File]::WriteAllText($hp,$hs,[Text.UTF8Encoding]::new($true))
 function Test-R13RegistryProof {param($Key) Os-Boundary 'RegistryProof';return $true}
+function Get-R13IndividualUserEvidence([string]$Sid){
+ Os-Boundary 'UserAccount.Observe'
+ $known=$Sid -ceq 'S-1-5-21-1-2-3-1001'
+ return [pscustomobject]@{Canonical=$known;NonUser=(-not$known);Disabled=$false;Local=$true;NormalSamUser=$known;RetainedUserProof=$false}
+}
 $AgentExecutable=Join-Path $Bundle 'source-agent.exe';$ClientExecutable=Join-Path $Bundle 'client.exe'
 [IO.File]::WriteAllText($AgentExecutable,'synthetic NEW never executed');[IO.File]::WriteAllText($ClientExecutable,'synthetic GUI never executed')
 $WireGuardDllPath=Join-Path $Bundle 'wireguard.dll'
-$wg=Microsoft.PowerShell.Management\Get-ChildItem (Join-Path $R13FixtureSourceDirectory 'out/build/desktop-windows-release/_CPack_Packages/win64/ZIP') -Filter wireguard.dll -Recurse -File|Select-Object -First 1
-if(-not$wg){throw 'Read-only WireGuard signed candidate unavailable'}
-[IO.File]::Copy($wg.FullName,$WireGuardDllPath)
+$wireGuardFixtureZip=Join-Path $R13FixtureSourceDirectory 'out/releases/devour-0.5.7-20261124/Devour-0.5.7-Windows-AMD64.zip'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$wireGuardArchive=[IO.Compression.ZipFile]::OpenRead($wireGuardFixtureZip)
+try {
+ $entries=@($wireGuardArchive.Entries|Where-Object {$_.FullName -ceq 'Devour-0.5.7-Windows-AMD64/bin/engines/wireguard/wireguard.dll'})
+ if($entries.Count -ne 1 -or $entries[0].Length -ne $PinnedWireGuardNtDllBytes){throw 'Read-only WireGuard signed candidate unavailable'}
+ [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0],$WireGuardDllPath)
+}finally{$wireGuardArchive.Dispose()}
 $script:WireGuardSignature=Microsoft.PowerShell.Security\Get-AuthenticodeSignature $WireGuardDllPath
 $script:Hashes=@{};$script:Sizes=@{}
-$WireGuardDllSha256=(Microsoft.PowerShell.Utility\Get-FileHash $WireGuardDllPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if((Microsoft.PowerShell.Utility\Get-FileHash $WireGuardDllPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $WireGuardDllSha256 -or $script:WireGuardSignature.Status -ne 'Valid'){
+ throw 'Read-only WireGuard candidate differs from the production pin or signature policy'
+}
 $OpenVpnInstallerPath=Join-Path $Bundle $PinnedOpenVpnInstallerName;$OpenVpnManifestPath=Join-Path $Bundle 'openvpn.manifest.json'
 $ovpn=$ProductionAst.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-OpenVpnBundle'},$false)
 foreach($name in @('expectedManifest','expectedRuntime')){
@@ -192,10 +230,20 @@ function Reset-Coordinator([string]$Class){
  if([IO.Directory]::Exists($InstallRoot)){[IO.Directory]::Delete($InstallRoot,$true)}
  [void][IO.Directory]::CreateDirectory($InstallRoot);[IO.File]::WriteAllText((Join-Path $InstallRoot '.devour-agent-namespace-v1'),"RBAGENTNS1:DevourAgent`n");[IO.File]::WriteAllText((Join-Path $InstallRoot 'DevourVpnAgent.exe'),'synthetic OLD never executed')
  $script:Reg=@{AllowedClientSid=$Sid;AllowedClientSids=[string[]]@();ClientUsersPolicyV1=$PolicyText;IndividualUserProofsV1='{"magic":"RBUACCT1","sids":[]}';IdentityDirectory=Join-Path $InstallRoot 'identity'}
+ $acl=[Security.AccessControl.RegistrySecurity]::new()
+ $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)')
+ $script:RegistrySecurity=$acl.GetSecurityDescriptorBinaryForm()
  $root=if($Class.StartsWith('legacy')){Join-Path $DataRoot 'Devour/VpnAgent'}else{$InstallRoot}
+ if($Class.StartsWith('legacy')){
+  [void][IO.Directory]::CreateDirectory($root)
+  [IO.File]::WriteAllText((Join-Path $root 'DevourVpnAgent.exe'),'synthetic legacy agent never executed')
+ }
  $script:Reg.IdentityDirectory=Join-Path $root 'identity'
  $script:Service=[pscustomobject]@{Name=$ServiceName;ImagePath='"'+(Join-Path $root 'DevourVpnAgent.exe')+'"';Status='Running';StartType='Automatic'}
- $Service|Add-Member ScriptMethod WaitForStatus {param($state,$t) $this.Status='Stopped'}
+ $Service|Add-Member ScriptMethod WaitForStatus {param($state,$t) $this.Status=[string]$state}
+ $Service|Add-Member ScriptMethod Start {Os-Boundary 'Start-Service';$this.Status='Running'}
+ $Service|Add-Member ScriptMethod Stop {Os-Boundary 'Stop-Service';$this.Status='Stopped'}
+ $Service|Add-Member ScriptMethod Refresh {}
  $script:EnableOpenVpn=[Management.Automation.SwitchParameter]::new($Class -like '*openvpn*')
  $script:RequireExistingOpenVpnRuntime=[Management.Automation.SwitchParameter]::new($Class -like '*existing*')
  $script:Adapters=@()
@@ -205,7 +253,7 @@ function Reset-Coordinator([string]$Class){
  }
  $script:ReplayPrefix=$null;$script:ReplayTargetPrimitive='';$script:ReplayTargetSequence=-1;$script:ReplayTargetVerified=$false;$script:ReplayProtocolFailure=$null;$script:ReplayBoundaryIndex=0;
  $script:FaultTarget='';$script:R13FixtureRequestedFaults=@();$script:R13FixturePrimarySequence=-1;$script:R13FixtureInjections=[Collections.Generic.List[object]]::new();$script:RowsTrace.Clear();$script:Seen=@{};$script:PrimaryRaised=$false;$script:InjectedOriginFailure=$null;$script:SecondaryTriggered=@();$script:DevourPrimaryStageDefault=$null
- $Script:PrivilegedPathHandles=[Collections.Generic.List[IDisposable]]::new();$Script:LiveTransaction=$null
+ foreach($assignment in $CoordinatorInitialState){. $assignment}
  $script:InstallAttemptId=Start-DevourInstallAttempt ([Guid]::NewGuid().ToString('D'))
  if($Class -like '*cold*'){[IO.File]::Delete((Join-Path $script:FilesRoot 'OpenVPN/bin/openvpn.exe'))}else{[IO.File]::WriteAllText((Join-Path $script:FilesRoot 'OpenVPN/bin/openvpn.exe'),'synthetic runtime never executed')}
  $global:LASTEXITCODE=0
@@ -264,16 +312,38 @@ function Seed-PreparedCoordinator([switch]$Replacement){
  $target=Join-Path $InstallRoot 'DevourVpnAgent.exe';$oldHash=(Microsoft.PowerShell.Utility\Get-FileHash $target -Algorithm SHA256).Hash.ToLowerInvariant();$newHash=(Microsoft.PowerShell.Utility\Get-FileHash $AgentExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
  $doc=New-DevourPreparedReceipt $values $policy $target $oldHash $ClientExecutable
  if(-not$Replacement){$doc.agent_sha256=$newHash;$doc.pins[$target]=$newHash};$doc.previous_agent_sha256=$oldHash
- foreach($key in $values.Keys){$script:Reg[$key]=$values[$key].Value};$script:Reg.ClientUsersPolicyV1=$policy.PolicyText
+ foreach($key in $values.Keys){New-ItemProperty -LiteralPath $RegistryPath -Name $key -PropertyType $values[$key].Type -Value $values[$key].Value};$script:Reg.ClientUsersPolicyV1=$policy.PolicyText
  Write-DevourPreparedReceipt $doc
 }
 
 function No-R13Boundary {param($Ignored)}
 function Invoke-R13ProcessStart {param($Process) Os-Boundary 'Process.Start';return $true}
-function Invoke-R13ServiceOs {param($Operation,$Arguments) if($Operation -ceq 'Read'){Os-Boundary 'BootstrapReason';return 15};return [uint32]123}
+function Invoke-R13ServiceOs {
+ param($Operation,$Arguments)
+ if($Operation -ceq 'Read'){Os-Boundary 'BootstrapReason';return 15}
+ if($Operation -ceq 'ReadPid'){return [uint32]0}
+ throw 'Unexpected fixture service inspection'
+}
+function Get-R13ProcessInventory {return @()}
+function Invoke-R13RetainedCommand([string]$Executable,[string[]]$Arguments){
+ $leaf=[IO.Path]::GetFileName($Executable)
+ $output=if($leaf -ceq 'sc.exe'){
+  sc.exe @Arguments
+ }elseif($leaf -ceq 'msiexec.exe'){
+  $null=Start-Process -FilePath $Executable -ArgumentList $Arguments -Wait -PassThru
+ }elseif($Arguments.Count -gt 0 -and $Arguments[0] -in @('--check-prepared-bootstrap','--check-prepared-bootstrap-uninstalled','--retire-uninstalled-protection-owner')){
+  Os-Boundary 'Process.Start'
+  'RB_BOOT_OK'
+ }else{Invoke-R13Executable $Executable @Arguments}
+ return [pscustomobject]@{ExitCode=0;Output=(@($output) -join "`n");Truncated=$false;TimedOut=$false;FixtureCompletedHost=$true}
+}
+function Confirm-R13CompletedCommand($Result){
+ if(-not$Result.FixtureCompletedHost){throw 'Retained native command escaped the coordinator fixture'}
+}
 function Invoke-R13ConfigurationOs {param($Operation,$Arguments)
  Os-Boundary ('ServiceConfiguration'+$Operation)
  if($Operation -ceq 'Capture'){return [pscustomobject]@{Dependencies=@('BFE','Nsi','Tcpip');ResetPeriod=86400;RebootMessage='';Command='';ActionTypes=@(1,1,1);ActionDelays=@(5000,15000,60000);FailureOnNonCrash=$true}}
+ if($Operation -ceq 'RestoreBestEffortRecovery'){return [uint32]0}
  if($Operation -cne 'Restore'){throw 'Unknown service configuration boundary'}
 }
 function Invoke-R13FileOs {
@@ -283,6 +353,7 @@ function Invoke-R13FileOs {
   Hold {return ,[R13FileOs]::Hold($Arguments[0],$Arguments[1])}
   Security {return ,[R13FileOs]::Security($Arguments[0])}
   IsImmutableVolumeRoot {return $false}
+  HardenHeld {return}
   CreateProtectedFresh {return [R13FileOs]::CreateProtectedFresh($Arguments[0])}
   DirectoryIdentity {return [R13FileOs]::DirectoryIdentity($Arguments[0])}
   ObjectIdentity {return [R13FileOs]::ObjectIdentity($Arguments[0],$Arguments[1])}

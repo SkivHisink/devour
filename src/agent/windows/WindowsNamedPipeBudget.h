@@ -40,6 +40,17 @@ public:
 private:
     std::chrono::steady_clock::time_point previous_;
 };
+
+[[nodiscard]] inline std::chrono::milliseconds localAgentResponseWait(
+    const std::chrono::milliseconds limit,
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept
+{
+    if (localAgentResponseDeadline == (std::chrono::steady_clock::time_point::max)()) return limit;
+    if (localAgentResponseDeadline <= now) return std::chrono::milliseconds::zero();
+    return (std::min)(limit, std::chrono::duration_cast<std::chrono::milliseconds>(
+        localAgentResponseDeadline - now));
+}
+
 static_assert(LocalAgentNativeConnectBudget >=
     std::chrono::seconds{MaximumConnectGraceSeconds + 30U});
 

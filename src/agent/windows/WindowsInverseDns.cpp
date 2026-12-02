@@ -6,6 +6,7 @@
 #include <array>
 #include <limits>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace devour::agent {
@@ -29,7 +30,7 @@ bool validName(std::string_view name)
     for (const unsigned char c : name) {
         if (c == '.') { if (!count || count > 63U || previous == '-') return false; count = 0U; }
         else {
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') || (!count && c == '-')) return false;
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') || (!count && c == '-')) return false;
             ++count;
         }
         previous = static_cast<char>(c);
@@ -102,8 +103,11 @@ struct Record {
     std::string owner;
     std::uint16_t type{0U};
     std::uint32_t ttl{0U};
+    bool answerSection{false};
     std::optional<WireGuardIpPrefix> prefix;
     std::string alias;
+    std::vector<WireGuardIpPrefix> hints;
+    std::size_t ttlOffset{0U};
 };
 struct Parsed { std::vector<Record> records; std::uint16_t rcode{0U}; bool truncated{false}; std::uint32_t negativeTtl{300U}; };
 bool usable(const WireGuardIpAddress& address)
@@ -115,7 +119,40 @@ bool usable(const WireGuardIpAddress& address)
     const bool mapped = std::all_of(b.begin(), b.begin() + 10, [](auto n) { return n == 0U; }) && b[10] == 255U && b[11] == 255U;
     return !(zeroPrefix && b[15] <= 1U) && !mapped && b[0] != 255U && !(b[0] == 254U && (b[1] & 0xc0U) == 0x80U);
 }
-std::optional<Parsed> parse(std::span<const std::uint8_t> response, std::span<const std::uint8_t> query)
+bool readServiceBindingHints(std::span<const std::uint8_t> packet, std::size_t cursor,
+    const std::size_t end, std::vector<WireGuardIpPrefix>& hints)
+{
+    if (end - cursor < 3U) return false;
+    cursor += 2U;
+    std::string target;
+    if (!nameAt(packet, cursor, target) || cursor > end) return false;
+    // RFC 9460 clients ignore AliasMode parameters. Guard any hints we pass
+    // through in either mode, including for clients that consume them.
+    int previous = -1;
+    while (cursor < end) {
+        if (end - cursor < 4U) return false;
+        const auto key = word(packet, cursor), length = word(packet, cursor + 2U);
+        cursor += 4U;
+        if (key <= previous || length > end - cursor) return false;
+        previous = key;
+        if (key == 4U || key == 6U) {
+            const auto width = key == 4U ? 4U : 16U;
+            if (!length || length % width) return false;
+            for (std::size_t offset = cursor; offset < cursor + length; offset += width) {
+                WireGuardIpPrefix prefix{.address = {.family = key == 4U ? WireGuardAddressFamily::Ipv4 :
+                    WireGuardAddressFamily::Ipv6}, .prefixLength = static_cast<std::uint8_t>(width * 8U)};
+                std::copy_n(packet.begin() + static_cast<std::ptrdiff_t>(offset), width, prefix.address.bytes.begin());
+                if (!usable(prefix.address)) return false;
+                hints.push_back(prefix);
+            }
+        }
+        cursor += length;
+    }
+    return true;
+}
+
+std::optional<Parsed> parse(std::span<const std::uint8_t> response, std::span<const std::uint8_t> query,
+    const bool inspectServiceBindings = false)
 {
     const auto wanted = question(query, false), q = question(response, true);
     if (!wanted || !q || word(response, 0U) != word(query, 0U) || q->name != wanted->name || q->type != wanted->type) return {};
@@ -126,9 +163,11 @@ std::optional<Parsed> parse(std::span<const std::uint8_t> response, std::span<co
     std::size_t cursor = q->end;
     for (unsigned i = 0U; i < count; ++i) {
         Record record;
+        record.answerSection = i < word(response, 6U);
         if (!nameAt(response, cursor, record.owner) || cursor + 10U > response.size()) return {};
         record.type = word(response, cursor); const auto klass = word(response, cursor + 2U);
-        record.ttl = dword(response, cursor + 4U); const auto size = word(response, cursor + 8U); cursor += 10U;
+        record.ttlOffset = cursor + 4U;
+        record.ttl = dword(response, record.ttlOffset); const auto size = word(response, cursor + 8U); cursor += 10U;
         if (cursor + size > response.size()) return {};
         if (klass == 1U && (record.type == 1U || record.type == 28U)) {
             const auto expected = record.type == 1U ? 4U : 16U;
@@ -138,6 +177,8 @@ std::optional<Parsed> parse(std::span<const std::uint8_t> response, std::span<co
             std::copy_n(response.begin() + static_cast<std::ptrdiff_t>(cursor), expected, prefix.address.bytes.begin());
             if (!usable(prefix.address)) return {};
             record.prefix = prefix;
+        } else if (inspectServiceBindings && klass == 1U && (record.type == 64U || record.type == 65U)) {
+            if (!readServiceBindingHints(response, cursor, cursor + size, record.hints)) return {};
         } else if (klass == 1U && record.type == 5U) {
             auto aliasCursor = cursor;
             if (!nameAt(response, aliasCursor, record.alias) || aliasCursor != cursor + size || !validName(record.alias)) return {};
@@ -146,10 +187,12 @@ std::optional<Parsed> parse(std::span<const std::uint8_t> response, std::span<co
             if (!nameAt(response, soaCursor, ignored) || !nameAt(response, soaCursor, ignored) || soaCursor + 20U != cursor + size) return {};
             result.negativeTtl = std::min(result.negativeTtl, std::min(record.ttl, dword(response, soaCursor + 16U)));
         }
-        if (record.prefix || !record.alias.empty()) result.records.push_back(std::move(record));
+        if (record.prefix || !record.alias.empty() || !record.hints.empty()) result.records.push_back(std::move(record));
         cursor += size;
     }
-    if (cursor != response.size()) return {};
+    if (cursor != response.size() || (inspectServiceBindings && result.rcode != 0U &&
+            std::ranges::any_of(result.records, [](const auto& row) { return row.prefix || !row.hints.empty(); })))
+        return {};
     return result;
 }
 std::vector<std::uint8_t> makeQuery(std::string_view name, std::uint16_t type, std::uint16_t id)
@@ -185,6 +228,19 @@ void windowsInverseDnsSetPublicationFailure(const std::uint32_t stage, const std
 { publicationStage = stage; publicationError = error; }
 bool windowsInverseDnsOwnsRule(const std::wstring_view marker) noexcept
 { return marker == L"DevourInverseDnsV1"; }
+std::vector<std::uint8_t> windowsInverseDnsHealthQuery(const std::uint16_t id, const std::string_view name)
+{ return makeQuery(name, 1U, id); }
+bool windowsInverseDnsHealthAnswer(const std::span<const std::uint8_t> query,
+    const std::span<const std::uint8_t> answer, const bool expectLocalBlock)
+{
+    const auto parsed = parse(answer, query);
+    if (expectLocalBlock && parsed && !parsed->truncated && parsed->rcode == 3U &&
+        word(answer, 6U) == 0U && word(answer, 8U) == 0U && word(answer, 10U) == 0U) return true;
+    return parsed && parsed->rcode == 0U && !parsed->truncated &&
+        std::ranges::any_of(parsed->records, [](const auto& record) {
+            return record.answerSection && record.type == 1U && record.prefix.has_value();
+        });
+}
 bool WindowsInverseDnsReloadFence::afterRulesUpdate(const bool changed, const bool forceReload,
     const std::function<bool()>& reload)
 {
@@ -207,8 +263,10 @@ bool windowsInverseDnsBindingMatches(const WindowsInverseDnsNetwork& network, st
     return network.interfaceLuid && network.interfaceLuid == observedLuid && network.interfaceIndex &&
         network.interfaceIndex == observedIndex && std::find(network.sourceAddresses.begin(), network.sourceAddresses.end(), source) != network.sourceAddresses.end();
 }
-WindowsInverseDnsController::WindowsInverseDnsController(std::shared_ptr<IWindowsInverseDnsBackend> backend, Protect protect, Diagnostic diagnostic)
-    : backend_(std::move(backend)), protect_(std::move(protect)), diagnostic_(std::move(diagnostic)) { }
+WindowsInverseDnsController::WindowsInverseDnsController(std::shared_ptr<IWindowsInverseDnsBackend> backend,
+    Protect protect, Diagnostic diagnostic, PublishRoutingAnswers publishRoutingAnswers, BlockRoutingName blockRoutingName)
+    : backend_(std::move(backend)), protect_(std::move(protect)), diagnostic_(std::move(diagnostic)),
+      publishRoutingAnswers_(std::move(publishRoutingAnswers)), blockRoutingName_(std::move(blockRoutingName)) { }
 bool WindowsInverseDnsController::setDomains(const std::vector<std::string>& domains, const bool ipv4Only)
 {
     if (domains.size() > MaximumSplitTunnelDomains) return false;
@@ -217,9 +275,21 @@ bool WindowsInverseDnsController::setDomains(const std::vector<std::string>& dom
     if ((ipv4Only || ipv4Only_) && (domains_ != domains || ipv4Only_ != ipv4Only)) learned_.clear();
     domains_ = domains;
     ipv4Only_ = ipv4Only;
+    routingRules_ = false;
     std::erase_if(observations_, [&](const auto& observation) {
         const auto q = question(observation.query, false); return !q || !windowsInverseDnsMatches(q->name, domains_);
     });
+    return true;
+}
+bool WindowsInverseDnsController::setRoutingRules()
+{
+    if (!publishRoutingAnswers_) return false;
+    domains_.clear();
+    observations_.clear();
+    learned_.clear();
+    ipv4Only_ = false;
+    routingRules_ = true;
+    nextRoutingExpirySweep_ = {};
     return true;
 }
 void WindowsInverseDnsController::setNetwork(std::optional<WindowsInverseDnsNetwork> network)
@@ -232,6 +302,8 @@ void WindowsInverseDnsController::setNetwork(std::optional<WindowsInverseDnsNetw
     if (network != network_) for (auto& observation : observations_) observation.refreshAt = WindowsInverseDnsTime{};
     network_ = std::move(network);
 }
+void WindowsInverseDnsController::setLanNamespace(std::optional<WindowsInverseDnsLanNamespace> lan)
+{ lan_ = std::move(lan); }
 void WindowsInverseDnsController::primeDomains(WindowsInverseDnsTime now)
 {
     for (const auto& domain : domains_) for (const auto type : {1U, 28U}) {
@@ -241,12 +313,13 @@ void WindowsInverseDnsController::primeDomains(WindowsInverseDnsTime now)
             observations_.size() < MaximumQuestions) observations_.push_back({std::move(request), now});
     }
 }
-std::vector<std::uint8_t> WindowsInverseDnsController::answer(std::span<const std::uint8_t> query, WindowsInverseDnsTime now)
+std::vector<std::uint8_t> WindowsInverseDnsController::answer(std::span<const std::uint8_t> query, WindowsInverseDnsTime now, bool tcp)
 {
-    return resolve(query, now, true);
+    return resolve(query, now, true, tcp);
 }
-std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const std::uint8_t> query, WindowsInverseDnsTime now, bool observe)
+std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const std::uint8_t> query, WindowsInverseDnsTime now, bool observe, bool tcp)
 {
+    const auto started = std::chrono::steady_clock::now();
     const auto q = question(query, false);
     WindowsInverseDnsDiagnostic detail;
     if (q) detail.questionType = q->type;
@@ -254,7 +327,7 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     const auto finish = [&](std::vector<std::uint8_t> response, WindowsInverseDnsReason reason,
                             const std::uint32_t stage) {
         detail.reason = reason; detail.stage = stage;
-        detail.addressCount = static_cast<std::uint32_t>(learned_.size());
+        if (!routingRules_) detail.addressCount = static_cast<std::uint32_t>(learned_.size());
         if (diagnosticCount_ == 0U || now < diagnosticWindow_ || now - diagnosticWindow_ >= std::chrono::seconds(10)) {
             diagnosticWindow_ = now; diagnosticCount_ = 0U;
         }
@@ -284,27 +357,105 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         return finish(failure(query), reason, stage);
     };
     if (!q) return finish({}, WindowsInverseDnsReason::MalformedQuery, 1U);
-    if (!windowsInverseDnsMatches(q->name, domains_)) return finish(failure(query, 5U), WindowsInverseDnsReason::UnselectedName, 1U);
-    if (!network_) return refuse(WindowsInverseDnsReason::NoNetwork, 1U);
-    if (!backend_ || !protect_) return refuse(WindowsInverseDnsReason::Unavailable, 1U);
+    // Signal that the system resolver applies name policy to Firefox's
+    // automatic DNS-over-HTTPS mode without querying an upstream resolver.
+    if (routingRules_ && q->name == "use-application-dns.net")
+        return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+    if (!routingRules_ && !windowsInverseDnsMatches(q->name, domains_))
+        return finish(failure(query, 5U), WindowsInverseDnsReason::UnselectedName, 1U);
+    if (!network_) return routingRules_ ? finish({}, WindowsInverseDnsReason::NoNetwork, 1U) :
+        refuse(WindowsInverseDnsReason::NoNetwork, 1U);
+    if (!backend_ || (!routingRules_ && !protect_)) return refuse(WindowsInverseDnsReason::Unavailable, 1U);
+    const auto nameBlocked = [&] { return routingRules_ && blockRoutingName_ && blockRoutingName_(q->name); };
+    if (nameBlocked())
+        return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 1U);
+    auto publicationRefusal = WindowsInverseDnsReason::PublicationFailure;
+    const auto publish = [&](std::vector<WindowsRoutingDnsAddress>& addresses) {
+        if (addresses.empty()) return true;
+        const auto byObservation = [](const auto& address) {
+            return std::tie(address.prefix.address.family, address.prefix.address.bytes,
+                address.allowDirect, address.allowProxy);
+        };
+        std::ranges::sort(addresses, [&](const auto& a, const auto& b) {
+            if (byObservation(a) == byObservation(b)) return a.ttl > b.ttl;
+            return byObservation(a) < byObservation(b);
+        });
+        const auto duplicates = std::ranges::unique(addresses, {}, byObservation);
+        addresses.erase(duplicates.begin(), duplicates.end());
+        // Keep a single DNS packet from evicting addresses in its own answer.
+        // Session pressure is handled independently by the publisher's LRU.
+        if (addresses.size() > MaximumWindowsInverseDnsAddresses) {
+            publicationRefusal = WindowsInverseDnsReason::AddressCapacity;
+            return false;
+        }
+        detail.addressCount = static_cast<std::uint32_t>(addresses.size());
+        windowsInverseDnsSetPublicationFailure(0U);
+        const auto observed = now + (std::chrono::steady_clock::now() - started);
+        if (!publishRoutingAnswers_(q->name, addresses, observed, network_->interfaceLuid)) {
+            detail.publicationStage = publicationStage; detail.publicationError = publicationError;
+            return false;
+        }
+        detail.publicationStage = 20U;
+        return true;
+    };
+    const auto publishPacket = [&](const Parsed& packet, std::vector<std::uint8_t>& wire, const bool lan) {
+        std::vector<WindowsRoutingDnsAddress> addresses;
+        if (packet.rcode != 0U) return true;
+        for (const auto& record : packet.records) {
+            if (!record.prefix && record.hints.empty()) continue;
+            const auto ttl = std::min(record.ttl, MaximumWindowsRoutingDnsTtl);
+            for (unsigned byte = 0U; byte < 4U; ++byte)
+                wire[record.ttlOffset + byte] = static_cast<std::uint8_t>(ttl >> (24U - 8U * byte));
+            if (record.prefix) addresses.push_back({*record.prefix, ttl,
+                !lan && record.answerSection && record.owner == q->name, !lan});
+            for (const auto& hint : record.hints) addresses.push_back({hint, ttl,
+                !lan && record.answerSection && record.owner == q->name, !lan});
+        }
+        return publish(addresses);
+    };
+    backend_->beginQuery();
+    // AD SRV, PTR and other LAN records are returned intact. A matching user
+    // routing rule must not project an address route for a local DNS answer.
+    if (routingRules_ && lan_ && windowsInverseDnsMatches(q->name, lan_->suffixes)) {
+        auto response = backend_->exchange(lan_->network, query, tcp);
+        if (const auto first = parse(response, query); first && first->truncated && !tcp)
+            response = backend_->exchange(lan_->network, query, true);
+        detail.exchange = backend_->lastExchangeStatus();
+        const auto parsed = parse(response, query, true);
+        if (!parsed || parsed->truncated) return finish({}, response.empty() ? WindowsInverseDnsReason::UpstreamFailure :
+            WindowsInverseDnsReason::InvalidResponse, 2U);
+        detail.upstreamRcode = parsed->rcode;
+        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+        if (!publishPacket(*parsed, response, true)) return refuse(publicationRefusal, 4U);
+        return finish(std::move(response), WindowsInverseDnsReason::Answered, 5U);
+    }
     // Exclude has IPv4 route/permit authority. Do not hand out IPv6 or
     // non-address alias/hint data which could take an unbypassed path.
     if (ipv4Only_ && q->type != 1U) return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 1U);
     // HTTPS/SVCB can carry address hints and alternate names outside ordinary
     // A/AAAA resolution. NODATA makes clients use the guarded address path.
-    if (q->type == 5U || q->type == 64U || q->type == 65U) return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 1U);
+    if (!routingRules_ && (q->type == 5U || q->type == 64U || q->type == 65U))
+        return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 1U);
     auto exchange = [&](std::span<const std::uint8_t> request) {
-        auto response = backend_->exchange(*network_, request, false);
+        auto response = backend_->exchange(*network_, request, routingRules_ && tcp);
         const auto first = parse(response, request);
-        if (first && first->truncated) response = backend_->exchange(*network_, request, true);
+        if (first && first->truncated && (!routingRules_ || !tcp)) response = backend_->exchange(*network_, request, true);
         detail.exchange = backend_->lastExchangeStatus();
         if (response.size() >= 4U) detail.upstreamRcode = word(response, 2U) & 15U;
         return response;
     };
     auto response = exchange(query);
-    auto parsed = parse(response, query);
-    if (response.empty()) return refuse(WindowsInverseDnsReason::UpstreamFailure, 2U);
+    auto parsed = parse(response, query, routingRules_);
+    if (response.empty()) return routingRules_ ? finish({}, WindowsInverseDnsReason::UpstreamFailure, 2U) :
+        refuse(WindowsInverseDnsReason::UpstreamFailure, 2U);
     if (!parsed || parsed->truncated) return refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
+    // Keep offsets and opaque RDATA intact for non-address records, including
+    // CNAME, DNSSEC and negative answers. Guard any glue and hints in-band.
+    if (routingRules_ && q->type != 1U && q->type != 28U) {
+        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+        if (!publishPacket(*parsed, response, false)) return refuse(publicationRefusal, 4U);
+        return finish(std::move(response), WindowsInverseDnsReason::Answered, 5U);
+    }
     if (parsed->rcode != 0U && parsed->rcode != 3U) return refuse(WindowsInverseDnsReason::UpstreamRcode, 2U);
     if (parsed->rcode == 3U && std::any_of(parsed->records.begin(), parsed->records.end(), [](const auto& r) { return r.prefix.has_value(); }))
         return refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
@@ -318,15 +469,20 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         if (!visited.insert(current).second) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
         bool found = false;
         for (const auto& record : parsed->records) if (record.owner == current && record.prefix && addressQuestion &&
+            (!routingRules_ || (record.answerSection && record.type == q->type)) &&
             (!ipv4Only_ || record.prefix->address.family == WireGuardAddressFamily::Ipv4)) {
             selected.push_back(record); ttl = std::min(ttl, record.ttl); found = true;
         }
         if (found || parsed->rcode == 3U) { completed = true; break; }
-        const auto alias = std::find_if(parsed->records.begin(), parsed->records.end(), [&](const auto& r) { return r.owner == current && !r.alias.empty(); });
+        const auto alias = std::find_if(parsed->records.begin(), parsed->records.end(), [&](const auto& r) {
+            return r.owner == current && !r.alias.empty() && (!routingRules_ || r.answerSection);
+        });
         if (alias == parsed->records.end()) { completed = true; break; }
         selected.push_back(*alias); ttl = std::min(ttl, alias->ttl); current = alias->alias;
         if (q->type != 1U && q->type != 28U && q->type != 255U) { completed = true; break; }
-        if (std::any_of(parsed->records.begin(), parsed->records.end(), [&](const auto& r) { return r.owner == current; })) continue;
+        if (std::any_of(parsed->records.begin(), parsed->records.end(), [&](const auto& r) {
+            return r.owner == current && (!routingRules_ || (r.answerSection && (!r.prefix || r.type == q->type)));
+        })) continue;
         const auto follow = makeQuery(current, q->type, static_cast<std::uint16_t>(word(query, 0U) + hop + 1U));
         auto nextResponse = exchange(follow); auto next = parse(nextResponse, follow);
         if (!next || next->truncated || next->rcode != 0U) return refuse(WindowsInverseDnsReason::AliasFailure, nextResponse.empty() ? 2U : 3U);
@@ -337,6 +493,18 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     const bool addresses = std::any_of(selected.begin(), selected.end(), [](const auto& r) { return r.prefix.has_value(); });
     if (aliases && !addressQuestion) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
     if (aliases && !addresses && (q->type == 1U || q->type == 28U || q->type == 255U)) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
+    if (routingRules_) {
+        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+        std::vector<WindowsRoutingDnsAddress> hosts;
+        for (auto& record : selected) {
+            record.ttl = std::min(record.ttl, MaximumWindowsRoutingDnsTtl);
+            if (record.prefix) hosts.push_back({*record.prefix, record.ttl});
+        }
+        auto encoded = addresses ? combined(query, *q, selected) : failure(query, parsed->rcode);
+        if (encoded.empty()) return refuse(WindowsInverseDnsReason::EncodingFailure, 5U);
+        if (!publish(hosts)) return refuse(publicationRefusal, 4U);
+        return finish(std::move(encoded), WindowsInverseDnsReason::Answered, 5U);
+    }
     auto learned = learned_;
     for (const auto& record : selected) if (record.prefix && std::find(learned.begin(), learned.end(), *record.prefix) == learned.end()) learned.push_back(*record.prefix);
     // Non-address questions (for example MX) can legitimately return address
@@ -372,11 +540,18 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
 void WindowsInverseDnsController::refresh(WindowsInverseDnsTime now)
 {
     if (!network_) return;
+    if (routingRules_) {
+        if (now >= nextRoutingExpirySweep_) {
+            nextRoutingExpirySweep_ = now + std::chrono::seconds(1);
+            (void)publishRoutingAnswers_({}, {}, now, network_->interfaceLuid);
+        }
+        return;
+    }
     // Work on copies because a successful resolution reschedules the same row.
     std::vector<std::vector<std::uint8_t>> due;
     for (auto& o : observations_) if (o.refreshAt <= now && due.size() < 4U) { due.push_back(o.query); o.refreshAt = now + std::chrono::seconds(5); }
     for (const auto& query : due) (void)resolve(query, now, true);
 }
 void WindowsInverseDnsController::resetAfterDisarm()
-{ domains_.clear(); observations_.clear(); learned_.clear(); network_.reset(); ipv4Only_ = false; }
+{ domains_.clear(); observations_.clear(); learned_.clear(); network_.reset(); lan_.reset(); ipv4Only_ = false; routingRules_ = false; }
 } // namespace devour::agent

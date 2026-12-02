@@ -79,6 +79,7 @@ Page {
                 "label": "",
                 "count": group.options.length,
                 "currentLabel": currentOption ? (currentOption.label || "") : "",
+                "description": currentOption ? (currentOption.description || "") : "",
                 "anyCurrent": currentOption !== null,
                 "locked": group.options.every(function (option) { return option.locked === true })
             })
@@ -93,12 +94,18 @@ Page {
 
     // The location the user just picked, while the server moves the peers
     // there: its own row spins and says so, not the one being left.
-    property string pendingCode: ""
+    // The controller keeps the target while the switch runs, so a re-opened
+    // page still marks the right row; the local pick covers the first frame.
+    property string localPendingCode: ""
+    readonly property string sharedPendingCode: routeSettings.deviceExits.pendingCode
+        ? String(routeSettings.deviceExits.pendingCode) : ""
+    readonly property string pendingCode: sharedPendingCode.length > 0
+        ? sharedPendingCode : localPendingCode
     readonly property bool exitsBusy: routeSettings.deviceExits.busy === true
     readonly property bool switching: pendingCode.length > 0 && exitsBusy
     onExitsBusyChanged: {
         if (!exitsBusy) {
-            pendingCode = ""
+            localPendingCode = ""
         }
     }
 
@@ -146,12 +153,12 @@ Page {
                         return qsTr("Automatic - set by your plan")
                     }
                     if (page.routeSettings.deviceExits.busy) {
-                        return qsTr("Switching the exit point. The connection "
-                                    + "comes back by itself in a few seconds.")
+                        return page.routeSettings.exitSwitchBusyText + " "
+                            + qsTr("The connection comes back by itself when the switch finishes.")
                     }
                     if (page.routeSettings.deviceExits.error
                             && page.routeSettings.deviceExits.error.length > 0) {
-                        return qsTr("The exit point could not be switched. Try again.")
+                        return page.routeSettings.exitSwitchFailureText
                     }
                     return ""
                 }
@@ -274,8 +281,9 @@ Page {
 
                     objectName: "location_" + modelData.code
                     Layout.fillWidth: true
-                    implicitHeight: Theme.mobilePlatform ? Math.max(child ? 60 : 72,
-                        locationContent.implicitHeight + Theme.spacingSmall * 2) : (child ? 60 : 72)
+                    implicitHeight: Theme.mobilePlatform || (modelData.description || "").length > 0
+                        ? Math.max(child ? 60 : 72, locationContent.implicitHeight + Theme.spacingSmall * 2)
+                        : (child ? 60 : 72)
                     leftPadding: child ? Theme.spacingLarge * 3 : Theme.spacingLarge
                     rightPadding: Theme.spacingLarge
                     enabled: !locked && (group || current || page.routeSettings.exitSwitchEnabled)
@@ -291,13 +299,14 @@ Page {
                     Accessible.checked: current
                     Accessible.name: [text, place, reach].filter(
                         function (part) { return part.length > 0 }).join(", ")
+                    Accessible.description: modelData.description || ""
                     onClicked: {
                         if (group) {
                             page.expandedRegion = expanded ? "" : modelData.region
                             return
                         }
                         if (!current && !page.switching) {
-                            page.pendingCode = modelData.code
+                            page.localPendingCode = modelData.code
                             page.routeSettings.selectExit(modelData.code)
                         }
                     }
@@ -369,11 +378,24 @@ Page {
                             spacing: 2
 
                             Label {
+                                objectName: "exitServerName"
                                 Layout.fillWidth: true
                                 text: row.text
                                 color: Theme.textPrimary
                                 font.pixelSize: Theme.fontSubtitle
-                                wrapMode: Text.WordWrap
+                                wrapMode: Text.Wrap
+                            }
+
+                            Label {
+                                objectName: "exitServerDescription"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                visible: text.length > 0
+                                text: row.modelData.description || ""
+                                textFormat: Text.PlainText
+                                color: Theme.textSecondary
+                                font.pixelSize: Theme.fontCaption
+                                elide: Text.ElideRight
                             }
 
                             Label {

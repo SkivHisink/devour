@@ -3,6 +3,7 @@
 #include "agent/windows/WindowsAmneziaWireGuardRuntime.h"
 #include "agent/windows/WindowsManagedAwgNetworkObserver.h"
 #include "agent/windows/WindowsManagedAwgPhaseStore.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include "agent/StageProfileJournal.h"
 #include "agent/ProtectionState.h"
@@ -29,6 +30,7 @@ struct WindowsAgentManagedAwgRuntimeConfiguration {
     // Shared with WG and both AWG slots; only this owner mutates payload/WFP.
     std::shared_ptr<IWindowsWireGuardNetworkPolicy> networkPolicy;
     std::vector<std::array<std::uint8_t, 16U>> excludedAdapterGuids;
+    std::function<bool()> routingRulesSelected;
 };
 class WindowsAgentManagedAwgRuntime final : public IAmneziaWireGuardRuntime {
 public:
@@ -87,6 +89,7 @@ private:
     mutable WindowsAmneziaWireGuardAvailabilityCache availabilityCache_;
     mutable std::mutex mutex_;
     VpnInstanceHandle active_{InvalidVpnInstanceHandle};
+    WindowsTrafficJournalOwnedProcess journalProcess_;
     WindowsWireGuardNetworkPlanRole payloadRole_{WindowsWireGuardNetworkPlanRole::Active};
     bool payloadTransitionDebt_{false};
 };

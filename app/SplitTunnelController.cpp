@@ -1,4 +1,5 @@
 #include "app/SplitTunnelController.h"
+#include "app/ResponsiveTunnelAgent.h"
 
 #include <QCryptographicHash>
 #include <QJsonArray>
@@ -166,6 +167,7 @@ SplitTunnelController::SplitTunnelController(std::shared_ptr<SplitTunnelSettings
     applicationDraft_->active_ = [this] { return applicationsEnabled_; };
     applicationDraft_->admitChange_ = [this](const QString& mode, const QStringList& entries) -> QString {
         if (!applicationsEnabled_) return {};
+        if (routingRulesOwnSnapshot_) return rejectPolicy(QStringLiteral("conflict"));
         if ((mode == QStringLiteral("include") && enabled_) ||
             (mode == QStringLiteral("exclude") && inverseEnabled_)) return rejectPolicy(QStringLiteral("conflict"));
         const auto policy = combinedPolicy(enabled_, inverseEnabled_, true, mode, entries, inverseDraft_->entries());
@@ -228,7 +230,7 @@ void SplitTunnelController::finishMutation()
 
 bool SplitTunnelController::noIntentReleaseAllowed() const noexcept
 {
-    return !enabled_ && !inverseEnabled_ && !applicationsEnabled_ &&
+    return !routingRulesOwnSnapshot_ && !enabled_ && !inverseEnabled_ && !applicationsEnabled_ &&
         !pendingInverse_ && !pendingApplications_;
 }
 
@@ -317,7 +319,8 @@ QString SplitTunnelController::applyRuntimeDraft(const RuntimeSplitPolicyDraft& 
             return QStringLiteral("invalid");
         seen.insert(value.toCaseFolded());
     }
-    if ((draft.exclusionsEnabled && draft.inverseEnabled) || (draft.applicationsEnabled &&
+    if ((routingRulesOwnSnapshot_ && (draft.exclusionsEnabled || draft.inverseEnabled || draft.applicationsEnabled)) ||
+        (draft.exclusionsEnabled && draft.inverseEnabled) || (draft.applicationsEnabled &&
         ((draft.applicationMode == QStringLiteral("include") && draft.exclusionsEnabled) ||
          (draft.applicationMode == QStringLiteral("exclude") && draft.inverseEnabled)))) return QStringLiteral("conflict");
     if (draft.applicationsEnabled && !applicationRoutingAvailable()) return QStringLiteral("protocol");
@@ -370,7 +373,7 @@ QString SplitTunnelController::applyRuntimeDraft(const RuntimeSplitPolicyDraft& 
         publishIntentEligibility();
     }
     if (!admittedNow()) return QStringLiteral("revoked");
-    if (policyAdmission_) {
+    if (policyAdmission_ && !routingRulesOwnSnapshot_) {
         if (const auto error = admit(policy); !error.isEmpty()) {
             // An unknown acknowledged effect retains the durable pending
             // intent, exactly as the existing individual enable methods do.
@@ -436,13 +439,18 @@ bool SplitTunnelController::enabled() const noexcept
 
 bool SplitTunnelController::applicationRoutingAvailable() const noexcept
 {
-    return available() && agent::applicationSplitTunnelProtocolSupported(applicationProtocol_.toStdString());
+    if (!available()) return false;
+    const auto protocol = applicationProtocol_.toStdString();
+    return applicationRoutingCapabilities_
+        ? agent::applicationSplitTunnelProtocolAdvertised(*applicationRoutingCapabilities_, protocol)
+        : agent::applicationSplitTunnelProtocolSupported(protocol);
 }
 
 void SplitTunnelController::setApplicationProtocol(QString protocol)
 {
     // The route picker uses public catalog codes; service candidates use canonical codes.
     if (protocol == QStringLiteral("xray")) protocol = QStringLiteral("xray_client");
+    if (protocol == QStringLiteral("wireguard")) protocol = QStringLiteral("wg_adaptive");
     // Every connection update (traffic counters included) restates the
     // protocol. An unchanged one must not pass the mutation gate: the gate
     // briefly disables the editors, which closes an open drop-down list.
@@ -456,6 +464,24 @@ void SplitTunnelController::setApplicationProtocol(QString protocol)
     if (applicationProtocol_ == protocol) return;
     applicationProtocol_ = std::move(protocol);
     applicationDraft_->routingAvailable_ = applicationRoutingAvailable();
+    emit applicationDraft_->changed();
+    emit changed();
+}
+
+void SplitTunnelController::setApplicationRoutingCapabilities(agent::LocalAgentCapabilities capabilities)
+{
+    if (!capabilities.available) return;
+    if (mutationPending_) {
+        deferredCallbacks_.append([this, capabilities = std::move(capabilities)] {
+            setApplicationRoutingCapabilities(capabilities);
+        });
+        return;
+    }
+    const auto availableBefore = applicationRoutingAvailable();
+    applicationRoutingCapabilities_ = std::move(capabilities);
+    const auto availableNow = applicationRoutingAvailable();
+    if (availableBefore == availableNow) return;
+    applicationDraft_->routingAvailable_ = availableNow;
     emit applicationDraft_->changed();
     emit changed();
 }
@@ -500,7 +526,7 @@ QString SplitTunnelController::requestExclusionsEnabled(const bool enabled)
 {
     if (!beginMutation()) return QStringLiteral("busy");
     const auto finish = qScopeGuard([this] { finishMutation(); });
-    if (enabled && (inverseEnabled_ || pendingInverse_ ||
+    if (enabled && (routingRulesOwnSnapshot_ || inverseEnabled_ || pendingInverse_ ||
         (applicationsEnabled_ && applicationDraft_->mode() == QStringLiteral("include"))))
         return rejectPolicy(QStringLiteral("conflict"));
     if (enabled_ == enabled) {
@@ -541,7 +567,8 @@ QString SplitTunnelController::requestInverseEnabled(const bool enabled)
 {
     if (!beginMutation()) return QStringLiteral("busy");
     const auto finish = qScopeGuard([this] { finishMutation(); });
-    if (enabled && (enabled_ || (applicationsEnabled_ && applicationDraft_->mode() == QStringLiteral("exclude"))))
+    if (enabled && (routingRulesOwnSnapshot_ || enabled_ ||
+        (applicationsEnabled_ && applicationDraft_->mode() == QStringLiteral("exclude"))))
         return rejectPolicy(QStringLiteral("conflict"));
     if (enabled && inverseDraft_->invalidStoredDraft()) return rejectPolicy(QStringLiteral("corrupt"));
     if (inverseEnabled_ == enabled && !enabled && !pendingInverse_ &&
@@ -586,6 +613,7 @@ QString SplitTunnelController::requestApplicationsEnabled(const bool enabled)
 {
     if (!beginMutation()) return QStringLiteral("busy");
     const auto finish = qScopeGuard([this] { finishMutation(); });
+    if (routingRulesOwnSnapshot_ && enabled != applicationsEnabled_) return rejectPolicy(QStringLiteral("conflict"));
     if (enabled && !applicationRoutingAvailable()) return rejectPolicy(QStringLiteral("protocol"));
     if (enabled && applicationDraft_->invalidStoredDraft()) return rejectPolicy(QStringLiteral("corrupt"));
     if (enabled && ((applicationDraft_->mode() == QStringLiteral("include") && enabled_) ||
@@ -784,6 +812,7 @@ bool SplitTunnelController::clearStoredSettings(const bool includeActivePolicy)
 {
     if (!beginMutation()) return false;
     const auto finish = qScopeGuard([this] { finishMutation(); });
+    if (includeActivePolicy && routingRulesOwnSnapshot_ && applicationsEnabled_) return false;
     const bool releaseInverse = includeActivePolicy &&
         (inverseEnabled_ || pendingInverse_ || applicationsEnabled_ || pendingApplications_ ||
          policyError_ == QStringLiteral("admission"));
@@ -1082,30 +1111,106 @@ agent::SplitTunnelPolicy SplitTunnelController::combinedPolicy(const bool exclus
     return policy;
 }
 
-void SplitTunnelController::setRoutingRulesSource(RoutingRulesSource source)
+QString SplitTunnelController::agentPolicyError(const agent::LocalAgentError error)
 {
-    routingRulesSource_ = std::move(source);
+    switch (error) {
+    case agent::LocalAgentError::None:
+        return {};
+    case agent::LocalAgentError::CapabilityUnavailable:
+    case agent::LocalAgentError::ProtocolVersionMismatch:
+        return QStringLiteral("capability");
+    case agent::LocalAgentError::RoutingRuleNetworkUnsupported:
+        return QStringLiteral("routing_rule_network_unsupported");
+    case agent::LocalAgentError::RoutingRulesApplyFailed:
+        return QStringLiteral("routing_rules_apply_failed");
+    case agent::LocalAgentError::RoutingRulesRollbackFailed:
+        return QStringLiteral("routing_rules_rollback_failed");
+    default:
+        return QStringLiteral("admission");
+    }
 }
 
-QString SplitTunnelController::publishRoutingRules()
+void SplitTunnelController::holdStoredRoutingRules()
 {
-    publish();
-    return policyError_;
+    routingRulesOwnSnapshot_ = true;
+    if (shared_) shared_->set(shared_->policy(), "admission", noIntentReleaseAllowed());
+}
+
+QString SplitTunnelController::publishRoutingRules(std::optional<agent::SplitTunnelPolicy> rules,
+    const bool connected, agent::ILocalAgentClient* const client)
+{
+    if (!beginMutation()) return QStringLiteral("busy");
+    const auto finish = qScopeGuard([this] { finishMutation(); });
+    if (enabled_ || inverseEnabled_ || pendingInverse_ || pendingApplications_) return QStringLiteral("conflict");
+    if (connected && !shared_) return QStringLiteral("admission");
+    if (!connected && applicationsEnabled_ && applicationDraft_->invalidStoredDraft())
+        return QStringLiteral("corrupt");
+    auto policy = connected ? shared_->policy() :
+        combinedPolicy(false, false, applicationsEnabled_, applicationDraft_->mode(),
+            applicationDraft_->entries(), inverseDraft_->entries());
+    // Preserve the selector set admitted for this session. The saved app
+    // draft is only the source when preparing a disconnected policy.
+    if (policy.mode != policy.applicationsMode || !policy.prefixes.empty() ||
+        !policy.ipv6Prefixes.empty() || !policy.domains.empty()) return QStringLiteral("conflict");
+    policy.routingRulesEnabled = false;
+    policy.routingFinal = agent::RoutingRuleAction::Proxy;
+    policy.routingRules.clear();
+    if (rules) {
+        policy.routingRulesEnabled = rules->routingRulesEnabled;
+        policy.routingFinal = rules->routingFinal;
+        policy.routingRules = std::move(rules->routingRules);
+    }
+    if (!agent::isValidSplitTunnelPolicy(policy)) return QStringLiteral("corrupt");
+
+    QString error;
+    if (!connected && !applicationsEnabled_) {
+        error = admit(policy);
+    } else if (!client) {
+        error = QStringLiteral("admission");
+    } else {
+        try {
+            error = runAgentCall([&] {
+                const auto capabilities = client->capabilities();
+                if (!capabilities.available)
+                    return capabilities.admissionError == agent::LocalAgentError::None
+                        ? QStringLiteral("admission") : agentPolicyError(capabilities.admissionError);
+                if (capabilities.liveRoutingRulesAdmissionError != agent::LocalAgentError::None)
+                    return agentPolicyError(capabilities.liveRoutingRulesAdmissionError);
+                if (!capabilities.liveRoutingRulesAvailable)
+                    return connected ? QStringLiteral("disconnect") : QStringLiteral("capability");
+                return agentPolicyError(client->setSplitTunnelPolicy(policy).error);
+            });
+        } catch (...) {
+            error = QStringLiteral("admission");
+        }
+    }
+    if (!error.isEmpty()) {
+        if ((!connected || error == QStringLiteral("routing_rules_rollback_failed")) && shared_) {
+            routingRulesOwnSnapshot_ = true;
+            shared_->set(shared_->policy(), error.toStdString(), noIntentReleaseAllowed());
+        }
+        return error;
+    }
+
+    admittedPolicy_ = policy;
+    admissionError_.clear();
+    policyError_.clear();
+    routingRulesOwnSnapshot_ = policy.routingRulesEnabled;
+    addressCount_ = static_cast<int>(policy.prefixes.size() + policy.ipv6Prefixes.size());
+    // The agent already updated the owned session. policyUpdated would
+    // schedule the legacy split-policy Stop/Connect workflow.
+    if (shared_) shared_->set(std::move(policy), {}, noIntentReleaseAllowed());
+    return {};
 }
 
 agent::SplitTunnelPolicy SplitTunnelController::currentPolicy() const
 {
-    if (routingRulesSource_) {
-        if (auto rules = routingRulesSource_(); rules && rules->routingRulesEnabled) return std::move(*rules);
-    }
     return combinedPolicy(enabled_, inverseEnabled_, applicationsEnabled_, applicationDraft_->mode(),
         applicationDraft_->entries(), inverseDraft_->entries());
 }
 
 QString SplitTunnelController::combinedPolicyError(const agent::SplitTunnelPolicy& policy) const
 {
-    if (policy.routingRulesEnabled && (enabled_ || inverseEnabled_ || applicationsEnabled_))
-        return QStringLiteral("conflict");
     if ((inverseEnabled_ && enabled_) || (applicationsEnabled_ &&
         ((applicationDraft_->mode() == QStringLiteral("include") && enabled_) ||
          (applicationDraft_->mode() == QStringLiteral("exclude") && inverseEnabled_)))) return QStringLiteral("conflict");
@@ -1117,10 +1222,10 @@ QString SplitTunnelController::combinedPolicyError(const agent::SplitTunnelPolic
 
 void SplitTunnelController::publish()
 {
+    if (routingRulesOwnSnapshot_) return;
     auto policy = currentPolicy();
     QString error = combinedPolicyError(policy);
-    if ((inverseEnabled_ || applicationsEnabled_ || noIntentReleaseAllowed() || policy.routingRulesEnabled ||
-            (admittedPolicy_ && admittedPolicy_->routingRulesEnabled) ||
+    if ((inverseEnabled_ || applicationsEnabled_ || noIntentReleaseAllowed() ||
             (enabled_ && policy.mode == agent::SplitTunnelMode::Exclude)) &&
         policyAdmission_ && admittedPolicy_ != policy &&
         error != QStringLiteral("corrupt") && error != QStringLiteral("conflict")) {

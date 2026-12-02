@@ -38,12 +38,21 @@ struct LinuxSystemBusAgentClientConfiguration {
     std::chrono::milliseconds requestTimeout{LinuxAgentRequestTimeout};
 };
 
+struct LinuxExplicitStopResult {
+    LocalAgentSessionResult session{.error = LocalAgentError::Unavailable};
+    std::optional<LinuxNetworkRestoreResult> restore;
+    bool confirmed{false};
+    unsigned stage{0U};
+};
+
 class ILinuxSystemBusAgentTransport {
 public:
     [[nodiscard]] virtual bool connected() const noexcept = 0;
 
     [[nodiscard]] virtual LinuxAgentIdentityResult
     resolvePeer(const std::string& serviceName) = 0;
+
+    [[nodiscard]] virtual bool activateNetworkRestore(std::chrono::milliseconds) { return false; }
 
     virtual void identityRejected(LinuxAgentIdentityFailure) {}
 
@@ -102,6 +111,8 @@ public:
     [[nodiscard]] LocalAgentSessionResult releaseProtection(
         std::string idempotencyKey) override;
 
+    [[nodiscard]] LinuxExplicitStopResult stopAndRestoreNetwork(const std::string& operationId);
+
     [[nodiscard]] LocalAgentSessionResult sessionStatus() override;
 
     [[nodiscard]] LocalAgentHealthResult sessionHealth() override;
@@ -114,12 +125,25 @@ public:
     [[nodiscard]] LinuxAgentIdentityFailure lastIdentityFailure() const noexcept;
 
 private:
+    [[nodiscard]] LinuxNetworkRestoreResult restoreNetwork();
     [[nodiscard]] std::optional<LocalAgentWireResponse> call(
         LocalAgentWireBytes frame,
-        const std::string& requestId);
+        const std::string& requestId,
+        std::chrono::milliseconds maximumWait = std::chrono::milliseconds::max(),
+        bool ownerRelease = false,
+        bool reportStartupRecovery = false,
+        bool connect = false,
+        std::optional<LinuxSystemBusPeerIdentity>* respondingPeer = nullptr);
+
+    [[nodiscard]] std::string connectAdmission(const LinuxSystemBusPeerIdentity& peer, const std::string& requestId);
+    [[nodiscard]] LocalAgentSessionResult retryStartupRecovery(const LocalAgentRequestContext& context,
+        const LocalAgentSessionResult& failure, std::optional<LinuxSystemBusPeerIdentity> predecessor, bool ownerRelease);
 
     [[nodiscard]] std::optional<LinuxSystemBusPeerIdentity>
-    acceptedPeer();
+    acceptedPeer(const std::string& serviceName);
+
+    [[nodiscard]] std::optional<LinuxSystemBusPeerIdentity> acceptedPeer()
+    { return acceptedPeer(configuration_.serviceName); }
 
     [[nodiscard]] bool peerStillAccepted(
         const LinuxSystemBusPeerIdentity& expected);
@@ -134,6 +158,9 @@ private:
     LinuxSystemBusAgentClientError lastError_{
         LinuxSystemBusAgentClientError::None};
     bool ownerReleaseStatusCapabilityRefused_{false};
+    std::string ownerReleaseOperation_;
+    std::string ownerReleaseConnectRequest_;
+    std::string ownerReleaseAdmission_;
 };
 
 } // namespace devour::agent

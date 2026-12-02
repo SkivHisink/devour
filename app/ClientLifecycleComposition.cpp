@@ -55,7 +55,7 @@ namespace devour::app {
 namespace {
 
 [[nodiscard]] std::unique_ptr<agent::ILocalAgentClient>
-makeAgentClient(const bool lanOnly = false)
+makeAgentClient(const bool lanOnly = false, const bool liveRoutingRules = false)
 {
     if constexpr (!bootstrap::WindowsAgentIpcConfigured) {
         return std::make_unique<agent::UnavailableLocalAgentClient>();
@@ -73,8 +73,10 @@ makeAgentClient(const bool lanOnly = false)
             .nativeConnectTimeout = agent::LocalAgentNativeConnectBudget,
             .nativeCleanupTimeout = agent::LocalAgentNativeCleanupBudget,
             .enableEgressProof = !lanOnly,
+            .enableNameRulesDnsState = !lanOnly,
             .enableInverseSplitTunnel = !lanOnly,
             .enableApplicationSplitTunnel = !lanOnly,
+            .enableLiveRoutingRulesNegotiation = !lanOnly && liveRoutingRules,
         });
 }
 
@@ -166,6 +168,9 @@ public:
     void setReconnectAuthority(std::optional<agent::protection::Generation> authority) noexcept override
     { bridge_.setReconnectAuthority(std::move(authority)); }
 
+    [[nodiscard]] bool advanceProfile(const agent::LocalAgentVpnProfileBinding& profile) noexcept override
+    { return bridge_.advanceProfile(profile); }
+
     void cancelPendingConnect() noexcept override
     {
         cancellationEpoch_.fetch_add(1U, std::memory_order_acq_rel);
@@ -186,27 +191,34 @@ public:
         return bridge_.capabilities();
     }
 
+    [[nodiscard]] failover::CandidatePreference candidatePreference(
+        const failover::Candidate& candidate) const override
+    {
+        return bridge_.candidatePreference(candidate,
+            splitPolicySnapshot().policy.applicationsMode != agent::SplitTunnelMode::Off);
+    }
+
     [[nodiscard]] failover::TunnelPrepareResult prepare(
         const failover::Candidate& candidate) override
     {
-        const bool primary = !bridge_.activeTunnel().has_value();
-        const auto cancellationEpoch = cancellationEpoch_.load(std::memory_order_acquire);
-        const auto snapshot = splitPolicySnapshot();
-        if (const auto error = bindSplitPolicy(snapshot, primary); !error.empty())
-            return failover::TunnelPrepareResult::failure(error);
-        auto result = bridge_.prepare(candidate);
-        if (primary && result.errorCode == "split_policy_recovery_required" && noIntentReleaseAllowed(snapshot)) {
-            if (const auto error = recoverNoIntentSplitPolicy(snapshot, cancellationEpoch); !error.empty())
-                return failover::TunnelPrepareResult::failure(error);
-            result = bridge_.prepare(candidate);
-        }
-        return result;
+        return prepareWithPolicy(candidate, false);
+    }
+
+    [[nodiscard]] failover::TunnelPrepareResult prepareForRecovery(
+        const failover::Candidate& candidate) override
+    {
+        return prepareWithPolicy(candidate, true);
     }
 
     [[nodiscard]] failover::StandbySupportStatus standbySupport(
         const failover::Candidate& candidate) const override
     {
         return bridge_.standbySupport(candidate);
+    }
+
+    [[nodiscard]] failover::ServiceStandbyDiscovery discoverServiceStandby() override
+    {
+        return bridge_.discoverServiceStandby();
     }
 
     [[nodiscard]] failover::TunnelPrepareResult prepareStandby(
@@ -246,6 +258,11 @@ public:
         bridge_.destroy(handle);
     }
 
+    [[nodiscard]] bool destroyForRecovery(const failover::TunnelHandle handle) override
+    {
+        return bridge_.destroyForRecovery(handle);
+    }
+
     [[nodiscard]] bool dropStandby(
         const failover::TunnelHandle handle) override
     {
@@ -264,6 +281,11 @@ public:
         return bridge_.pathState(handle);
     }
 
+    void requestStandbyEgressProof(const failover::TunnelHandle handle) override
+    {
+        bridge_.requestStandbyEgressProof(handle);
+    }
+
     [[nodiscard]] std::vector<failover::TunnelDescriptor>
     tunnels() const override
     {
@@ -280,6 +302,31 @@ private:
     [[nodiscard]] SplitTunnelSettings::Snapshot splitPolicySnapshot() const
     {
         return splitTunnel_ ? splitTunnel_->snapshot() : SplitTunnelSettings::Snapshot{};
+    }
+
+    [[nodiscard]] failover::TunnelPrepareResult prepareWithPolicy(
+        const failover::Candidate& candidate, const bool recovery)
+    {
+        const bool primary = recovery || !bridge_.activeTunnel().has_value();
+        const auto cancellationEpoch = cancellationEpoch_.load(std::memory_order_acquire);
+        const auto snapshot = splitPolicySnapshot();
+        if (const auto error = bindSplitPolicy(snapshot, primary); !error.empty())
+            return failover::TunnelPrepareResult::failure(error);
+        const auto prepareCandidate = [&] {
+            return recovery ? bridge_.prepareForRecovery(candidate) : bridge_.prepare(candidate);
+        };
+        auto result = prepareCandidate();
+        if (primary && result.errorCode == "split_policy_recovery_required" && noIntentReleaseAllowed(snapshot)) {
+            const auto limit = recovery ? diagnostics::SpanClock::now() + std::chrono::seconds(2)
+                : (diagnostics::SpanClock::time_point::max)();
+            const auto repair = [&] {
+                const diagnostics::RequestDeadlineScope deadline(limit);
+                return recoverNoIntentSplitPolicy(snapshot, cancellationEpoch);
+            };
+            if (auto error = repair(); !error.empty()) return failover::TunnelPrepareResult::failure(std::move(error));
+            result = prepareCandidate();
+        }
+        return result;
     }
 
     [[nodiscard]] static bool noIntentReleaseAllowed(const SplitTunnelSettings::Snapshot& snapshot)
@@ -586,7 +633,7 @@ makeTrafficJournalClientFactory()
     if constexpr (!bootstrap::WindowsAgentIpcConfigured) {
         return {};
     }
-    return [] { return makeAgentClient(); };
+    return [] { return makeAgentClient(false, true); };
 }
 
 std::function<agent::LocalAgentResult(const agent::SplitTunnelPolicy&)>
@@ -624,6 +671,11 @@ makeSplitTunnelPolicyAdmission(std::shared_ptr<agent::ILocalAgentClient> client)
         }
         return result;
     };
+}
+
+agent::LocalAgentCapabilities readApplicationRoutingCapabilities()
+{
+    return makeAgentClient()->capabilities();
 }
 
 std::function<std::unique_ptr<agent::ILocalAgentClient>()>

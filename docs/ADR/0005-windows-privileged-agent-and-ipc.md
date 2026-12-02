@@ -6,6 +6,10 @@ bridge; production SCM/installer/live-network acceptance and legacy-device
 migration remain pending  
 Date: 2026-07-28
 
+Current implementation status (0.5.26): the wire protocol is v6. See
+[Local Agent CBOR Protocol v6](../../contracts/local-agent-cbor-v6.md) for the
+current contract. The original decision below records the v5 rollout.
+
 ## Context
 
 The GUI must remain unelevated and must not mutate routes, DNS, firewall state

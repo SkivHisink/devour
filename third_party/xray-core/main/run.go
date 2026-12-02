@@ -15,11 +15,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/cmdarg"
 	"github.com/xtls/xray-core/common/errors"
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/main/commands/base"
 )
 
@@ -50,12 +52,13 @@ func init() {
 }
 
 var (
-	configFiles      cmdarg.Arg // "Config file for Xray.", the option is customed type, parse in main
-	configDir        string
-	dump             = cmdRun.Flag.Bool("dump", false, "Dump merged config only, without launching Xray server.")
-	test             = cmdRun.Flag.Bool("test", false, "Test config file only, without launching Xray server.")
-	format           = cmdRun.Flag.String("format", "auto", "Format of input file.")
-	managedStopStdin = cmdRun.Flag.Bool("managed-stop-stdin", false, "Use framed managed stdin configuration and stop on stdin EOF.")
+	configFiles       cmdarg.Arg // "Config file for Xray.", the option is customed type, parse in main
+	configDir         string
+	dump              = cmdRun.Flag.Bool("dump", false, "Dump merged config only, without launching Xray server.")
+	test              = cmdRun.Flag.Bool("test", false, "Test config file only, without launching Xray server.")
+	format            = cmdRun.Flag.String("format", "auto", "Format of input file.")
+	managedStopStdin  = cmdRun.Flag.Bool("managed-stop-stdin", false, "Use framed managed stdin configuration and stop on stdin EOF.")
+	managedRoutingAck = cmdRun.Flag.Uint64("managed-routing-ack-handle", 0, "Inherited managed Windows routing acknowledgement handle.")
 
 	/* We have to do this here because Golang's Test will also need to parse flag, before
 	 * main func in this file is run.
@@ -74,7 +77,7 @@ func executeRun(cmd *base.Command, args []string) {
 	// It never interprets stdin EOF as the end of configuration: EOF is the
 	// lifetime signal that lets Wintun close naturally after parent death.
 	managedConfig := len(configFiles) == 1 && configFiles[0] == "managed-stdin:"
-	if *managedStopStdin || managedConfig {
+	if *managedStopStdin || managedConfig || *managedRoutingAck != 0 {
 		if runtime.GOOS != "windows" || !*managedStopStdin || !managedConfig ||
 			*format != "json" || configDir != "" || platform.GetConfDirPath() != "" || *dump || *test {
 			fmt.Println("Failed to start: invalid managed stdin mode")
@@ -103,11 +106,26 @@ func executeRun(cmd *base.Command, args []string) {
 	if *managedStopStdin {
 		stopped := make(chan struct{})
 		managedStopped = stopped
-		go func() {
-			var signal [1]byte
-			_, _ = io.ReadFull(os.Stdin, signal[:])
-			close(stopped)
-		}()
+		if *managedRoutingAck == 0 {
+			go func() {
+				var signal [1]byte
+				_, _ = io.ReadFull(os.Stdin, signal[:])
+				close(stopped)
+			}()
+		} else {
+			ack := os.NewFile(uintptr(*managedRoutingAck), "managed-routing-ack")
+			managedRouter, ok := server.GetFeature(routing.RouterType()).(*router.Router)
+			if !ok || ack == nil {
+				_ = server.Close()
+				fmt.Println("Failed to start: managed routing unavailable")
+				os.Exit(23)
+			}
+			defer ack.Close()
+			go func() {
+				defer close(stopped)
+				serveManagedRouting(os.Stdin, ack, managedRouter.ReplaceManagedRules)
+			}()
+		}
 	}
 
 	if err := server.Start(); err != nil {
@@ -245,7 +263,7 @@ func getConfigFormat() string {
 	return f
 }
 
-func startXray() (core.Server, error) {
+func startXray() (*core.Instance, error) {
 	configFiles := getConfigFilePath(true)
 
 	// config, err := core.LoadConfig(getConfigFormat(), configFiles[0], configFiles)

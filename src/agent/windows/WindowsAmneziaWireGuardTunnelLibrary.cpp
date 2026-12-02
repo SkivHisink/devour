@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "diagnostics/DiagnosticSpan.h"
 
@@ -323,6 +324,13 @@ WindowsAmneziaWireGuardTunnelLibrary::
         throw std::invalid_argument(
             "invalid AmneziaWireGuard tunnel library configuration");
     }
+    const auto trustedTunnelPath = holdWindowsProtectedPath(configuration.dllPath, false);
+    const auto trustedWintunPath = holdWindowsProtectedPath(configuration.wintunPath, false);
+    const auto tunnelImage = trustedTunnelPath ? holdWindowsVerifiedImage(configuration.dllPath,
+        configuration.expectedSha256) : nullptr;
+    const auto wintunImage = trustedWintunPath ? holdWindowsVerifiedImage(configuration.wintunPath,
+        configuration.expectedWintunSha256) : nullptr;
+    if (!tunnelImage || !wintunImage) throw std::invalid_argument("untrusted AmneziaWireGuard library image");
     // amneziawg-go resolves wintun.dll lazily by basename. Preload the exact
     // hash-verified module before tunnel.dll so Windows returns this already
     // loaded image instead of searching any mutable current directory.

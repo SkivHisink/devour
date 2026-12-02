@@ -40,6 +40,8 @@
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 #include "agent/windows/WindowsWireGuardNtAdapter.h"
 #include "agent/windows/WindowsWireGuardSession.h"
+#include "agent/windows/WindowsTrafficJournalEtw.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "agent/windows/WindowsConnectionDiagnosticSession.h"
 #include "agent/windows/WindowsConnectionDiagnosticService.h"
 #include "agent/windows/WindowsProtectionRuntime.h"
@@ -55,11 +57,16 @@
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include "agent/windows/WindowsPrivateReceipt.h"
 #include "agent/windows/WindowsInverseDns.h"
+#include "agent/windows/WindowsNativeDnsSupervisor.h"
+#include "agent/windows/WindowsProfileDnsPolicy.h"
+#include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 #include "agent/windows/WindowsInversePolicyService.h"
+#include "agent/windows/WindowsWireGuardRoutingRules.h"
 #include "agent/windows/WindowsXrayRoutingSnapshot.h"
 #include "failover/windows/WindowsNetworkScope.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "diagnostics/DiagnosticSpan.h"
+#include "diagnostics/DiagnosticPhaseLog.h"
 #include "profile/OpenSslCrypto.h"
 
 #ifdef _WIN32
@@ -81,6 +88,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <condition_variable>
 #include <openssl/rand.h>
 #include <cstddef>
@@ -268,6 +276,7 @@ public:
                 .directory = identityDirectory / L"diagnostics",
                 .role = devour::diagnostics::Role::Agent,
                 .maximumFileBytes = devour::diagnostics::AgentDiagnosticFileBytes,
+                .decisionFileBytes = devour::diagnostics::WindowsDecisionFileBytes,
             });
         } catch (...) {
             active_ = false;
@@ -276,6 +285,8 @@ public:
             OutputDebugStringW(L"Devour agent diagnostics unavailable; safety enforcement continues.\n");
             return;
         }
+        previousExceptionFilter_ = SetUnhandledExceptionFilter(flushUnhandledException);
+        previousAbortHandler_ = std::signal(SIGABRT, flushAbort);
         devour::diagnostics::record(devour::diagnostics::Event::ProcessStarted, {
             {devour::diagnostics::Field::LocalAgentProtocol, devour::agent::LocalAgentProtocolVersion},
         });
@@ -297,9 +308,26 @@ public:
             // all safety cleanup and watchdog joins happen before logger drain.
             devour::diagnostics::record(devour::diagnostics::Event::ProcessStopping);
             devour::diagnostics::stop();
+            SetUnhandledExceptionFilter(previousExceptionFilter_);
+            if (previousAbortHandler_ != SIG_ERR) std::signal(SIGABRT, previousAbortHandler_);
         }
     }
 private:
+    static LONG WINAPI flushUnhandledException(EXCEPTION_POINTERS*) noexcept
+    {
+        (void)devour::diagnostics::flushForCrash();
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static void __cdecl flushAbort(int) noexcept
+    {
+        (void)devour::diagnostics::flushForCrash();
+        // The CRT continues its normal abort path after the handler returns.
+    }
+
+    LPTOP_LEVEL_EXCEPTION_FILTER previousExceptionFilter_{};
+    using AbortHandler = void (__cdecl*)(int);
+    AbortHandler previousAbortHandler_{SIG_ERR};
     bool active_{false};
     bool writeFailureReported_{false};
 };
@@ -1172,7 +1200,8 @@ struct UserspaceRuntimeComposition {
                         },
                 };
                 if (!devour::agent::isValidWindowsWireGuardNtLibraryConfiguration(
-                        configuration.wireGuard->library)) {
+                        configuration.wireGuard->library) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.wireGuard->library.dllPath, false)) {
                     logStartupFailure(
                         L"configuration: the WireGuard library did not pass "
                         L"validation");
@@ -1213,6 +1242,8 @@ struct UserspaceRuntimeComposition {
                 if (!devour::agent::
                         isValidWindowsAmneziaWireGuardTunnelLibraryConfiguration(
                             configuration.amneziaWireGuard->library) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.amneziaWireGuard->library.dllPath, false) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.amneziaWireGuard->library.wintunPath, false) ||
                     !devour::agent::sha256Equals(
                         configuration.amneziaWireGuard->library.expectedSha256,
                         AmneziaWireGuardTunnelSha256) ||
@@ -1253,6 +1284,7 @@ struct UserspaceRuntimeComposition {
                 };
                 if (!devour::agent::isValidWindowsHysteria2RuntimeConfiguration(
                         configuration.hysteria2->runtime) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.hysteria2->runtime.executablePath, false) ||
                     !devour::agent::sha256Equals(
                         configuration.hysteria2->runtime.expectedSha256,
                         HysteriaWindowsSha256)) {
@@ -1302,6 +1334,8 @@ struct UserspaceRuntimeComposition {
                 };
                 if (!devour::agent::isValidWindowsXrayRealityRuntimeConfiguration(
                         configuration.xrayReality->runtime) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.xrayReality->runtime.executablePath, false) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.xrayReality->runtime.wintunPath, false) ||
                     !devour::agent::sha256Equals(
                         configuration.xrayReality->runtime.expectedSha256,
                         XrayWindowsSha256) ||
@@ -1361,6 +1395,7 @@ struct UserspaceRuntimeComposition {
                 };
                 if (!devour::agent::isValidWindowsOpenVpnRuntimeConfiguration(
                         configuration.openVpn->runtime) ||
+                    !devour::agent::holdWindowsProtectedPath(configuration.openVpn->runtime.executablePath, false) ||
                     !devour::agent::sha256Equals(
                         configuration.openVpn->runtime.expectedSha256,
                         OpenVpnWindowsSha256) ||
@@ -1480,6 +1515,8 @@ loadHelperConfiguration()
     if (!devour::agent::
             isValidWindowsAmneziaWireGuardTunnelLibraryConfiguration(
                 configuration.library) ||
+        !devour::agent::holdWindowsProtectedPath(configuration.library.dllPath, false) ||
+        !devour::agent::holdWindowsProtectedPath(configuration.library.wintunPath, false) ||
         !devour::agent::sha256Equals(
             configuration.library.expectedSha256,
             AmneziaWireGuardTunnelSha256) ||
@@ -1664,7 +1701,9 @@ void serviceWorker()
         // Owned NRPT is connection-scoped. A previous process can crash before
         // disarming it, so reconcile marker-owned rules before any recovery,
         // policy restore, helper dispatch or session can publish new authority.
-        if (!devour::agent::WindowsInverseDnsService::cleanupOwnedRules()) {
+        const bool inverseDnsClean = devour::agent::WindowsInverseDnsService::cleanupOwnedRules();
+        const auto profileDnsClean = devour::agent::WindowsProfileDnsPolicy::cleanup();
+        if (!inverseDnsClean || !profileDnsClean) {
             logStartupFailure(L"inverse sites: stale owned DNS steering cleanup failed", "InverseRecovery");
             serviceExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
             return;
@@ -1934,7 +1973,8 @@ void serviceWorker()
         if (bootstrapProtectionPlan.openGlobal) {
             bool open = false;
             for (unsigned attempt = 0U; attempt < 3U && !StopRequested.load(); ++attempt) {
-                if (leakGuard->setBlockingEnabled(false)) { open = true; break; }
+                if (leakGuard->setBlockingEnabled(false, bootstrapProtectionPlan.mode ==
+                        devour::agent::protection::ProtectionMode::NoBlocking)) { open = true; break; }
                 if (attempt != 2U) std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
             if (!open) {
@@ -1961,15 +2001,52 @@ void serviceWorker()
                 configuration->identityDirectory / L"bypass-routes"));
         auto networkPolicy = std::make_shared<devour::agent::WindowsWireGuardNetworkPolicy>(
             networkApi, networkJournal, splitTunnelPolicy);
+        auto trafficJournal = std::make_shared<devour::agent::WindowsTrafficJournalObserver>(
+            devour::agent::TrafficJournal::instance(), devour::agent::makeWindowsTrafficJournalEtw(),
+            [&wireGuardSession] {
+                return wireGuardSession ? wireGuardSession->trafficJournalBinding()
+                                        : devour::agent::WindowsTrafficJournalBindingObservation{};
+            },
+            [splitTunnelPolicy](const devour::agent::WindowsTrafficJournalOwner& owner) {
+                using Access = devour::agent::WindowsTrafficJournalAccess;
+                const auto owns = splitTunnelPolicy->connectionOwnership(owner.principal, owner.epoch);
+                if (!owns) return Access::Idle;
+                return *owns ? Access::Owner : Access::Other;
+            }, devour::agent::WindowsTrafficJournalObserver::ReadAddresses{},
+            [networkPolicy](const devour::agent::WindowsTrafficJournalBinding& binding)
+                -> std::optional<devour::agent::WireGuardEndpoint> {
+                if (binding.engine != devour::agent::ProtocolEngineKind::WireGuard) return std::nullopt;
+                const auto plan = networkPolicy->currentPayloadPlan(binding.interfaceLuid);
+                if (!plan || plan->role != devour::agent::WindowsWireGuardNetworkPlanRole::Active) return std::nullopt;
+                return plan->endpoint;
+            });
         networkPolicy->setInverseRoutingPublisher([identity = configuration->identityDirectory](const auto& prefixes) {
             return devour::agent::writeWindowsXrayRoutingSnapshot(identity, prefixes);
         });
         auto inverseSlot = std::make_shared<std::weak_ptr<devour::agent::WindowsInversePolicyService>>();
         auto inverseDnsSuppressed = std::make_shared<std::atomic<bool>>(false);
+        auto routingRulesDns = std::make_shared<std::atomic<bool>>(false);
+        auto rulesProgramNeedsDns = std::make_shared<std::atomic<bool>>(false);
+        auto liveRoutingRules = std::make_shared<devour::agent::WindowsInversePolicyService::LiveRoutingRulesApply>();
         auto inverseDns = std::make_shared<devour::agent::WindowsInverseDnsService>(
             [inverseSlot](const std::vector<devour::agent::WireGuardIpPrefix>& prefixes) {
                 const auto service = inverseSlot->lock(); return service && service->learn(prefixes);
             });
+        auto nativeDns = std::make_shared<devour::agent::WindowsNativeDnsSupervisor>(networkPolicy, leakGuard,
+            [inverseDnsSuppressed, leakGuard] {
+                return !StopRequested.load() && !inverseDnsSuppressed->load(std::memory_order_acquire) &&
+                    !leakGuard->connectionProtectionStopped();
+            });
+        configuration->server.nameRulesDnsState = [nativeDns] { return nativeDns->state(); };
+        std::jthread nativeDnsThread([nativeDns](std::stop_token stop) {
+            std::mutex mutex; std::condition_variable_any wake; std::unique_lock lock(mutex);
+            while (!stop.stop_requested() && !StopRequested.load()) {
+                try { nativeDns->synchronize(); }
+                catch (...) { (void)nativeDns->disarm(); }
+                (void)wake.wait_for(lock, stop, std::chrono::milliseconds(500), [] { return false; });
+            }
+            (void)nativeDns->disarm();
+        });
         auto inverseService = std::make_shared<devour::agent::WindowsInversePolicyService>(
             splitTunnelPolicy, devour::agent::makeWindowsInversePolicyState(configuration->identityDirectory),
             devour::agent::WindowsInversePolicyOperations{
@@ -2048,7 +2125,7 @@ void serviceWorker()
 #endif
         };
         configuration->server.inverseSplitTunnelReady = [inverseService] { return inverseService->ready(); };
-        configuration->server.applyInverseSplitPolicy = [inverseService, inverseDns, inverseDnsSuppressed, leakGuard](
+        configuration->server.applyInverseSplitPolicy = [inverseService, inverseDns, inverseDnsSuppressed, leakGuard, liveRoutingRules](
             const devour::agent::AuthenticatedDiagnosticActor& actor,
             const devour::agent::SplitTunnelPolicy& policy, const bool explicitPolicyUpdate) {
             if (!explicitPolicyUpdate) {
@@ -2060,7 +2137,60 @@ void serviceWorker()
                     return devour::agent::LocalAgentError::Unavailable;
                 }
             }
-            return inverseService->apply(actor, policy, explicitPolicyUpdate);
+            return inverseService->apply(actor, policy, explicitPolicyUpdate, *liveRoutingRules);
+        };
+        const auto compileNativeRules = [trust = configuration->server.runtimeTrust, xray = configuration->xrayReality](
+            const devour::agent::SplitTunnelPolicy& policy) -> std::shared_ptr<const devour::agent::WindowsWireGuardRoutingRules> {
+            using namespace devour::agent;
+            if (!policy.routingRulesEnabled) return {};
+            std::filesystem::path assets;
+            if (const auto installed = trust ? trust->snapshot() : nullptr) {
+                assets = std::filesystem::u8path(installed->guiPath).parent_path() / L"engines" / L"xray";
+            } else if (xray) assets = xray->runtime.executablePath.parent_path();
+            const auto compiled = WindowsWireGuardRoutingRules::compile(policy, assets, true);
+            return compiled ? std::make_shared<WindowsWireGuardRoutingRules>(*compiled) : nullptr;
+        };
+        const auto setRoutingRulesDns = [nativeDns, routingRulesDns](const bool enable) {
+            nativeDns->request(enable);
+            if (!enable && !nativeDns->pause()) return false;
+            routingRulesDns->store(enable, std::memory_order_release);
+            return true;
+        };
+        configuration->server.prepareRoutingRules = [networkPolicy, routingRulesDns, rulesProgramNeedsDns,
+            compileNativeRules, setRoutingRulesDns](
+                const devour::agent::SplitTunnelPolicy& policy, const devour::agent::ProtocolEngineKind engine,
+                const bool standby) {
+            using namespace devour::agent;
+            try {
+                const bool native = engine == ProtocolEngineKind::WireGuard || engine == ProtocolEngineKind::AmneziaWireGuard;
+                if (standby) {
+                    if (!native) return true;
+                    const auto compiled = compileNativeRules(policy);
+                    if (!compiled || !networkPolicy->configureRoutingRules(policy, compiled)) return false;
+                    rulesProgramNeedsDns->store(compiled->needsDns(), std::memory_order_release);
+                    return true;
+                }
+                if (!native) {
+                    if (!networkPolicy->configureRoutingRules({}, {})) return false;
+                    (void)setRoutingRulesDns(false);
+                    rulesProgramNeedsDns->store(false, std::memory_order_release);
+                    return true;
+                }
+                const auto compiled = compileNativeRules(policy);
+                if ((policy.routingRulesEnabled && !compiled) || !networkPolicy->configureRoutingRules(policy, compiled)) return false;
+                // Only request name steering here. Readback of the committed
+                // native tunnel and UDP/TCP proof precede NRPT publication.
+                const bool dns = compiled && compiled->needsDns();
+                if ((dns || routingRulesDns->load(std::memory_order_acquire)) && !setRoutingRulesDns(dns)) return false;
+                rulesProgramNeedsDns->store(dns, std::memory_order_release);
+                return true;
+            } catch (...) { return false; }
+        };
+        configuration->server.abandonRoutingRulesDns = [networkPolicy, nativeDns, routingRulesDns] {
+            if (!networkPolicy->activeInverseTunnel() && routingRulesDns->exchange(false, std::memory_order_acq_rel)) {
+                nativeDns->request(false);
+                (void)nativeDns->pause();
+            }
         };
         if (!startupAuthorizationBlocked->load() && !leakGuard->setProtectionPersistence(persistentStartupProtection))
             startupRecoveryPending->store(true);
@@ -2109,7 +2239,9 @@ void serviceWorker()
         // one WFP owner. Recovery is required even with either engine disabled.
         // Optional bypass cleanup uses only its protected exact-created
         // receipts. Failure disables bypass, never the core VPN engines.
-        if (!runAuthenticatedStartupRecovery([&] { return networkApi->recoverJournaledBypassRoutes(); }))
+        bool startupBypassRecoveryPending =
+            !runAuthenticatedStartupRecovery([&] { return networkApi->recoverJournaledBypassRoutes(); });
+        if (startupBypassRecoveryPending)
             devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
                 {devour::diagnostics::Field::Operation, 91U},
                 {devour::diagnostics::Field::Ready, 0U},
@@ -2135,6 +2267,10 @@ void serviceWorker()
                 },
                 .networkPolicy = networkPolicy,
                 .excludedAdapterGuids = ownAdapterGuids,
+                // Keep the image-, transport- and endpoint-scoped permit
+                // effective across live policy changes for both AWG roles.
+                // Explicit rule blocks still outrank the managed permit.
+                .routingRulesSelected = [] { return true; },
             };
         auto amneziaRuntime = devour::agent::loadWindowsIndependentEngine<
             std::shared_ptr<devour::agent::WindowsAgentManagedAwgRuntimePool>>(
@@ -2223,7 +2359,8 @@ void serviceWorker()
                 !noConnectionRequested && currentMode == devour::agent::protection::ProtectionMode::Strict;
             const bool currentRetained = !noConnectionRequested && currentProtection.loaded() &&
                 retainReconnectAtServiceBoundary(*currentProtection.record);
-            bool clean = currentStrict || currentRetained || leakGuard->setBlockingEnabled(false);
+            bool clean = currentStrict || currentRetained || leakGuard->setBlockingEnabled(false,
+                currentMode == devour::agent::protection::ProtectionMode::NoBlocking);
             clean = leakGuard->setProtectionPersistence(currentStrict) && clean;
             // Every operation retains its own exact adapter/journal boundary.
             // A failed sibling cannot skip cleanup of the remaining engines.
@@ -2470,8 +2607,9 @@ void serviceWorker()
         auto ownerCleanupWake = std::make_shared<devour::agent::WindowsOwnerCleanupWake>();
         std::jthread protectionTimer;
         std::jthread startupSessionRestoreThread;
-        std::optional<devour::agent::protection::Generation> startupSessionRestoreGeneration;
         std::jthread deferredWfpRecoveryThread;
+        std::shared_ptr<devour::agent::WindowsNamedPipeAgentServer> lanListener, protectionListener,
+            protectionModeListener, cancelListener;
         std::jthread lanServerThread;
         std::jthread protectionServerThread;
         std::jthread protectionModeServerThread;
@@ -2490,8 +2628,14 @@ void serviceWorker()
                     startupProtectionTimerRunning->store(false, std::memory_order_release);
                 });
                 try {
+                    namespace diag = devour::diagnostics;
+                    using devour::agent::protection::ProtectionError;
+                    using devour::agent::protection::ProtectionPhase;
+                    diag::PollLog pollLog;
                     while (!stop.stop_requested() && !StopRequested.load()) {
                         try {
+                            diag::DiagnosticPhaseBatch phases;
+                            const auto started = diag::SpanClock::now();
                             const auto tick = coordinator->tick();
                             if (tick.initialized && (coordinator->unsafeNonStrictRelease() ||
                                 devour::agent::windowsProtectionCoordinatorMustStopService(tick))) {
@@ -2500,7 +2644,23 @@ void serviceWorker()
                                 protectionTimerFailure.store(true);
                                 break;
                             }
-                            if (tick.initialized) (void)coordinator->observeConnection();
+                            if (tick.initialized) {
+                                const auto observed = coordinator->observeConnection();
+                                const auto finished = diag::SpanClock::now();
+                                const bool steady = tick.error == ProtectionError::None &&
+                                    observed.error == ProtectionError::None &&
+                                    tick.record.generation.value == observed.record.generation.value &&
+                                    tick.record.phase == observed.record.phase &&
+                                    (observed.record.phase == ProtectionPhase::OnlineProtected ||
+                                        observed.record.phase == ProtectionPhase::IdleOpen);
+                                if (steady && !pollLog.recordDetail({observed.record.generation.value,
+                                        static_cast<std::uint64_t>(observed.record.phase),
+                                        static_cast<std::uint64_t>(observed.record.mode),
+                                        static_cast<std::uint64_t>(observed.observation.state),
+                                        observed.observation.nativeOwnedGuard, observed.observation.selectiveGuard,
+                                        observed.observation.foreignGuard}, finished, finished - started, 0U,
+                                        diag::SpanPhase::ServiceProtectionPoll)) phases.discard();
+                            }
                         } catch (...) { protectionTimerFailure.store(true); }
                         ownerCleanupWake->wait(stop, std::chrono::seconds(1));
                     }
@@ -2560,6 +2720,32 @@ void serviceWorker()
         const auto protectionPipeName = configuration->server.pipeName + L"-protection";
         const auto protectionModePipeName = configuration->server.pipeName + L"-protection-mode";
         const auto cancelPipeName = configuration->server.pipeName + L"-cancel";
+        const auto requirePipeListener = [](devour::agent::WindowsNamedPipeAgentServer& server, const unsigned lane) {
+            if (server.prepareListener()) return;
+            BootstrapReason = devour::agent::WindowsBootstrapReason::Pipe;
+            const auto error = server.listenerError();
+            devour::diagnostics::record(devour::diagnostics::Event::BootstrapResult, {
+                {devour::diagnostics::Field::BootstrapReason, static_cast<unsigned>(devour::agent::WindowsBootstrapReason::Pipe)},
+                {devour::diagnostics::Field::Operation, lane},
+                {devour::diagnostics::Field::Error, error},
+                {devour::diagnostics::Field::Success, 0U},
+            });
+            logStartupFailure(error == ERROR_ACCESS_DENIED
+                ? L"named pipe endpoint already in use or access denied"
+                : L"could not create named pipe endpoint");
+            throw std::runtime_error("named pipe endpoint startup failed");
+        };
+        const auto startPipeWorker = [&](auto& listener, std::jthread& thread, std::atomic<bool>& failed,
+            devour::agent::WindowsNamedPipeServerConfiguration lane, const unsigned laneNumber) {
+            // Restart the worker with its existing listener so the name remains owned.
+            if (!listener) listener = std::make_shared<devour::agent::WindowsNamedPipeAgentServer>(std::move(lane));
+            requirePipeListener(*listener, laneNumber);
+            thread = std::jthread([listener, &failed](const std::stop_token stop) {
+                try {
+                    while (!stop.stop_requested() && !StopRequested.load()) (void)listener->serveOne();
+                } catch (...) { failed.store(true); }
+            });
+        };
         const auto startProtectionServer = [&] {
             if (!protectionCoordinator) return;
             devour::agent::WindowsNamedPipeServerConfiguration lane;
@@ -2578,14 +2764,7 @@ void serviceWorker()
             lane.acceptTimeout = std::chrono::milliseconds(500);
             lane.requestTimeout = std::chrono::seconds(45);
             lane.maximumDeadlineHorizon = std::chrono::seconds(60);
-            auto controlServer = std::make_unique<devour::agent::WindowsNamedPipeAgentServer>(std::move(lane));
-            if (!controlServer->prepareListener()) { protectionServerFailure.store(true); return; }
-            protectionServerThread = std::jthread(
-                [controlServer = std::move(controlServer), &protectionServerFailure](const std::stop_token stop) {
-                    try {
-                        while (!stop.stop_requested() && !StopRequested.load()) (void)controlServer->serveOne();
-                    } catch (...) { protectionServerFailure.store(true); }
-                });
+            startPipeWorker(protectionListener, protectionServerThread, protectionServerFailure, std::move(lane), 2U);
         };
         const auto startProtectionModeServer = [&] {
             if (!protectionCoordinator) return;
@@ -2604,13 +2783,7 @@ void serviceWorker()
             lane.acceptTimeout = std::chrono::milliseconds(500);
             lane.requestTimeout = std::chrono::seconds(45);
             lane.maximumDeadlineHorizon = std::chrono::seconds(60);
-            auto modeServer = std::make_unique<devour::agent::WindowsNamedPipeAgentServer>(std::move(lane));
-            protectionModeServerThread = std::jthread(
-                [modeServer = std::move(modeServer), &protectionModeServerFailure](const std::stop_token stop) {
-                    try {
-                        while (!stop.stop_requested() && !StopRequested.load()) (void)modeServer->serveOne();
-                    } catch (...) { protectionModeServerFailure.store(true); }
-                });
+            startPipeWorker(protectionModeListener, protectionModeServerThread, protectionModeServerFailure, std::move(lane), 3U);
         };
         const auto startCancelServer = [&] {
             if (!protectionCoordinator || !connectCancellation) return;
@@ -2630,17 +2803,11 @@ void serviceWorker()
             lane.acceptTimeout = std::chrono::milliseconds(500);
             lane.requestTimeout = std::chrono::seconds(3);
             lane.maximumDeadlineHorizon = std::chrono::seconds(5);
-            auto cancelServer = std::make_unique<devour::agent::WindowsNamedPipeAgentServer>(std::move(lane));
-            if (!cancelServer->prepareListener()) { cancelServerFailure.store(true); return; }
-            cancelServerThread = std::jthread(
-                [cancelServer = std::move(cancelServer), &cancelServerFailure](const std::stop_token stop) {
-                    try {
-                        while (!stop.stop_requested() && !StopRequested.load()) (void)cancelServer->serveOne();
-                    } catch (...) { cancelServerFailure.store(true); }
-                });
+            startPipeWorker(cancelListener, cancelServerThread, cancelServerFailure, std::move(lane), 4U);
         };
         const auto startLanServer = [&] {
-            if (!openVpnLanSession) return;
+            // Keep status on the isolated lane even when LAN is unconfigured.
+            // The authenticated server then returns CapabilityUnavailable.
             devour::agent::WindowsNamedPipeServerConfiguration lanConfiguration;
             lanConfiguration.pipeName = lanPipeName;
             lanConfiguration.allowedClientSid = lanAllowedSid;
@@ -2660,19 +2827,7 @@ void serviceWorker()
             lanConfiguration.acceptTimeout = std::chrono::milliseconds(500);
             lanConfiguration.requestTimeout = std::chrono::seconds(45);
             lanConfiguration.maximumDeadlineHorizon = std::chrono::seconds(60);
-            auto lanServer = std::make_unique<devour::agent::WindowsNamedPipeAgentServer>(
-                std::move(lanConfiguration));
-            lanServerThread = std::jthread(
-                [lanServer = std::move(lanServer), &lanServerFailure]
-                (const std::stop_token stop) {
-                    try {
-                        while (!stop.stop_requested() && !StopRequested.load()) {
-                            (void)lanServer->serveOne();
-                        }
-                    } catch (...) {
-                        lanServerFailure.store(true);
-                    }
-                });
+            startPipeWorker(lanListener, lanServerThread, lanServerFailure, std::move(lanConfiguration), 1U);
         };
 
         if (!registrations.empty()) {
@@ -2751,6 +2906,22 @@ void serviceWorker()
                     return devour::agent::isValidOperatorEgressProbe(endpoint) &&
                         ensureInverseProbeRoutes(luid, "operator:" + endpoint.origin, addresses);
                 },
+                .routingRulesUpstreams = [networkPolicy](const std::uint64_t luid)
+                    -> std::optional<std::vector<devour::agent::WireGuardIpAddress>> {
+                    // A tunnel-bound DnsQueryEx cannot use the loopback
+                    // NRPT resolver. While rules are selected use the
+                    // authenticated upstreams on this LUID.
+                    if (!networkPolicy->routingRulesSelected()) return std::nullopt;
+                    const auto plan = networkPolicy->currentPayloadPlan(luid);
+                    if (!plan || plan->role != devour::agent::WindowsWireGuardNetworkPlanRole::Active ||
+                        plan->endpointOnly || plan->userspaceEndpointLease || plan->lanOnly || plan->inverseMode)
+                        return std::nullopt;
+                    if (plan->dnsServers.empty()) return std::nullopt;
+                    return plan->dnsServers;
+                },
+                .routingRulesTunnelTarget = [networkPolicy](const std::string_view host, const auto& address) {
+                    return networkPolicy->routingRulesTunnelTarget(host, address);
+                },
             };
             auto healthProbe =
                 std::make_shared<devour::agent::WindowsTunnelHealthProbe>(
@@ -2772,6 +2943,14 @@ void serviceWorker()
             auto adapters =
                 std::make_shared<devour::agent::VpnAdapterRegistry>(
                     std::move(registrations));
+#if defined(DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED) && DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED
+            configuration->server.enableWireGuardApplicationSplitTunnel =
+                configuration->xrayReality.has_value() && adapters->adapterFor("wg_adaptive") != nullptr;
+            configuration->server.enableHysteria2Capture =
+                configuration->xrayReality.has_value() && adapters->adapterFor("hysteria2") != nullptr;
+            configuration->server.enableAmneziaWireGuardApplicationSplitTunnel =
+                configuration->xrayReality.has_value() && adapters->adapterFor("amneziawg") != nullptr;
+#endif
             auto protectionSessionJournal = std::make_shared<devour::agent::WindowsWireGuardSessionJournal>(
                 configuration->identityDirectory);
             auto session = std::make_shared<
@@ -2847,12 +3026,132 @@ void serviceWorker()
                 std::make_shared<devour::agent::WindowsTunnelHealthProbe>(
                     configuration->tunnel->healthProbe,
                     std::make_shared<devour::agent::WindowsSystemTunnelProbeNativeApi>(inverseProbe)));
+            if (!session->setWarmStandbyHandoverCheck([leakGuard, protectionSlot] {
+                using devour::agent::WindowsWarmStandbyHandover;
+                using devour::agent::WindowsWfpProtectionObservation;
+                const auto coordinator = protectionSlot->load().lock();
+                if (coordinator && coordinator->allowsNoBlockingWarmStandby() && !leakGuard->blockingEnabled())
+                    return WindowsWarmStandbyHandover::NoBlocking;
+                return leakGuard->blockingEnabled() &&
+                    leakGuard->observeProtectionPolicy() == WindowsWfpProtectionObservation::Protected
+                    ? WindowsWarmStandbyHandover::Guarded : WindowsWarmStandbyHandover::Unavailable;
+            })) {
+                serviceExitCode = ERROR_INVALID_DATA; return;
+            }
+            if (!session->setCaptureRoutingPolicy(splitTunnelPolicy, configuration->server.enableHysteria2Capture) ||
+                !session->setRoutingRulesDnsHandover([routingRulesDns, rulesProgramNeedsDns, setRoutingRulesDns](const bool native) {
+                    const bool needed = native && rulesProgramNeedsDns->load(std::memory_order_acquire);
+                    return routingRulesDns->load(std::memory_order_acquire) == needed || setRoutingRulesDns(needed);
+                })) {
+                serviceExitCode = ERROR_INVALID_DATA; return;
+            }
+            configuration->server.enableLiveRoutingRules = true;
+            *liveRoutingRules = [owner = std::weak_ptr(session), networkPolicy, leakGuard, nativeDns, routingRulesDns, rulesProgramNeedsDns,
+                capture = userspaceRuntimes->xray, compileNativeRules, setRoutingRulesDns](
+                    const auto& previous, const auto& next, const auto& commit) {
+                using namespace devour::agent;
+                using Step = WindowsRoutingRulesStep;
+                if (leakGuard->routingRulesPublicationStopped())
+                    return std::optional{LocalAgentError::Rejected};
+                const auto ownedSession = owner.lock();
+                if (!ownedSession) return std::optional{LocalAgentError::CapabilityUnavailable};
+                return ownedSession->withLiveRoutingRulesRoles([&](const WindowsLiveRoutingRulesRoles& roles) {
+                    if (leakGuard->routingRulesPublicationStopped()) return LocalAgentError::Rejected;
+                    if (previous == next) return LocalAgentError::None;
+                    const bool native = roles.nativeActive || roles.nativeReserve;
+                    const bool xray = roles.captureActive || roles.captureReserve;
+                    if (native && !windowsWireGuardRoutingRuleNetworksSupported(next))
+                        return LocalAgentError::RoutingRuleNetworkUnsupported;
+                    const auto oldProgram = native ? compileNativeRules(previous) : nullptr;
+                    const auto newProgram = native ? compileNativeRules(next) : nullptr;
+                    if (native && ((previous.routingRulesEnabled && !oldProgram) ||
+                            (next.routingRulesEnabled && !newProgram))) return recordWindowsRoutingRulesFailure(Step::Compile);
+                    const bool oldDns = routingRulesDns->load(std::memory_order_acquire);
+                    const bool oldDnsActive = nativeDns->state() == LocalAgentNameRulesDnsState::Active;
+                    const bool newDns = roles.nativeActive && newProgram && newProgram->needsDns();
+                    bool nativeApplied = false;
+                    bool dnsAttempted = false;
+                    const auto restore = [](auto&& action) noexcept {
+                        try { return action(); } catch (...) { return false; }
+                    };
+                    const auto rollback = [&]() noexcept {
+                        if (leakGuard->routingRulesPublicationStopped()) return LocalAgentError::Rejected;
+                        const bool dnsRestoredBefore = !dnsAttempted || oldDns ||
+                            restore([&] { return setRoutingRulesDns(false); });
+                        const bool nativeRestored = !nativeApplied || restore([&] {
+                            return networkPolicy->replaceRoutingRules(previous, oldProgram) == LocalAgentError::None;
+                        });
+                        const bool dnsRestoredAfter = !dnsAttempted || !oldDns || restore([&] {
+                            if (!setRoutingRulesDns(true)) return false;
+                            nativeDns->synchronize(true);
+                            return !oldDnsActive || nativeDns->state() == LocalAgentNameRulesDnsState::Active;
+                        });
+                        if (leakGuard->routingRulesPublicationStopped()) return LocalAgentError::Rejected;
+                        return dnsRestoredBefore && nativeRestored && dnsRestoredAfter
+                            ? LocalAgentError::RoutingRulesApplyFailed
+                            : recordWindowsRoutingRulesFailure(Step::Rollback, LocalAgentError::RoutingRulesRollbackFailed);
+                    };
+                    auto step = Step::ResolverStop;
+                    try {
+                        if (oldDns && !newDns) {
+                            dnsAttempted = true;
+                            if (!setRoutingRulesDns(false)) {
+                                (void)recordWindowsRoutingRulesFailure(step);
+                                return rollback();
+                            }
+                        }
+                        step = Step::RouteStaging;
+                        if (native) {
+                            const auto error = networkPolicy->replaceRoutingRules(next, newProgram);
+                            if (error != LocalAgentError::None) {
+                                const auto restored = rollback();
+                                return restored == LocalAgentError::RoutingRulesRollbackFailed ? restored : error;
+                            }
+                            nativeApplied = true;
+                        }
+                        step = Step::ResolverStart;
+                        if (newDns && !oldDns) {
+                            dnsAttempted = true;
+                            if (!setRoutingRulesDns(true)) return rollback();
+                            nativeDns->synchronize(true);
+                        }
+                        step = Step::ActiveHealth;
+                        const bool tunnelEgressExpected = !newProgram || next.routingFinal == RoutingRuleAction::Proxy;
+                        if (tunnelEgressExpected && roles.validateNativeHealth && !roles.validateNativeHealth()) {
+                            (void)recordWindowsRoutingRulesFailure(step);
+                            return rollback();
+                        }
+                        const auto publish = [&] {
+                            if (!leakGuard->routingRulesPublicationStopped() && commit()) {
+                                rulesProgramNeedsDns->store(newProgram && newProgram->needsDns(), std::memory_order_release);
+                                return true;
+                            }
+                            (void)recordWindowsRoutingRulesFailure(Step::CommitAuthority);
+                            return false;
+                        };
+                        if (xray) {
+                            step = Step::CaptureReplacement;
+                            const auto result = capture->applyRoutingRules(next, publish);
+                            if (result.succeeded()) return LocalAgentError::None;
+                            (void)recordWindowsRoutingRulesFailure(step);
+                            const auto restored = rollback();
+                            return result.error == VpnAdapterError::CleanupFailure
+                                ? LocalAgentError::RoutingRulesRollbackFailed : restored;
+                        }
+                        step = Step::CommitAuthority;
+                        if (publish()) return LocalAgentError::None;
+                    } catch (...) {
+                        (void)recordWindowsRoutingRulesFailure(step);
+                    }
+                    return rollback();
+                });
+            };
             if (!session->setInverseTunnelDnsReader([splitTunnelPolicy, networkPolicy](const std::uint64_t luid)
                 -> std::optional<std::vector<std::string>> {
                 if (splitTunnelPolicy->snapshot().mode != devour::agent::SplitTunnelMode::Include) return std::nullopt;
                 const auto tunnel = networkPolicy->activeInverseTunnel();
+                if (!tunnel || tunnel->interfaceLuid != luid) return std::vector<std::string>{};
                 std::vector<std::string> addresses;
-                if (!tunnel || tunnel->interfaceLuid != luid) return addresses;
                 for (const auto& address : tunnel->dnsServers) {
                     std::array<char, INET6_ADDRSTRLEN> text{};
                     if (!InetNtopA(address.family == devour::agent::WireGuardAddressFamily::Ipv4 ? AF_INET : AF_INET6,
@@ -2937,6 +3236,12 @@ void serviceWorker()
             protectionConfig.validateConnectionSplitPolicy = [inverseService](const auto& actor, const auto& policy) {
                 return inverseService->validateConnectionPolicy(actor, policy);
             };
+            protectionConfig.isDuplicateActiveConnect = [session, splitTunnelPolicy](const auto& actor, const auto& request) {
+                return request.sessionSelection && splitTunnelPolicy->matchesConnection(
+                    request.splitTunnelPolicy.value_or(devour::agent::SplitTunnelPolicy{}),
+                    actor.principalKey(), actor.authorizationEpoch()) &&
+                    session->isDuplicateActiveConnect(*request.sessionSelection, request.context.idempotencyKey);
+            };
             protectionConfig.authorityReadBlocked = [startupAuthorizationBlocked, leakGuard,
                 &cleanupAuthorityReadBlocked, startupNormalWindowHandoff, &startupNormalWindowWatchdog,
                 startupNormalWindowJoinMutex, startupProtectionTimerRunning, &protectionTimerFailure](const bool blocked) {
@@ -2973,16 +3278,20 @@ void serviceWorker()
                 return recoverStartupDebt(session, protectionStore);
             };
             protectionConfig.interruptOwnedProtection = [leakGuard] { leakGuard->interruptBlockingOpenOnly(); };
-            protectionConfig.interruptConnectionDns = [inverseDns, inverseDnsSuppressed] {
+            protectionConfig.interruptConnectionDns = [inverseDns, inverseDnsSuppressed, nativeDns] {
                 inverseDnsSuppressed->store(true, std::memory_order_release);
                 inverseDns->interruptAnswers();
+                nativeDns->interrupt();
             };
-            protectionConfig.disarmConnectionDns = [inverseService, inverseDns, inverseDnsSuppressed] {
+            protectionConfig.disarmConnectionDns = [inverseService, inverseDns, inverseDnsSuppressed, nativeDns] {
                 inverseDnsSuppressed->store(true, std::memory_order_release);
                 inverseDns->interruptAnswers();
-                return inverseService->suspendDns();
+                const bool profile = nativeDns->disarm();
+                return inverseService->suspendDns() && profile;
             };
-            protectionConfig.connectionDnsCleanupComplete = [inverseService] { return inverseService->dnsCleanupComplete(); };
+            protectionConfig.connectionDnsCleanupComplete = [inverseService, nativeDns] {
+                return inverseService->dnsCleanupComplete() && nativeDns->cleanupComplete();
+            };
             protectionConfig.captureConnectionDnsAuthorizationEpoch = [inverseDns] {
                 return inverseDns->authorizationEpoch();
             };
@@ -3033,7 +3342,6 @@ void serviceWorker()
                 throw std::runtime_error("protection timer unavailable before coordinator recovery");
             }
             (void)protectionCoordinator->initialize();
-            startupSessionRestoreGeneration = protectionCoordinator->captureGeneration();
             configuration->server.protectionControl = protectionCoordinator;
             configuration->server.credentialAdmissionAvailable = [adapters](const devour::agent::AgentProfileCandidate& candidate) {
                 const auto adapter = adapters->adapterFor(candidate.protocol);
@@ -3125,11 +3433,6 @@ void serviceWorker()
         // initialized coordinator/timer before retiring its bootstrap watcher.
         if (!protectionTimerFailure.load() && protectionCoordinator && !startupAuthorizationBlocked->load())
             (void)quiesceStartupNormalWindowWatchdog();
-        BootstrapReason=devour::agent::WindowsBootstrapReason::Pipe;
-        try { startLanServer(); } catch (...) { lanServerFailure.store(true); }
-        try { startProtectionServer(); } catch (...) { protectionServerFailure.store(true); }
-        try { startProtectionModeServer(); } catch (...) { protectionModeServerFailure.store(true); }
-        try { startCancelServer(); } catch (...) { cancelServerFailure.store(true); }
         std::function<bool(bool)> processEnvironmentEvents;
         configuration->server.validateEnvironmentBeforeRequest = [&processEnvironmentEvents](const auto command) {
             using Command = devour::agent::LocalAgentCommand;
@@ -3145,8 +3448,14 @@ void serviceWorker()
                 return true;
             }
         };
+        configuration->server.trafficJournal = trafficJournal;
         devour::agent::WindowsNamedPipeAgentServer server(
             std::move(configuration->server));
+        requirePipeListener(server, 0U);
+        startLanServer();
+        startProtectionServer();
+        startProtectionModeServer();
+        startCancelServer();
         startupProgress.request_stop();
         startupProgress.join();
         if (startupDeadlineExpired.load() || StopRequested.load()) {
@@ -3170,6 +3479,7 @@ void serviceWorker()
         auto nextTimerRetry = std::chrono::steady_clock::time_point::min();
         auto nextCancelLaneRetry = std::chrono::steady_clock::time_point::min();
         auto nextNoSessionStartupRecovery = std::chrono::steady_clock::time_point::min();
+        auto nextStartupBypassRecovery = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         const auto reportRuntimeFailure = [&](const std::uint64_t operation,
             const std::uint64_t error = 0U, const std::uint64_t agentError = 0U) {
             const auto now = std::chrono::steady_clock::now();
@@ -3193,105 +3503,118 @@ void serviceWorker()
                 // session recovery its own finite budget prevents monitor and
                 // pipe failures from repeatedly resetting the cleanup timer.
                 if (!automaticSessionRecovery.admit(now)) return;
-                if (protectionCoordinator) (void)protectionCoordinator->stopForService(false);
+                if (protectionCoordinator) (void)protectionCoordinator->recoverAfterRuntimeFailure();
                 else if (wireGuardSession) (void)wireGuardSession->recover();
             } catch (...) { reportRuntimeFailure(5U, ERROR_UNHANDLED_EXCEPTION); }
         };
+        namespace diag = devour::diagnostics;
+        std::array<diag::PollLog, 2U> environmentPollLog;
         processEnvironmentEvents = [&](const bool maintenance) {
-            devour::diagnostics::DiagnosticSpan environmentSpan(devour::diagnostics::SpanPhase::ServiceEnvironment);
+            const auto started = diag::SpanClock::now();
+            bool consumedEvents = false;
+            const auto observe = [&](const bool ok) {
+                const auto finished = diag::SpanClock::now();
+                const bool detail = environmentPollLog[maintenance].recordDetail({ok, consumedEvents},
+                    finished, finished - started, diag::currentRequestTrace.command,
+                    diag::SpanPhase::ServiceEnvironment);
+                if (detail || !ok || consumedEvents) diag::recordSpan(diag::Event::ConnectPhase,
+                    diag::SpanPhase::ServiceEnvironment, diag::currentRequestTrace, started, finished);
+                return ok;
+            };
             try {
-                if (!wireGuardSession) return true;
-                if (!environmentMonitor || !environmentMonitor->registeredHealthy()) return false;
+                if (!wireGuardSession) return observe(true);
+                if (!environmentMonitor || !environmentMonitor->registeredHealthy()) return observe(false);
                 const auto events = maintenance ? environmentMonitor->consumeEvents() : environmentMonitor->consumePendingEvents();
-                if (!events.any()) return true;
+                if (!events.any()) return observe(true);
+                consumedEvents = true;
                 devour::agent::WindowsWireGuardSessionResult invalidated;
                 const auto consume = [&] { invalidated = wireGuardSession->handleEnvironmentEvents(events); };
                 if (protectionCoordinator) protectionCoordinator->runSerializedNative(consume);
                 else consume();
-                if (invalidated.succeeded()) return true;
+                if (invalidated.succeeded()) return observe(true);
                 reportRuntimeFailure(1U, static_cast<std::uint64_t>(invalidated.adapterError),
                     static_cast<std::uint64_t>(invalidated.error));
                 recoverFailedSession();
-                return false;
+                return observe(false);
             } catch (...) {
                 reportRuntimeFailure(1U, ERROR_UNHANDLED_EXCEPTION);
                 recoverFailedSession();
-                return false;
+                return observe(false);
             }
         };
         // Stop/cancel lanes and the primary listener are available before any
         // automatic native Connect. A fresh user generation always wins.
-        const bool startupRestoreIpcReady = protectionServerThread.joinable() && cancelServerThread.joinable() &&
-            !protectionServerFailure.load() && !cancelServerFailure.load() && server.prepareListener();
-        if (protectionCoordinator && startupSessionRestoreGeneration && !StopRequested.load() && startupRestoreIpcReady) {
+        const auto startupRestoreIpcReady = std::make_shared<std::atomic<bool>>(false);
+        const auto publishStartupRestoreIpcReady = [&](const bool primaryReady) {
+            startupRestoreIpcReady->store(primaryReady && protectionServerThread.joinable() && cancelServerThread.joinable() &&
+                !protectionServerFailure.load() && !cancelServerFailure.load(), std::memory_order_release);
+        };
+        publishStartupRestoreIpcReady(server.prepareListener());
+        if (protectionCoordinator && !StopRequested.load()) {
             startupSessionRestoreThread = std::jthread([coordinator = protectionCoordinator,
-                expected = *startupSessionRestoreGeneration](const std::stop_token stop) {
+                startupRestoreIpcReady](const std::stop_token stop) {
                 if (stop.stop_requested() || StopRequested.load()) return;
-                try {
-                    auto restored = coordinator->restoreConnectionAfterUnexpectedRestart(expected);
-                    // Retry only pre-reservation startup admission. Native
-                    // attempts always consume a durable marker and never loop.
-                    std::mutex waitMutex; std::condition_variable_any wake;
-                    std::unique_lock waitLock(waitMutex);
-                    for (unsigned retry = 0U; restored.automaticRestoreAdmissionPending && retry < 15U &&
-                        !stop.stop_requested() && !StopRequested.load(); ++retry) {
+                std::mutex waitMutex; std::condition_variable_any wake;
+                std::unique_lock waitLock(waitMutex);
+                while (!stop.stop_requested() && !StopRequested.load()) {
+                    if (!startupRestoreIpcReady->load(std::memory_order_acquire)) {
                         (void)wake.wait_for(waitLock, stop, std::chrono::seconds(1), [] { return false; });
-                        if (!stop.stop_requested() && !StopRequested.load())
-                            restored = coordinator->restoreConnectionAfterUnexpectedRestart(expected);
+                        continue;
                     }
-                    if (restored.automaticRestoreAdmissionPending && !stop.stop_requested() && !StopRequested.load()) {
-                        coordinator->failConnectionRestore(expected, restored.error);
-                        restored = coordinator->snapshot();
-                        restored.automaticRestoreDecision = 9U;
+                    try {
+                        const auto restored = coordinator->retryStartupConnectionRestore();
+                        if (restored.automaticRestoreAdmissionPending && restored.automaticRestoreDecision == 9U) {
+                            (void)wake.wait_for(waitLock, stop, std::chrono::seconds(1), [] { return false; });
+                            continue;
+                        }
+                        devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
+                            {devour::diagnostics::Field::Operation, 94U},
+                            {devour::diagnostics::Field::NativeSubstep, 3U},
+                            {devour::diagnostics::Field::ProtectionError, static_cast<std::uint64_t>(restored.error)},
+                            {devour::diagnostics::Field::Error, restored.automaticRestoreDecision},
+                            {devour::diagnostics::Field::CleanupDebtPredicate, restored.automaticRestoreSubreason},
+                            {devour::diagnostics::Field::ProtectionStoreError, static_cast<std::uint64_t>(restored.storageError)},
+                            {devour::diagnostics::Field::ProtectionState, static_cast<std::uint64_t>(restored.record.phase)},
+                            {devour::diagnostics::Field::Count, devour::agent::protection::lastExplicitOwnerStopGeneration(restored.record)
+                                .value_or(devour::agent::protection::Generation{}).value},
+                            {devour::diagnostics::Field::ReadinessMissing,
+                                (devour::agent::windowsBootstrapProtectionHasNoConnectionRequest(restored.record) ? 1U : 0U) |
+                                (devour::agent::windowsProtectionOwnerStopRequested(restored.record) ? 2U : 0U) |
+                                (devour::agent::protection::protectionHasAutomaticRestoreAttempt(restored.record) ? 4U : 0U) |
+                                (devour::agent::protection::protectionHasOrderlyServiceStop(restored.record) ? 8U : 0U) |
+                                (!restored.record.resumeSelection ? 16U : 0U)},
+                            {devour::diagnostics::Field::Epoch, restored.record.generation.value},
+                            {devour::diagnostics::Field::Success,
+                                restored.record.phase == devour::agent::protection::ProtectionPhase::ConnectingProtected ||
+                                restored.record.phase == devour::agent::protection::ProtectionPhase::OnlineProtected},
+                        });
+                        if (!restored.automaticRestoreAdmissionPending) break;
+                    } catch (...) {
+                        devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
+                            {devour::diagnostics::Field::Operation, 94U},
+                            {devour::diagnostics::Field::NativeSubstep, 4U},
+                            {devour::diagnostics::Field::Success, 0U},
+                        });
                     }
-                    devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
-                        {devour::diagnostics::Field::Operation, 94U},
-                        {devour::diagnostics::Field::NativeSubstep, 3U},
-                        {devour::diagnostics::Field::ProtectionError, static_cast<std::uint64_t>(restored.error)},
-                        {devour::diagnostics::Field::Error, restored.automaticRestoreDecision},
-                        {devour::diagnostics::Field::CleanupDebtPredicate, restored.automaticRestoreSubreason},
-                        {devour::diagnostics::Field::ProtectionStoreError, static_cast<std::uint64_t>(restored.storageError)},
-                        {devour::diagnostics::Field::ProtectionState, static_cast<std::uint64_t>(restored.record.phase)},
-                        {devour::diagnostics::Field::Count, devour::agent::protection::lastExplicitOwnerStopGeneration(restored.record)
-                            .value_or(devour::agent::protection::Generation{}).value},
-                        {devour::diagnostics::Field::ReadinessMissing,
-                            (devour::agent::windowsBootstrapProtectionHasNoConnectionRequest(restored.record) ? 1U : 0U) |
-                            (devour::agent::windowsProtectionOwnerStopRequested(restored.record) ? 2U : 0U) |
-                            (devour::agent::protection::protectionHasAutomaticRestoreAttempt(restored.record) ? 4U : 0U) |
-                            (devour::agent::protection::protectionHasOrderlyServiceStop(restored.record) ? 8U : 0U) |
-                            (!restored.record.resumeSelection ? 16U : 0U)},
-                        {devour::diagnostics::Field::Epoch, restored.record.generation.value},
-                        {devour::diagnostics::Field::Success,
-                            restored.record.phase == devour::agent::protection::ProtectionPhase::ConnectingProtected ||
-                            restored.record.phase == devour::agent::protection::ProtectionPhase::OnlineProtected},
-                    });
-                } catch (...) {
-                    try { coordinator->failConnectionRestore(expected, devour::agent::protection::ProtectionError::RecoveryRequired); }
-                    catch (...) { }
-                    devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
-                        {devour::diagnostics::Field::Operation, 94U},
-                        {devour::diagnostics::Field::NativeSubstep, 4U},
-                        {devour::diagnostics::Field::Success, 0U},
-                    });
+                    (void)wake.wait_for(waitLock, stop, std::chrono::seconds(1), [] { return false; });
                 }
             });
         }
-        else if (protectionCoordinator && startupSessionRestoreGeneration && !StopRequested.load()) {
-            protectionCoordinator->failConnectionRestore(*startupSessionRestoreGeneration,
-                devour::agent::protection::ProtectionError::Unavailable);
-            devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
-                {devour::diagnostics::Field::Operation, 94U},
-                {devour::diagnostics::Field::NativeSubstep, 5U}, // independent IPC listener proof unavailable
-                {devour::diagnostics::Field::Success, 0U},
-            });
-        }
+        diag::PollLog laneRecoveryPollLog;
         while (!StopRequested.load()) {
-            // Make the next single instance available before optional loop
-            // maintenance. Current user/actor authority is still recaptured
-            // after accept and pending network changes precede dispatch.
-            (void)server.prepareListener();
+            // The replacement stays available during optional loop maintenance.
+            // Current user/actor authority is recaptured after accept.
+            publishStartupRestoreIpcReady(server.prepareListener());
             diagnosticsLifetime.observeFailure();
             const auto now = std::chrono::steady_clock::now();
+            if (startupBypassRecoveryPending && now >= nextStartupBypassRecovery &&
+                !startupAuthorizationBlocked->load()) {
+                // While the startup sweep is unproved, this API refuses new
+                // bypass rows. Retire the exact old receipts and stop sweeping
+                // as soon as the API admits live rules again.
+                startupBypassRecoveryPending = !networkApi->recoverJournaledBypassRoutes();
+                nextStartupBypassRecovery = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            }
             if (!protectionCoordinator && startupRecoveryPending->load() && now >= nextNoSessionStartupRecovery) {
                 nextNoSessionStartupRecovery = now + std::chrono::seconds(60);
                 (void)recoverStartupDebt({});
@@ -3308,9 +3631,11 @@ void serviceWorker()
             }
             // The optional LAN lane is restarted independently. Its failure
             // must never close the primary pipe or tear down a healthy tunnel.
-            devour::diagnostics::DiagnosticSpan laneRecoverySpan(devour::diagnostics::SpanPhase::ServiceLaneRecovery);
+            const auto laneRecoveryStarted = diag::SpanClock::now();
+            bool laneRecoveryAttempted = false;
             const bool firstProofPriority = server.firstProofHasPriority();
             if (!firstProofPriority && lanServerFailure.load() && now >= nextLaneRetry) {
+                laneRecoveryAttempted = true;
                 nextLaneRetry = now + std::chrono::seconds(30);
                 reportRuntimeFailure(7U, ERROR_UNHANDLED_EXCEPTION);
                 try {
@@ -3320,6 +3645,7 @@ void serviceWorker()
                 } catch (...) { lanServerFailure.store(true); }
             }
             if (protectionServerFailure.load() && now >= nextProtectionLaneRetry) {
+                laneRecoveryAttempted = true;
                 nextProtectionLaneRetry = now + std::chrono::seconds(30);
                 reportRuntimeFailure(9U, ERROR_UNHANDLED_EXCEPTION);
                 try {
@@ -3329,6 +3655,7 @@ void serviceWorker()
                 } catch (...) { protectionServerFailure.store(true); }
             }
             if (!firstProofPriority && protectionModeServerFailure.load() && now >= nextProtectionModeLaneRetry) {
+                laneRecoveryAttempted = true;
                 nextProtectionModeLaneRetry = now + std::chrono::seconds(30);
                 reportRuntimeFailure(9U, ERROR_UNHANDLED_EXCEPTION);
                 try {
@@ -3338,6 +3665,7 @@ void serviceWorker()
                 } catch (...) { protectionModeServerFailure.store(true); }
             }
             if (cancelServerFailure.load() && now >= nextCancelLaneRetry) {
+                laneRecoveryAttempted = true;
                 nextCancelLaneRetry = now + std::chrono::seconds(5);
                 reportRuntimeFailure(10U, ERROR_UNHANDLED_EXCEPTION);
                 try {
@@ -3346,7 +3674,13 @@ void serviceWorker()
                     startCancelServer();
                 } catch (...) { cancelServerFailure.store(true); }
             }
-            laneRecoverySpan.finish();
+            const auto laneRecoveryFinished = diag::SpanClock::now();
+            const bool laneRecoveryDetail = laneRecoveryPollLog.recordDetail({lanServerFailure.load(),
+                protectionServerFailure.load(), protectionModeServerFailure.load(), cancelServerFailure.load(),
+                laneRecoveryAttempted}, laneRecoveryFinished, laneRecoveryFinished - laneRecoveryStarted, 0U,
+                diag::SpanPhase::ServiceLaneRecovery);
+            if (laneRecoveryDetail || laneRecoveryAttempted) diag::recordSpan(diag::Event::ConnectPhase,
+                diag::SpanPhase::ServiceLaneRecovery, diag::currentRequestTrace, laneRecoveryStarted, laneRecoveryFinished);
             try {
                 if (wireGuardSession && (!environmentMonitor ||
                         !(firstProofPriority ? environmentMonitor->registeredHealthy() : environmentMonitor->healthy())) && now >= nextRecovery) {
@@ -3376,6 +3710,7 @@ void serviceWorker()
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
+        trafficJournal->shutdown();
         if (unsafeNonStrictRelease.load()) environmentFailure = true;
         if (!shutdown.cleanup()) environmentFailure = true;
         if (!environmentFailure && retainStrictGuard && !bootstrapCleanup.retainingOwnedProtection()) bootstrapCleanup.acceptProtectedShutdown();
@@ -3592,6 +3927,17 @@ private:
     return status.dwCurrentState == SERVICE_STOPPED;
 }
 
+[[nodiscard]] bool cleanupOwnedNrpt() noexcept
+{
+    const auto profileDns = devour::agent::WindowsProfileDnsPolicy::cleanup();
+    try {
+        const bool inverseDns = devour::agent::WindowsInverseDnsService::cleanupOwnedRules();
+        return static_cast<bool>(profileDns) && inverseDns;
+    } catch (...) {
+        return false;
+    }
+}
+
 [[nodiscard]] int removeOwnedWfpPolicyFromCommandLine() noexcept
 {
     if (!processHasElevatedAdminOrSystemToken()) {
@@ -3636,9 +3982,8 @@ private:
         auto nativeApi = std::make_shared<devour::agent::WindowsSystemWfpNativeApi>();
         auto guard = std::make_shared<devour::agent::WindowsWireGuardWfpLeakGuard>(nativeApi);
         auto inverseState = devour::agent::makeWindowsInversePolicyState(configuration->identityDirectory);
-        devour::agent::WindowsInverseDnsService inverseDns([](const auto&) { return false; });
         if (!devour::agent::releaseWindowsInversePolicyForMaintenance(*inverseState,
-            [&inverseDns] { return inverseDns.stopAndDisarm(); },
+            cleanupOwnedNrpt,
             [guard] { return guard->setApplicationPolicy(devour::agent::SplitTunnelMode::Off, {}) &&
                 guard->setInversePolicy(false, {}); })) return 23;
         return devour::agent::removeWindowsWfpOwnedPolicy(*nativeApi) ? 0 : 12;
@@ -3680,6 +4025,17 @@ private:
             return devour::agent::removeWindowsWfpOwnedPolicy(nativeApi);
         }) ? 0 : 12;
     } catch (...) { return 12; }
+}
+
+// A distinct verb makes a successful exit proof of NRPT cleanup even when
+// the provisioner can only find an older installed agent.
+[[nodiscard]] int removeOwnedNetworkPolicyFromCommandLine() noexcept
+{
+    const auto wfp = removeLegacyOwnedWfpPolicyFromCommandLine();
+    if (wfp == 10 || wfp == 11) return wfp;
+    const bool nrpt = cleanupOwnedNrpt();
+    if (wfp != 0) return wfp;
+    return nrpt ? 0 : 30;
 }
 
 #ifdef DEVOUR_MAINTENANCE_DISPATCH_TEST
@@ -3820,6 +4176,15 @@ MaintenanceDispatchTestBoundary* MaintenanceDispatchTest{};
         return 11;
     }
 
+    // Drop stale owner policy even when the configuration or journal cannot
+    // be read. Full maintenance still has to confirm debt retirement below.
+    if (administrativeRecovery) {
+        (void)devour::agent::WindowsSystemWfpNativeApi::removeOwnedBlocksForIndependentOwnerRelease();
+        (void)removeOwnedNetworkPolicyFromCommandLine();
+    } else {
+        (void)cleanupOwnedNrpt();
+    }
+
     // Explicit elevated owned-state recovery does not authenticate a pipe
     // client and must remain independent of a corrupt/revoked B allowlist.
     // Engine pins, paths and service barriers still use the strict reader.
@@ -3906,7 +4271,7 @@ MaintenanceDispatchTestBoundary* MaintenanceDispatchTest{};
                 wfpNative);
         // Installer/emergency recovery must obey the same open-mode preference
         // as service startup; engine cleanup cannot invent a temporary block.
-        if ((!protectionState.loaded() ||
+        if ((administrativeRecovery || !protectionState.loaded() ||
              devour::agent::protection::effectiveProtectionMode(*protectionState.record) !=
                  devour::agent::protection::ProtectionMode::Strict) &&
             !leakGuard->setBlockingEnabled(false)) return 20;
@@ -3935,7 +4300,8 @@ MaintenanceDispatchTestBoundary* MaintenanceDispatchTest{};
                     devour::agent::WindowsSystemIpHelperNativeApi>(),
                 std::make_shared<devour::agent::WindowsBypassRouteJournal>(
                     configuration->identityDirectory / L"bypass-routes"));
-        if (!networkApi->recoverJournaledBypassRoutes())
+        const bool bypassRecovered = networkApi->recoverJournaledBypassRoutes();
+        if (!bypassRecovered)
             devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
                 {devour::diagnostics::Field::Operation, 91U},
                 {devour::diagnostics::Field::Ready, 0U},
@@ -4109,8 +4475,9 @@ MaintenanceDispatchTestBoundary* MaintenanceDispatchTest{};
                     [recoverOpenVpn]{return recoverOpenVpn(false);},
                     [recoverOpenVpn]{return recoverOpenVpn(true);}},
                 .confirmAllNetworkJournalsEmpty =
-                    [identityDirectory = configuration->identityDirectory, managedAwg, userspaceRuntimes, &guardedPolicies] {
-                        return managedAwg->debtClean() && userspaceRuntimes->clean() &&
+                    [identityDirectory = configuration->identityDirectory, managedAwg, userspaceRuntimes, &guardedPolicies,
+                        bypassRecovered, administrativeRecovery] {
+                        return (!administrativeRecovery || bypassRecovered) && managedAwg->debtClean() && userspaceRuntimes->clean() &&
                             std::ranges::all_of(guardedPolicies, [](const auto& policy) {
                                 return policy->canReleaseGlobalGuard();
                             }) && allNetworkJournalsEmpty(identityDirectory);
@@ -4118,8 +4485,8 @@ MaintenanceDispatchTestBoundary* MaintenanceDispatchTest{};
                 .removeOwnedWfpPolicy =
                     [] {
                         devour::agent::WindowsSystemWfpNativeApi nativeApi;
-                        return devour::agent::removeWindowsWfpOwnedPolicy(
-                            nativeApi);
+                        const bool wfp = devour::agent::removeWindowsWfpOwnedPolicy(nativeApi);
+                        return cleanupOwnedNrpt() && wfp;
                     },
                 .recoverProtocol =
                     [recoveryAdapters, userspaceRuntimes](const std::string_view protocol) {
@@ -4522,6 +4889,10 @@ int wmain(const int argc, wchar_t** const argv)
     std::printf("RB_BOOT_DOCUMENT\n");return 1;
 #endif
     if (argc >= 2 && argv && argv[1] &&
+        std::wstring_view(argv[1]) == devour::agent::WindowsTrafficJournalCrashGuardArgument) {
+        return devour::agent::runWindowsTrafficJournalCrashGuard(argc, argv);
+    }
+    if (argc >= 2 && argv && argv[1] &&
         std::wstring_view(argv[1]) == L"--watch-openvpn-parent") {
         if (argc != 5 || !argv[2] || !argv[3] || !argv[4]) return 11;
         const auto inheritedHandle = [](const wchar_t* argument) -> std::optional<std::uintptr_t> {
@@ -4685,6 +5056,10 @@ int wmain(const int argc, wchar_t** const argv)
     if (argc == 2 && argv != nullptr && argv[1] != nullptr &&
         std::wstring_view(argv[1]) == L"--remove-legacy-owned-wfp-policy") {
         return removeLegacyOwnedWfpPolicyFromCommandLine();
+    }
+    if (argc == 2 && argv != nullptr && argv[1] != nullptr &&
+        std::wstring_view(argv[1]) == L"--remove-owned-network-policy") {
+        return removeOwnedNetworkPolicyFromCommandLine();
     }
     if (argc == 2 && argv != nullptr && argv[1] != nullptr &&
         std::wstring_view(argv[1]) == RemoveOwnedWfpPolicyArgument) {

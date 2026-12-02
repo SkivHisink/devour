@@ -377,7 +377,11 @@ std::string pairingCompletionRequestSha256(
 
 std::string signedManifestSha256(const std::string_view signedManifest)
 {
-    const auto digest = profile::sha256(signedManifest);
+    // The receipt binds the full document, including the signature, in the
+    // issuer's compact sorted-key UTF-8 representation.
+    const auto document = Json::parse(signedManifest, nullptr, false);
+    if (!document.is_object()) return {};
+    const auto digest = profile::sha256(document.dump());
     return digest ? lowerHex(*digest) : std::string{};
 }
 

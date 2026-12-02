@@ -262,6 +262,12 @@ file(READ
     "${DEVOUR_SOURCE_DIR}/linux/dbus/app.devour.client.Agent1.service.in"
     linux_privileged_agent_dbus_service)
 file(READ
+    "${DEVOUR_SOURCE_DIR}/linux/systemd/devour-network-restore.service.in"
+    linux_network_restore_systemd_service)
+file(READ
+    "${DEVOUR_SOURCE_DIR}/linux/dbus/app.devour.client.NetworkRestore1.service.in"
+    linux_network_restore_dbus_service)
+file(READ
     "${DEVOUR_SOURCE_DIR}/src/agent/linux/LinuxRootJournalStore.h"
     linux_root_journal_store_header)
 file(READ
@@ -324,6 +330,12 @@ file(READ
 file(READ
     "${DEVOUR_SOURCE_DIR}/linux/polkit/app.devour.client.agent.policy"
     linux_agent_polkit_policy)
+file(READ
+    "${DEVOUR_SOURCE_DIR}/linux/polkit/50-app.devour.client.agent.rules"
+    linux_agent_polkit_rules)
+file(STRINGS
+    "${DEVOUR_SOURCE_DIR}/linux/polkit/app.devour.client.agent.pkla"
+    linux_agent_polkit_pkla_actions REGEX "^Action=")
 file(READ
     "${DEVOUR_SOURCE_DIR}/contracts/linux-system-bus-agent-v1.md"
     linux_agent_contract)
@@ -3488,11 +3500,13 @@ foreach(required_linux_wireguard_netlink_contract IN ITEMS
         NETLINK_ROUTE
         NETLINK_GENERIC
         RTM_NEWLINK
-        RTM_DELLINK
+        publishLinuxWireGuardLinkAlias
+        WGDEVICE_A_IFINDEX
+        removeLinuxOwnedTunnelLink
         WG_CMD_SET_DEVICE
         WG_CMD_GET_DEVICE
         NLM_F_DUMP
-        WGDEVICE_F_REPLACE_PEERS
+        WGPEER_F_REMOVE_ME
         WGPEER_F_REPLACE_ALLOWEDIPS
         WGPEER_A_LAST_HANDSHAKE_TIME
         SO_RCVTIMEO
@@ -3510,7 +3524,12 @@ foreach(required_linux_wireguard_netlink_contract IN ITEMS
         )
     endif()
 endforeach()
-if(linux_wireguard_netlink_api_source MATCHES
+if(linux_wireguard_netlink_api_source MATCHES "WGDEVICE_F_REPLACE_PEERS")
+    message(FATAL_ERROR "Linux WireGuard netlink must preserve independently configured peers")
+endif()
+string(REPLACE "EVP_PKEY_new_raw_private_key(" "EVP_PKEY_import("
+    linux_wireguard_netlink_policy_source "${linux_wireguard_netlink_api_source}")
+if(linux_wireguard_netlink_policy_source MATCHES
    "system[(]|popen[(]|QProcess|wg-quick|/usr/bin/wg|/usr/bin/ip|/usr/sbin/ip|private_key|preshared_key")
     message(
         FATAL_ERROR
@@ -3539,20 +3558,22 @@ foreach(required_linux_nftables_contract IN ITEMS
         nft_ctx_buffer_error
         nft_run_cmd_from_buffer
         NftJsonOutputFlag
-        buildInstallTransaction
-        "create table inet"
-        "type filter hook output priority"
+        replaceLinuxNftGuard
+        NFNL_BATCH_GENID
+        NFT_MSG_NEWTABLE
+        NFTA_HOOK_HOOKNUM
+        NFT_REJECT_ICMPX_UNREACH
         "devour-vpn:v1:endpoint"
         "devour-vpn:v1:wireguard-mark"
         "devour-vpn:v1:fail-closed"
         optionalJsonStringEquals
         validateRuleset
         "delete table inet"
-        tableAbsent)
+        retireLinuxNftWithKernel)
     set(linux_nftables_leak_guard_api
         "${linux_nftables_leak_guard_api_header}${linux_nftables_leak_guard_api_source}")
     string(APPEND linux_nftables_leak_guard_api
-        "${linux_nftables_guard_handover_source}")
+        "${linux_nftables_guard_handover_source}${linux_route_netlink_api_source}")
     if(NOT linux_nftables_leak_guard_api MATCHES
        "${required_linux_nftables_contract}")
         message(
@@ -3642,10 +3663,12 @@ foreach(required_linux_resolved_dns_contract IN ITEMS
         QtLinuxResolvedConnection
         SetLinkDNS
         SetLinkDomains
-        SetLinkDefaultRoute
+        dns-applied
         GetLink
         GetAll
-        RevertLink
+        revertLinuxRestoreLinkDns
+        SetLinkDNSEx
+        subtractDevourDns
         ResolvedCallTimeoutMilliseconds)
     set(linux_qt_resolved_dns_api
         "${linux_qt_resolved_dns_api_header}${linux_qt_resolved_dns_api_source}")
@@ -3776,6 +3799,11 @@ foreach(required_linux_systemd_contract IN ITEMS
         BusName=app.devour.client.Agent1
         StateDirectory=devour-vpn
         StateDirectoryMode=0700
+        RuntimeDirectory=devour-network-ownership
+        RuntimeDirectoryMode=0700
+        RuntimeDirectoryPreserve=yes
+        KillMode=mixed
+        SendSIGKILL=yes
         CapabilityBoundingSet=CAP_NET_ADMIN
         NoNewPrivileges=yes
         ProtectSystem=strict
@@ -3799,6 +3827,44 @@ foreach(required_linux_dbus_activation_contract IN ITEMS
             FATAL_ERROR
             "Linux D-Bus activation contract lost '${required_linux_dbus_activation_contract}'"
         )
+    endif()
+endforeach()
+foreach(required_linux_restore_unit IN ITEMS
+        "Type=dbus"
+        "BusName=app.devour.client.NetworkRestore1"
+        "/devour-vpn-agent --restore-network-service"
+        "CapabilityBoundingSet=CAP_NET_ADMIN"
+        "NoNewPrivileges=yes"
+        "RuntimeDirectory=devour-network-restore"
+        "RuntimeDirectory=devour-network-ownership"
+        "RuntimeDirectoryMode=0700"
+        "RuntimeDirectoryPreserve=yes"
+        "KillMode=control-group")
+    string(FIND "${linux_network_restore_systemd_service}" "${required_linux_restore_unit}" position)
+    if(position LESS 0)
+        message(FATAL_ERROR "Linux network restore unit lost '${required_linux_restore_unit}'")
+    endif()
+endforeach()
+if(linux_network_restore_systemd_service MATCHES "StateDirectory=|[\n\r]Restart=|[[]Install[]]")
+    message(FATAL_ERROR "Linux network restore must activate independently of VPN startup and state")
+endif()
+string(FIND "${linux_privileged_agent_main_source}" "return runQtLinuxNetworkRestoreService(application)" restore_entry)
+string(FIND "${linux_privileged_agent_main_source}" "LinuxRootJournalStore rootStore" vpn_root_store)
+string(FIND "${linux_privileged_agent_main_source}" "if (!host.start())" vpn_bus_registration)
+string(FIND "${linux_privileged_agent_main_source}" "instanceLock.reserveStartupRecoveryRestart()" vpn_reservation)
+string(FIND "${linux_privileged_agent_main_source}" "if (!confirmLinuxStartupRecoveryRestart(reservation" vpn_escalation)
+if(restore_entry LESS 0 OR vpn_root_store LESS restore_entry OR vpn_bus_registration LESS 0 OR
+   vpn_reservation LESS vpn_bus_registration OR vpn_escalation LESS vpn_reservation)
+    message(FATAL_ERROR "Linux restore isolation or post-registration restart reservation changed")
+endif()
+foreach(required_linux_restore_activation IN ITEMS
+        "Name=app.devour.client.NetworkRestore1"
+        "Exec=/bin/false"
+        "User=root"
+        "SystemdService=devour-network-restore.service")
+    string(FIND "${linux_network_restore_dbus_service}" "${required_linux_restore_activation}" position)
+    if(position LESS 0)
+        message(FATAL_ERROR "Linux network restore activation lost '${required_linux_restore_activation}'")
     endif()
 endforeach()
 foreach(required_linux_wireguard_runtime_test IN ITEMS
@@ -3953,8 +4019,11 @@ foreach(required_linux_qt_polkit_transport_contract IN ITEMS
         QVariantMap
         AllowUserInteractionFlag
         "setInteractiveAuthorizationAllowed[(]false[)]"
-        setTimeout
-        "QDBus::Block"
+        "bus[.]call[(]request, QDBus::Block, timeout[)]"
+        "org[.]freedesktop[.]login1"
+        GetSessionByPID
+        GetConnectionCredentials
+        UnixUserID
         QDBusReply
         result.authorized
         result.challenge)
@@ -3967,17 +4036,18 @@ foreach(required_linux_qt_polkit_transport_contract IN ITEMS
     endif()
 endforeach()
 if(linux_qt_polkit_transport_source MATCHES
-   "sessionBus|QProcess|pkcheck|system[(]|popen[(]")
+   "sessionBus|QDBusInterface|QProcess|pkcheck|system[(]|popen[(]")
     message(
         FATAL_ERROR
-        "Qt Linux polkit transport added a session-bus or command escape"
+        "Qt Linux polkit transport added implicit introspection or a non-system-bus authority path"
     )
 endif()
 foreach(required_linux_qt_agent_host_contract IN ITEMS
         QtLinuxPrivilegedAgentHost
         "QDBusConnection::systemBus"
         geteuid
-        "ExportAllSlots"
+        "ExportScriptableSlots"
+        watchSenderDepartures
         DontQueueService
         DontAllowReplacement
         ServiceRegistered
@@ -4009,6 +4079,8 @@ foreach(required_linux_qt_service_object_contract IN ITEMS
         calledFromDBus
         "message[(][)].service"
         sendErrorReply
+        NameOwnerChanged
+        markSenderDisconnected
         MaximumAgentRequestBytes
         Exchange
         Acknowledge
@@ -4024,13 +4096,15 @@ foreach(required_linux_qt_service_object_contract IN ITEMS
     endif()
 endforeach()
 foreach(required_linux_service_test_contract IN ITEMS
-        "capabilities two phase"
+        "capabilities are stateless"
         "sender authorization before handle and commit"
         "authorization challenge"
         "invalid sender frame deadline"
         "stable replay and conflict"
         "revoked commit recovery"
-        "capacity and acknowledgement mismatch")
+        "capacity and acknowledgement mismatch"
+        "departures retire pending work and free account slots"
+        "foreign teardown requires administrative authorization")
     if(NOT linux_privileged_agent_service_test_source MATCHES
        "${required_linux_service_test_contract}")
         message(
@@ -4107,12 +4181,17 @@ endif()
 # then hash a descriptor-verified installed file without weakening its pin.
 foreach(required_linux_qt_transport_contract IN ITEMS
         "QDBusConnection::systemBus"
-        serviceOwner
-        serviceUid
-        servicePid
+        "org.freedesktop.DBus"
+        "GetNameOwner"
+        "GetConnectionUnixUser"
+        "GetConnectionUnixProcessID"
         "peer.uniqueOwner"
-        "QDBus::Block"
-        setInteractiveAuthorizationAllowed
+        "bus.asyncCall(request"
+        "pending.isFinished()"
+        "linuxAgentCallCancelled()"
+        "linuxOwnerReleaseDeadline"
+        "setInteractiveAuthorizationAllowed(restore)"
+        "/usr/bin/pkttyagent"
         MaximumAgentRequestBytes
         "verifyLinuxAgentIdentity(serviceName, expectedExecutablePath_, backend)"
         "org.freedesktop.systemd1"
@@ -4155,7 +4234,11 @@ string(REGEX REPLACE "[ \t\r\n]" "" linux_agent_identity_verifier_compact
 foreach(required_linux_identity_guard IN ITEMS
         "first.owner->uid!=0U"
         "first.owner->pid==0U"
-        "systemd.unit->id!=\"devour-vpn-agent.service\""
+        "serviceName==\"app.devour.client.Agent1\""
+        "expectedUnit=\"devour-vpn-agent.service\""
+        "serviceName==LinuxNetworkRestoreService"
+        "expectedUnit=\"devour-network-restore.service\""
+        "systemd.unit->id!=expectedUnit"
         "systemd.unit->mainPid!=first.owner->pid"
         "systemd.unit->execStartPaths.size()!=1U||systemd.unit->execStartPaths.front()!=installedPath"
         "backend.executableHash(installedPath)"
@@ -4295,7 +4378,11 @@ foreach(required_linux_dbus_contract IN ITEMS
         "policy user=.root."
         "allow own=.app.devour.client.Agent1."
         "deny own=.app.devour.client.Agent1."
-        "send_destination=.app.devour.client.Agent1.")
+        "send_destination=.app.devour.client.Agent1."
+        "allow own=.app.devour.client.NetworkRestore1."
+        "deny own=.app.devour.client.NetworkRestore1."
+        "send_destination=.app.devour.client.NetworkRestore1."
+        "send_member=.RestoreNetwork.")
     set(linux_agent_dbus_contract
         "${linux_agent_dbus_introspection}${linux_agent_dbus_policy}")
     if(NOT linux_agent_dbus_contract MATCHES
@@ -4306,15 +4393,16 @@ foreach(required_linux_dbus_contract IN ITEMS
         )
     endif()
 endforeach()
-# The agent never prompts. Active local sessions may stage/connect/stop;
-# inactive local sessions may only stop. Remote callers remain denied.
+# Only the dedicated force-restore path may prompt. Its one-shot administrator
+# action remains protected if PolicyKit marks another session of the same UID
+# as active or if the primary action retains a previous authorization.
 string(REGEX MATCHALL "<action[ \t\r\n][^>]*>"
     linux_agent_polkit_actions "${linux_agent_polkit_policy}")
 list(LENGTH linux_agent_polkit_actions linux_agent_polkit_action_count)
-if(NOT linux_agent_polkit_action_count EQUAL 3)
-    message(FATAL_ERROR "Linux polkit policy must ship exactly three actions")
+if(NOT linux_agent_polkit_action_count EQUAL 6)
+    message(FATAL_ERROR "Linux polkit policy must ship exactly six actions")
 endif()
-foreach(linux_polkit_action IN ITEMS stage-profile connect disconnect)
+foreach(linux_polkit_action IN ITEMS stage-profile connect disconnect manage-other-owner restore-network restore-network-interactive)
     string(FIND "${linux_agent_polkit_policy}"
         "<action id=\"app.devour.client.agent.${linux_polkit_action}\">"
         linux_polkit_action_start)
@@ -4334,12 +4422,23 @@ foreach(linux_polkit_action IN ITEMS stage-profile connect disconnect)
         linux_polkit_action_block "${linux_polkit_action_block}")
     string(REGEX MATCH "<defaults>.*</defaults>"
         linux_polkit_action_defaults "${linux_polkit_action_block}")
+    set(linux_polkit_any "no")
     set(linux_polkit_inactive "no")
+    set(linux_polkit_active "yes")
     if(linux_polkit_action STREQUAL "disconnect")
         set(linux_polkit_inactive "yes")
+    elseif(linux_polkit_action STREQUAL "manage-other-owner")
+        set(linux_polkit_active "no")
+    elseif(linux_polkit_action STREQUAL "restore-network")
+        set(linux_polkit_any "auth_admin")
+        set(linux_polkit_inactive "auth_admin_keep")
+    elseif(linux_polkit_action STREQUAL "restore-network-interactive")
+        set(linux_polkit_any "auth_admin")
+        set(linux_polkit_inactive "auth_admin")
+        set(linux_polkit_active "auth_admin")
     endif()
     set(linux_polkit_expected_defaults
-        "<defaults><allow_any>no</allow_any><allow_inactive>${linux_polkit_inactive}</allow_inactive><allow_active>yes</allow_active></defaults>")
+        "<defaults><allow_any>${linux_polkit_any}</allow_any><allow_inactive>${linux_polkit_inactive}</allow_inactive><allow_active>${linux_polkit_active}</allow_active></defaults>")
     if(NOT linux_polkit_action_defaults STREQUAL linux_polkit_expected_defaults)
         message(
             FATAL_ERROR
@@ -4347,6 +4446,17 @@ foreach(linux_polkit_action IN ITEMS stage-profile connect disconnect)
         )
     endif()
 endforeach()
+string(REGEX MATCHALL "action[.]id === \"app[.]devour[.]client[.]agent[.][^\"]+\""
+    linux_polkit_js_actions "${linux_agent_polkit_rules}")
+if(NOT linux_polkit_js_actions STREQUAL
+       "action.id === \"app.devour.client.agent.stage-profile\";action.id === \"app.devour.client.agent.connect\";action.id === \"app.devour.client.agent.disconnect\";action.id === \"app.devour.client.agent.manage-other-owner\"" OR
+   linux_agent_polkit_rules MATCHES "indexOf|startsWith|[.]agent[.][*]|restore-network")
+    message(FATAL_ERROR "Linux polkit JS administrator grants must enumerate the approved tunnel actions")
+endif()
+if(NOT "${linux_agent_polkit_pkla_actions}" STREQUAL
+       "Action=app.devour.client.agent.stage-profile\\;app.devour.client.agent.connect\\;app.devour.client.agent.disconnect\\;app.devour.client.agent.manage-other-owner")
+    message(FATAL_ERROR "Linux polkit legacy administrator grants must enumerate the approved tunnel actions")
+endif()
 foreach(required_linux_agent_document_contract IN ITEMS
         "repository client, policy, privileged service, encrypted journal"
         "runnable daemon"

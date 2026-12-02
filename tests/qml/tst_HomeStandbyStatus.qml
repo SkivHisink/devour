@@ -20,6 +20,8 @@ TestCase {
         property real sessionReceivedBytes: 0
         property real sessionSentBytes: 0
         property bool stopRetryAvailable: false
+        property int automaticReconnectSeconds: -1
+        property int stopCount: 0
         property bool offlineProtected: false
         property string connectionState: "Online"
         property string protectionState: "Protected"
@@ -35,6 +37,7 @@ TestCase {
         property string homeActionError: ""
         property string standbyRouteSummary: "ENX-02 (Hysteria2)"
         property string standbyState: "Ready"
+        property string standbyUnavailableReason: ""
         property string temporaryExitRegion: ""
         property int translationRevision: 0
         property string activeRouteSummary: "ENX-01 (WireGuard)"
@@ -55,6 +58,7 @@ TestCase {
         signal connectionChanged()
         function countryName(code) { return code }
         function flagSource(code) { return "" }
+        function stop() { ++stopCount; automaticReconnectSeconds = -1 }
     }
     RouteSettings { id: route; applicationController: controller }
     HomePage {
@@ -68,6 +72,8 @@ TestCase {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
         controller.online = true
         controller.busy = false
+        controller.automaticReconnectSeconds = -1
+        controller.stopCount = 0
         controller.automaticBackupAvailable = true
         controller.standbyState = "Ready"
         controller.standbyRouteSummary = "ENX-02 (Hysteria2)"
@@ -112,6 +118,26 @@ TestCase {
         compare(home.standbyStatus, expected("Reserve unavailable"))
     }
 
+    function test_unavailableReserveSaysWhy_data() {
+        return [{tag: "one-entry", reason: "user_pool", text: "Reserve unavailable: only one selected entry"},
+            {tag: "exit", reason: "exit_no_eligible", text: "Reserve unavailable: selected exit has no eligible reserve"},
+            {tag: "same-entry", reason: "no_different_entry", text: "Reserve unavailable: no eligible reserve candidate"},
+            {tag: "prepare", reason: "prepare_failed", text: "Reserve unavailable: reserve preparation failed"},
+            {tag: "unhealthy", reason: "standby_unhealthy", text: "Reserve unavailable: reserve tunnel is unhealthy"},
+            {tag: "unknown", reason: "service_unavailable", text: "Reserve unavailable"}]
+    }
+
+    function test_unavailableReserveSaysWhy(data) {
+        try {
+            controller.standbyState = "Unavailable"
+            controller.standbyUnavailableReason = data.reason
+            compare(home.standbyStatus, expected(data.text))
+            compare(findChild(home, "standbyStatus").text, home.standbyStatus)
+        } finally {
+            controller.standbyUnavailableReason = ""
+        }
+    }
+
     function test_preparingAndPromotionFollowServiceState() {
         controller.standbyState = "Preparing"
         compare(home.standbyStatus, expected("Reserve: %1 preparing").arg("ENX-02 (Hysteria2)"))
@@ -127,5 +153,20 @@ TestCase {
         compare(findChild(home, "openVpnLanButton"), null)
         compare(findChild(home, "openVpnLanSetting"), null)
         compare(findChild(home, "openVpnLanDialog"), null)
+    }
+
+    function test_automaticRecoveryShowsNextAttemptAndCanBeStopped() {
+        testDriver.verifyAutomaticDisconnectRecovery()
+        controller.online = false
+        controller.automaticReconnectSeconds = 3
+        compare(home.statusTitle, qsTranslate("HomePage", "Reconnecting…"))
+        compare(home.statusDetail, qsTranslate("HomePage", "Next attempt in %1 s").arg(3))
+        controller.automaticReconnectSeconds = 2
+        compare(home.statusDetail, qsTranslate("HomePage", "Next attempt in %1 s").arg(2))
+        const button = findChild(home, "connectionButton")
+        verify(button.enabled)
+        button.clicked()
+        compare(controller.stopCount, 1)
+        verify(!home.reconnecting)
     }
 }

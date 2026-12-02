@@ -61,6 +61,50 @@ std::size_t WindowsXrayRealityRuntimePool::capacity() const noexcept
 
 bool WindowsXrayRealityRuntimePool::supportsStandby() const noexcept { return capacity() == 2U; }
 
+VpnAdapterResult WindowsXrayRealityRuntimePool::applyRoutingRules(const SplitTunnelPolicy& policy,
+    const std::function<bool()>& publish) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        const Instance* active = nullptr;
+        const Instance* reserve = nullptr;
+        for (const auto& [handle, instance] : instances_) {
+            (void)handle;
+            if (instance.role == Role::Active) active = &instance;
+            if (instance.role == Role::Standby) reserve = &instance;
+            if (instance.role == Role::Suspended) return {.error = VpnAdapterError::ObservationFailure};
+        }
+        if ((active && !bound(*active)) || (reserve && !bound(*reserve)))
+            return {.error = VpnAdapterError::ObservationFailure};
+        // The non-capturing reserve goes first. A rejected reserve policy
+        // leaves the active child untouched, and promotion is locked out.
+        std::optional<SplitTunnelPolicy> previousActive;
+        std::optional<SplitTunnelPolicy> previousReserve;
+        if (active) previousActive = children_[active->slot]->appliedRoutingRules();
+        if (reserve) {
+            previousReserve = children_[reserve->slot]->appliedRoutingRules();
+            const auto updated = children_[reserve->slot]->applyRoutingRules(policy);
+            if (!updated.succeeded()) return updated;
+        }
+        if (active) {
+            const auto updated = children_[active->slot]->applyRoutingRules(policy);
+            if (!updated.succeeded()) {
+                return !reserve || children_[reserve->slot]->applyRoutingRules(*previousReserve).succeeded()
+                    ? updated : VpnAdapterResult{.error = VpnAdapterError::CleanupFailure};
+            }
+        }
+        bool published = !publish;
+        try {
+            if (publish) published = publish();
+        } catch (...) { }
+        if (published) return {};
+        const bool activeRestored = !active || children_[active->slot]->applyRoutingRules(*previousActive).succeeded();
+        const bool reserveRestored = !reserve || children_[reserve->slot]->applyRoutingRules(*previousReserve).succeeded();
+        return {.error = activeRestored && reserveRestored ? VpnAdapterError::ConfigurationFailure
+                                                           : VpnAdapterError::CleanupFailure};
+    } catch (...) { return {.error = VpnAdapterError::ConfigurationFailure}; }
+}
+
 bool WindowsXrayRealityRuntimePool::bound(const Instance& instance) const noexcept
 {
     if (instance.childHandle == InvalidVpnInstanceHandle || instance.interfaceLuid == 0U) return false;
@@ -81,8 +125,32 @@ VpnInstanceResult WindowsXrayRealityRuntimePool::startStandby(
     return startInternal(candidateId, std::move(configuration), true);
 }
 
+VpnInstanceResult WindowsXrayRealityRuntimePool::startWireGuard(
+    const std::string_view candidateId, WireGuardConfiguration configuration)
+{
+    return startInternal(candidateId, std::move(configuration), false);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntimePool::startWireGuardStandby(
+    const std::string_view candidateId, WireGuardConfiguration configuration)
+{
+    return startInternal(candidateId, std::move(configuration), true);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntimePool::startHysteria2(const std::string_view candidateId,
+    Hysteria2Configuration configuration, const bool standby)
+{
+    return startInternal(candidateId, std::move(configuration), standby);
+}
+
+VpnInstanceResult WindowsXrayRealityRuntimePool::startAmneziaWireGuard(const std::string_view candidateId,
+    AmneziaWireGuardConfiguration configuration, const bool standby)
+{
+    return startInternal(candidateId, std::move(configuration), standby);
+}
+
 VpnInstanceResult WindowsXrayRealityRuntimePool::startInternal(
-    const std::string_view candidateId, XrayRealityConfiguration configuration, const bool standby)
+    const std::string_view candidateId, WindowsXrayEntry configuration, const bool standby)
 {
     std::scoped_lock lock(mutex_);
     if (!supportsStandby()) return {.error = VpnAdapterError::BackendUnavailable};
@@ -111,8 +179,10 @@ VpnInstanceResult WindowsXrayRealityRuntimePool::startInternal(
         if (!inserted) return {.error = VpnAdapterError::AlreadyActive};
         VpnInstanceResult started;
         try {
-            started = standby ? children_[slot]->startStandby(candidateId, std::move(configuration))
-                : children_[slot]->start(candidateId, std::move(configuration));
+            const auto excludedEndpoint = std::holds_alternative<XrayRealityConfiguration>(configuration)
+                ? std::nullopt : children_[1U - slot]->endpointAddress();
+            started = children_[slot]->startInternal(
+                candidateId, std::move(configuration), standby, excludedEndpoint);
         } catch (...) { started.error = VpnAdapterError::AdapterCreationFailure; }
         auto& instance = position->second;
         instance.childHandle = started.handle;
@@ -162,7 +232,7 @@ VpnAdapterResult WindowsXrayRealityRuntimePool::promoteStandby(const VpnInstance
             if (other != handle && instance.role == Role::Active) return {.error = VpnAdapterError::AlreadyActive};
         }
         const auto promoted = children_[found->second.slot]->promoteStandby(found->second.childHandle);
-        if (promoted.succeeded()) found->second.role = Role::Active;
+        found->second.role = promoted.succeeded() ? Role::Active : Role::FailedPromotion;
         return promoted;
     } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
 }
@@ -186,7 +256,8 @@ VpnAdapterResult WindowsXrayRealityRuntimePool::resumeActive(const VpnInstanceHa
     try {
         std::scoped_lock lock(mutex_);
         const auto found = instances_.find(handle);
-        if (found == instances_.end() || found->second.role != Role::Suspended || !bound(found->second)) {
+        if (found == instances_.end() ||
+            (found->second.role != Role::Suspended && found->second.role != Role::Active) || !bound(found->second)) {
             return {.error = VpnAdapterError::InvalidConfiguration};
         }
         for (const auto& [other, instance] : instances_) {

@@ -269,6 +269,11 @@ public:
 
     LinuxWireGuardRuntimeJournalLoad load() override
     {
+        ++loadCount;
+        if (loadFailuresRemaining > 0U) {
+            --loadFailuresRemaining;
+            return {.error = LinuxWireGuardRuntimeJournalError::StorageFailure};
+        }
         return {.records = records};
     }
 
@@ -311,6 +316,8 @@ public:
     std::vector<LinuxWireGuardRuntimeJournalRecord> records;
     std::optional<LinuxWireGuardRuntimePhase> failPhase;
     bool failClear{false};
+    unsigned loadFailuresRemaining{0U};
+    unsigned loadCount{0U};
 };
 
 struct Fixture {
@@ -537,6 +544,33 @@ void recoveredJournalBlocksNewMutation()
     expect(!runtime->recoveryRequired(), "recovery gate remained set");
 }
 
+void replacementRetriesJournalReadsBeforeNativeAndGuardCleanup()
+{
+    Fixture fixture;
+    auto predecessor = fixture.runtime();
+    expect(predecessor->prepare(SessionId, configuration(), "rbwg0", 0x525U, 51820U) &&
+        predecessor->commit("rbwg0"), "transient WireGuard journal fixture setup failed");
+    predecessor.reset();
+    fixture.journal->loadFailuresRemaining = 2U;
+    fixture.events.clear();
+    auto replacement = fixture.runtime();
+    expect(!replacement->journalHealthy() && !replacement->reloadRecoveryJournal() &&
+        fixture.journal->loadCount == 3U && fixture.events.empty() && fixture.guard->active,
+        "failed WireGuard journal reads allowed native recovery or skipped the reread");
+    expect(replacement->reloadRecoveryJournal() && fixture.journal->loadCount == 4U &&
+        replacement->pendingInterfaces() == std::vector<std::string>{"rbwg0"} &&
+        replacement->disconnect("rbwg0") && fixture.guard->active &&
+        std::ranges::find(fixture.events, "interface-") != fixture.events.end(),
+        "readable WireGuard journal did not enable native recovery");
+    fixture.events.clear();
+    fixture.journal->loadFailuresRemaining = 1U;
+    expect(!replacement->releaseProtection() && fixture.guard->active && fixture.events.empty(),
+        "failed WireGuard guard journal reread removed protection");
+    expect(replacement->releaseProtection() && fixture.journal->loadCount == 6U &&
+        fixture.journal->records.empty() && !fixture.guard->active,
+        "WireGuard guard recovery did not retry its journal read");
+}
+
 void nativeHealthIsExactAndFresh()
 {
     Fixture fixture;
@@ -723,6 +757,26 @@ void guardRepairFailureRevokesKeysWithoutWithdrawingRoutes()
            "emergency WireGuard cleanup did not recover after barrier repair");
 }
 
+void replacementRemovesNativeStateEvenWhenGuardRepairFails()
+{
+    Fixture fixture;
+    auto predecessor = fixture.runtime();
+    expect(predecessor->prepare(SessionId, configuration(), "rbwg0", 0x525U, 51820U) &&
+        predecessor->commit("rbwg0"), "recovered WireGuard setup failed");
+    predecessor.reset();
+    fixture.guard->active = false;
+    fixture.failures.always = "guard+";
+    fixture.events.clear();
+    auto replacement = fixture.runtime();
+    expect(replacement->recoveryRequired() && replacement->disconnect("rbwg0") &&
+        std::ranges::find(fixture.events, "device-") != fixture.events.end() &&
+        std::ranges::find(fixture.events, "network-") != fixture.events.end() &&
+        std::ranges::find(fixture.events, "interface-") != fixture.events.end(),
+        "replacement left recovered native WireGuard state behind when the guard could not be repaired");
+    expect(replacement->releaseProtection() && fixture.journal->records.empty(),
+        "replacement did not prove guard and recovery record absence");
+}
+
 void blockedHealthDoesNotHoldCleanupLock()
 {
     Fixture fixture;
@@ -773,6 +827,7 @@ int main()
         {"activation failure rollback", activationFailureRollsBack},
         {"cleanup failure recoverable", cleanupFailureStaysRecoverable},
         {"recovered journal gate", recoveredJournalBlocksNewMutation},
+        {"transient recovery journal reads", replacementRetriesJournalReadsBeforeNativeAndGuardCleanup},
         {"native health exact fresh", nativeHealthIsExactAndFresh},
         {"dynamic listen port exact generation binding", dynamicListenPortIsBoundToOneLiveGeneration},
         {"dynamic listen port invalid observation", dynamicListenPortRefusesInvalidFirstObservation},
@@ -780,6 +835,7 @@ int main()
         {"journal failure no publish", journalFailureDoesNotPublish},
         {"retained guard recovery and explicit release", retainedGuardSurvivesRestartAndReleaseFailure},
         {"guard failure revokes keys and retains routes", guardRepairFailureRevokesKeysWithoutWithdrawingRoutes},
+        {"replacement guard repair failure still retires native state", replacementRemovesNativeStateEvenWhenGuardRepairFails},
         {"blocked health cleanup and generation", blockedHealthDoesNotHoldCleanupLock},
     };
     std::size_t passed = 0U;

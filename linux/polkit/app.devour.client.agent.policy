@@ -35,4 +35,36 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
+
+  <action id="app.devour.client.agent.manage-other-owner">
+    <description>Manage another user's Devour tunnel</description>
+    <message>Administrator authorization is required to manage another user's Devour tunnel</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
+
+  <action id="app.devour.client.agent.restore-network">
+    <description>Force Devour network restoration</description>
+    <message>Authentication is required to force Devour network restoration and release tunnel protection</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <!-- The helper selects this one-shot challenge when logind cannot prove
+       that the sender owns its active local session. -->
+  <action id="app.devour.client.agent.restore-network-interactive">
+    <description>Authenticate to force Devour network restoration</description>
+    <message>Authentication is required to force Devour network restoration and release tunnel protection</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

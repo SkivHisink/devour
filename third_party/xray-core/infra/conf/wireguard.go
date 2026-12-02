@@ -51,14 +51,15 @@ func (c *WireGuardPeerConfig) Build() (proto.Message, error) {
 type WireGuardConfig struct {
 	IsClient bool `json:""`
 
-	NoKernelTun    bool                   `json:"noKernelTun"`
-	SecretKey      string                 `json:"secretKey"`
-	Address        []string               `json:"address"`
-	Peers          []*WireGuardPeerConfig `json:"peers"`
-	MTU            int32                  `json:"mtu"`
-	NumWorkers     int32                  `json:"workers"`
-	Reserved       []byte                 `json:"reserved"`
-	DomainStrategy string                 `json:"domainStrategy"`
+	NoKernelTun        bool                   `json:"noKernelTun"`
+	SecretKey          string                 `json:"secretKey"`
+	Address            []string               `json:"address"`
+	Peers              []*WireGuardPeerConfig `json:"peers"`
+	MTU                int32                  `json:"mtu"`
+	NumWorkers         int32                  `json:"workers"`
+	Reserved           []byte                 `json:"reserved"`
+	AmneziaObfuscation []uint32               `json:"amneziaObfuscation"`
+	DomainStrategy     string                 `json:"domainStrategy"`
 }
 
 func (c *WireGuardConfig) Build() (proto.Message, error) {
@@ -119,6 +120,10 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
 
 	config.IsClient = c.IsClient
 	config.NoKernelTun = c.NoKernelTun
+	config.AmneziaObfuscation = c.AmneziaObfuscation
+	if err := config.ValidateAmnezia(); err != nil {
+		return nil, err
+	}
 
 	return config, nil
 }

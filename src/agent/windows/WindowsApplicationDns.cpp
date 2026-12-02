@@ -338,6 +338,12 @@ std::optional<WindowsApplicationDnsPolicy> readWindowsApplicationDnsPolicy(
     return readWindowsApplicationDnsPolicy(native, excludedAdapterGuids);
 }
 
+std::optional<WindowsApplicationDnsPolicy> readWindowsApplicationDnsServiceIdentity() noexcept
+{
+    SystemApplicationDnsNativeApi native;
+    return native.serviceIdentity();
+}
+
 std::optional<std::vector<WindowsWfpGuardFilter>> makeWindowsApplicationDnsPermits(const WindowsApplicationDnsPolicy& policy)
 {
     if (policy.bindings.empty()) return std::vector<WindowsWfpGuardFilter>{};

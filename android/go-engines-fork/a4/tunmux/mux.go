@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"app.devour.client/a1-go-engines/packetjournal"
 )
 
 // PacketDevice is the part of a tun device the Mux needs. Both the WireGuard
@@ -57,13 +59,15 @@ type Mux struct {
 
 // Port is one engine's view of the tun.
 type Port struct {
-	mux          *Mux
-	queue        chan [][]byte
-	probeQueue   chan []byte
-	pending      [][]byte
-	probeMu      sync.Mutex
-	probe        *icmpProbe
-	probeHistory []*icmpProbe
+	mux            *Mux
+	engine         packetjournal.Engine
+	queue          chan [][]byte
+	probeQueue     chan []byte
+	pending        [][]byte
+	pendingFromApp bool
+	probeMu        sync.Mutex
+	probe          *icmpProbe
+	probeHistory   []*icmpProbe
 
 	// addressMap is nil for the entry the tun was established for.
 	addressMap atomic.Pointer[addressMap]
@@ -90,6 +94,10 @@ func New(real PacketDevice) *Mux {
 
 // Attach returns a new inactive Port.
 func (m *Mux) Attach() (*Port, error) {
+	return m.attach(0)
+}
+
+func (m *Mux) attach(engine packetjournal.Engine) (*Port, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	select {
@@ -99,6 +107,7 @@ func (m *Mux) Attach() (*Port, error) {
 	}
 	p := &Port{
 		mux:         m,
+		engine:      engine,
 		queue:       make(chan [][]byte, queueDepth),
 		probeQueue:  make(chan []byte, 1),
 		deactivated: closedChannel(),
@@ -249,6 +258,7 @@ func (p *Port) IsActive() bool {
 // Read blocks until the Mux hands this Port packets.
 func (p *Port) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(p.pending) == 0 {
+		p.pendingFromApp = false
 		// A reserve has no user queue, but its engine still reads private probes.
 		select {
 		case packet := <-p.probeQueue:
@@ -262,11 +272,16 @@ func (p *Port) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			p.pending = [][]byte{packet}
 		case packets := <-p.queue:
 			p.pending = packets
+			p.pendingFromApp = true
 		case <-p.closed:
 			return 0, os.ErrClosed
 		}
 	}
 	rewrite := p.addressMap.Load()
+	var capture *packetjournal.Capture
+	if p.pendingFromApp {
+		capture = packetjournal.Active(p.engine)
+	}
 	n := 0
 	for n < len(bufs) && n < len(sizes) && len(p.pending) > 0 {
 		packet := p.pending[0]
@@ -275,6 +290,9 @@ func (p *Port) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			continue
 		}
 		sizes[n] = copy(bufs[n][offset:], packet)
+		if capture != nil {
+			capture.Observe(p.engine, packetjournal.Bytes(packet), true)
+		}
 		if rewrite != nil {
 			rewrite.toEngine(bufs[n][offset : offset+sizes[n]])
 		}
@@ -309,8 +327,16 @@ func (p *Port) Write(bufs [][]byte, offset int) (int, error) {
 		return consumed, nil
 	}
 	p.mux.writeMu.Lock()
-	defer p.mux.writeMu.Unlock()
+	capture := packetjournal.Active(p.engine)
 	n, err := p.mux.real.Write(forward, offset)
+	p.mux.writeMu.Unlock()
+	if capture != nil && err == nil {
+		for _, packet := range forward {
+			if offset <= len(packet) {
+				capture.Observe(p.engine, packetjournal.Bytes(packet[offset:]), false)
+			}
+		}
+	}
 	return n + consumed, err
 }
 

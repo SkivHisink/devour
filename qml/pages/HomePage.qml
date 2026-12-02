@@ -22,6 +22,13 @@ Page {
     }
     readonly property string exitFlag:
         applicationController.flagSource(routeSettings.currentExitRegion)
+    readonly property string entryDescription: {
+        const code = applicationController.activeEntryCode || ""
+        const server = routeSettings.entryServers.find(entry => entry.code === code)
+        return server ? (server.description || "") : ""
+    }
+    readonly property string exitDescription: routeSettings.currentExitOption
+        ? (routeSettings.currentExitOption.description || "") : ""
     readonly property string temporaryExitCountry: {
         const revision = applicationController.translationRevision || 0
         const region = applicationController.temporaryExitRegion || ""
@@ -34,7 +41,10 @@ Page {
         ? applicationController.trafficCountersAvailable === true
         : true
     readonly property bool connecting: applicationController.busy
+    readonly property int automaticReconnectSeconds: applicationController.automaticReconnectSeconds ?? -1
+    readonly property bool reconnecting: automaticReconnectSeconds >= 0
     readonly property bool stopRetryAvailable: applicationController.stopRetryAvailable === true
+    readonly property bool serviceStopCleanupPending: connectionState === "StoppedWithCleanupPending"
     readonly property bool offlineProtected:
         applicationController.offlineProtected
     readonly property string connectionState:
@@ -73,7 +83,7 @@ Page {
     // must stay STOP, never a disabled busy circle.
     readonly property bool serviceStarting:
         !activationPending && !protectedConnection && !connecting
-        && !stopRetryAvailable
+        && !stopRetryAvailable && !offlineProtected
         && applicationController.clientServiceStarting === true
 
     // A configured build that is neither activated nor ready cannot connect.
@@ -86,7 +96,7 @@ Page {
         applicationController.clientLifecycleError === "service_unavailable"
 
     readonly property bool connectionUnavailable:
-        !activationPending && !serviceStarting && !protectedConnection && !connecting
+        !activationPending && !serviceStarting && !protectedConnection && !connecting && !reconnecting
         && !applicationController.canStart && !applicationController.canRetry
         && !offlineProtected
 
@@ -120,15 +130,35 @@ Page {
         case "Promoting": return qsTr("Reserve is taking over")
         case "Failed":
         case "Unavailable":
-        case "Unsupported": return qsTr("Reserve unavailable")
+        case "Unsupported": return page.standbyUnavailableText(applicationController.standbyUnavailableReason)
         default: return ""
+        }
+    }
+    // Say why there is no reserve: the bare "unavailable" gave the user nothing to act on.
+    function standbyUnavailableText(reason) {
+        switch (reason) {
+        case "user_pool": return qsTr("Reserve unavailable: only one selected entry")
+        case "exit_no_eligible": return qsTr("Reserve unavailable: selected exit has no eligible reserve")
+        case "no_eligible_candidate":
+        case "no_different_entry": return qsTr("Reserve unavailable: no eligible reserve candidate")
+        case "no_different_fault_domain": return qsTr("Reserve unavailable: entries share one fault domain")
+        case "active_fault_domain_missing": return qsTr("Reserve unavailable: an entry is missing its fault domain")
+        case "active_awg_standby_unsupported": return qsTr("Reserve unavailable: active AmneziaWG cannot hand over safely yet")
+        case "candidate_in_cooldown": return qsTr("Reserve unavailable: waiting after a failed reserve")
+        case "prepare_failed": return qsTr("Reserve unavailable: reserve preparation failed")
+        case "standby_unhealthy": return qsTr("Reserve unavailable: reserve tunnel is unhealthy")
+        case "promotion_failed": return qsTr("Reserve unavailable: promotion failed")
+        case "insufficient_capacity": return qsTr("Reserve unavailable: VPN service has no spare tunnel slot")
+        case "agent_unsupported": return qsTr("Reserve unavailable: VPN service cannot keep a standby tunnel")
+        default: return qsTr("Reserve unavailable")
         }
     }
 
     // Selecting, Connecting and Switching follow each other within one
     // attempt: shown as one steady "connecting" state, so nothing flashes.
     readonly property string displayState:
-        page.connecting ? "Connecting" : connectionState
+        connectionState === "ForeignVpn" ? connectionState
+        : page.connecting || page.reconnecting ? "Connecting" : connectionState
 
     readonly property color stateColor: Theme.stateColor(displayState)
 
@@ -156,6 +186,7 @@ Page {
             return qsTr("CONNECTED")
         case "Degraded":
             return qsTr("UNSTABLE")
+        case "ForeignVpn":
         case "CoolingDown":
             return qsTr("WAITING")
         case "OfflineProtected":
@@ -166,9 +197,13 @@ Page {
     }
 
     readonly property string statusTitle: {
+        if (page.serviceStopCleanupPending) return page.lifecycleFailure
+        if (page.connectionState === "ForeignVpn") return qsTr("Another VPN is active")
+        if (page.connectionState === "StopUnconfirmed") return page.lifecycleFailure
         if (page.activationPending) {
             return qsTr("No access key")
         }
+        if (page.reconnecting) return qsTr("Reconnecting…")
         if (page.serviceStarting) return qsTr("Starting the VPN service…")
         if (page.connectionUnavailable) {
             return qsTr("Connection unavailable")
@@ -208,7 +243,11 @@ Page {
     }
 
     readonly property string statusDetail: {
+        if (page.serviceStopCleanupPending) return applicationController.startUnavailableReason
+        if (page.connectionState === "StopUnconfirmed"
+                || page.connectionState === "ForeignVpn") return ""
         if (page.activationPending) return qsTr("Add an access key in the bottom panel.")
+        if (page.reconnecting) return qsTr("Next attempt in %1 s").arg(page.automaticReconnectSeconds)
         if (page.serviceStarting) return ""
         if (page.connectionUnavailable) return applicationController.startUnavailableReason
         if (page.profileUnavailable) return ""
@@ -326,12 +365,15 @@ Page {
                     Layout.topMargin: Theme.spacingMedium
                     Layout.bottomMargin: Theme.spacingMedium
                     protectedConnection: page.protectedConnection || page.stopRetryAvailable
-                    busy: page.connecting || page.serviceStarting
+                    busy: !page.serviceStopCleanupPending && (page.connecting || page.reconnecting || page.serviceStarting
                         || (!page.activationPending && !page.stopRetryAvailable
                             && (Qt.platform.os !== "android" || !page.applicationController.clientProfileReady)
-                            && page.applicationController.clientLifecycleBusy)
+                            && page.applicationController.clientLifecycleBusy))
                     retryAvailable: page.applicationController.canRetry
-                    startAvailable: page.activationPending || page.applicationController.canStart
+                    startAvailable: page.applicationController.canStart
+                        || (!page.serviceStopCleanupPending && page.activationPending)
+                    unavailableLabel: page.serviceStopCleanupPending ? qsTr("CLEANUP") : ""
+                    Accessible.description: page.serviceStopCleanupPending ? page.statusDetail : ""
                     allowUnavailablePress: Qt.platform.os === "android"
                     // Same power control before and after activation; a missing
                     // key only changes its destination to the bottom key tab.
@@ -339,26 +381,35 @@ Page {
                     recoveryRequired: false
                     // Selecting, connecting or switching: pressing again
                     // abandons the attempt and releases the block at once.
-                    cancelAvailable: page.connecting
+                    cancelAvailable: page.connecting || page.reconnecting
                     stopping: page.applicationController.stopping === true
 
                     // A press that began on CANCEL stays a cancel even when
                     // the attempt ends before the release: it must never
                     // turn into a fresh Start after a failure.
                     property bool pressedWhileConnecting: false
+                    property bool pressedWhileReconnecting: false
 
                     onPressed: {
                         pressedWhileConnecting = page.connecting
+                        pressedWhileReconnecting = page.reconnecting
                         if (page.mobilePlatform && typeof page.applicationController.reportConnectionButtonPress === "function")
                             page.applicationController.reportConnectionButtonPress()
                     }
-                    onCanceled: pressedWhileConnecting = false
+                    onCanceled: {
+                        pressedWhileConnecting = false
+                        pressedWhileReconnecting = false
+                    }
 
                     onClicked: {
                         const cancelling = page.connecting
                             || pressedWhileConnecting
+                        const stoppingRecovery = page.reconnecting || pressedWhileReconnecting
                         pressedWhileConnecting = false
-                        if (cancelling) {
+                        pressedWhileReconnecting = false
+                        if (stoppingRecovery) {
+                            page.applicationController.stop()
+                        } else if (cancelling) {
                             page.applicationController.cancelConnection()
                         } else if (page.stopRetryAvailable) {
                             // Unconfirmed cleanup comes first: the button says STOP.
@@ -382,7 +433,7 @@ Page {
                 Label {
                     objectName: "lifecycleFailure"
                     Layout.fillWidth: true
-                    visible: text.length > 0
+                    visible: text.length > 0 && !page.serviceStopCleanupPending
                     text: page.lifecycleFailure
                     textFormat: Text.PlainText
                     color: Theme.danger
@@ -420,6 +471,8 @@ Page {
                     Accessible.name: qsTr("Location: %1. Change the location")
                         .arg(text + (page.temporaryExitCountry.length > 0
                             ? ", " + qsTr("Temporarily: %1").arg(page.temporaryExitCountry) : ""))
+                    Accessible.description: [page.exitDescription, page.entryDescription].filter(
+                        function (part) { return part.length > 0 }).join(", ")
                     onClicked: page.locationsRequested()
 
                     background: Rectangle {
@@ -498,6 +551,18 @@ Page {
                             }
 
                             Label {
+                                objectName: "routeCardExitDescription"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                visible: text.length > 0
+                                text: page.exitDescription
+                                textFormat: Text.PlainText
+                                color: Theme.textSecondary
+                                font.pixelSize: Theme.fontCaption
+                                elide: Text.ElideRight
+                            }
+
+                            Label {
                                 objectName: "routeCardDetail"
 
                                 Layout.fillWidth: true
@@ -510,6 +575,18 @@ Page {
                                 color: Theme.textSecondary
                                 font.pixelSize: Theme.fontCaption
                                 wrapMode: Text.WordWrap
+                            }
+
+                            Label {
+                                objectName: "routeCardEntryDescription"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                visible: text.length > 0
+                                text: page.entryDescription
+                                textFormat: Text.PlainText
+                                color: Theme.textSecondary
+                                font.pixelSize: Theme.fontCaption
+                                elide: Text.ElideRight
                             }
 
                             Label {
@@ -819,6 +896,7 @@ Page {
                     objectName: "stopProtectionButton"
                     Layout.alignment: Qt.AlignHCenter
                     visible: page.offlineProtected
+                    enabled: page.applicationController.stopping !== true
                     text: qsTr("STOP PROTECTION")
                     Accessible.name: text
                     onClicked: page.applicationController.stop()

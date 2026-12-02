@@ -14,7 +14,7 @@ using Error = SelfHostedInstallError;
 using Stage = SelfHostedInstallStage;
 
 [[nodiscard]] std::optional<std::array<std::uint8_t, 4U>> parseTarget(
-    const std::string_view text, const bool publicOnly = true) noexcept
+    const std::string_view text) noexcept
 {
     if (text.size() < 7U || text.size() > 15U) return std::nullopt;
     std::array<std::uint8_t, 4U> bytes{};
@@ -32,12 +32,12 @@ using Stage = SelfHostedInstallStage;
             if (offset >= text.size() || text[offset++] != '.') return std::nullopt;
         } else if (offset != text.size()) return std::nullopt;
     }
-    if (publicOnly && (bytes[0] == 0U || bytes[0] == 10U || bytes[0] == 127U || bytes[0] >= 224U ||
+    if (bytes[0] == 0U || bytes[0] == 10U || bytes[0] == 127U || bytes[0] >= 224U ||
         (bytes[0] == 100U && bytes[1] >= 64U && bytes[1] <= 127U) ||
         (bytes[0] == 169U && bytes[1] == 254U) ||
         (bytes[0] == 172U && bytes[1] >= 16U && bytes[1] <= 31U) ||
         (bytes[0] == 192U && bytes[1] == 168U) ||
-        (bytes[0] == 198U && (bytes[1] == 18U || bytes[1] == 19U)))) return std::nullopt;
+        (bytes[0] == 198U && (bytes[1] == 18U || bytes[1] == 19U))) return std::nullopt;
     return bytes;
 }
 
@@ -133,17 +133,6 @@ struct RemoteCloser {
 
 bool validSelfHostedInstallPlan(const SelfHostedInstallPlan& plan) noexcept
 {
-    if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan) {
-        return isCanonicalSelfHostedId(plan.serverId) && parseTarget(plan.ipv4) &&
-            plan.sshPort != 0U && plan.login == "root" && plan.domain.empty() &&
-            plan.selections.empty() && !plan.entryCode.empty() && plan.entryCode.size() <= 32U &&
-            ((plan.entryCode.front() >= 'a' && plan.entryCode.front() <= 'z') ||
-                (plan.entryCode.front() >= '0' && plan.entryCode.front() <= '9')) &&
-            std::ranges::all_of(plan.entryCode, [](const char c) {
-                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-            });
-    }
-    if (plan.mode != SelfHostedInstallMode::FreshXray || plan.enableDefaultIsolation) return false;
     const bool certificateNeeded = std::ranges::any_of(plan.selections, [](const auto& selection) {
         return selection.protocol == SelfHostedInstallProtocol::Vmess ||
             selection.protocol == SelfHostedInstallProtocol::Trojan;
@@ -167,21 +156,6 @@ bool validSelfHostedInstallPlan(const SelfHostedInstallPlan& plan) noexcept
         }
     }
     return true;
-}
-
-bool validSelfHostedPreparedServer(const SelfHostedPreparedServer& server,
-    const SelfHostedInstallPlan& plan) noexcept
-{
-    const auto control = parseTarget(server.controlIpv4, false);
-    const bool privateAddress = control && ((*control)[0] == 10U ||
-        ((*control)[0] == 172U && (*control)[1] >= 16U && (*control)[1] <= 31U) ||
-        ((*control)[0] == 192U && (*control)[1] == 168U));
-    return plan.mode == SelfHostedInstallMode::PreparedWireGuardLan &&
-        server.deploymentId == plan.serverId && server.entryCode == plan.entryCode &&
-        privateAddress && server.controlPort == 8462U &&
-        std::ranges::any_of(server.serverPublicKey, [](const auto byte) { return byte != 0U; }) &&
-        server.endpointIpv4 == plan.ipv4 && server.endpointPort != 0U &&
-        server.isolationEnabled == plan.enableDefaultIsolation;
 }
 
 SelfHostedInstallError validateSelfHostedInstallRequest(
@@ -261,12 +235,8 @@ SelfHostedInstallResult runSelfHostedInstall(
         if (stop.stop_requested()) return fail(Error::Cancelled);
         const auto checks = remote.preflight(plan, stop, SelfHostedInstallReadBudget);
         if (stop.stop_requested()) return fail(Error::Cancelled);
-        result.prerequisite = checks.prerequisite;
         if (!checks.supportedPlatform || !checks.administrativeAccess || !checks.cleanTarget ||
             !checks.portsAvailable || !checks.approvedBundleAvailable) return fail(Error::PreflightRejected);
-        if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan &&
-            (!checks.preparedWireGuardReady || !checks.preparedServer ||
-                !validSelfHostedPreparedServer(*checks.preparedServer, plan))) return fail(Error::PreflightRejected);
 
         result.stage = Stage::Installation;
         if (stop.stop_requested()) return fail(Error::Cancelled);
@@ -277,14 +247,6 @@ SelfHostedInstallResult runSelfHostedInstall(
         if (!reply.completed) return fail(Error::InstallationFailed);
 
         result.stage = Stage::Import;
-        if (plan.mode == SelfHostedInstallMode::PreparedWireGuardLan) {
-            if (!reply.keys.empty() || !reply.preparedServer ||
-                !validSelfHostedPreparedServer(*reply.preparedServer, plan) ||
-                reply.preparedServer != checks.preparedServer) return fail(Error::InvalidArtifacts);
-            result.preparedServer = reply.preparedServer;
-            result.stage = Stage::Complete;
-            return result;
-        }
         if (reply.keys.size() != plan.selections.size()) return fail(Error::InvalidArtifacts);
         const auto target = *parseTarget(plan.ipv4);
         std::array<bool, 4U> received{};

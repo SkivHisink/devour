@@ -24,6 +24,7 @@ endfunction()
 
 read_required("src/agent/windows/WindowsXrayRealityRuntime.h" runtime_header)
 read_required("src/agent/windows/WindowsXrayRealityRuntime.cpp" runtime_source)
+read_required("src/agent/windows/WindowsUserspaceRuntimeSupport.cpp" process_support)
 read_required("src/agent/XrayRealityClientConfig.cpp" renderer_source)
 read_required("agent/windows/AgentServiceMain.cpp" service_source)
 read_required("scripts/provision-agent.ps1" provision_source)
@@ -32,7 +33,7 @@ read_required("scripts/fetch-windows-xray-engine.ps1" fetch_source)
 read_required("cmake/ProtocolEnginePins.cmake" pins_source)
 read_required("CMakeLists.txt" cmake_source)
 
-set(runtime_contract "${runtime_header}${runtime_source}")
+set(runtime_contract "${runtime_header}${runtime_source}${process_support}")
 require_contains("${runtime_contract}" "Windows Xray runtime"
     WindowsXrayBootstrapLuid
     windowsXrayRealityAdapterGuid
@@ -42,6 +43,9 @@ require_contains("${runtime_contract}" "Windows Xray runtime"
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    JOB_OBJECT_UILIMIT_HANDLES
+    "createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::WintunDeviceInstallation"
+    holdWindowsVerifiedImage
     CREATE_SUSPENDED
     AssignProcessToJobObject
     "run -config=managed-stdin: -format=json -managed-stop-stdin"
@@ -134,7 +138,7 @@ read_required("scripts/build-windows-engines-from-source.ps1" build_source)
 require_contains("${build_source}" "Xray vendored source build"
     RXRY0004
     third_party/xray-core
-    d50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd
+    008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35
     "'google.golang.org/grpc' = 'v1.83.2'"
     "-gcflags=all=-l=4"
     "core.build=$commitShort"

@@ -33,6 +33,7 @@ struct WindowsDiagnosticIoTransfer {
 struct WindowsDiagnosticTlsTransfer {
     WindowsDiagnosticTlsStatus status{WindowsDiagnosticTlsStatus::Failed};
     std::size_t consumed{0};
+    std::uint32_t systemError{0U};
 };
 
 class IWindowsDiagnosticSocket {
@@ -63,6 +64,7 @@ public:
     // validation. No HTTP bytes may be encrypted before true is returned.
     virtual bool validatePeer(
         const WindowsDiagnosticApprovedEndpoint&) noexcept = 0;
+    virtual bool peerIntercepted() noexcept { return false; }
     virtual bool encrypt(std::span<const std::uint8_t>,
         std::vector<std::uint8_t>& output) noexcept = 0;
     virtual WindowsDiagnosticTlsTransfer decrypt(
@@ -87,6 +89,9 @@ public:
     // keep the default unsupported result and their original CA policy.
     virtual std::optional<std::array<std::uint8_t,32>> leafSha256() noexcept { return {}; }
     virtual bool serverAuthUsageValid() noexcept { return false; }
+    // Only defined when the local-machine chain has a trusted root and the
+    // public root store could be read.
+    virtual std::optional<bool> chainsToPublicRoot() noexcept { return {}; }
     virtual ~IWindowsDiagnosticCertificateValidationApi() = default;
 };
 
@@ -101,9 +106,14 @@ public:
     IWindowsDiagnosticCertificateValidationApi&,
     const WindowsDiagnosticApprovedEndpoint&) noexcept;
 
+enum class WindowsStandbyTlsPeer { Rejected, Public, Intercepted };
+[[nodiscard]] WindowsStandbyTlsPeer classifyWindowsStandbyTlsPeer(
+    IWindowsDiagnosticCertificateValidationApi&,
+    const WindowsDiagnosticApprovedEndpoint&) noexcept;
+
 // Probe-only factory. Diagnostic contexts keep their strict default policy.
 [[nodiscard]] std::unique_ptr<IWindowsDiagnosticTlsContext>
-makeWindowsTunnelProbeSystemTls(const std::string& approvedHostname) noexcept;
+makeWindowsTunnelProbeSystemTls(const std::string& approvedHostname, bool standby = false) noexcept;
 
 // The authenticated operator's exact leaf or SPKI is an explicit trust anchor,
 // including numeric/private API origins. Time, serverAuth EKU and non-CA chain
@@ -164,6 +174,8 @@ public:
     WindowsDiagnosticNativeVerdict proveUdpEgress(
         const WindowsDiagnosticBoundNetwork&, const WindowsDiagnosticApprovedEndpoint&,
         const WindowsDiagnosticBudget&) noexcept override;
+    [[nodiscard]] WindowsDiagnosticNativeVerdict proveStandbyUdpEgress(
+        const WindowsDiagnosticBoundNetwork&, const WindowsDiagnosticBudget&) noexcept;
     WindowsDiagnosticNativeVerdict requestHttps204(
         const WindowsDiagnosticBoundNetwork&, const WindowsDiagnosticApprovedEndpoint&,
         const WindowsDiagnosticResolvedAddresses&, const WindowsDiagnosticBudget&) noexcept override;

@@ -53,6 +53,25 @@ int exchange()
         if (input.size() > 1024U * 1024U) return 4;
     }
     const auto request = Json::parse(input);
+    if (request.at("method") == "POST" && request.at("url").get<std::string>().ends_with("/v1/exits")) {
+        const auto proof = header(request, "DPoP");
+        const bool pending = proof.starts_with(std::string(24U, 'P') + ".");
+        const bool completed = proof.starts_with(std::string(24U, 'F') + ".");
+        const auto requestId = header(request, "X-Request-ID");
+        if ((!pending && !completed) || request.at("timeout_ms").get<int>() > 30000 ||
+            header(request, "Idempotency-Key") != "22222222-2222-4222-8222-222222222222" ||
+            request.at("body_base64") != base64(R"({"exit":"de"})")) return 5;
+        const auto body = pending ? Json{{"type", "https://api.invalid/problems/request_in_progress"},
+                {"title", "Working"}, {"status", 409}, {"code", "request_in_progress"},
+                {"request_id", requestId}, {"retry_after_seconds", 0U}}.dump()
+            : R"({"schema":1,"current":"de","choose_entry":true,"choose_exit":true,"options":[{"code":"de","region":"de","label":"Germany"}]})";
+        std::cout << Json{{"schema", 1}, {"status", pending ? 409 : 200},
+            {"headers", Json::array({
+                {{"name", "Content-Type"}, {"value", pending ? "application/problem+json" : "application/json"}},
+                {{"name", "X-Request-ID"}, {"value", requestId}}})},
+            {"body_base64", base64(body)}, {"error_code", "none"}}.dump();
+        return 0;
+    }
     // Diagnostics-only ambiguous delivery fixtures. The real console helper
     // consumes the POST then terminates or reports an unauthenticated deadline;
     // it never opens a socket and never produces an OS crash/error dialog.

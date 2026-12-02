@@ -42,6 +42,7 @@ struct WindowsUserspaceReserveProbeRequest {
     // probe concurrently. Absent metadata cannot acquire readiness.
     std::optional<ProtocolEngineKind> engine;
     std::optional<WindowsUserspaceSlot> slot;
+    bool standby{false};
 };
 
 struct WindowsUserspaceReserveProbeSnapshot {
@@ -57,6 +58,10 @@ struct WindowsUserspaceReserveProbeSnapshot {
     std::uint64_t sequence{0U};
     std::size_t consecutiveFailures{0U};
     std::string actualExitRegion;
+    bool unanswered{false};
+    bool confirmedUnanswered{false};
+    std::chrono::steady_clock::time_point lastProofAt{};
+    std::uint32_t lastProofError{0U};
     [[nodiscard]] bool healthy() const noexcept {
         return ready && egressHealthy && domainPathHealthy && !hardFailure;
     }
@@ -73,6 +78,8 @@ struct WindowsUserspaceProxyHttpsObservation {
     std::uint8_t lastStage{0U};
     std::string actualExitRegion;
     bool exitRegionValid{true};
+    bool unanswered{false};
+    std::uint32_t systemError{0U};
 };
 
 // Operation 120 stages are append-only diagnostic ordinals, never network
@@ -151,6 +158,8 @@ observeWindowsUserspaceReserveProbeCycle(
 
 class IWindowsUserspaceReserveProbe {
 public:
+    virtual void refresh() noexcept {}
+    virtual void setActive() noexcept {}
     [[nodiscard]] virtual bool arm(const WindowsUserspaceReserveProbeRequest&) = 0;
     [[nodiscard]] virtual WindowsUserspaceReserveProbeSnapshot sample(
         const WindowsUserspaceReserveProbeRequest&) noexcept = 0;
@@ -164,6 +173,8 @@ public:
         WindowsTunnelHealthProbeConfiguration configuration,
         std::shared_ptr<IWindowsUserspaceReserveProbeNativeApi> nativeApi = {});
     ~WindowsUserspaceReserveProbe() override;
+    void refresh() noexcept override;
+    void setActive() noexcept override;
     WindowsUserspaceReserveProbe(const WindowsUserspaceReserveProbe&) = delete;
     WindowsUserspaceReserveProbe& operator=(const WindowsUserspaceReserveProbe&) = delete;
     [[nodiscard]] bool arm(const WindowsUserspaceReserveProbeRequest&) override;

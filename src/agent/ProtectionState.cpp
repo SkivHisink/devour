@@ -335,7 +335,8 @@ void completeMutation(Decision& decision, const ProtectionError result = Protect
     } else if (transition.command == ProtectionCommandKind::DisconnectProtected && ack.stage == StageKind::Cleanup) {
         decision.record.phase = transition.targetPhase;
         if (decision.record.mode == ProtectionMode::NoBlocking) decision.record.legacyUnmanagedSession = false;
-        decision.record.resumeSelection.reset();
+        if (transition.releaseReason != ProtectionReleaseReason::AdministrativeRecovery)
+            decision.record.resumeSelection.reset();
         transition.waitingFor = StageKind::Publish;
         addEffect(decision, Effect{.kind = EffectKind::PersistJournal, .stage = StageKind::Persist,
             .expected = decision.record.generation, .reason = transition.releaseReason});
@@ -503,6 +504,18 @@ bool retainProtectionReceipt(JournalRecord& record, const IdempotencyReceipt& re
             }
         }
     }
+    if (receipt.completed && receipt.command == ProtectionCommandKind::StartupObserved &&
+        receipt.deadlineElapsedMs == AutomaticRestoreAttemptDeadline) {
+        for (std::size_t i = 0U; i < record.idempotencyReceiptCount; ++i) {
+            const auto& candidate = record.idempotencyReceipts[i];
+            if (candidate.completed && candidate.command == receipt.command &&
+                candidate.deadlineElapsedMs == AutomaticRestoreAttemptDeadline) {
+                if (candidate.generation.value > receipt.generation.value) return false;
+                record.idempotencyReceipts[i] = receipt;
+                return true;
+            }
+        }
+    }
     // Retire obsolete service markers before evicting their superseding
     // witness. Otherwise pressure can remove Online and resurrect an old
     // automatic-attempt/orderly-stop denial on the next process restart.
@@ -591,6 +604,8 @@ bool retainsReconnectProtection(const JournalRecord& record) noexcept
     // initial attempt and replacement retries keep selectors through failure
     // and crash until Online, explicit Stop, or Normal's single deadline.
     if (record.pendingTransition && record.pendingTransition->command == ProtectionCommandKind::ConnectIntent) return true;
+    if (record.pendingTransition && record.pendingTransition->command == ProtectionCommandKind::Resume &&
+        record.pendingTransition->releaseReason == ProtectionReleaseReason::StartupRecovery && record.resumeSelection) return true;
     // New protected replacement requests use a distinct existing cleanup
     // reason. Legacy DisconnectSession continues to have its former semantics.
     if (record.pendingTransition && record.pendingTransition->command == ProtectionCommandKind::DisconnectProtected &&
@@ -604,6 +619,27 @@ bool retainsReconnectProtection(const JournalRecord& record) noexcept
     return latest && (latest->deadlineElapsedMs == RetainedReconnectDeadline ||
         latest->deadlineElapsedMs == AutomaticRestoreAttemptDeadline ||
         latest->deadlineElapsedMs == OrderlyServiceStopDeadline);
+}
+
+void recordInterruptedProtectionStart(JournalRecord& record, const ClockSample& serviceClock) noexcept
+{
+    auto& crash = record.crash;
+    if (!crash.markerOpen) return;
+    const bool sameBoot = trustedSameBoot(record, serviceClock);
+    const bool safeModeContinues = sameBoot && crash.incompleteRiskyStarts == SafeModeFailureThreshold;
+    const bool sameWindow = sameBoot && crash.windowStartElapsedMs != 0U &&
+        serviceClock.bootElapsedMs >= crash.windowStartElapsedMs &&
+        serviceClock.bootElapsedMs - crash.windowStartElapsedMs <= CrashWindowMilliseconds;
+    if (sameWindow || safeModeContinues)
+        crash.incompleteRiskyStarts = static_cast<std::uint8_t>(std::min<unsigned>(SafeModeFailureThreshold,
+            crash.incompleteRiskyStarts + 1U));
+    else {
+        crash.windowStartElapsedMs = serviceClock.bootElapsedMs;
+        crash.incompleteRiskyStarts = 1U;
+    }
+    crash.markerOpen = false;
+    if (crash.incompleteRiskyStarts >= SafeModeFailureThreshold)
+        record.phase = ProtectionPhase::SafeModeProtected;
 }
 
 bool normalReconnectWindowValid(const JournalRecord& record, const ClockSample& now) noexcept
@@ -733,7 +769,10 @@ Decision reduceProtection(
     }
     if (current.phase == ProtectionPhase::SafeModeProtected &&
         (command.kind == ProtectionCommandKind::ConnectIntent || command.kind == ProtectionCommandKind::Resume ||
-            command.kind == ProtectionCommandKind::RecoveryTick)) return rejected(current, ProtectionError::SafeModeActive);
+            command.kind == ProtectionCommandKind::RecoveryTick) &&
+        !(command.releaseReason == ProtectionReleaseReason::StartupRecovery &&
+            command.kind == ProtectionCommandKind::ConnectIntent && retainsReconnectProtection(current)))
+        return rejected(current, ProtectionError::SafeModeActive);
     if (command.kind == ProtectionCommandKind::Acquire) {
         if (hasOwner(current) && !exactGeneration(current, command.expected)) return rejected(current, ProtectionError::StaleGeneration);
         if (!hasOwner(current) && (command.expected.value <= current.generationFloor ||
@@ -761,9 +800,13 @@ Decision reduceProtection(
             return rejected(current, ProtectionError::StaleGeneration);
         }
         JournalRecord next = current;
+        const bool openRecovery = current.mode == ProtectionMode::Normal &&
+            command.releaseReason == ProtectionReleaseReason::StartupRecovery && !current.recoveryDeadlineElapsedMs;
         next.owner = command.actor.identity;
         next.generation = hasOwner(current) ? current.generation : command.expected;
         next.generationFloor = hasOwner(current) ? current.generationFloor : command.expected.value - 1U;
+        if (current.phase == ProtectionPhase::SafeModeProtected && !current.recoveryDeadlineElapsedMs)
+            next.clockAnchor = serviceClock;
         // Replacement retries keep the teardown's authenticated clock and
         // single deadline; a new generation cannot replenish its window.
         if (!retainsReconnectProtection(current)) {
@@ -771,7 +814,7 @@ Decision reduceProtection(
                 if (receipt.deadlineElapsedMs == ReleasedReconnectDeadline) receipt.deadlineElapsedMs = 0U;
             next.clockAnchor = serviceClock;
             next.recoveryDeadlineElapsedMs.reset();
-            if (current.mode == ProtectionMode::Normal) {
+            if (current.mode == ProtectionMode::Normal && !openRecovery) {
                 std::uint64_t deadline = 0U;
                 if (!checkedAdd(serviceClock.bootElapsedMs, NormalUnreadyWindowMilliseconds, deadline))
                     return rejected(current, ProtectionError::ClockUntrusted);
@@ -782,8 +825,9 @@ Decision reduceProtection(
         next.resumeSelection = usableSelectionForPause(command.selection)
             ? std::optional<SelectionReference>{command.selection} : std::nullopt;
         next.crash.markerOpen = true;
-        return acceptedPersist(next, command, ProtectionPhase::ConnectingProtected,
-            current.mode == ProtectionMode::NoBlocking ? StageKind::Publish : StageKind::ArmBlock, command.releaseReason);
+        const auto nextStage = (current.mode == ProtectionMode::NoBlocking || openRecovery) ? StageKind::Publish : StageKind::ArmBlock;
+        auto decision = acceptedPersist(next, command, ProtectionPhase::ConnectingProtected, nextStage, command.releaseReason);
+        return decision;
     }
     if (!hasOwner(current) || !samePrincipal(current.owner, command.actor.identity)) return rejected(current, ProtectionError::MachineBusy);
     if (command.kind == ProtectionCommandKind::Reattach) {
@@ -828,7 +872,7 @@ Decision reduceProtection(
         if (current.phase == target) return Decision{.record = current, .publishable = true};
         JournalRecord next = current;
         next.phase = target;
-        if (target == ProtectionPhase::OnlineProtected) next.crash.markerOpen = false;
+        if (target == ProtectionPhase::OnlineProtected) next.crash = {};
         return acceptedPersist(next, command, target, StageKind::Persist, command.releaseReason);
     }
     if (command.kind == ProtectionCommandKind::Pause) {
@@ -866,23 +910,19 @@ Decision reduceProtection(
         if (current.pause && serviceClock.bootElapsedMs >= current.pause->deadlineElapsedMs) next.phase = ProtectionPhase::ResumePreparing;
         else next.phase = command.kind == ProtectionCommandKind::Resume ? ProtectionPhase::ResumePreparing : current.phase;
         if (expiredProfile) return acceptedPersist(next, command, ProtectionPhase::IdleOpen, StageKind::Cleanup, ProtectionReleaseReason::NormalExpiredPause);
-        return acceptedPersist(next, command, ProtectionPhase::ConnectingProtected,
-            current.mode == ProtectionMode::NoBlocking ? StageKind::ResumeSelection : StageKind::ArmBlock,
-            current.pause && serviceClock.bootElapsedMs >= current.pause->deadlineElapsedMs ? ProtectionReleaseReason::NormalExpiredPause : command.releaseReason);
+        const bool openRecovery = current.mode == ProtectionMode::Normal &&
+            command.releaseReason == ProtectionReleaseReason::StartupRecovery && !current.recoveryDeadlineElapsedMs;
+        const auto nextStage = (current.mode == ProtectionMode::NoBlocking || openRecovery) ? StageKind::ResumeSelection : StageKind::ArmBlock;
+        const auto reason = current.pause && serviceClock.bootElapsedMs >= current.pause->deadlineElapsedMs
+            ? ProtectionReleaseReason::NormalExpiredPause : command.releaseReason;
+        auto decision = acceptedPersist(next, command, ProtectionPhase::ConnectingProtected, nextStage, reason);
+        return decision;
     }
     if (command.kind == ProtectionCommandKind::StartupObserved) {
-        JournalRecord next = current; next.clockAnchor = serviceClock;
+        JournalRecord next = current;
         if (!trustedSameBoot(current, serviceClock)) { next.phase = ProtectionPhase::RecoveryProtected; next.pause.reset(); }
-        if (next.crash.markerOpen) {
-            if (serviceClock.trusted && next.crash.windowStartElapsedMs != 0U && serviceClock.bootElapsedMs >= next.crash.windowStartElapsedMs && serviceClock.bootElapsedMs - next.crash.windowStartElapsedMs <= CrashWindowMilliseconds) {
-                next.crash.incompleteRiskyStarts = static_cast<std::uint8_t>(std::min<unsigned>(SafeModeFailureThreshold, next.crash.incompleteRiskyStarts + 1U));
-            } else {
-                next.crash.windowStartElapsedMs = serviceClock.bootElapsedMs;
-                next.crash.incompleteRiskyStarts = 1U;
-            }
-            if (next.crash.incompleteRiskyStarts >= SafeModeFailureThreshold) next.phase = ProtectionPhase::SafeModeProtected;
-        }
-        next.crash.markerOpen = false;
+        recordInterruptedProtectionStart(next, serviceClock);
+        next.clockAnchor = serviceClock;
         std::uint64_t recoveryDeadline = 0U;
         next.recoveryDeadlineElapsedMs = serviceClock.trusted && checkedAdd(serviceClock.bootElapsedMs, RecoveryAttemptMilliseconds, recoveryDeadline)
             ? std::optional<std::uint64_t>{recoveryDeadline} : std::nullopt;

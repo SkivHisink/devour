@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -174,6 +175,12 @@ public:
         }
         return true;
     }
+    bool install(const std::uint64_t luid, const WireGuardEndpoint& endpoint, const bool endpointTcp) override
+    {
+        if (luid == WindowsOpenVpnBootstrapLuid) bootstrapTcp = endpointTcp;
+        return install(luid, endpoint);
+    }
+    bool bootstrapTcp{false};
     bool remove(const std::uint64_t luid) noexcept override
     {
         events_.push_back(luid == WindowsOpenVpnBootstrapLuid
@@ -271,6 +278,20 @@ public:
         events_.push_back("commit");
         return commitSucceeds;
     }
+    bool prepareAdoptingAddresses(const std::uint64_t luid, const WireGuardConfiguration& configuration,
+        const bool endpointTcp) override
+    {
+        preparedTcp = endpointTcp;
+        return prepareAdoptingAddresses(luid, configuration);
+    }
+    bool commit(const std::uint64_t luid, const WireGuardConfiguration& configuration,
+        const bool endpointTcp) override
+    {
+        committedTcp = endpointTcp;
+        return commit(luid, configuration);
+    }
+    bool preparedTcp{false};
+    bool committedTcp{false};
     bool suspendActive(const std::uint64_t luid) noexcept override
     {
         events_.push_back("suspend-active");
@@ -757,6 +778,21 @@ void hostnameIsResolvedBeforeProtectedConfigRendering()
            "OpenVPN hostname was not resolved before rendering");
 }
 
+void ipv4PayloadPreservesItsExactIpv6TcpTransport()
+{
+    Fixture fixture;
+    auto runtime = fixture.runtime();
+    auto configuration = openVpnConfiguration();
+    configuration.endpoint.address.address = {WireGuardAddressFamily::Ipv6, {0x20U, 0x01U, 0x0dU, 0xb8U, 1U}};
+    configuration.transport = OpenVpnTransport::TcpTls;
+    const auto connection = runtime->start("candidate-openvpn-ipv6-transport", std::move(configuration));
+    expect(connection.created() && fixture.guard->bootstrapTcp && fixture.policy->preparedTcp &&
+        fixture.policy->committedTcp && std::ranges::all_of(fixture.policy->routes,
+            [](const auto& route) { return route.address.family == WireGuardAddressFamily::Ipv4; }),
+        "OpenVPN lost the IPv6 TCP outer transport or treated it as an IPv6 payload route");
+    expect(runtime->stop(connection.handle).succeeded(), "OpenVPN IPv6 transport fixture did not clean up");
+}
+
 void failedProcessCannotLeaveBootstrapPermit()
 {
     Fixture fixture;
@@ -1092,6 +1128,30 @@ int runCooperativeCloseChild(const char* const eventName)
     return 0;
 }
 
+bool hasOnlyEnginePrivileges(const HANDLE process, const bool permitDriverLoad)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    struct CloseToken { HANDLE token; ~CloseToken() { CloseHandle(token); } } close{token};
+    LUID traverse{}, loadDriver{};
+    DWORD size = 0;
+    if (!LookupPrivilegeValueW(nullptr, L"SeChangeNotifyPrivilege", &traverse) ||
+        !LookupPrivilegeValueW(nullptr, L"SeLoadDriverPrivilege", &loadDriver)) return false;
+    GetTokenInformation(token, TokenPrivileges, nullptr, 0U, &size);
+    if (size < sizeof(DWORD)) return false;
+    std::vector<std::uint8_t> bytes(size);
+    if (!GetTokenInformation(token, TokenPrivileges, bytes.data(), size, &size)) return false;
+    const auto& privileges = *reinterpret_cast<const TOKEN_PRIVILEGES*>(bytes.data());
+    bool hasTraverse = false;
+    for (DWORD index = 0; index < privileges.PrivilegeCount; ++index) {
+        const auto& candidate = privileges.Privileges[index].Luid;
+        if (candidate.LowPart == traverse.LowPart && candidate.HighPart == traverse.HighPart) hasTraverse = true;
+        else if (!permitDriverLoad || candidate.LowPart != loadDriver.LowPart || candidate.HighPart != loadDriver.HighPart)
+            return false;
+    }
+    return hasTraverse;
+}
+
 void pendingNativeCloseSurvivesBoundedStopAndJobClosure()
 {
     const auto image = currentProcessImagePath();
@@ -1108,9 +1168,15 @@ void pendingNativeCloseSurvivesBoundedStopAndJobClosure()
     auto command = L"\"" + image->native() + L"\" --cooperative-openvpn-close \"" + eventName + L"\"";
     STARTUPINFOW startup{}; startup.cb = sizeof(startup);
     PROCESS_INFORMATION created{};
-    expect(CreateProcessW(image->c_str(), command.data(), nullptr, nullptr, FALSE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, image->parent_path().c_str(), &startup, &created) != FALSE,
+    const auto digest = fileSha256(*image);
+    auto hold = digest ? holdWindowsVerifiedImage(*image, *digest) : nullptr;
+    expect(hold != nullptr, "the launch fixture's image could not be verified and held");
+    const auto launch = detail::createWindowsOpenVpnProcess(*image, command.data(),
+        CREATE_NO_WINDOW | CREATE_SUSPENDED, &startup, &created);
+    expect(launch.created,
         "cooperative OpenVPN close child unavailable");
+    hold.reset();
+    const bool filtered = hasOnlyEnginePrivileges(created.hProcess, false);
     expect(AssignProcessToJobObject(job, created.hProcess) != FALSE &&
         detail::allowWindowsOpenVpnManagedChildToFinish(job) &&
         QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr) != FALSE &&
@@ -1118,6 +1184,14 @@ void pendingNativeCloseSurvivesBoundedStopAndJobClosure()
         limits.BasicLimitInformation.ActiveProcessLimit == 1U &&
         ResumeThread(created.hThread) != static_cast<DWORD>(-1),
         "OpenVPN resumed with kill-on-close or lost its one-child containment");
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
+    constexpr DWORD RequiredUiRestrictions = JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
+        JOB_OBJECT_UILIMIT_WRITECLIPBOARD | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+        JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+    const bool containedUi = QueryInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui), nullptr) &&
+        ui.UIRestrictionsClass == RequiredUiRestrictions;
+    const bool noBreakaway = !(limits.BasicLimitInformation.LimitFlags &
+        (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK));
     expect(!detail::stopWindowsOpenVpnProcessGracefully(created.hProcess, event, std::chrono::milliseconds(20)),
         "simulated slow native close did not return bounded Pending");
     CloseHandle(job);
@@ -1126,6 +1200,25 @@ void pendingNativeCloseSurvivesBoundedStopAndJobClosure()
         GetExitCodeProcess(created.hProcess, &code) != FALSE && code == 0U,
         "bounded stop or job closure killed the resumed child during native close");
     CloseHandle(created.hThread); CloseHandle(created.hProcess); CloseHandle(event);
+    expect(containedUi && noBreakaway && filtered, "running OpenVPN lacks the expected token or job containment");
+}
+
+void wintunLaunchOnlyRetainsDeviceInstallationPrivileges(const std::filesystem::path& launchStub)
+{
+    auto command = L"\"" + launchStub.native() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const auto status = createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::WintunDeviceInstallation,
+        launchStub, command.data(), CREATE_NO_WINDOW | CREATE_SUSPENDED, &startup, &process);
+    expect(status == ERROR_SUCCESS, "restricted Wintun engine launch could not create the inert fixture");
+    const bool filtered = hasOnlyEnginePrivileges(process.hProcess, true);
+    // The test observes the kernel token of this suspended, non-engine fixture.
+    TerminateProcess(process.hProcess, ERROR_CANCELLED);
+    WaitForSingleObject(process.hProcess, 1000U);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    expect(filtered, "the Wintun engine token retained an unrelated privilege");
 }
 
 void nativeCreateProcessErrorSurvivesCleanup(const std::filesystem::path& launchStub)
@@ -1305,11 +1398,13 @@ int main(const int argc, char** argv)
     parentWatcherSignalsOnlyAfterTheHeldParentDies();
     stalledConfigurationWriteHasADeadlineAndObservesCancellation();
     pendingNativeCloseSurvivesBoundedStopAndJobClosure();
+    wintunLaunchOnlyRetainsDeviceInstallationPrivileges(std::filesystem::path(argv[2]));
     exactSideBySideBundleIsRequired();
     startupAdoptsNegotiatedAddressAndJournalsNetwork();
     managedActiveMixedHandoverRollsBackExactPlanAndRefusesLan();
     lostOldProcessCanYieldToReadyMixedReserveWithoutFalseRollback();
     hostnameIsResolvedBeforeProtectedConfigRendering();
+    ipv4PayloadPreservesItsExactIpv6TcpTransport();
     failedProcessCannotLeaveBootstrapPermit();
     recoveryCleansPersistentDcoInterfacePolicy();
     lanConnectionPreservesPrimaryAndDnsWithPhysicalEndpoint();

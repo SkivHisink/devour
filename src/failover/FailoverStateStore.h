@@ -31,6 +31,14 @@ struct PersistedCandidateCooldown {
     std::uint64_t remainingSeconds{0U};
 };
 
+struct PersistedFailedEntry {
+    std::string entryCode;
+    std::string faultDomain;
+    std::uint64_t remainingSeconds{0U};
+
+    [[nodiscard]] bool operator==(const PersistedFailedEntry&) const = default;
+};
+
 struct FailoverSessionTimePoint {
     // Lowercase SHA-256 of a versioned platform logon-session identity.
     std::string sessionAnchorId;
@@ -42,6 +50,7 @@ struct PersistedFailoverState {
     std::vector<PersistedCandidateCooldown> candidateCooldowns;
     std::vector<std::uint64_t> automaticSwitchAgesSeconds;
     std::optional<std::string> lastGoodCandidateId;
+    std::vector<PersistedFailedEntry> failedEntries;
 };
 
 enum class FailoverStateLoadStatus {
@@ -111,7 +120,8 @@ public:
 
     // The store must atomically compare expectedRevision and publish the next
     // revision. A stale writer returns Conflict instead of overwriting another
-    // writer's hints. These hints never authorize or veto a tunnel operation.
+    // writer's hints. Hints cannot authorize a tunnel operation, and an
+    // unavailable store does not prevent using the signed candidate plan.
     [[nodiscard]] virtual FailoverStateSaveResult save(
         const FailoverStateContext& context,
         std::uint64_t expectedRevision,

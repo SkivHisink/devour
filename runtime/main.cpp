@@ -181,7 +181,12 @@ int main(int argc,char** argv)
             lifetime->splitSettings=std::make_shared<app::SplitTunnelSettings>();
             lifetime->split=std::make_shared<app::SplitTunnelController>(lifetime->splitSettings);
             if(QSettings().value(QString::fromLatin1(app::DiagnosticsEnabledKey),true).toBool()) {
-                lifetime->logging=diagnostics::start({.directory=rootStatus.rootDirectory/"diagnostics-runtime",.role=diagnostics::Role::Client});
+                lifetime->logging=diagnostics::start({
+                    .directory=rootStatus.rootDirectory/"diagnostics-runtime",
+                    .role=diagnostics::Role::Client,
+                    .maximumFileBytes=diagnostics::WindowsClientDiagnosticFileBytes,
+                    .decisionFileBytes=diagnostics::WindowsDecisionFileBytes,
+                });
                 if(lifetime->logging)diagnostics::record(diagnostics::Event::ProcessStarted);
             }
             services.platformLifetime=lifetime;services.commands.split=lifetime->split.get();
@@ -213,11 +218,15 @@ int main(int argc,char** argv)
             runtime->setSplitTunnelRefreshCallback([split] {split->refresh();});
             QObject::connect(split,&app::SplitTunnelController::policyUpdated,runtime,&app::ClientOrchestrator::splitTunnelPolicyUpdated);
             const auto refreshProtocol=[runtime,split] {
-                const auto pin=runtime->managedProtocolPin(),active=runtime->activeProtocol(),pool=runtime->selectedPoolProtocol();
-                split->setApplicationProtocol(runtime->poolSourceActive() || (pin.isEmpty() && active.isEmpty())?pool:(pin.isEmpty()?active:pin));
+                split->setApplicationProtocol(runtime->applicationRoutingProtocol());
             };
             QObject::connect(runtime,&app::ClientOrchestrator::connectionChanged,split,refreshProtocol);
             QObject::connect(runtime,&app::ClientOrchestrator::keyPoolChanged,split,refreshProtocol);
+            QObject::connect(runtime,&app::ClientOrchestrator::routeDataChanged,split,refreshProtocol);
+            QTimer::singleShot(0, split, [controller = std::weak_ptr(lifetime->split)] {
+                auto capabilities = app::runAgentCall(app::readApplicationRoutingCapabilities);
+                if (const auto live = controller.lock()) live->setApplicationRoutingCapabilities(std::move(capabilities));
+            });
             refreshProtocol();runtime->refreshSplitTunnelPolicy();
             services.quiesce=[runtime,storageOwner] {
                 storageOwner->freezeForMaintenance();

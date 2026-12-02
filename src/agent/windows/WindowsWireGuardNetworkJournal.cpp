@@ -52,6 +52,12 @@ constexpr std::array<std::uint8_t, 8> VersionSixRecordMagic{
 constexpr std::array<std::uint8_t, 8> VersionSevenRecordMagic{
     'R', 'B', 'W', 'N', '0', '0', '0', '7',
 };
+constexpr std::array<std::uint8_t, 8> VersionEightRecordMagic{
+    'R', 'B', 'W', 'N', '0', '0', '0', '8',
+};
+constexpr std::array<std::uint8_t, 8> VersionNineRecordMagic{
+    'R', 'B', 'W', 'N', '0', '0', '0', '9',
+};
 constexpr std::array<std::uint8_t, 8> VersionFourRecordMagic{
     'R', 'B', 'W', 'N', '0', '0', '0', '4',
 };
@@ -68,14 +74,17 @@ constexpr std::size_t MaximumRootPathCharacters = 240U;
 constexpr std::uintmax_t MaximumJournalBytes = 65536U;
 constexpr std::size_t ChecksumBytes = 32U;
 constexpr std::size_t MaximumSnapshotDnsServers = 32U;
+constexpr auto MaximumJournalRoutes = (std::max)(MaximumWindowsInverseRoutes, MaximumWindowsRoutingRulePayloadRoutes);
+constexpr auto MaximumLegacyRouteCount = (std::numeric_limits<std::uint8_t>::max)();
 // Conservative envelope includes both address/route ownership ledgers and
 // every optional context field. At most 24 independently bounded leg files
 // are admitted by the namespace scanner.
 static_assert(MaximumJournalBytes >= 64U +
     2U * MaximumWireGuardInterfaceAddresses * 18U +
     MaximumWireGuardDnsServers * 17U +
-    2U * MaximumWindowsUserspacePayloadRoutes * 18U + MaximumWireGuardAllowedNetworks +
+    2U * MaximumJournalRoutes * 18U + MaximumJournalRoutes +
     2U * MaximumSnapshotDnsServers * 17U + 2U * 64U + 17U + 8U + 33U + ChecksumBytes);
+static_assert(MaximumJournalRoutes <= (std::numeric_limits<std::uint16_t>::max)());
 
 class UniqueHandle final {
 public:
@@ -547,23 +556,29 @@ serializeRecord(
     serialized.reserve(2048U);
     const bool versionSix = record.routeCreationReceipts.has_value();
     const bool versionSeven = record.plan.inverseMode;
+    const bool routingPlan = record.plan.routingBaseRouteCount != 0U;
+    // Keep the earlier routing record layout for route ledgers that fit in
+    // its one-byte counts. Large routing ledgers use the v7 count width.
+    const bool versionNine = routingPlan && record.plan.routes.size() > MaximumLegacyRouteCount;
     const bool versionFive = record.plan.userspaceEndpointLease.has_value() ||
         record.plan.role == WindowsWireGuardNetworkPlanRole::UserspaceEndpoint;
     const bool versionFour = requiresVersionFour(record);
     const auto& magic =
-        versionSeven ? VersionSevenRecordMagic : versionSix ? VersionSixRecordMagic : versionFive ? RecordMagic : versionFour ? VersionFourRecordMagic : VersionThreeRecordMagic;
+        versionNine ? VersionNineRecordMagic : routingPlan ? VersionEightRecordMagic : versionSeven ? VersionSevenRecordMagic :
+        versionSix ? VersionSixRecordMagic : versionFive ? RecordMagic : versionFour ? VersionFourRecordMagic : VersionThreeRecordMagic;
     serialized.insert(
         serialized.end(),
         magic.begin(),
         magic.end());
     appendU64(serialized, record.interfaceLuid);
-    serialized.push_back(static_cast<std::uint8_t>(flags(record) | (versionSeven && versionSix ? 128U : 0U)));
+    serialized.push_back(static_cast<std::uint8_t>(flags(record) | ((versionSeven || routingPlan) && versionSix ? 128U : 0U)));
     serialized.push_back(planFlags(record.plan));
     serialized.push_back(
-        (versionFour || versionSix || versionSeven)
+        (versionFour || versionSix || versionSeven || routingPlan)
             ? static_cast<std::uint8_t>(static_cast<std::uint8_t>(record.plan.role) | (versionSeven ? 128U : 0U))
             : std::uint8_t{0U});
     serialized.push_back(versionSix ? static_cast<std::uint8_t>(record.physicalRouteCreationReceipt) : 0U);
+    if (routingPlan) serialized.push_back(record.plan.routingBaseRouteCount);
     appendU16(serialized, record.plan.mtu);
     appendU16(serialized, record.plan.endpoint.port);
     appendAddress(serialized, record.plan.endpoint.address);
@@ -584,7 +599,7 @@ serializeRecord(
         record.addressesAdded.size(), record.routesAdded.size(), record.snapshot.dnsServers.size(),
         record.snapshot.profileDnsServers.size(), versionSix ? record.routeCreationReceipts->size() : 0U};
     for (const auto count : counts) {
-        if (versionSeven) appendU16(serialized, static_cast<std::uint16_t>(count));
+        if (versionSeven || versionNine) appendU16(serialized, static_cast<std::uint16_t>(count));
         else serialized.push_back(static_cast<std::uint8_t>(count));
     }
 
@@ -710,7 +725,13 @@ parseRecord(const std::span<const std::uint8_t> serialized)
         VersionSixRecordMagic, serialized.first(VersionSixRecordMagic.size()));
     const bool versionSeven = std::ranges::equal(
         VersionSevenRecordMagic, serialized.first(VersionSevenRecordMagic.size()));
-    const bool extended = versionFour || versionFive || versionSix || versionSeven;
+    const bool versionEight = std::ranges::equal(
+        VersionEightRecordMagic, serialized.first(VersionEightRecordMagic.size()));
+    const bool versionNine = std::ranges::equal(
+        VersionNineRecordMagic, serialized.first(VersionNineRecordMagic.size()));
+    const bool routingPlan = versionEight || versionNine;
+    const bool extendedRoutePlan = versionSeven || routingPlan;
+    const bool extended = versionFour || versionFive || versionSix || extendedRoutePlan;
     if (!legacy && !versionTwo && !versionThree && !extended) {
         return invalidRecord();
     }
@@ -738,13 +759,13 @@ parseRecord(const std::span<const std::uint8_t> serialized)
     std::uint8_t reserved = 0U;
     if (!readU64(content, offset, record.interfaceLuid) ||
         !readU8(content, offset, storedFlags) ||
-        (storedFlags & (versionSeven ? 0U : legacy ? 0xe0U : extended ? 0x80U : 0xc0U)) != 0U ||
+        (storedFlags & (extendedRoutePlan ? 0U : legacy ? 0xe0U : extended ? 0x80U : 0xc0U)) != 0U ||
         !readU8(content, offset, storedPlanFlags) ||
         (legacy ? storedPlanFlags != 0U
-                : (storedPlanFlags & (versionTwo ? 0xf0U : (versionFive || versionSix || versionSeven) ? 0U : versionFour ? 0x80U : 0xc0U)) != 0U)) {
+                : (storedPlanFlags & (versionTwo ? 0xf0U : (versionFive || versionSix || extendedRoutePlan) ? 0U : versionFour ? 0x80U : 0xc0U)) != 0U)) {
         return invalidRecord();
     }
-    if (versionSeven) versionSix = (storedFlags & 128U) != 0U;
+    if (extendedRoutePlan) versionSix = (storedFlags & 128U) != 0U;
     record.plan.lanOnly = (storedPlanFlags & 1U) != 0U;
     record.plan.endpointTcp = (storedPlanFlags & 2U) != 0U;
     record.plan.endpointOnly = (storedPlanFlags & 4U) != 0U;
@@ -767,6 +788,9 @@ parseRecord(const std::span<const std::uint8_t> serialized)
     record.plan.inverseMode = versionSeven && (storedRole & 128U) != 0U;
     if (versionSeven && !record.plan.inverseMode) return invalidRecord();
     record.plan.role = static_cast<WindowsWireGuardNetworkPlanRole>(storedRole & 127U);
+    if (routingPlan && (!readU8(content, offset, record.plan.routingBaseRouteCount) ||
+        record.plan.routingBaseRouteCount == 0U || record.plan.routingBaseRouteCount > MaximumWireGuardAllowedNetworks))
+        return invalidRecord();
     if (!readU16(content, offset, record.plan.mtu) ||
         !readU16(
             content,
@@ -802,7 +826,7 @@ parseRecord(const std::span<const std::uint8_t> serialized)
 
     std::array<std::uint16_t, 8> counts{};
     for (auto& count : counts) {
-        if (versionSeven) {
+        if (versionSeven || versionNine) {
             if (!readU16(content, offset, count)) return invalidRecord();
         } else {
             std::uint8_t legacyCount = 0U;
@@ -819,8 +843,8 @@ parseRecord(const std::span<const std::uint8_t> serialized)
         ((record.plan.lanOnly || endpointLease) ? counts[1] != 0U : counts[1] == 0U) ||
         counts[1] > MaximumWireGuardDnsServers ||
         (endpointLease ? counts[2] != 0U : !record.plan.inverseMode && counts[2] == 0U) ||
-        counts[2] > (record.plan.inverseMode ? MaximumWindowsInverseRoutes : userspaceLeasePresent
-            ? MaximumWindowsUserspacePayloadRoutes : MaximumWireGuardAllowedNetworks) ||
+        counts[2] > windowsWireGuardPayloadRouteLimit(record.plan.inverseMode, userspaceLeasePresent,
+            record.plan.routingBaseRouteCount) ||
         counts[3] > counts[0] ||
         counts[4] > counts[2] ||
         counts[5] > MaximumSnapshotDnsServers ||
@@ -1232,7 +1256,6 @@ struct LegEnumeration {
         first.mtu == second.mtu &&
         first.endpoint == second.endpoint &&
         first.inverseMode == second.inverseMode &&
-        ((first.inverseMode && second.inverseMode) || first.routes == second.routes) &&
         first.lanOnly == second.lanOnly &&
         first.endpointTcp == second.endpointTcp &&
         first.underlayRoute == second.underlayRoute &&
@@ -1248,7 +1271,8 @@ struct LegEnumeration {
     noexcept
 {
     try {
-    bool endpointContextMatches = sameEndpointContext(first.plan, second.plan);
+    bool endpointContextMatches = sameEndpointContext(first.plan, second.plan) &&
+        (first.plan.inverseMode || std::ranges::equal(first.plan.baseRoutes(), second.plan.baseRoutes()));
     if (!endpointContextMatches && first.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby &&
         second.plan.role == WindowsWireGuardNetworkPlanRole::Active &&
         first.addressesAdded.empty() && first.routesAdded.empty() &&
@@ -1262,7 +1286,8 @@ struct LegEnumeration {
         configuration.interfaceConfiguration.dnsServers = second.plan.dnsServers;
         configuration.interfaceConfiguration.mtu = second.plan.mtu;
         configuration.peer.endpoint = second.plan.endpoint;
-        configuration.peer.allowedNetworks = second.plan.routes;
+        const auto baseRoutes = second.plan.baseRoutes();
+        configuration.peer.allowedNetworks.assign(baseRoutes.begin(), baseRoutes.end());
         auto diagnostic = makeWindowsWireGuardProbeStandbyPlan(configuration);
         if (second.plan.inverseMode) {
             diagnostic = second.plan;
@@ -1271,7 +1296,9 @@ struct LegEnumeration {
         }
         diagnostic.physicalHostRoute = second.plan.physicalHostRoute;
         diagnostic.endpointTcp = second.plan.endpointTcp;
-        endpointContextMatches = sameEndpointContext(first.plan, diagnostic);
+        restrictWindowsWireGuardProbeFamilies(diagnostic, first.plan.interfaceAddresses);
+        endpointContextMatches = sameEndpointContext(first.plan, diagnostic) &&
+            (first.plan.inverseMode || first.plan.routes == diagnostic.routes);
     }
     return first.interfaceLuid == second.interfaceLuid &&
         endpointContextMatches &&
@@ -1357,8 +1384,13 @@ clearPath(const std::filesystem::path& path) noexcept
 } // namespace
 
 namespace {
-constexpr std::array<std::uint8_t, 8U> BypassMagic{'R','B','B','Y','0','0','0','1'};
-constexpr std::size_t MaximumBypassJournalBytes = 4096U;
+constexpr std::array<std::uint8_t, 8U> LegacyBypassMagic{'R','B','B','Y','0','0','0','1'};
+constexpr std::array<std::uint8_t, 8U> BypassMagic{'R','B','B','Y','0','0','0','2'};
+// LUID, prefix, gateway, metric and interface GUID all have fixed wire sizes.
+constexpr std::size_t BypassReceiptBytes = 8U + 18U + 17U + 4U + 16U;
+constexpr std::size_t MaximumBypassJournalBytes = BypassMagic.size() + 4U +
+    MaximumWindowsBypassRoutes * BypassReceiptBytes + ChecksumBytes;
+// Keep the protected leaf stable so a new agent always finds earlier rows.
 constexpr std::wstring_view BypassLeaf = L"bypass-created.v1";
 
 [[nodiscard]] bool validBypassReceipt(const WindowsBypassRouteReceipt& receipt) noexcept
@@ -1380,16 +1412,34 @@ constexpr std::wstring_view BypassLeaf = L"bypass-created.v1";
     return (address & mask) == address;
 }
 
+[[nodiscard]] bool validBypassReceipts(const std::vector<WindowsBypassRouteReceipt>& receipts)
+{
+    const auto routeLess = [](const WindowsBypassRoute* left, const WindowsBypassRoute* right) {
+        return windowsBypassRouteIdentity(*left) < windowsBypassRouteIdentity(*right);
+    };
+    std::vector<const WindowsBypassRoute*> sorted;
+    sorted.reserve(receipts.size());
+    for (const auto& receipt : receipts) {
+        if (!validBypassReceipt(receipt)) return false;
+        sorted.push_back(&receipt.route);
+    }
+    std::ranges::sort(sorted, routeLess);
+    return std::ranges::adjacent_find(sorted, [](const auto* left, const auto* right) {
+        return windowsBypassRouteIdentity(*left) == windowsBypassRouteIdentity(*right);
+    }) == sorted.end();
+}
+
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> serializeBypass(
     const std::vector<WindowsBypassRouteReceipt>& receipts)
 {
-    if (receipts.size() > MaximumWindowsBypassRoutes) return std::nullopt;
-    std::vector<std::uint8_t> bytes(BypassMagic.begin(), BypassMagic.end());
-    bytes.push_back(static_cast<std::uint8_t>(receipts.size()));
-    for (std::size_t i = 0U; i < receipts.size(); ++i) {
-        const auto& receipt = receipts[i];
-        if (!validBypassReceipt(receipt) || std::ranges::any_of(receipts.begin(), receipts.begin() + i,
-                [&](const auto& previous) { return previous.route == receipt.route; })) return std::nullopt;
+    if (receipts.size() > MaximumWindowsBypassRoutes || !validBypassReceipts(receipts)) return std::nullopt;
+    const bool legacy = receipts.size() <= MaximumWindowsLegacyBypassRoutes;
+    const auto& magic = legacy ? LegacyBypassMagic : BypassMagic;
+    std::vector<std::uint8_t> bytes(magic.begin(), magic.end());
+    bytes.reserve(magic.size() + (legacy ? 1U : 4U) + receipts.size() * BypassReceiptBytes + ChecksumBytes);
+    if (legacy) bytes.push_back(static_cast<std::uint8_t>(receipts.size()));
+    else appendU32(bytes, static_cast<std::uint32_t>(receipts.size()));
+    for (const auto& receipt : receipts) {
         appendU64(bytes, receipt.route.interfaceLuid);
         appendPrefix(bytes, receipt.route.prefix);
         appendAddress(bytes, receipt.route.nextHop);
@@ -1404,14 +1454,18 @@ constexpr std::wstring_view BypassLeaf = L"bypass-created.v1";
 
 [[nodiscard]] std::optional<std::vector<WindowsBypassRouteReceipt>> parseBypass(const std::span<const std::uint8_t> bytes)
 {
-    if (bytes.size() < BypassMagic.size() + 1U + ChecksumBytes || bytes.size() > MaximumBypassJournalBytes ||
-        !std::equal(BypassMagic.begin(), BypassMagic.end(), bytes.begin())) return std::nullopt;
+    if (bytes.size() < BypassMagic.size() + 1U + ChecksumBytes || bytes.size() > MaximumBypassJournalBytes) return std::nullopt;
+    const bool legacy = std::equal(LegacyBypassMagic.begin(), LegacyBypassMagic.end(), bytes.begin());
+    if (!legacy && !std::equal(BypassMagic.begin(), BypassMagic.end(), bytes.begin())) return std::nullopt;
     const auto content = bytes.first(bytes.size() - ChecksumBytes);
     const auto checksum = profile::sha256(std::string_view(reinterpret_cast<const char*>(content.data()), content.size()));
     if (!checksum || CRYPTO_memcmp(checksum->data(), bytes.data() + content.size(), ChecksumBytes) != 0) return std::nullopt;
     std::size_t offset = BypassMagic.size();
-    const auto count = content[offset++];
-    if (count > MaximumWindowsBypassRoutes) return std::nullopt;
+    std::uint32_t count = 0U;
+    if (legacy) count = content[offset++];
+    else if (!readU32(content, offset, count)) return std::nullopt;
+    if (count > (legacy ? MaximumWindowsLegacyBypassRoutes : MaximumWindowsBypassRoutes) ||
+        content.size() - offset != static_cast<std::size_t>(count) * BypassReceiptBytes) return std::nullopt;
     std::vector<WindowsBypassRouteReceipt> result;
     result.reserve(count);
     for (std::size_t i = 0U; i < count; ++i) {
@@ -1423,7 +1477,7 @@ constexpr std::wstring_view BypassLeaf = L"bypass-created.v1";
         offset += receipt.interfaceGuid.size();
         result.push_back(receipt);
     }
-    if (offset != content.size() || !serializeBypass(result)) return std::nullopt;
+    if (offset != content.size() || !validBypassReceipts(result)) return std::nullopt;
     return result;
 }
 } // namespace

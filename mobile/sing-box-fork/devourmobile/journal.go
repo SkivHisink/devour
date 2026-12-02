@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -39,6 +40,8 @@ var trafficJournal struct {
 	entries []JournalEntry
 }
 
+var journalEnabled atomic.Bool
+
 // SetJournalEnabled switches recording; any change drops what was kept.
 func SetJournalEnabled(enabled bool) {
 	trafficJournal.Lock()
@@ -48,6 +51,7 @@ func SetJournalEnabled(enabled bool) {
 	}
 	trafficJournal.enabled = enabled
 	trafficJournal.entries = nil
+	journalEnabled.Store(enabled)
 }
 
 // ClearJournal drops the destinations of an ended session.
@@ -157,7 +161,7 @@ func (t *routingTracker) label(rule adapter.Rule) string {
 
 func (t *routingTracker) observe(network string, metadata adapter.InboundContext,
 	rule adapter.Rule, outbound adapter.Outbound) {
-	if outbound == nil {
+	if !journalEnabled.Load() || outbound == nil {
 		return
 	}
 	recordJournal(network, metadata.Destination.String(), metadata.Domain,

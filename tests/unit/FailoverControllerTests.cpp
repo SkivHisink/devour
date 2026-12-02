@@ -3,12 +3,14 @@
 #include "diagnostics/DiagnosticLog.h"
 #include "failover/Clock.h"
 #include "failover/FailoverController.h"
+#include "failover/FailoverStateRecordCodec.h"
 #include "failover/FailoverStateStore.h"
 #include "failover/FailoverTypes.h"
 #include "failover/IVpnAgent.h"
 #include "failover/SingleTunnelAgentAdapter.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -19,7 +21,9 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -34,6 +38,7 @@ using devour::agent::FakeMultiTunnelAgent;
 using devour::agent::FakeVpnAgent;
 using devour::failover::AgentConnectResult;
 using devour::failover::Candidate;
+using devour::failover::CandidatePreference;
 using devour::failover::ConnectionState;
 using devour::failover::FailoverController;
 using devour::failover::FailoverPolicy;
@@ -80,17 +85,20 @@ public:
     FakeMultiTunnelAgent inner;
     bool genericPrepareWithActive{false};
     bool supportsGenericMakeBeforeBreak{false};
+    bool supportsServiceCleanup{false};
     std::size_t healthReads{0U};
     std::optional<PathState> reservePathState;
     std::function<void()> afterPrepare;
     std::function<void()> afterStandbyPrepare;
     std::function<void()> afterActivate;
     std::function<void()> afterPromotion;
+    std::function<void(devour::failover::TunnelHandle)> onStandbyProofRequest;
     std::function<void(devour::failover::TunnelHandle)> afterPathState;
     std::function<devour::failover::TunnelPrepareResult(const Candidate&)>
         standbyPrepareResult;
     std::function<devour::failover::StandbySupportStatus(const Candidate&)>
         candidateStandbySupport;
+    std::function<CandidatePreference(const Candidate&)> preference;
     std::function<devour::failover::TunnelAgentCapabilities()> capabilityResult;
 
     [[nodiscard]] devour::failover::TunnelAgentCapabilities
@@ -100,6 +108,12 @@ public:
         auto result = inner.capabilities();
         result.supportsMakeBeforeBreak = supportsGenericMakeBeforeBreak;
         return result;
+    }
+
+    [[nodiscard]] CandidatePreference candidatePreference(
+        const Candidate& candidate) const override
+    {
+        return preference ? preference(candidate) : CandidatePreference::Normal;
     }
 
     [[nodiscard]] devour::failover::TunnelPrepareResult prepare(
@@ -177,6 +191,11 @@ public:
         return inner.health(handle);
     }
 
+    void requestStandbyEgressProof(const devour::failover::TunnelHandle handle) override
+    {
+        if (onStandbyProofRequest) onStandbyProofRequest(handle);
+    }
+
     [[nodiscard]] PathState pathState(
         const devour::failover::TunnelHandle handle) const override
     {
@@ -196,6 +215,17 @@ public:
     activeTunnel() const override
     {
         return inner.activeTunnel();
+    }
+
+    [[nodiscard]] bool adoptServiceOwnedCleanup(bool retainPrimary, bool protectedState) override
+    {
+        if (!supportsServiceCleanup) return false;
+        if (!retainPrimary) {
+            for (const auto& path : inner.tunnels()) inner.destroy(path.handle);
+        }
+        if (protectedState) inner.enableKillSwitch();
+        else inner.disableKillSwitch();
+        return true;
     }
 
     void enableKillSwitch() override { inner.enableKillSwitch(); }
@@ -883,7 +913,7 @@ void thresholdTriggersProtectedFailover()
         "failover must not disable the kill switch");
 }
 
-void softFailureWaitsForMinimumDwell()
+void softFailureDwellCannotDelayNativeRecoveryBeyondThirtySeconds()
 {
     FakeClock clock;
     FakeVpnAgent agent;
@@ -908,7 +938,10 @@ void softFailureWaitsForMinimumDwell()
             == agent.events().end(),
         "soft failure disconnected before minimum dwell elapsed");
 
-    clock.advance(60s);
+    clock.advance(14s);
+    controller.onHealthSample(HealthSnapshot::softFailure());
+    expectState(controller, ConnectionState::Degraded);
+    clock.advance(1s);
     controller.onHealthSample(HealthSnapshot::softFailure());
     expectState(controller, ConnectionState::Connecting);
     controller.pollHealth();
@@ -916,7 +949,7 @@ void softFailureWaitsForMinimumDwell()
     expectState(controller, ConnectionState::Online);
     expect(
         controller.activeCandidate()->id == "candidate-backup",
-        "soft failure did not switch after minimum dwell elapsed");
+        "the signed dwell suppressed recovery after its active-outage cap");
 }
 
 void hardFailureBypassesMinimumDwell()
@@ -1132,15 +1165,28 @@ void switchBudgetStopsFlapping()
 
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
 
-    expectState(controller, ConnectionState::Disconnected);
-    expect(!agent.isKillSwitchEnabled(), "switch budget exhaustion retained protection");
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(controller.automaticRecoveryPending() && agent.isKillSwitchEnabled(),
+        "switch budget exhaustion lost Connected intent or released protection");
     expect(
         std::find(
             agent.events().begin(),
             agent.events().end(),
             "connect:candidate-last-resort")
             == agent.events().end(),
-        "budget exhaustion attempted another candidate");
+        "budget exhaustion immediately attempted another candidate");
+    clock.advance(2s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::OfflineProtected);
+    clock.advance(1s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == "candidate-last-resort" &&
+            agent.isKillSwitchEnabled() && !controller.automaticRecoveryPending(),
+        "exhausted budget did not allow protected recovery to an eligible entry after backoff");
+    controller.disconnect();
+    expect(!agent.isKillSwitchEnabled() && !controller.automaticRecoveryPending(),
+        "explicit Disconnect did not release protection and end recovery");
 }
 
 [[nodiscard]] bool attempted(
@@ -1152,7 +1198,7 @@ void switchBudgetStopsFlapping()
                "connect:" + candidateId) != agent.events().end();
 }
 
-void attemptGateEndsRequestAndReleasesProtection()
+void attemptGateKeepsEstablishedRecoveryProtected()
 {
     FakeClock clock;
     FakeVpnAgent agent;
@@ -1174,9 +1220,21 @@ void attemptGateEndsRequestAndReleasesProtection()
     // automatic replacement must not start.
     allowed = false;
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
-    expectState(controller, ConnectionState::Disconnected);
-    expect(!agent.isKillSwitchEnabled(), "vetoed switch retained protection");
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(agent.isKillSwitchEnabled() && controller.automaticRecoveryPending(),
+        "vetoed switch released protection or lost retry intent");
     expect(!attempted(agent, "candidate-backup"), "vetoed switch attempted a replacement");
+    clock.advance(3s);
+    controller.pollHealth();
+    expect(agent.isKillSwitchEnabled() && controller.automaticRecoveryPending() &&
+            !attempted(agent, "candidate-backup"),
+        "retry bypassed the attempt gate or retired the user's intent");
+    allowed = true;
+    clock.advance(6s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(agent.isKillSwitchEnabled() && attempted(agent, "candidate-backup"),
+        "retry failed to recover once the attempt gate reopened");
 }
 
 std::size_t engineOperationCount(const std::vector<std::string>& events)
@@ -1194,7 +1252,7 @@ void expectGuardNeverReleased(const FakeMultiTunnelAgent& agent)
         agent.isKillSwitchEnabled() &&
             std::find(agent.events().begin(), agent.events().end(),
                 "kill-switch:off") == agent.events().end(),
-        "protected policy veto released the owned guard");
+        "automatic work released the owned guard");
 }
 void ownSourceRefusalDuringPrepareRetainsNormalGuardUntilExplicitStop()
 {
@@ -1208,18 +1266,23 @@ void ownSourceRefusalDuringPrepareRetainsNormalGuardUntilExplicitStop()
     controller.connect();
     expectState(controller,ConnectionState::OfflineProtected);
     expectGuardNeverReleased(agent.inner);
-    expect(agent.inner.liveTunnelCount()==0U && !controller.automaticRecoveryPending(),
-        "source-authority veto retained a tunnel or automatic retry");
+    expect(agent.inner.liveTunnelCount()==0U && controller.automaticRecoveryPending(),
+        "source-authority veto retained a tunnel or lost the owner's retry");
     const auto operations=engineOperationCount(agent.inner.events());
     clock.advance(10s);controller.pollHealth();controller.onNetworkChanged();
     expectGuardNeverReleased(agent.inner);
-    expect(engineOperationCount(agent.inner.events())==operations,
+    expect(engineOperationCount(agent.inner.events())==operations && controller.automaticRecoveryPending(),
         "source-authority veto retried after health/network event");
+    transition=false;
+    agent.afterPrepare={};
+    clock.advance(20s);
+    controller.pollHealth();
+    expectState(controller,ConnectionState::Online);
     controller.disconnect();
     expectState(controller,ConnectionState::Disconnected);
     expect(!agent.inner.isKillSwitchEnabled(),"explicit Stop did not release retained source guard");
 }
-void ownSourceAttemptGateRefusalRetainsGuardWithoutInstallingOrRetrying()
+void ownSourceAttemptGateRefusalRetainsGuardAndRetriesWhenAdmitted()
 {
     FakeClock clock;DedicatedStandbyAgent agent;
     FailoverController controller(candidates(),fastPolicy(),agent,clock);
@@ -1233,9 +1296,15 @@ void ownSourceAttemptGateRefusalRetainsGuardWithoutInstallingOrRetrying()
     agent.afterPrepare=[&] {allowed=false;transition=true;};
     controller.connect();
     expectState(controller,ConnectionState::OfflineProtected);expectGuardNeverReleased(agent.inner);
-    expect(agent.inner.liveTunnelCount()==0U && !controller.automaticRecoveryPending(),
-        "terminal attempt refusal retained a path or retry intent");
+    expect(agent.inner.liveTunnelCount()==0U && controller.automaticRecoveryPending(),
+        "attempt refusal retained a tunnel or lost the owner's retry");
     clock.advance(10s);controller.pollHealth();controller.onNetworkChanged();expectGuardNeverReleased(agent.inner);
+    expect(controller.automaticRecoveryPending() && agent.inner.liveTunnelCount()==0U,
+        "automatic recovery bypassed the attempt gate or lost intent");
+    allowed=true;
+    transition=false;
+    agent.afterPrepare={};
+    clock.advance(20s);controller.pollHealth();expectState(controller,ConnectionState::Online);
     controller.disconnect();expect(!agent.inner.isKillSwitchEnabled(),"explicit Stop ignored source guard release");
 
     FakeMultiTunnelAgent disconnectedAgent;
@@ -1294,13 +1363,14 @@ void protectedVetoKeepsHealthyObservationWithoutStartingReserve()
 
     agent.scriptHealth("candidate-primary", HealthSnapshot::hardFailureSample());
     controller.pollHealth();
-    expectState(controller, ConnectionState::Disconnected);
-    expectProtection(controller, ProtectionState::Unprotected);
+    expectState(controller, ConnectionState::OfflineProtected);
+    expectProtection(controller, ProtectionState::DegradedProtected);
     expect(
         controller.activeCandidate() == nullptr && agent.liveTunnelCount() == 0U &&
             engineOperationCount(agent.events()) == starts,
         "restricted failed active remained online or started a replacement");
-    expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+    expect(controller.automaticRecoveryPending(), "policy veto retired Connected intent");
+    expectGuardNeverReleased(agent);
 }
 
 void protectedVetoBlocksReadyPreparingUnavailableAndCoolingReserves()
@@ -1327,21 +1397,22 @@ void protectedVetoBlocksReadyPreparingUnavailableAndCoolingReserves()
         restricted = true;
         clock.advance(1s);
         controller.onHealthSample(HealthSnapshot::hardFailureSample());
-        expectState(controller, ConnectionState::Disconnected);
+        expectState(controller, ConnectionState::OfflineProtected);
         expect(
             controller.activeCandidate() == nullptr && agent.liveTunnelCount() == 0U &&
                 engineOperationCount(agent.events()) == starts,
             "restricted failed path promoted/prepared a reserve or stayed active");
-        expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
-        controller.retry();
-        controller.onNetworkChanged();
-        expectState(controller, ConnectionState::Disconnected);
+        expectGuardNeverReleased(agent);
+        clock.advance(3s);
+        controller.pollHealth();
+        expectState(controller, ConnectionState::OfflineProtected);
         expect(engineOperationCount(agent.events()) == starts,
-            "restricted retry/network change started an engine");
-        expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+            "restricted automatic retry started an engine");
+        expect(controller.automaticRecoveryPending(), "restricted retry lost Connected intent");
+        expectGuardNeverReleased(agent);
 
         restricted = false;
-        controller.retry();
+        clock.advance(6s);
         controller.pollHealth();
         expectState(controller, ConnectionState::Online);
         restricted = true;
@@ -1352,7 +1423,7 @@ void protectedVetoBlocksReadyPreparingUnavailableAndCoolingReserves()
     }
 }
 
-void protectedVetoReleasesAfterScopedNetworkFailure()
+void protectedVetoRetainsAfterScopedNetworkFailure()
 {
     for (const bool failRestore : {false, true}) {
         FakeClock clock;
@@ -1368,11 +1439,12 @@ void protectedVetoReleasesAfterScopedNetworkFailure()
         restricted = true;
         store.failLoad = failRestore;
         controller.onNetworkChanged(std::string(64U, 'b'));
-        expectState(controller, ConnectionState::Disconnected);
+        expectState(controller, ConnectionState::OfflineProtected);
         expect(agent.liveTunnelCount() == 0U &&
                 engineOperationCount(agent.events()) == starts,
             "restricted network restore started an engine or retained a dead path");
-        expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+        expect(controller.automaticRecoveryPending(), "restricted network change lost Connected intent");
+        expectGuardNeverReleased(agent);
         controller.disconnect();
         expectState(controller, ConnectionState::Disconnected);
         expect(!agent.isKillSwitchEnabled(), "explicit network failure stop retained guard");
@@ -1401,11 +1473,13 @@ void protectedVetoExceptionsFailClosedAndUserStopStillReleases()
     controller.pollHealth();
     expectState(controller, ConnectionState::Online);
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
-    controller.retry();
-    expectState(controller, ConnectionState::Disconnected);
+    clock.advance(3s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(engineOperationCount(agent.events()) == starts,
         "throwing protected veto allowed a replacement or retry");
-    expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+    expect(controller.automaticRecoveryPending(), "throwing veto retired Connected intent");
+    expectGuardNeverReleased(agent);
     controller.disconnect();
     expectState(controller, ConnectionState::Disconnected);
     expect(!agent.isKillSwitchEnabled(), "throwing policy prevented explicit stop");
@@ -1463,11 +1537,12 @@ void protectedVetoImmediatelyBeforePromotionPreventsHandover()
         }
     });
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(agent.liveTunnelCount() == 0U &&
             engineOperationCount(agent.events()) == starts,
         "promotion-time veto handed over or retained a failed path");
-    expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+    expect(controller.automaticRecoveryPending(), "promotion-time policy veto retired Connected intent");
+    expectGuardNeverReleased(agent);
 }
 
 void protectedReplacementVetoUsesFreshOldPathHealth()
@@ -1489,7 +1564,7 @@ void protectedReplacementVetoUsesFreshOldPathHealth()
         agent.afterPrepare = [&] { restricted = true; };
         controller.onHealthSample(HealthSnapshot::hardFailureSample());
         expectState(controller, oldHealthy ? ConnectionState::Online
-            : ConnectionState::Disconnected);
+            : ConnectionState::OfflineProtected);
         expect(agent.inner.liveTunnelCount() == (oldHealthy ? 1U : 0U),
             "replacement veto lost a healthy old path or retained an unhealthy one");
         expect(std::find(agent.inner.events().begin(), agent.inner.events().end(),
@@ -1503,8 +1578,9 @@ void protectedReplacementVetoUsesFreshOldPathHealth()
             expect(controller.activeCandidate() == nullptr,
                 "unhealthy old path remained the active candidate");
         }
-        if (oldHealthy) expectGuardNeverReleased(agent.inner);
-        else expect(!agent.inner.isKillSwitchEnabled(), "failed restricted replacement blocked internet");
+        expectGuardNeverReleased(agent.inner);
+        expect(controller.automaticRecoveryPending() != oldHealthy,
+            "replacement veto lost retry intent for the failed path or retried a working path");
         controller.disconnect();
         expectState(controller, ConnectionState::Disconnected);
     }
@@ -1821,33 +1897,19 @@ void persistedCooldownSurvivesControllerRestart()
         store,
         sessionTime);
 
-    // Automatic reconnects (here: the network coming back) honour the
-    // restored cooldown. A user's connect() would clear it on purpose, see
-    // userConnectClearsCandidateCooldown.
-    const auto automaticReconnect = [&] {
-        restartedAdapter.enableKillSwitch();
-        restarted.waitForNetwork();
-        expectState(
-            restarted, ConnectionState::OfflineProtected);
-        restarted.onNetworkChanged(context.networkScopeId);
-    };
-    automaticReconnect();
-    expectState(
-        restarted, ConnectionState::Disconnected);
-    expect(
-        !attempted(restartedAgent, "candidate-primary"),
-        "restart bypassed the restored cooldown");
-
-    restartedClock.advance(239s);
-    automaticReconnect();
-    expectState(
-        restarted, ConnectionState::Disconnected);
-
-    restartedClock.advance(1s);
-    automaticReconnect();
+    const auto persisted = store.load(context);
+    expect(persisted.state && persisted.state->candidateCooldowns.size() == 1U &&
+        persisted.state->candidateCooldowns.front().remainingSeconds == 300U,
+        "restart failed to preserve the signed candidate cooldown as an advisory record");
+    restartedAdapter.enableKillSwitch();
+    restarted.waitForNetwork();
+    expectState(restarted, ConnectionState::OfflineProtected);
+    restarted.onNetworkChanged(context.networkScopeId);
     expectState(restarted, ConnectionState::Connecting);
     restarted.pollHealth();
     expectState(restarted, ConnectionState::Online);
+    expect(attempted(restartedAgent, "candidate-primary"),
+        "the only recovery route was suppressed by its persisted cooldown");
 }
 
 void switchBudgetAndLastGoodSurviveRestart()
@@ -2345,13 +2407,13 @@ void unavailableNetworkRetainsOnlyProtectedIntent()
     connectAndObserveOnline(controller);
 
     controller.onNetworkUnavailable();
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(
         controller.activeCandidate() == nullptr,
         "unavailable network retained an active candidate");
     expect(
-        !agent.isKillSwitchEnabled(),
-        "unavailable network left the Normal-mode internet blocked");
+        agent.isKillSwitchEnabled() && controller.automaticRecoveryPending(),
+        "unavailable network released protection or lost Connected intent");
 
     controller.onNetworkChanged(context.networkScopeId);
     expectState(controller, ConnectionState::Connecting);
@@ -3114,6 +3176,8 @@ void stopDuringReservePathStateSuppressesNextHealthRead()
     controller.onHealthSample(HealthSnapshot::online());
     expect(stopDelivered && agent.healthReads == readsAtStop,
         "Stop delivered during reserve pathState allowed the next health IPC");
+    // The controller call unwound. The app can now dispatch the user's Stop.
+    controller.disconnect();
     expect(controller.state() == ConnectionState::Disconnected &&
             !controller.standbyTunnelHandle() && !agent.activeTunnel() &&
             agent.inner.liveTunnelCount() == 0U && !agent.isKillSwitchEnabled() &&
@@ -3473,6 +3537,34 @@ void standbyPrepareFailureRetriesAnotherEntryAfterBackoff()
     expectGuardNeverReleased(agent.inner);
 }
 
+void supersededStandbyRebuildsWithoutFailureBackoff()
+{
+    FakeClock clock;
+    FakeMultiTunnelAgent agent;
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    connectAndObserveOnline(controller);
+    expect(controller.standbyState() == StandbyState::Ready, "reserve fixture is not Ready");
+    const auto primary = agent.activeTunnel();
+    const auto retiredReserve = controller.standbyTunnelHandle();
+
+    // The agent has staged a new manifest before the GUI applies its refresh.
+    auto superseded = HealthSnapshot::hardFailureSample();
+    superseded.errorCode = "standby_profile_superseded";
+    agent.scriptHealth("candidate-standby", superseded);
+    controller.pollHealth();
+    expect(controller.standbyState() == StandbyState::Preparing &&
+        controller.standbyUnavailableReason() == StandbyUnavailableReason::None &&
+        agent.liveTunnelCount() == 1U,
+        "planned reserve retirement surfaced as a failed reserve");
+
+    // The replacement owns a healthy instance of the same candidate.
+    agent.scriptHealth("candidate-standby", HealthSnapshot::online());
+    controller.pollHealth();
+    expect(controller.standbyState() == StandbyState::Ready && agent.liveTunnelCount() == 2U &&
+        agent.activeTunnel() == primary && controller.standbyTunnelHandle() != retiredReserve,
+        "planned reserve retirement spent failure backoff or disturbed the primary");
+}
+
 void standbyPrepareFailureRetriesOnlyEntryAfterCooldown()
 {
     FakeClock clock;
@@ -3496,6 +3588,30 @@ void standbyPrepareFailureRetriesOnlyEntryAfterCooldown()
             controller.standbyCandidate() &&
             controller.standbyCandidate()->id == "candidate-standby",
         "sole reserve candidate stayed Unavailable after cooldown expired");
+    expectGuardNeverReleased(agent);
+}
+
+void standbyCooldownExpiresDuringUnknownPrimaryTelemetry()
+{
+    FakeClock clock;
+    FakeMultiTunnelAgent agent;
+    agent.scriptStandbyPrepareFailures("candidate-standby", {"network_guard_failure"});
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    connectAndObserveOnline(controller);
+    const auto operations = engineOperationCount(agent.events());
+    const HealthSnapshot unknown{.telemetryAvailable = false};
+    clock.advance(299s);
+    agent.scriptHealth("candidate-primary", unknown);
+    controller.pollHealth();
+    expect(engineOperationCount(agent.events()) == operations,
+        "unknown primary telemetry bypassed standby cooldown");
+    clock.advance(1s);
+    agent.scriptHealth("candidate-primary", unknown);
+    controller.pollHealth();
+    expect(controller.state() == ConnectionState::Online &&
+            controller.standbyState() == StandbyState::Ready &&
+            agent.liveTunnelCount() == 2U,
+        "expired reserve cooldown was stranded by unknown primary telemetry");
     expectGuardNeverReleased(agent);
 }
 
@@ -3851,6 +3967,8 @@ void stopBeforeReservePreparePreventsBackgroundRetry()
         };
         controller.connect();
         controller.pollHealth();
+        // The app dispatches the queued explicit Stop after the native call unwinds.
+        controller.disconnect();
         expectState(controller, ConnectionState::Disconnected);
         expect(controller.standbyState() == StandbyState::Unavailable &&
                 agent.inner.liveTunnelCount() == 0U && !agent.isKillSwitchEnabled() &&
@@ -3919,6 +4037,68 @@ void hardFailurePromotesReadyStandbyWithoutDwell()
         "promotion kept stale active health counters");
 }
 
+void ownerStopDuringReadyReserveCheckFencesFailover()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    bool ownerStop = false;
+    controller.setServiceOwnerStopProbe([&] { return ownerStop; });
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyState() == StandbyState::Ready, "reserve was not ready");
+    const auto events = agent.inner.events();
+    agent.afterPathState = [&](auto handle) {
+        if (handle == *reserve) ownerStop = true;
+    };
+    controller.onHealthSample(HealthSnapshot::hardFailureSample());
+    clock.advance(30s);
+    controller.pollHealth();
+    controller.onNetworkUnavailable();
+    expect(ownerStop && agent.inner.events() == events &&
+        controller.state() != ConnectionState::OfflineProtected && !controller.automaticRecoveryPending(),
+        "a reserve read returning after owner Stop promoted, disconnected or restarted a tunnel");
+}
+
+void refreshedPlanReplenishesAndPromotesWithoutRestartingPrimary()
+{
+    for (const bool removePrimary : {false, true}) {
+        FakeClock clock;
+        FakeMultiTunnelAgent agent;
+        const auto policy = fastPolicy();
+        auto plan = standbyCandidates();
+        FailoverController controller(plan, policy, agent, clock);
+        controller.connect();
+        controller.onHealthSample(HealthSnapshot::online());
+        const auto active = agent.activeTunnel();
+        const auto reserve = controller.standbyTunnelHandle();
+        const auto generation = controller.activeGeneration();
+        expect(active && reserve && controller.standbyState() == StandbyState::Ready,
+            "generation 24 did not establish both roles");
+
+        const auto primary = *controller.activeCandidate();
+        auto freshReserve = *controller.standbyCandidate();
+        freshReserve.id = "candidate-new-reserve";
+        plan.clear();
+        if (!removePrimary) plan.push_back(primary);
+        plan.push_back(freshReserve);
+        controller.refreshConnectedPlan(plan, policy, 25U, std::nullopt, std::nullopt);
+        expect(controller.activeCandidate() && controller.activeCandidate()->id == primary.id &&
+            agent.activeTunnel() == active && controller.activeGeneration() == generation &&
+            controller.standbyCandidate() && controller.standbyCandidate()->id == freshReserve.id &&
+            controller.standbyState() == StandbyState::Ready && controller.standbyTunnelHandle() != reserve,
+            "refresh did not preserve the primary and replenish the old reserve with the new roster");
+        expect(controller.eligibleCandidateCount() == plan.size(),
+            "removed primary remained eligible for a new connection");
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        expectState(controller, ConnectionState::Online);
+        expect(controller.activeCandidate() && controller.activeCandidate()->id == freshReserve.id &&
+            controller.activeGeneration() == generation + 1U,
+            "generation 25 reserve did not promote after primary failure");
+    }
+}
+
 void promotedStandbyUsesNativeReadinessWithoutEgressProof()
 {
     FakeClock clock;
@@ -3927,7 +4107,6 @@ void promotedStandbyUsesNativeReadinessWithoutEgressProof()
         auto unproven = HealthSnapshot::online();
         unproven.dnsHealthy = false;
         unproven.egressProbeHealthy = false;
-        unproven.egressCheckFailed = true;
         agent.inner.scriptHealth("candidate-standby", unproven);
     };
     auto policy = fastPolicy();
@@ -4000,10 +4179,11 @@ void promotedPathWithoutPublicProofRetainsNativeAndUnknownEvidence()
         dead.errorCode = "engine_exited";
         agent.inner.scriptHealth("candidate-standby", dead);
         controller.pollHealth();
-        expectState(controller, ConnectionState::Disconnected);
-        expect(!agent.isKillSwitchEnabled() && !agent.inner.activeTunnel() &&
+        expectState(controller, ConnectionState::OfflineProtected);
+        expect(agent.isKillSwitchEnabled() && !agent.inner.activeTunnel() &&
                 controller.automaticRecoveryPending(),
             "genuine death after promotion did not retain bounded automatic recovery");
+        expectGuardNeverReleased(agent.inner);
         controller.disconnect();
         clock.advance(30s);
         controller.pollHealth();
@@ -4516,9 +4696,10 @@ void peerStallFailedReplacementCannotRestoreHistoricalOnline()
     FailoverController controller(candidates(), fastPolicy(), agent, clock);
     connectAndObserveOnline(controller);
     sustainedPeerDemand(controller, agent, clock);
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(!controller.activeCandidate() && !agent.activeTunnel(), "known-dead historical Online survived");
-    expect(!agent.isKillSwitchEnabled(), "failed replacement blocked internet");
+    expect(controller.automaticRecoveryPending(), "failed replacement lost Connected intent");
+    expectGuardNeverReleased(agent);
     controller.disconnect();
     expect(!agent.isKillSwitchEnabled(), "explicit Stop failed to release after peer stall");
 }
@@ -4550,19 +4731,27 @@ void peerStallReadyRollbackCannotRestoreHistoricalOnline()
     FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
     connectAndObserveOnline(controller);
     sustainedPeerDemand(controller, agent, clock);
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(!agent.activeTunnel(), "failed standby rollback retained known-dead primary");
-    expect(!agent.isKillSwitchEnabled(), "failed rollback blocked internet");
+    expect(controller.automaticRecoveryPending(), "failed rollback lost Connected intent");
+    expectGuardNeverReleased(agent);
 }
 
 void automaticReadyPromotionHonoursBudgetAndPolicyVeto()
 {
-    for (const bool peerStall : {false, true}) for (const bool expired : {false, true}) {
+    for (const bool peerStall : {false, true}) for (const bool expired : {false, true})
+    for (const bool proven : {false, true}) {
         FakeClock clock; FakeMultiTunnelAgent agent;
         auto policy = fastPolicy(); policy.maxAutomaticSwitches = 1U;
         auto plan = standbyCandidates();
         plan.push_back({.id = "candidate-third", .entryCode = "fourth",
             .protocol = "wg_adaptive", .priority = 950, .faultDomain = "fourth/rack-d"});
+        if (proven) {
+            auto proof = HealthSnapshot::online();
+            proof.probeFresh = true;
+            proof.probeAgeMilliseconds = 0U;
+            agent.scriptHealth(plan.back().id, proof);
+        }
         FailoverController controller(plan, policy, agent, clock);
         connectAndObserveOnline(controller);
         controller.onHealthSample(HealthSnapshot::hardFailureSample());
@@ -4576,15 +4765,16 @@ void automaticReadyPromotionHonoursBudgetAndPolicyVeto()
                 controller.onHealthSample(onlineTraffic(100U, 100U + step * 256U));
             }
         } else controller.onHealthSample(HealthSnapshot::hardFailureSample());
-        if (expired) {
+        if (expired || proven) {
             expect(eventIndex(agent.events(), "promote:candidate-third") < agent.events().size(),
-                "expired switch window prevented allowed promotion");
+                "expired switch window or fresh egress proof did not permit restorative promotion");
             expectState(controller, ConnectionState::Online);
         } else {
             expect(std::find(agent.events().begin(), agent.events().end(), "promote:candidate-third") == agent.events().end(),
                 "ready promotion bypassed exhausted switch budget");
-            expectState(controller, ConnectionState::Disconnected);
-            expect(!agent.isKillSwitchEnabled(), "exhausted budget blocked internet");
+            expectState(controller, ConnectionState::OfflineProtected);
+            expect(controller.automaticRecoveryPending(), "exhausted budget lost Connected intent");
+            expectGuardNeverReleased(agent);
         }
     }
     FakeClock clock; FakeMultiTunnelAgent agent;
@@ -4592,10 +4782,11 @@ void automaticReadyPromotionHonoursBudgetAndPolicyVeto()
     connectAndObserveOnline(controller);
     controller.setProtectedAttemptVeto([] { return true; });
     sustainedPeerDemand(controller, agent, clock);
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(std::find(agent.events().begin(), agent.events().end(), "promote:candidate-standby") == agent.events().end(),
         "signed policy veto allowed peer-stall promotion");
-    expect(!agent.isKillSwitchEnabled(), "failed restricted path blocked internet");
+    expect(controller.automaticRecoveryPending(), "peer-stall policy veto lost Connected intent");
+    expectGuardNeverReleased(agent);
 }
 
 void promotionProtectedTerminalBeatsOldActiveRetained()
@@ -4615,16 +4806,15 @@ void promotionProtectedTerminalBeatsOldActiveRetained()
     controller.onHealthSample(HealthSnapshot::online());
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
 
-    expectState(controller, ConnectionState::Disconnected);
+    expectState(controller, ConnectionState::OfflineProtected);
     expect(
         controller.activeCandidate() == nullptr,
         "protected terminal promotion failure kept false old active");
     expect(
         controller.standbyState() == StandbyState::Failed,
         "protected terminal promotion failure was not recorded");
-    expect(
-        !agent.isKillSwitchEnabled(),
-        "failed terminal promotion blocked internet");
+    expect(controller.automaticRecoveryPending(), "terminal promotion failure lost Connected intent");
+    expectGuardNeverReleased(agent);
 }
 
 void promotionRollbackKeepsOldActiveOnlyWhenReported()
@@ -4836,7 +5026,7 @@ void nonWireGuardTargetFallsBackToBreakBeforeMake()
         "non-WireGuard target was prepared concurrently with active WG");
 }
 
-void signedWireGuardSameEntryTargetFallsBackToBreakBeforeMake()
+void signedWireGuardSameEntryTargetWaitsForCooldown()
 {
     FakeClock clock;
     FakeMultiTunnelAgent agent;
@@ -4862,19 +5052,16 @@ void signedWireGuardSameEntryTargetFallsBackToBreakBeforeMake()
 
     controller.connect();
     controller.onHealthSample(HealthSnapshot::online());
+    agent.scriptHealth("candidate-primary", HealthSnapshot::hardFailureSample());
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
 
-    expect(
-        controller.activeCandidate() != nullptr &&
-            controller.activeCandidate()->id == "candidate-same-entry",
-        "same-entry signed WireGuard target did not connect");
-    expect(
-        eventIndex(agent.events(), "destroy:candidate-primary") <
-            eventIndex(agent.events(), "prepare:candidate-same-entry"),
-        "same-entry signed WireGuard target used concurrent replacement");
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(controller.automaticRecoveryPending() &&
+        std::ranges::find(agent.events(), "prepare:candidate-same-entry") == agent.events().end(),
+        "same-entry WireGuard candidate bypassed the failed entry's cooldown");
 }
 
-void signedWireGuardSameFaultDomainTargetFallsBackToBreakBeforeMake()
+void signedWireGuardSameFaultDomainTargetWaitsForCooldown()
 {
     FakeClock clock;
     FakeMultiTunnelAgent agent;
@@ -4900,16 +5087,13 @@ void signedWireGuardSameFaultDomainTargetFallsBackToBreakBeforeMake()
 
     controller.connect();
     controller.onHealthSample(HealthSnapshot::online());
+    agent.scriptHealth("candidate-primary", HealthSnapshot::hardFailureSample());
     controller.onHealthSample(HealthSnapshot::hardFailureSample());
 
-    expect(
-        controller.activeCandidate() != nullptr &&
-            controller.activeCandidate()->id == "candidate-same-domain",
-        "same-domain signed WireGuard target did not connect");
-    expect(
-        eventIndex(agent.events(), "destroy:candidate-primary") <
-            eventIndex(agent.events(), "prepare:candidate-same-domain"),
-        "same-domain signed WireGuard target used concurrent replacement");
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(controller.automaticRecoveryPending() &&
+        std::ranges::find(agent.events(), "prepare:candidate-same-domain") == agent.events().end(),
+        "same-domain WireGuard candidate bypassed the failed fault domain's cooldown");
 }
 
 void txStallDetectorResetsOnSampleGap()
@@ -5028,7 +5212,7 @@ void serviceOwnedCleanupRetainsPrimaryAndRequiresFreshSample()
     expectState(controller, ConnectionState::Online);
 
     controller.onNetworkUnavailable();
-    expect(controller.automaticRecoveryPending() && !agent.isKillSwitchEnabled(),
+    expect(controller.automaticRecoveryPending() && agent.isKillSwitchEnabled(),
         "retained recovered primary lost its existing reconnect intent");
     controller.onNetworkChanged();
     controller.pollHealth();
@@ -5170,7 +5354,7 @@ void machineRefusalDoesNotCoolCandidatesAndRecovers()
     }
 }
 
-void foreignVpnPrepareRefusalRequiresANewUserRequest()
+void foreignVpnPrepareRefusalRecoversWhenAdmissionReturns()
 {
     for (const auto* code : {"foreign_vpn_full_tunnel",
         "foreign_vpn_transport_unsupported", "foreign_vpn_transport_untrusted",
@@ -5188,9 +5372,10 @@ void foreignVpnPrepareRefusalRequiresANewUserRequest()
 
         controller.connect();
         expectState(controller, ConnectionState::Disconnected);
-        expect(!agent.isKillSwitchEnabled() && !controller.automaticRecoveryPending() &&
+        const bool consentWithdrawn = std::string_view{code}.starts_with("mobile_consent_");
+        expect(!agent.isKillSwitchEnabled() && controller.automaticRecoveryPending() != consentWithdrawn &&
                 controller.lastErrorCode() == code,
-            "foreign VPN refusal kept a Normal block, retry or lost its fixed reason");
+            "initial refusal lost its reason, retained a Normal block or misclassified intent");
         expect(connectsSince(agent, 0U) == std::vector<std::string>{"candidate-primary"} &&
                 controller.requestAttempts() == 1U,
             "foreign VPN refusal cycled candidates or protocols");
@@ -5198,7 +5383,9 @@ void foreignVpnPrepareRefusalRequiresANewUserRequest()
         expect(!saved.state || saved.state->candidateCooldowns.empty(),
             "foreign VPN refusal persisted candidate blame");
 
-        clock.advance(10min);
+        bool admitted = false;
+        controller.setAttemptGate([&] { return admitted; });
+        clock.advance(3s);
         controller.pollHealth();
         controller.onNetworkChanged(persistentContext('b').networkScopeId);
         controller.onNetworkUnavailable();
@@ -5207,17 +5394,19 @@ void foreignVpnPrepareRefusalRequiresANewUserRequest()
         controller.pollHealth();
         expectState(controller, ConnectionState::Disconnected);
         expect(connectsSince(agent, 0U) == std::vector<std::string>{"candidate-primary"} &&
-                !controller.automaticRecoveryPending() && controller.lastErrorCode() == code,
-            "clock or network notifications revived a refused foreign VPN request");
+                controller.automaticRecoveryPending() != consentWithdrawn &&
+                controller.lastErrorCode() == code,
+            "clock or network notifications bypassed admission or retired retained intent");
 
-        // The fake's actual negative result is consumed. A new user action
-        // models turning the foreign VPN off and explicitly pressing Connect.
-        controller.connect();
+        // OS consent denial or revocation is an explicit user action.
+        admitted = true;
+        if (consentWithdrawn) controller.connect();
+        else clock.advance(20s);
         controller.pollHealth();
         expectState(controller, ConnectionState::Online);
         expect(connectsSince(agent, 0U) == std::vector<std::string>{
                 "candidate-primary", "candidate-primary"} && controller.lastErrorCode().empty(),
-            "new user Connect could not recover after the foreign VPN was removed");
+            "current intent could not recover when admission returned");
     }
 }
 
@@ -5236,7 +5425,7 @@ void mobileMachineHealthNeverCoolsTheActiveCandidate()
         auto refused = HealthSnapshot::hardFailureSample();
         refused.errorCode = code;
         controller.onHealthSample(refused);
-        expectState(controller, ConnectionState::Disconnected);
+        expectState(controller, ConnectionState::OfflineProtected);
         const bool consentEnded = refused.errorCode == "mobile_consent_denied" ||
             refused.errorCode == "mobile_consent_revoked";
         expect(controller.lastErrorCode() == code &&
@@ -5249,7 +5438,7 @@ void mobileMachineHealthNeverCoolsTheActiveCandidate()
     }
 }
 
-void foreignVpnRefusalStopsActiveAndStandbyRequests()
+void foreignVpnRefusalKeepsEstablishedRecoveryProtected()
 {
     for (const int scenario : {0, 1, 2, 3}) {
         FakeClock clock;
@@ -5259,6 +5448,8 @@ void foreignVpnRefusalStopsActiveAndStandbyRequests()
                 "foreign_vpn_transport_untrusted"});
         }
         FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+        bool foreignPresent = false;
+        controller.setAttemptGate([&] { return !foreignPresent; });
         controller.connect();
         controller.pollHealth();
         const auto starts = engineOperationCount(agent.events());
@@ -5282,12 +5473,15 @@ void foreignVpnRefusalStopsActiveAndStandbyRequests()
                 });
                 agent.scriptHealth("candidate-primary", HealthSnapshot::hardFailureSample());
             }
+            foreignPresent = true;
             controller.pollHealth();
         }
-        expectState(controller, ConnectionState::Disconnected);
-        expect(!agent.isKillSwitchEnabled() && agent.liveTunnelCount() == 0U &&
-                controller.activeCandidate() == nullptr && !controller.automaticRecoveryPending(),
-            "foreign VPN refusal retained a path, Normal block or automatic retry");
+        foreignPresent = true;
+        expectState(controller, ConnectionState::OfflineProtected);
+        expect(agent.liveTunnelCount() == 0U && controller.activeCandidate() == nullptr &&
+                controller.automaticRecoveryPending(),
+            "foreign VPN refusal retained a path or retired Connected intent");
+        expectGuardNeverReleased(agent);
         expect(controller.lastErrorCode() == (scenario == 2
                 ? "foreign_vpn_transport_untrusted" : "foreign_vpn_full_tunnel"),
             "active/reserve refusal lost the fixed foreign VPN reason");
@@ -5295,20 +5489,23 @@ void foreignVpnRefusalStopsActiveAndStandbyRequests()
             "foreign VPN observation promoted a reserve or prepared another candidate");
 
         const auto settledStarts = engineOperationCount(agent.events());
-        clock.advance(10min);
+        clock.advance(3s);
         controller.pollHealth();
         controller.onNetworkUnavailable();
         controller.onNetworkChanged(std::string(64U, 'b'));
         controller.pollHealth();
         expect(engineOperationCount(agent.events()) == settledStarts &&
-                !controller.automaticRecoveryPending(),
-            "foreign VPN reserve/health refusal restarted after clock or network change");
+                controller.automaticRecoveryPending(),
+            "foreign VPN reserve/health refusal bypassed the veto or lost retry intent");
+        expectGuardNeverReleased(agent);
 
         agent.scriptHealth("candidate-primary", HealthSnapshot::online());
         agent.scriptHealth("candidate-standby", HealthSnapshot::online());
-        controller.retry();
+        foreignPresent = false;
+        clock.advance(30s);
         controller.pollHealth();
         expectState(controller, ConnectionState::Online);
+        expectGuardNeverReleased(agent);
     }
 }
 
@@ -5358,8 +5555,8 @@ void automaticRecoveryIsBoundedAndExplicitStopCancelsIt()
     }
     expectState(controller, ConnectionState::Online);
     controller.onNetworkUnavailable();
-    expect(!agent.isKillSwitchEnabled() && controller.automaticRecoveryPending(),
-        "network loss left a Normal-mode block behind");
+    expect(agent.isKillSwitchEnabled() && controller.automaticRecoveryPending(),
+        "network loss released protection or retired Connected intent");
     controller.disconnect();
     const auto events = agent.events().size();
     clock.advance(10min);
@@ -5410,6 +5607,64 @@ void initialAttemptsDiversifyProtocolAndEntry()
         "initial attempts did not cover TCP before more independent UDP entries");
     expect(controller.automaticSwitchesInWindow() == 0U && !agent.isKillSwitchEnabled(),
         "failed initial paths spent successful-switch budget or blocked internet");
+}
+
+void applicationPolicyPrefersWireGuardAndRetainsSupportedFallback()
+{
+    const std::vector<Candidate> plan{
+        {.id="awg", .entryCode="a", .protocol="amneziawg", .priority=0},
+        {.id="xray", .entryCode="b", .protocol="xray_client", .priority=1},
+        {.id="wg-primary", .entryCode="c", .protocol="wg_adaptive", .priority=2},
+        {.id="wg-reserve", .entryCode="d", .protocol="wg_adaptive", .priority=3}};
+    const auto appPolicyPreference = [](const Candidate& candidate) {
+        if (candidate.protocol == "wg_adaptive") return CandidatePreference::Preferred;
+        return candidate.protocol == "amneziawg" ? CandidatePreference::Incompatible
+            : CandidatePreference::Normal;
+    };
+
+    FakeClock clock;
+    DedicatedStandbyAgent noPolicy;
+    FailoverController unfiltered(plan, fastPolicy(), noPolicy, clock);
+    unfiltered.connect();
+    expect(unfiltered.activeCandidate() && unfiltered.activeCandidate()->id == "awg",
+        "inactive application policy changed the signed protocol order");
+
+    DedicatedStandbyAgent withPolicy;
+    withPolicy.preference = appPolicyPreference;
+    withPolicy.inner.scriptPrepareFailures("wg-primary", {"unreachable"});
+    withPolicy.inner.scriptPrepareFailures("wg-reserve", {"unreachable"});
+    FailoverController filtered(plan, fastPolicy(), withPolicy, clock);
+    filtered.connect();
+    std::vector<std::string> attempts;
+    for (const auto& event : withPolicy.inner.events()) {
+        if (event.starts_with("prepare:") || event.starts_with("prepare-failed:"))
+            attempts.push_back(event);
+    }
+    expect(attempts == std::vector<std::string>{"prepare-failed:wg-primary",
+        "prepare-failed:wg-reserve", "prepare:xray"},
+        "application policy did not choose available WireGuard candidates before supported Xray fallback");
+
+    DedicatedStandbyAgent unavailable;
+    unavailable.preference = appPolicyPreference;
+    unavailable.inner.scriptPrepareFailures("wg-primary", {"wireguard_unreachable"});
+    unavailable.inner.scriptPrepareFailures("xray", {"xray_unreachable"});
+    FailoverController exhausted(plan, fastPolicy(), unavailable, clock);
+    expect(exhausted.setEligibleCandidateIds({"awg", "wg-primary", "xray"}),
+        "mixed plan was rejected by fixture setup");
+    exhausted.connect();
+    expect(exhausted.lastErrorCode() == "xray_unreachable" &&
+        std::ranges::find(unavailable.inner.events(), "prepare:awg") == unavailable.inner.events().end(),
+        "exhausting eligible app-capable candidates tried incompatible AWG");
+
+    DedicatedStandbyAgent pinned;
+    pinned.preference = appPolicyPreference;
+    pinned.inner.scriptPrepareFailures("awg", {"application_split_amneziawg_unsupported"});
+    FailoverController incompatibleOnly(plan, fastPolicy(), pinned, clock);
+    expect(incompatibleOnly.setEligibleCandidateIds({"awg"}), "AWG-only plan was rejected by fixture setup");
+    incompatibleOnly.connect();
+    expect(incompatibleOnly.lastErrorCode() == "application_split_amneziawg_unsupported" &&
+        !incompatibleOnly.activeCandidate() && incompatibleOnly.automaticRecoveryPending(),
+        "AWG-only plan hid its policy refusal, connected outside its pin or retired intent");
 }
 
 void unknownHealthDoesNotInventReadinessOrTriggerFailover()
@@ -5486,8 +5741,8 @@ void networkChangeReconnectsWithoutStateStoreAndLossRetriesWithoutEvent()
         "meaningful underlay change required a persistent state store to reconnect");
     controller.pollHealth();
     controller.onNetworkUnavailable();
-    expect(!agent.isKillSwitchEnabled() && controller.lastErrorCode() == "network_unavailable",
-        "underlay loss retained Normal protection or lost the reason");
+    expect(agent.isKillSwitchEnabled() && controller.lastErrorCode() == "network_unavailable",
+        "underlay loss released protection or lost the reason");
     clock.advance(3s);
     controller.pollHealth();
     expectState(controller, ConnectionState::Online);
@@ -5511,13 +5766,13 @@ void newPersistentNetworkBypassesOldBackoffButHonorsStop()
         agent.scriptConnectResults("candidate-primary", std::vector<AgentConnectResult>(5U,
             AgentConnectResult::failure("unreachable")));
         controller.onNetworkUnavailable();
-        for (const auto delay : {3s, 6s, 12s, 24s}) {
+        for (const auto delay : {3s, 6s, 12s, 20s}) {
             clock.advance(delay);
             controller.pollHealth();
         }
-        expectState(controller, ConnectionState::Disconnected);
-        expect(controller.automaticRecoveryPending() && !agent.isKillSwitchEnabled(),
-            "persistent-scope fixture did not retain Normal reconnect intent at thirty-second backoff");
+        expectState(controller, ConnectionState::OfflineProtected);
+        expect(controller.automaticRecoveryPending() && agent.isKillSwitchEnabled(),
+            "persistent-scope fixture did not retain protection and retry intent at capped backoff");
         if (stopped) controller.disconnect();
         const auto before = connectsSince(agent, 0U).size();
 
@@ -5533,7 +5788,7 @@ void newPersistentNetworkBypassesOldBackoffButHonorsStop()
                 "new network restored reconnect intent canceled by Stop");
         } else {
             // The immediate attempt on B also failed. Its next recovery must
-            // use B's fresh three-second delay, rather than A's thirty seconds.
+            // use B's fresh three-second delay, rather than A's capped backoff.
             expect(controller.automaticRecoveryPending(),
                 "new-network failure lost bounded recovery");
             clock.advance(2s);
@@ -5549,21 +5804,28 @@ void newPersistentNetworkBypassesOldBackoffButHonorsStop()
     }
 }
 
-void automaticRecoveryDelayNeverExceedsThirtySeconds()
+void retryDeadlineIncludesPreflightBeforeNativeConnect()
 {
-    FakeClock clock; FakeVpnAgent agent; SingleTunnelAgentAdapter adapter{agent};
-    auto policy = fastPolicy(); policy.candidateCooldown = 0s;
-    agent.scriptConnectResults("candidate-primary", std::vector<AgentConnectResult>(7U,
-        AgentConnectResult::failure("unreachable")));
-    FailoverController controller({candidates().front()}, policy, adapter, clock);
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    const auto candidate = candidates().front();
+    agent.inner.scriptPrepareFailures(candidate.id, std::vector<std::string>(7U, "unreachable"));
+    FailoverController controller({candidate}, fastPolicy(), agent, clock);
+    std::vector<MonotonicTimePoint> attempts;
+    agent.afterPrepare = [&] { attempts.push_back(clock.now()); };
+    controller.setRecoveryDecisionInterceptor([&] { clock.advance(2s); return false; });
     controller.connect();
-    for (const auto delay : {3s, 6s, 12s, 24s, 30s, 30s, 30s}) {
-        const auto before = connectsSince(agent, 0U).size();
-        clock.advance(delay - 1s); controller.pollHealth();
-        expect(connectsSince(agent, 0U).size() == before, "retry ran before its deadline");
-        clock.advance(1s); controller.pollHealth();
-        expect(connectsSince(agent, 0U).size() == before + 1U,
-            "background recovery exceeded its thirty-second cap");
+    for (const auto delay : {3s, 6s, 12s, 14s, 14s, 14s, 14s}) {
+        const auto before = attempts.size();
+        expect(controller.automaticRecoveryRemaining() == delay, "retry ignored elapsed preflight work");
+        clock.advance(delay - 1s);
+        controller.pollHealth();
+        expect(attempts.size() == before, "retry ran before its deadline");
+        clock.advance(2s); // polling may arrive one second after expiry
+        controller.pollHealth();
+        expect(attempts.size() == before + 1U &&
+            attempts[before] - attempts[before - 1U] <= 30s,
+            "retry deadline plus admission missed the actual native attempt bound");
     }
     expectState(controller, ConnectionState::Online);
 }
@@ -5627,7 +5889,7 @@ void diagnosticOutageWaitsForCurrentIndependentReserveProof()
         agent.inner.scriptHealth("candidate-standby", proof);
 
         for (int sample = 0; sample < 3; ++sample) {
-            clock.advance(120s);
+            clock.advance(legacyReply ? 120s : 1s);
             const auto reads = agent.healthReads;
             controller.onHealthSample(failed);
             expect(agent.healthReads == reads + 1U,
@@ -5648,7 +5910,8 @@ void diagnosticOutageWaitsForCurrentIndependentReserveProof()
         controller.onHealthSample(failed);
         expectState(controller, ConnectionState::Online);
         expect(controller.activeCandidate()->id == "candidate-standby" &&
-            controller.switchSequence() == 1U && controller.automaticSwitchesInWindow() == 0U &&
+            controller.switchSequence() == 1U &&
+            controller.automaticSwitchesInWindow() == (legacyReply ? 0U : 1U) &&
             controller.lastSwitchReason() == FailoverController::SwitchReason::ConfirmedProbeFailure,
             "a later fresh independent reserve proof did not permit bounded promotion");
         expect(!agent.genericPrepareWithActive,
@@ -5656,12 +5919,15 @@ void diagnosticOutageWaitsForCurrentIndependentReserveProof()
     }
 }
 
-void diagnosticOutageDoesNotLogRouteOperationsOrDestroyOwnedPaths()
+void diagnosticOutageLogsPeriodicHoldWithoutRouteOperations()
 {
     FakeClock clock;
     DedicatedStandbyAgent agent;
     FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
     connectAndObserveOnline(controller);
+    auto unproven = HealthSnapshot::online();
+    unproven.probeAgeMilliseconds = 46000U;
+    agent.inner.scriptHealth("candidate-standby", unproven);
     const auto active = agent.activeTunnel();
     const auto reserve = controller.standbyTunnelHandle();
     const auto generation = controller.activeGeneration();
@@ -5696,17 +5962,12 @@ void diagnosticOutageDoesNotLogRouteOperationsOrDestroyOwnedPaths()
         "private diagnostic capture did not start");
     // This positive control makes an empty or disabled capture fail the test.
     devour::diagnostics::record(devour::diagnostics::Event::ProcessStarted);
-    for (unsigned sample = 0U; sample != 12U; ++sample) {
-        clock.advance(120s);
-        auto native = onlineTraffic(100U, 100U + sample * 256U);
-        native.handshakeAgeBucket = 2U;
-        native.dnsHealthy = false;
-        native.egressProbeHealthy = false;
-        native.egressCheckFailed = true;
-        controller.onHealthSample(native);
-        expectState(controller, ConnectionState::Online);
+    for (unsigned sample = 0U; sample != 11U; ++sample) {
+        unproven.probeAgeMilliseconds = 46000U + sample * 1000U;
+        agent.inner.scriptHealth("candidate-standby", unproven);
         controller.onHealthSample(legacyEgressFailure());
         expectState(controller, ConnectionState::Online);
+        clock.advance(1s);
     }
     devour::diagnostics::stop();
     const auto status = devour::diagnostics::status();
@@ -5718,9 +5979,17 @@ void diagnosticOutageDoesNotLogRouteOperationsOrDestroyOwnedPaths()
         std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     expect(trace.find("\"event\":\"process_started\"") != std::string::npos,
         "diagnostic positive control was not flushed");
-    expect(trace.find("\"event\":\"route_switch_decision\"") == std::string::npos &&
+    constexpr std::string_view decision = "\"event\":\"route_switch_decision\"";
+    const auto hold = trace.find(decision);
+    const auto repeated = hold == std::string::npos ? hold : trace.find(decision, hold + 1U);
+    expect(hold != std::string::npos && repeated != std::string::npos &&
+            trace.find(decision, repeated + 1U) == std::string::npos &&
+            trace.find("\"switch_decision\":11", hold) < trace.find('\n', hold) &&
+            trace.find("\"switch_decision\":11", repeated) < trace.find('\n', repeated) &&
+            trace.find("\"health_window_milliseconds\":10000", repeated) < trace.find('\n', repeated) &&
+            trace.find("\"probe_age_milliseconds\":56000", repeated) < trace.find('\n', repeated) &&
             trace.find("\"event\":\"route_switched\"") == std::string::npos,
-        "a failed diagnostic check was logged as a route operation");
+        "the diagnostic hold was missing, duplicated or logged as a route operation");
     expect(agent.activeTunnel() == active && controller.standbyTunnelHandle() == reserve &&
             controller.activeGeneration() == generation && agent.inner.events() == events &&
             controller.switchSequence() == 0U && controller.automaticSwitchesInWindow() == 0U &&
@@ -5887,7 +6156,6 @@ void freshNativePeerEvidenceDominatesFailedPayloadReplies()
             sample.txBytes += 256U;
             sample.dnsHealthy = false;
             sample.egressProbeHealthy = false;
-            sample.egressCheckFailed = true;
             controller.onHealthSample(sample);
             expectState(controller, ConnectionState::Online);
         }
@@ -5933,10 +6201,7 @@ void egressOptimizationUsesSeparateRateLimitAndKeepsStablePresentation()
     auto proof = HealthSnapshot::online();
     proof.probeFresh = true;
     agent.inner.scriptHealth("candidate-third", proof);
-    auto diagnostic = HealthSnapshot::online();
-    diagnostic.dnsHealthy = false;
-    diagnostic.egressProbeHealthy = false;
-    diagnostic.egressCheckFailed = true;
+    const auto diagnostic = legacyEgressFailure();
     controller.onHealthSample(diagnostic);
     expectState(controller, ConnectionState::Online);
     expect(observedOptimization && busyNotifications == 0U &&
@@ -5969,33 +6234,749 @@ void egressOptimizationUsesSeparateRateLimitAndKeepsStablePresentation()
         "policy veto on optional optimization terminated a live established entry");
 }
 
-void nativeResponseLossStillFailsOverWhileEgressChecksFail()
+void liveEntryDropReplayPromotesAndAppliesReturnPolicy()
 {
-    FakeClock clock;
-    FakeMultiTunnelAgent agent;
-    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
-    controller.connect();
-    controller.onHealthSample(onlineTraffic(100U, 100U));
-    for (std::uint64_t step = 1U; step <= 12U; ++step) {
-        clock.advance(5s);
-        auto sample = onlineTraffic(100U, 100U + step * 256U);
-        sample.nativeAuthenticated = false;
-        sample.handshakeAgeBucket = 3U;
-        sample.dnsHealthy = false;
-        sample.egressProbeHealthy = false;
-        sample.egressCheckFailed = true;
-        controller.onHealthSample(sample);
-        if (step < 12U) {
-            expectState(controller, ConnectionState::Online);
-            expect(controller.switchSequence() == 0U,
-                "diagnostic failure spent the native response-loss grace");
+    enum class Fault { ClientToEntry, BothDirections, EntryToClient, Brief, StaleProof, FailedProof };
+    using CounterProvenance = devour::traffic::TrafficCounterProvenance;
+    for (const auto& [primaryProtocol, reserveProtocol] : {
+            std::pair{"wg_adaptive", "wg_adaptive"},
+            std::pair{"amneziawg", "amneziawg"},
+            std::pair{"wg_adaptive", "hy2_adaptive"},
+            std::pair{"hy2_adaptive", "hy2_adaptive"}}) {
+        for (const auto fault : {Fault::ClientToEntry, Fault::BothDirections, Fault::EntryToClient,
+                Fault::Brief, Fault::StaleProof, Fault::FailedProof}) {
+            for (const bool preempt : {false, true}) {
+                auto plan = standbyCandidates();
+                plan[0].protocol = primaryProtocol;
+                plan[2].protocol = reserveProtocol;
+                plan[1].priority = 950;
+                auto policy = fastPolicy();
+                policy.minimumDwell = preempt ? 60s : 0s;
+                policy.preemptToPrimary = preempt;
+                FakeClock clock;
+                DedicatedStandbyAgent agent;
+                agent.candidateStandbySupport = [](const Candidate&) {
+                    return devour::failover::StandbySupportStatus{true, StandbyUnavailableReason::None};
+                };
+                FailoverController controller(plan, policy, agent, clock);
+                auto active = onlineTraffic(32000U, 45000U);
+                active.handshakeAgeBucket = 2U;
+                if (plan[0].protocol == "amneziawg")
+                    active.counterIdentity.provenance = CounterProvenance::AmneziaWireGuardPeer;
+                if (plan[0].protocol == "hy2_adaptive") {
+                    active.counterIdentity = {};
+                    active.peerStatisticsAvailable = false;
+                    active.receiveRequired = false;
+                    active.rxObserved = false;
+                }
+                auto reserve = HealthSnapshot::online();
+                reserve.probeFresh = true;
+                reserve.probeAgeMilliseconds = fault == Fault::StaleProof ? 46000U : 5000U;
+                if (fault == Fault::FailedProof) {
+                    reserve.egressProbeHealthy = false;
+                    reserve.probeFresh = false;
+                    reserve.probeAgeMilliseconds.reset();
+                }
+                if (plan[2].protocol == "hy2_adaptive") {
+                    reserve.peerStatisticsAvailable = false;
+                    reserve.receiveRequired = false;
+                    reserve.rxObserved = false;
+                }
+                agent.inner.scriptHealth("candidate-primary", active);
+                agent.inner.scriptHealth("candidate-standby", reserve);
+                controller.connect();
+                agent.inner.disableKillSwitch();
+                controller.pollHealth();
+                const auto oldHandle = agent.activeTunnel();
+                const auto reserveHandle = controller.standbyTunnelHandle();
+                expect(controller.standbyState() == StandbyState::Ready && reserveHandle &&
+                    controller.standbyProofAgeMilliseconds() == reserve.probeAgeMilliseconds,
+                    "the pre-fault reserve did not authenticate or publish proof age");
+
+                unsigned refreshRequests = 0U;
+                agent.onStandbyProofRequest = [&](const auto handle) {
+                    expect(handle == reserveHandle, "on-demand proof used the wrong reserve");
+                    ++refreshRequests;
+                };
+                const auto faultAt = clock.now();
+                const auto observeCycle = [&](const bool failed, const bool confirmed) {
+                    if (fault != Fault::BothDirections) active.txBytes += 148U;
+                    // The 0.5.15 INPUT-only drop left inbound traffic growing.
+                    if (fault != Fault::BothDirections && fault != Fault::EntryToClient) active.rxBytes += 92U;
+                    active.dnsHealthy = true;
+                    active.egressProbeHealthy = !failed;
+                    active.probeFresh = !failed;
+                    active.egressCheckFailed = confirmed;
+                    agent.inner.scriptHealth("candidate-primary", active);
+                    controller.pollHealth();
+                };
+                clock.advance(3s);
+                observeCycle(true, false);
+                expect(agent.activeTunnel() == oldHandle && controller.switchSequence() == 0U && refreshRequests == 0U,
+                    "a single failed cycle moved traffic or triggered a reserve proof");
+                const bool captureNeedsProof = fault == Fault::StaleProof && plan[2].protocol == "hy2_adaptive";
+                if (captureNeedsProof) {
+                    reserve.nativeAuthenticated = false;
+                    agent.inner.scriptHealth("candidate-standby", reserve);
+                    agent.reservePathState = PathState::Preparing;
+                }
+                clock.advance(3s);
+                const auto confirmedAt = clock.now();
+                observeCycle(fault != Fault::Brief, fault != Fault::Brief);
+                if (fault == Fault::Brief) {
+                    clock.advance(15s);
+                    controller.pollHealth();
+                    expect(agent.activeTunnel() == oldHandle && controller.switchSequence() == 0U &&
+                        controller.standbyTunnelHandle() == reserveHandle && refreshRequests == 0U,
+                        "one failed cycle followed by HTTPS success disturbed the working pair");
+                    continue;
+                }
+                if (fault == Fault::StaleProof || fault == Fault::FailedProof) {
+                    expect(agent.activeTunnel() == oldHandle && controller.switchSequence() == 0U &&
+                        controller.standbyState() == (captureNeedsProof ? StandbyState::Preparing : StandbyState::Ready) &&
+                        refreshRequests == 1U,
+                        "an unproven reserve moved traffic or did not start one immediate refresh");
+                    clock.advance(1s);
+                    observeCycle(true, true);
+                    expect(refreshRequests == 1U && controller.switchSequence() == 0U,
+                        "polling repeated the proof request or promoted before its result");
+                    if (fault == Fault::StaleProof) {
+                        reserve.probeAgeMilliseconds = 0U;
+                        reserve.nativeAuthenticated = true;
+                        agent.reservePathState.reset();
+                        agent.inner.scriptHealth("candidate-standby", reserve);
+                        clock.advance(1s);
+                        observeCycle(true, true);
+                    } else {
+                        const auto expectedColdDelay = preempt ? 15s : 10s;
+                        // A sampling gap after confirmation must not renew the
+                        // hold. No newer successful active HTTPS proof exists.
+                        active.egressCheckFailed = false;
+                        agent.inner.scriptHealth("candidate-primary", active);
+                        clock.advance(expectedColdDelay - 2s);
+                        controller.pollHealth();
+                        expect(agent.activeTunnel() == oldHandle && controller.switchSequence() == 0U,
+                            "an unproven reserve bypassed the protected cold recovery delay");
+                        clock.advance(1s);
+                        controller.pollHealth();
+                        expect(controller.switchSequence() == 1U &&
+                            clock.now() - confirmedAt == expectedColdDelay && refreshRequests == 1U &&
+                            agent.activeTunnel() != oldHandle && agent.activeTunnel() != reserveHandle &&
+                            controller.lastSwitchReason() == FailoverController::SwitchReason::ConfirmedProbeFailure,
+                            "failed reserve proof stranded the active or authorized a warm promotion");
+                        controller.pollHealth();
+                        expect(controller.automaticSwitchesInWindow() == 1U && !agent.genericPrepareWithActive,
+                            "the cold fallback skipped switch accounting or used the known-dead active");
+                        continue;
+                    }
+                }
+                expect(agent.activeTunnel() == reserveHandle && clock.now() - faultAt <= 10s &&
+                    controller.lastSwitchReason() == FailoverController::SwitchReason::ConfirmedProbeFailure &&
+                    controller.automaticSwitchesInWindow() == 1U && controller.lastHealthSample().egressVerified(),
+                    "the confirmed directional failure did not restore HTTPS on the exact reserve within 10 seconds");
+                const auto& inputs = controller.lastSwitchHealthInputs();
+                expect(inputs.nativeAuthenticated && inputs.handshakeAgeBucket == 2U && inputs.probeState == 3U &&
+                    (plan[0].protocol == "hy2_adaptive" || inputs.peerRxDelta == (
+                        fault == Fault::BothDirections || fault == Fault::EntryToClient ? 1U : 2U)),
+                    "switch diagnostics lost the fresh handshake or directional counter evidence");
+                expect(controller.standbyState() == StandbyState::Ready && controller.standbyCandidate() &&
+                    controller.standbyCandidate()->id == "candidate-non-wg",
+                    "the backup did not acquire a new reserve in the third fault domain");
+
+                clock.advance(117s);
+                controller.pollHealth();
+                expect(agent.activeTunnel() == reserveHandle, "backup flapped during the server drop");
+                auto recovered = HealthSnapshot::online();
+                recovered.probeFresh = true;
+                recovered.probeAgeMilliseconds = 0U;
+                agent.inner.scriptHealth("candidate-primary", recovered);
+                clock.advance(1'683s);
+                controller.pollHealth();
+                controller.pollHealth();
+                expect(controller.activeCandidate() && controller.activeCandidate()->id ==
+                    (preempt ? "candidate-primary" : "candidate-standby"),
+                    "recovery did not obey the signed preemption policy");
+                expect(controller.switchSequence() == (preempt ? 2U : 1U) &&
+                    (!preempt || controller.lastSwitchReason() ==
+                        FailoverController::SwitchReason::PreferredPrimaryRecovered),
+                    "recovery switched at the wrong time or without a preemption decision");
+            }
         }
     }
+}
+
+void prooflessNativeReserveRequiresPostPromotionHttps()
+{
+    enum class Verification { Success, Failed, TimedOut };
+    for (const auto& protocol : {"wg_adaptive", "amneziawg"}) {
+        for (const auto verification : {Verification::Success, Verification::Failed, Verification::TimedOut}) {
+            FakeClock clock;
+            DedicatedStandbyAgent agent;
+            agent.candidateStandbySupport = [](const Candidate&) {
+                return devour::failover::StandbySupportStatus{true, StandbyUnavailableReason::None};
+            };
+            auto plan = standbyCandidates();
+            plan.front().protocol = protocol;
+            plan.back().protocol = protocol;
+            plan[1].priority = 950;
+            FailoverController controller(plan, fastPolicy(), agent, clock);
+            auto active = onlineTraffic(32'000U, 45'000U);
+            auto reserve = onlineTraffic(512U, 256U);
+            active.handshakeAgeBucket = reserve.handshakeAgeBucket = 2U;
+            if (plan.front().protocol == "amneziawg") {
+                active.counterIdentity.provenance = devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer;
+                reserve.counterIdentity.provenance = devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer;
+            }
+            active.probeFresh = true;
+            reserve.egressProbeHealthy = false;
+            reserve.lastProofError = 12175U;
+            agent.inner.scriptHealth(plan.front().id, active);
+            agent.inner.scriptHealth(plan.back().id, reserve);
+            connectAndObserveOnline(controller);
+            const auto primaryHandle = agent.activeTunnel();
+            const auto reserveHandle = controller.standbyTunnelHandle();
+            expect(reserveHandle && controller.standbyState() == StandbyState::Ready &&
+                    !controller.standbyProofAgeMilliseconds() && !controller.standbyEgressVerified() &&
+                    controller.standbyLastProofError() == 12175U,
+                "the reserve must be natively Ready with no successful HTTPS proof before the fault");
+
+            unsigned refreshRequests = 0U;
+            agent.onStandbyProofRequest = [&](const auto handle) {
+                expect(handle == reserveHandle, "refresh targeted the wrong reserve");
+                ++refreshRequests;
+            };
+            active.probeFresh = false;
+            active.egressProbeHealthy = false;
+            active.egressCheckFailed = true;
+            agent.inner.scriptHealth(plan.front().id, active);
+            controller.pollHealth();
+            clock.advance(9s);
+            controller.pollHealth();
+            expect(agent.activeTunnel() == primaryHandle && controller.switchSequence() == 0U && refreshRequests == 1U,
+                "unproven reserve bypassed its proof window or refreshed on each sample");
+
+            clock.advance(1s);
+            controller.pollHealth();
+            expect(agent.activeTunnel() == reserveHandle && controller.switchSequence() == 1U &&
+                    controller.state() != ConnectionState::Online && refreshRequests == 1U,
+                "bounded handover failed to choose and verify the previously authenticated reserve");
+            expectGuardNeverReleased(agent.inner);
+
+            if (verification == Verification::Success) {
+                reserve.egressProbeHealthy = true;
+                reserve.probeFresh = true;
+                reserve.probeAgeMilliseconds = 0U;
+                agent.inner.scriptHealth(plan.back().id, reserve);
+            } else if (verification == Verification::Failed) {
+                reserve.egressCheckFailed = true;
+                agent.inner.scriptHealth(plan.back().id, reserve);
+            }
+            for (unsigned second = 1U; second <= 8U; ++second) {
+                clock.advance(1s);
+                controller.pollHealth();
+                expectGuardNeverReleased(agent.inner);
+                if (verification == Verification::Failed && second == 1U) {
+                    expect(agent.activeTunnel() && agent.activeTunnel() != reserveHandle,
+                        "an explicit failed HTTPS result did not immediately retire the promoted path");
+                }
+                if (verification == Verification::TimedOut && second < 5U) {
+                    expect(agent.activeTunnel() == reserveHandle && controller.state() != ConnectionState::Online,
+                        "the promoted path left HTTPS verification before its deadline");
+                }
+                if (verification == Verification::TimedOut && second == 5U) {
+                    expect(agent.activeTunnel() && agent.activeTunnel() != reserveHandle,
+                        "an unanswered HTTPS check exceeded the five-second verification deadline");
+                }
+            }
+            expectState(controller, ConnectionState::Online);
+            expect(controller.activeCandidate() && controller.activeCandidate()->id ==
+                (verification == Verification::Success ? plan.back().id : plan[1].id),
+                "failed or missing post-promotion HTTPS did not recover to the independent next entry");
+            expect(agent.activeTunnel() != primaryHandle && !agent.genericPrepareWithActive &&
+                    !controller.automaticRecoveryPending(),
+                "verification recovered through the failed entry, attempted concurrent cold prepare or left retry debt");
+        }
+    }
+}
+
+void live0519ProvisionalHandoverKeepsIndependentReserve()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = standbyCandidates();
+    plan[1].priority = 950;
+    plan[1].protocol = plan.front().protocol;
+    auto policy = fastPolicy();
+    policy.candidateCooldown = 60s;
+    policy.minimumDwell = 60s;
+    policy.preemptToPrimary = true;
+    FailoverController controller(plan, policy, agent, clock);
+    auto proven = onlineTraffic(32'000U, 45'000U);
+    proven.handshakeAgeBucket = 2U;
+    proven.probeFresh = true;
+    proven.probeAgeMilliseconds = 0U;
+    auto nativeOnly = proven;
+    nativeOnly.probeFresh = false;
+    nativeOnly.probeAgeMilliseconds.reset();
+    nativeOnly.egressProbeHealthy = false;
+    nativeOnly.lastProofError = 12175U;
+    agent.inner.scriptHealth(plan.front().id, proven);
+    agent.inner.scriptHealth(plan.back().id, nativeOnly);
+    agent.inner.scriptHealth(plan[1].id, proven);
+    connectAndObserveOnline(controller);
+    const auto primary = agent.activeTunnel();
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyState() == StandbyState::Ready,
+        "12:13 replay started without the native reserve");
+    clock.advance(60s);
+
+    // 12:13:30Z: the old entry still authenticates, but its forwarding is down.
+    auto outage = nativeOnly;
+    outage.egressCheckFailed = true;
+    agent.inner.scriptHealth(plan.front().id, outage);
+    controller.pollHealth();
+    clock.advance(9s);
+    controller.pollHealth();
+    expect(agent.activeTunnel() == primary && controller.switchSequence() == 0U,
+        "native-only reserve bypassed the emergency proof hold");
+
+    // 12:13:40–42Z: emergency promotion, then proof on the newly active path.
+    clock.advance(1s);
+    controller.pollHealth();
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U &&
+            controller.state() == ConnectionState::Connecting,
+        "emergency handover did not require active-path verification");
+    clock.advance(1s);
+    agent.inner.scriptHealth(plan.back().id, proven);
+    controller.pollHealth();
     expectState(controller, ConnectionState::Online);
-    expect(controller.activeCandidate()->id == "candidate-standby" &&
-            controller.switchSequence() == 1U && controller.automaticSwitchesInWindow() == 1U &&
-            controller.lastSwitchReason() == FailoverController::SwitchReason::PeerRxStall,
-        "diagnostic metadata suppressed actual native demand/response loss");
+    const auto independent = controller.standbyTunnelHandle();
+    expect(independent && controller.standbyCandidate() && controller.standbyCandidate()->id == plan[1].id,
+        "promoted entry did not acquire the independent third reserve");
+    const auto afterHandover = agent.inner.events().size();
+
+    // 12:14:41–59Z: the old product dropped this reserve and returned into
+    // the fault. Even a socket that authenticates afresh cannot do so now.
+    agent.inner.scriptHealth(plan.front().id, nativeOnly);
+    clock.advance(60s);
+    controller.pollHealth();
+    clock.advance(19s);
+    controller.pollHealth();
+    clock.advance(1'718s);
+    controller.pollHealth();
+    const auto& events = agent.inner.events();
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U &&
+            controller.standbyTunnelHandle() == independent &&
+            std::none_of(events.begin() + static_cast<std::ptrdiff_t>(afterHandover), events.end(),
+                [&](const auto& event) {
+                    return event == "drop-standby:" + plan[1].id ||
+                        event == "prepare-standby:" + plan.front().id;
+                }),
+        "the failed entry displaced the working third reserve before the 30-minute cooldown");
+
+    // At 30 minutes a single reserve slot may be restaged for the preferred
+    // entry. An unproved or stale path can never take the active route.
+    clock.advance(2s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expect(controller.standbyCandidate() && controller.standbyCandidate()->id == plan.front().id &&
+            controller.standbyState() == StandbyState::Ready && agent.activeTunnel() == reserve,
+        "authenticated but unproved preferred entry bypassed the elective gate");
+    clock.advance(5min);
+    controller.pollHealth();
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U,
+        "waiting longer authorized an elective return without proof");
+    proven.probeAgeMilliseconds = 46'000U;
+    agent.inner.scriptHealth(plan.front().id, proven);
+    controller.pollHealth();
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U,
+        "stale egress evidence authorized an elective return");
+    proven.probeAgeMilliseconds = 0U;
+    agent.inner.scriptHealth(plan.front().id, proven);
+    controller.pollHealth();
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id &&
+            controller.switchSequence() == 2U &&
+            controller.lastSwitchReason() == FailoverController::SwitchReason::PreferredPrimaryRecovered,
+        "fresh proof after cooldown did not permit the elective return");
+    expectGuardNeverReleased(agent.inner);
+}
+
+void freshBoundUdpProofAvoidsEmergencyHold()
+{
+    using devour::agent::EgressProofKind;
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    const auto plan = standbyCandidates();
+    FailoverController controller(plan, fastPolicy(), agent, clock);
+    auto proof = HealthSnapshot::online();
+    proof.probeFresh = true;
+    proof.probeAgeMilliseconds = 1'500U;
+    proof.proofKind = EgressProofKind::BoundUdpDns;
+    agent.inner.scriptHealth(plan.back().id, proof);
+    connectAndObserveOnline(controller);
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyEgressVerified() &&
+            controller.standbyProofKind() == EgressProofKind::BoundUdpDns &&
+            controller.standbyProofAgeMilliseconds() == 1'500U,
+        "controller lost the bound UDP proof or its age");
+    agent.onStandbyProofRequest = [](const auto) {
+        throw std::runtime_error("fresh bound UDP proof required an on-demand refresh");
+    };
+    auto outage = HealthSnapshot::online();
+    outage.egressProbeHealthy = false;
+    outage.egressCheckFailed = true;
+    controller.onHealthSample(outage);
+    expectState(controller, ConnectionState::Online);
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U &&
+            controller.lastSwitchReason() == FailoverController::SwitchReason::ConfirmedProbeFailure &&
+            controller.lastSwitchHealthInputs().decision == 1U,
+        "fresh bound UDP proof did not give a direct confirmed handover");
+    expectGuardNeverReleased(agent.inner);
+}
+
+void repeatedActiveEgressFailureHoldExpiresAndTriesThirdRoute()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = standbyCandidates();
+    const auto& third = plan[1];
+    FailoverController controller(plan, fastPolicy(), agent, clock);
+    auto proof = HealthSnapshot::online();
+    proof.probeFresh = true;
+    proof.probeAgeMilliseconds = 0U;
+    proof.proofKind = devour::agent::EgressProofKind::BoundUdpDns;
+    agent.inner.scriptHealth(plan.back().id, proof);
+    agent.inner.scriptHealth(third.id, proof);
+    connectAndObserveOnline(controller);
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyEgressVerified(), "initial reserve has no independent proof");
+    auto failed = HealthSnapshot::online();
+    failed.dnsHealthy = failed.egressProbeHealthy = false;
+    failed.egressCheckFailed = true;
+    controller.onHealthSample(failed);
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U,
+        "first egress failure did not permit a proven handover");
+    controller.onHealthSample(proof);
+    clock.advance(4s);
+    controller.onHealthSample(failed);
+    expectState(controller, ConnectionState::Degraded);
+    const auto heldCandidate = controller.activeCandidate()->id;
+    expect(heldCandidate == plan.back().id, "decision 18 fixture did not promote the second route");
+    agent.inner.scriptHealth(heldCandidate, failed);
+    clock.advance(9s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Degraded);
+    expect(agent.activeTunnel() == reserve && controller.switchSequence() == 1U,
+        "the repeated DNS failure did not hold the authenticated native entry");
+    // An inconclusive sample cannot erase the prior confirmed outage.
+    failed.egressCheckFailed = false;
+    agent.inner.scriptHealth(heldCandidate, failed);
+    clock.advance(1s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == third.id &&
+        agent.activeTunnel() != reserve, "decision 18 stranded an eligible third route");
+    expectGuardNeverReleased(agent.inner);
+}
+
+void manifestReorderDoesNotFabricateRepeatedEgressFailure()
+{
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter(agent);
+    auto plan = candidates();
+    const std::string initial = plan.front().id;
+    auto policy = fastPolicy();
+    FailoverController controller(plan, policy, adapter, clock);
+    connectAndObserveOnline(controller);
+    auto failed = HealthSnapshot::online();
+    failed.dnsHealthy = failed.egressProbeHealthy = false;
+    failed.egressCheckFailed = true;
+    controller.onHealthSample(failed);
+    std::swap(plan.front().priority, plan.back().priority);
+    controller.refreshConnectedPlan(plan, policy, 2U, std::nullopt, std::nullopt);
+    clock.advance(1s);
+    controller.onHealthSample(failed);
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == initial,
+        "a different signed ordinal was mistaken for a different failed entry");
+    clock.advance(9s);
+    controller.onHealthSample(failed);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id != initial,
+        "reordered manifest prevented a replacement after the proof hold");
+}
+
+void coldEntryDropReconnectRespectsEntryCooldownAndPreferredDwell()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = standbyCandidates();
+    plan[1].priority = 950;
+    auto sameEntry = plan.front();
+    sameEntry.id = "candidate-primary-second-socket";
+    sameEntry.priority = 710;
+    sameEntry.faultDomain = "enx/other-rack";
+    auto sameDomain = plan.front();
+    sameDomain.id = "candidate-primary-domain-alias";
+    sameDomain.priority = 720;
+    sameDomain.entryCode = "enx-alias";
+    plan.push_back(sameEntry);
+    plan.push_back(sameDomain);
+    auto policy = fastPolicy();
+    policy.candidateCooldown = 60s;
+    policy.minimumDwell = 31min;
+    policy.preemptToPrimary = true;
+    FailoverController controller(plan, policy, agent, clock);
+
+    auto working = onlineTraffic(32'000U, 45'000U);
+    working.handshakeAgeBucket = 2U;
+    working.probeFresh = true;
+    working.probeAgeMilliseconds = 0U;
+    auto unproven = working;
+    unproven.egressProbeHealthy = false;
+    unproven.probeFresh = false;
+    unproven.probeAgeMilliseconds.reset();
+    unproven.handshakeAgeBucket = 0U;
+    agent.inner.scriptHealth(plan.front().id, working);
+    agent.inner.scriptHealth(plan[2].id, unproven);
+    connectAndObserveOnline(controller);
+    const auto primaryHandle = agent.activeTunnel();
+    const auto reserveHandle = controller.standbyTunnelHandle();
+    expect(reserveHandle && controller.standbyState() == StandbyState::Ready,
+        "cold replay did not start with a natively authenticated reserve without egress proof");
+
+    auto outage = unproven;
+    outage.handshakeAgeBucket = 2U;
+    outage.egressCheckFailed = true;
+    agent.inner.scriptHealth(plan.front().id, outage);
+    controller.pollHealth();
+    agent.afterActivate = [&] { agent.inner.scriptHealth(plan[2].id, working); };
+    clock.advance(15s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    const auto backupHandle = agent.activeTunnel();
+    expect(backupHandle && backupHandle != primaryHandle && backupHandle != reserveHandle &&
+            controller.activeCandidate() && controller.activeCandidate()->id == plan[2].id &&
+            controller.switchSequence() == 1U,
+        "cold recovery did not reconnect to the independent entry on a fresh instance");
+
+    const auto events = agent.inner.events().size();
+    auto addedDomainAlias = sameDomain;
+    addedDomainAlias.id = "candidate-primary-fresh-profile";
+    addedDomainAlias.entryCode = "enx-fresh-profile";
+    addedDomainAlias.priority = 705;
+    for (const auto& candidate : {plan.front(), sameEntry, sameDomain, addedDomainAlias}) {
+        // The old INPUT fault only blocked one NAT tuple. A newly prepared
+        // socket could reach the entry again, so readiness cannot enforce cooldown.
+        agent.inner.scriptHealth(candidate.id, working);
+    }
+    plan.push_back(addedDomainAlias);
+    controller.refreshConnectedPlan(plan, policy, 2U, std::nullopt, std::nullopt);
+    clock.advance(32s);
+    controller.pollHealth();
+    controller.pollHealth();
+    for (const auto& candidate : {plan.front(), sameEntry, sameDomain, addedDomainAlias}) {
+        const auto& trace = agent.inner.events();
+        expect(std::none_of(trace.begin() + static_cast<std::ptrdiff_t>(events), trace.end(),
+                [&](const auto& event) { return event.ends_with(":" + candidate.id); }),
+            "the failed entry or a fault-domain alias was prepared or promoted inside cooldown");
+    }
+    expect(agent.activeTunnel() == backupHandle && controller.switchSequence() == 1U,
+        "preferred-primary return immediately undid a successful cold reconnect");
+    clock.advance(1'827s);
+    controller.pollHealth();
+    expect(agent.activeTunnel() == backupHandle && controller.switchSequence() == 1U,
+        "entry cooldown expiry shortened the signed preferred-primary dwell");
+    clock.advance(1s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id &&
+            controller.switchSequence() == 2U &&
+            controller.lastSwitchReason() == FailoverController::SwitchReason::PreferredPrimaryRecovered,
+        "healthy preferred primary did not return after both dwell and cooldown expired");
+    expectGuardNeverReleased(agent.inner);
+}
+
+void confirmedEntryCooldownSurvivesRestartAndUserRetry()
+{
+    namespace record = devour::failover::failover_state_record;
+    FakeClock clock;
+    FakeSessionTimeSource sessionTime;
+    FakeFailoverStateStore store;
+    const auto context = persistentContext();
+    auto plan = standbyCandidates();
+    auto sameEntry = plan.front();
+    sameEntry.id = "candidate-entry-alias";
+    sameEntry.faultDomain = "enx/other-rack";
+    auto sameDomain = plan.front();
+    sameDomain.id = "candidate-domain-alias";
+    sameDomain.entryCode = "enx-alias";
+    plan.push_back(sameEntry);
+    plan.push_back(sameDomain);
+    auto policy = fastPolicy();
+    policy.candidateCooldown = 31min;
+    {
+        DedicatedStandbyAgent agent;
+        FailoverController controller(plan, policy, agent, clock, context, store, sessionTime);
+        connectAndObserveOnline(controller);
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        expect(controller.activeCandidate() && controller.activeCandidate()->id == "candidate-standby",
+            "confirmed entry failure did not switch to an independent entry");
+        controller.disconnect();
+    }
+    const auto saved = store.load(context);
+    expect(saved.state && saved.state->failedEntries.size() == 1U &&
+            saved.state->failedEntries.front().remainingSeconds == 1'860U,
+        "confirmed entry cooldown ignored the longer signed interval or was not persisted");
+    const auto bytes = record::serialize(context, {saved.revision, *saved.state});
+    const auto reread = record::parse(context, bytes);
+    expect(reread && reread->revision == saved.revision && record::sameState(reread->state, *saved.state),
+        "failed entry or fault-domain identity was lost during record encoding");
+
+    clock.advance(30min);
+    sessionTime.advance(30min);
+    DedicatedStandbyAgent restartedAgent;
+    FailoverController restarted(plan, policy, restartedAgent, clock, context, store, sessionTime);
+    expect(restarted.setEligibleCandidateIds({plan.front().id, sameEntry.id, sameDomain.id}),
+        "could not constrain the restart fixture to the failed entry and fault domain");
+    restarted.connect();
+    expect(!restartedAgent.activeTunnel() && !restarted.standbyTunnelHandle() &&
+            engineOperationCount(restartedAgent.inner.events()) == 0U,
+        "explicit reconnect cleared the confirmed entry or fault-domain quarantine after restart");
+
+    clock.advance(1min);
+    sessionTime.advance(1min);
+    restarted.retry();
+    restarted.pollHealth();
+    expectState(restarted, ConnectionState::Online);
+    expect(restartedAgent.activeTunnel().has_value(), "signed entry cooldown did not expire");
+}
+
+void exhaustedSwitchBudgetKeepsWorkingBackup()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = standbyCandidates();
+    plan[1].priority = 950;
+    auto policy = fastPolicy();
+    policy.candidateCooldown = 0s;
+    policy.minimumDwell = 60s;
+    policy.preemptToPrimary = true;
+    policy.maxAutomaticSwitches = 1U;
+    policy.switchWindow = 45min;
+    auto verified = HealthSnapshot::online();
+    verified.probeFresh = true;
+    verified.probeAgeMilliseconds = 0U;
+    for (const auto& candidate : plan) {
+        agent.inner.scriptHealth(candidate.id, verified);
+    }
+    FailoverController controller(plan, policy, agent, clock);
+    connectAndObserveOnline(controller);
+    controller.onHealthSample(HealthSnapshot::hardFailureSample());
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.back().id &&
+            controller.automaticSwitchesInWindow() == policy.maxAutomaticSwitches,
+        "first handover did not exhaust the switch budget");
+    const auto backup = agent.activeTunnel();
+    clock.advance(30min);
+    controller.pollHealth();
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(agent.activeTunnel() == backup && controller.switchSequence() == 1U &&
+            !controller.automaticRecoveryPending(),
+        "exhausted budget interrupted the working backup for preferred primary");
+    expectGuardNeverReleased(agent.inner);
+    clock.advance(15min + 1s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id &&
+            controller.switchSequence() == 2U,
+        "preferred primary could not return after the switch budget expired");
+    expectGuardNeverReleased(agent.inner);
+}
+
+void coldStopRecoversWithFullBudgetAndEveryEntryCooling()
+{
+    for (const bool keepFailing : {false, true}) {
+        FakeClock clock;
+        FakeVpnAgent agent;
+        SingleTunnelAgentAdapter adapter(agent);
+        auto plan = candidates();
+        plan.resize(2U);
+        auto policy = fastPolicy();
+        policy.maxAutomaticSwitches = 1U;
+        policy.minimumDwell = 60s;
+        policy.candidateCooldown = 5min;
+        FailoverController controller(plan, policy, adapter, clock);
+        connectAndObserveOnline(controller);
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        controller.pollHealth();
+        expectState(controller, ConnectionState::Online);
+        expect(controller.activeCandidate()->id == plan.back().id &&
+            controller.automaticSwitchesInWindow() == 1U, "handover did not spend the switch budget");
+
+        auto outage = HealthSnapshot::online();
+        outage.egressProbeHealthy = false;
+        outage.egressCheckFailed = true;
+        controller.onHealthSample(outage);
+        clock.advance(10s);
+        controller.onHealthSample(outage);
+        expectState(controller, ConnectionState::Online);
+        clock.advance(5s);
+        controller.onHealthSample(outage);
+        expectState(controller, ConnectionState::OfflineProtected);
+        expect(controller.lastSwitchHealthInputs().decision == 2U &&
+            controller.lastSwitchReason() == FailoverController::SwitchReason::ConfirmedProbeFailure &&
+            controller.automaticRecoveryRemaining() == 3s && !adapter.activeTunnel(),
+            "full switch budget did not cold-stop the failed payload and arm recovery");
+        const auto start = agent.events().size();
+        clock.advance(2s);
+        controller.pollHealth();
+        expect(connectsSince(agent, start).empty(), "retry occurred before its deadline");
+        clock.advance(1s);
+        if (!keepFailing) {
+            controller.pollHealth();
+            expectState(controller, ConnectionState::Online);
+            expect(connectsSince(agent, start).size() == 1U &&
+                controller.activeCandidate()->id == plan.front().id &&
+                !controller.automaticRecoveryPending() &&
+                controller.automaticSwitchesInWindow() >= policy.maxAutomaticSwitches,
+                "offline recovery failed to restore a working entry through cooldown and budget");
+            continue;
+        }
+
+        for (const auto& candidate : plan) {
+            agent.scriptConnectResults(candidate.id,
+                std::vector<AgentConnectResult>(24U, AgentConnectResult::failure("handshake_timeout")));
+        }
+        auto elapsed = 3s;
+        for (std::size_t attempt = 1U;; ++attempt) {
+            controller.pollHealth();
+            expect(connectsSince(agent, start).size() == attempt,
+                "a scheduled outage pass issued no attempt or exceeded its bound");
+            expectState(controller, ConnectionState::OfflineProtected);
+            expect(agent.isKillSwitchEnabled(), "automatic recovery released protection");
+            const auto next = controller.automaticRecoveryRemaining();
+            const auto expected = std::chrono::seconds(attempt < 3U ? 3U << attempt : 20U);
+            expect(next == expected, "backoff did not reserve the native admission margin");
+            if (elapsed >= 10min) break;
+            elapsed += expected;
+            clock.advance(expected);
+        }
+        controller.disconnect();
+        const auto afterStop = agent.events().size();
+        clock.advance(10min);
+        controller.pollHealth();
+        expectState(controller, ConnectionState::Disconnected);
+        expect(!controller.automaticRecoveryPending() && connectsSince(agent, afterStop).empty() &&
+            !agent.isKillSwitchEnabled(), "explicit Disconnect did not cancel scheduled retries");
+    }
 }
 
 void userspaceUnknownCannotAuthenticateButRetainsAnEstablishedOwnedPath()
@@ -6031,24 +7012,397 @@ void userspaceUnknownCannotAuthenticateButRetainsAnEstablishedOwnedPath()
     dead.egressCheckFailed = true;
     agent.scriptHealth(candidates().back().id, dead);
     controller.onHealthSample(dead);
-    expectState(controller, ConnectionState::Disconnected);
-    expect(!agent.activeTunnel() && controller.automaticRecoveryPending(),
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(!agent.activeTunnel() && controller.automaticRecoveryPending() && agent.isKillSwitchEnabled(),
         "diagnostic metadata overrode an authoritative userspace engine death");
 }
 
-void backgroundProbeDoesNotShortenPermanentFailureCooldowns()
+void splitPolicySupersessionRearmsConnectingRecovery()
 {
-    for (const auto* code : {"invalid_configuration", "authentication_rejected", "backend_unavailable",
-             "engine_start_failure", "engine_exited", "adapter_creation_failure"}) {
-        FakeClock clock; FakeVpnAgent agent; SingleTunnelAgentAdapter adapter{agent};
-        agent.scriptConnectResults("candidate-primary", {AgentConnectResult::failure(code)});
-        FailoverController controller({candidates().front()}, fastPolicy(), adapter, clock);
-        controller.connect();
-        clock.advance(3s); controller.pollHealth();
-        expect(connectsSince(agent, 0U).size() == 1U,
-            std::string("non-connectivity cooldown shortened for ") + code);
-        expect(!agent.isKillSwitchEnabled(), "cooling permanent failure blocked internet");
+    for (const bool supersedeAfterPrepare : {false, true}) {
+        FakeClock clock;
+        DedicatedStandbyAgent agent;
+        auto plan = candidates();
+        plan.resize(2U);
+        FailoverController controller(plan, fastPolicy(), agent, clock);
+        connectAndObserveOnline(controller);
+        bool superseded = !supersedeAfterPrepare;
+        if (supersedeAfterPrepare) {
+            agent.inner.scriptPrepareFailures(plan.back().id, {"unreachable"});
+            agent.afterPrepare = [&] { superseded = true; };
+        }
+        controller.setRecoveryDecisionInterceptor([&] {
+            if (!superseded || controller.state() != ConnectionState::Connecting) return false;
+            superseded = false;
+            return true;
+        });
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        expectState(controller, ConnectionState::OfflineProtected);
+        expect(controller.automaticRecoveryRemaining() == 1s,
+            "a split-policy change left Connecting without a retry deadline");
+        agent.afterPrepare = {};
+        clock.advance(1s);
+        controller.pollHealth();
+        expectState(controller, ConnectionState::Online);
+        expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.back().id,
+            "current intent did not resume after the split-policy supersession");
     }
+
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    const auto candidate = candidates().front();
+    agent.scriptConnectResults(candidate.id,
+        std::vector<AgentConnectResult>(4U, AgentConnectResult::failure("unreachable")));
+    FailoverController controller({candidate}, fastPolicy(), adapter, clock);
+    controller.connect();
+    for (const auto wait : {3s, 6s, 12s}) {
+        clock.advance(wait);
+        controller.pollHealth();
+    }
+    expect(connectsSince(agent, 0U).size() == 4U && controller.automaticRecoveryRemaining() == 20s,
+        "supersession fixture did not reach capped backoff");
+    controller.setRecoveryDecisionInterceptor([&] { return controller.state() == ConnectionState::Connecting; });
+    clock.advance(20s);
+    controller.pollHealth();
+    expect(connectsSince(agent, 0U).size() == 4U && controller.automaticRecoveryRemaining() == 1s,
+        "capped pass supersession spent another backoff without a native Connect");
+    controller.setRecoveryDecisionInterceptor({});
+    clock.advance(1s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(connectsSince(agent, 0U).size() == 5U, "superseded pass did not resume actual Connect");
+}
+
+void preOnlineCleanupDebtKeepsRecoveryPending()
+{
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    const auto candidate = candidates().front();
+    agent.scriptConnectResults(candidate.id, {AgentConnectResult::failure("stop_cleanup_pending")});
+    FailoverController controller({candidate}, fastPolicy(), adapter, clock);
+    controller.setRetainProtectionOnRefusal([] { return true; });
+    controller.connect();
+    expectState(controller, ConnectionState::OfflineProtected);
+    expect(controller.automaticRecoveryRemaining() == 3s,
+        "cleanup debt under protection retired a request before first Online");
+    clock.advance(3s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(connectsSince(agent, 0U).size() == 2U, "cleanup recovery did not retry the real connect");
+}
+
+void withdrawnActiveConstraintFallsBackToPublishedPlan()
+{
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    auto plan = candidates();
+    auto policy = fastPolicy();
+    FailoverController controller(plan, policy, adapter, clock);
+    expect(controller.setEligibleCandidateIds({plan.front().id}), "could not pin the initial path");
+    connectAndObserveOnline(controller);
+    const auto* active = controller.activeCandidate();
+    const auto activeId = active->id;
+    plan.erase(plan.begin());
+    controller.refreshConnectedPlan(plan, policy, 2U, std::unordered_set<std::string>{}, std::nullopt);
+    expect(controller.activeCandidate()->id == activeId &&
+        controller.eligibleCandidateCount() == plan.size(),
+        "empty intersection discarded a working path or the replacement roster");
+    controller.onHealthSample(HealthSnapshot::hardFailureSample());
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id,
+        "withdrawn pin left no route after the retained path failed");
+}
+
+void transientEngineAndAdapterStartFailuresRetryBeforeCooldown()
+{
+    for (const auto* code : {"engine_start_failure", "engine_exited", "adapter_creation_failure"}) {
+        FakeClock clock;
+        FakeVpnAgent agent;
+        SingleTunnelAgentAdapter adapter{agent};
+        const auto candidate = candidates().front();
+        auto policy = fastPolicy();
+        policy.candidateCooldown = 5min;
+        agent.scriptConnectResults(candidate.id, {AgentConnectResult::failure(code)});
+        FailoverController controller({candidate}, policy, adapter, clock);
+        controller.connect();
+        clock.advance(3s);
+        controller.pollHealth();
+        expectState(controller, ConnectionState::Online);
+        expect(connectsSince(agent, 0U).size() == 2U,
+            std::string("initial recovery never dialed after ") + code);
+    }
+
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    auto plan = candidates();
+    plan.resize(2U);
+    auto policy = fastPolicy();
+    agent.scriptConnectResults(plan.front().id, {AgentConnectResult::failure("unreachable")});
+    FailoverController controller(plan, policy, adapter, clock);
+    controller.connect();
+    expectState(controller, ConnectionState::Connecting);
+    controller.refreshConnectedPlan(plan, policy, 2U, std::nullopt, std::nullopt);
+    auto failure = HealthSnapshot::hardFailureSample();
+    failure.errorCode = "engine_exited";
+    controller.onHealthSample(failure);
+    clock.advance(3s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id,
+        "Connecting refresh lost the cooling route's eligibility for recovery");
+}
+
+void inconclusiveRoutedProbesDetectSparseOwnedPeerSilence()
+{
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    auto policy = fastPolicy();
+    policy.minimumDwell = 1h;
+    FailoverController controller(candidates(), policy, adapter, clock);
+    connectAndObserveOnline(controller);
+    auto probe = onlineTraffic(4096U, 4096U);
+    probe.handshakeAgeBucket = 3U;
+    probe.dnsHealthy = probe.egressProbeHealthy = false;
+    controller.onHealthSample(probe);
+    for (int second = 1; second <= 24; ++second) {
+        clock.advance(1s);
+        if (second == 20) probe.txBytes += 384U;
+        controller.onHealthSample(probe);
+        if (second < 24) expect(connectsSince(agent, 0U).size() == 1U,
+            "inconclusive probes alone or recent demand replaced a potentially working tunnel");
+    }
+    expect(connectsSince(agent, 0U).size() == 2U &&
+        controller.lastSwitchReason() == FailoverController::SwitchReason::PeerRxStall,
+        "a retained silent peer did not trigger native replacement inside thirty seconds");
+}
+
+void allCoolingEscapeRotatesAcrossAgentPreferences()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = candidates();
+    plan.erase(plan.begin() + 1);
+    const auto high = plan.front().id;
+    const auto low = plan.back().id;
+    agent.preference = [&](const Candidate& candidate) {
+        return candidate.id == high ? CandidatePreference::Preferred : CandidatePreference::Normal;
+    };
+    agent.inner.scriptPrepareFailures(high, {"unreachable", "unreachable"});
+    agent.inner.scriptPrepareFailures(low, {"unreachable"});
+    auto policy = fastPolicy();
+    FailoverController controller(plan, policy, agent, clock);
+    controller.connect();
+    clock.advance(3s);
+    controller.pollHealth();
+    expect(!controller.activeCandidate(), "first cooling pass did not probe the preferred route");
+    std::swap(plan.front().priority, plan.back().priority);
+    controller.refreshConnectedPlan(plan, policy, 2U, std::nullopt, std::nullopt);
+    clock.advance(6s);
+    controller.pollHealth();
+    expectState(controller, ConnectionState::Online);
+    expect(controller.activeCandidate() && controller.activeCandidate()->id == low,
+        "cooling recovery starved the recovered lower-preference route across a refresh");
+}
+
+void connectedIntentInvariantAcrossRandomRecoveryEventsUntilStop()
+{
+    constexpr unsigned scenarioCount = 12U;
+    std::array<unsigned, scenarioCount> coverage{};
+    std::unordered_set<std::string> dialedRoutes;
+    for (const auto seed : {522U, 5221U, 5222U, 5223U}) {
+        std::mt19937 random(seed);
+        FakeClock clock;
+        DedicatedStandbyAgent agent;
+        agent.supportsServiceCleanup = true;
+        auto plan = candidates();
+        auto policy = fastPolicy();
+        policy.candidateCooldown = 5min;
+        policy.minimumDwell = 1h;
+        policy.maxAutomaticSwitches = 1U;
+        auto core = std::make_unique<FailoverController>(plan, policy, agent, clock);
+        std::optional<MonotonicTimePoint> lostAt;
+        std::optional<MonotonicTimePoint> missedReplyUntil;
+        std::optional<MonotonicTimePoint> replacementReadyAt;
+        bool lateConfirmation = false;
+        MonotonicTimePoint lastAttempt{};
+        std::size_t attempts = 0U;
+        bool superseded = false;
+        bool restoredByNativeAttempt = false;
+        agent.afterPrepare = [&] {
+            ++attempts;
+            lastAttempt = clock.now();
+            const auto& event = agent.inner.events().back();
+            dialedRoutes.insert(event.substr(event.find(':') + 1U));
+            constexpr std::string_view prefix = "prepare:";
+            if (event.starts_with(prefix)) {
+                agent.inner.scriptHealth(event.substr(prefix.size()), HealthSnapshot::online());
+                restoredByNativeAttempt = true;
+                missedReplyUntil.reset();
+            }
+        };
+        const auto installFence = [&] {
+            core->setRecoveryDecisionInterceptor([&] {
+                if (!superseded || core->state() != ConnectionState::Connecting) return false;
+                superseded = false;
+                return true;
+            });
+        };
+        const auto markOutage = [&] {
+            if (!lostAt) lostAt = clock.now();
+            restoredByNativeAttempt = false;
+        };
+        const auto stageFailure = [&](const std::string& error) {
+            for (const auto& candidate : plan)
+                agent.inner.scriptPrepareFailures(candidate.id, {error});
+        };
+        installFence();
+        connectAndObserveOnline(*core);
+
+        for (unsigned second = 1U; second <= 900U; ++second) {
+            clock.advance(1s);
+            if (replacementReadyAt && clock.now() >= *replacementReadyAt) {
+                replacementReadyAt.reset();
+                if (lateConfirmation) {
+                    expect(core->adoptProtectedDisconnect(true), "fake service lost its late cleanup confirmation");
+                    lateConfirmation = false;
+                }
+                core->resumeAutomaticRecovery();
+            }
+            if (missedReplyUntil && clock.now() >= *missedReplyUntil) {
+                if (const auto* active = core->activeCandidate())
+                    agent.inner.scriptHealth(active->id, HealthSnapshot::hardFailureSample());
+                missedReplyUntil.reset();
+            }
+            // Exhaust the switch budget and run through multiple capped
+            // passes with every route cooling for longer than the replay.
+            if (second == 100U) {
+                markOutage();
+                for (const auto& candidate : plan) {
+                    agent.inner.scriptPrepareFailures(candidate.id, std::vector<std::string>(48U, "unreachable"));
+                    agent.inner.scriptHealth(candidate.id, HealthSnapshot::hardFailureSample());
+                }
+            } else if (second == 190U) {
+                for (const auto& candidate : plan) {
+                    agent.inner.scriptPrepareFailures(candidate.id, {});
+                }
+            }
+            if (second % 13U == 1U && (second < 100U || second > 190U)) {
+                const auto scenario = static_cast<unsigned>(random() % scenarioCount);
+                ++coverage[scenario];
+                switch (scenario) {
+                case 0U: // network change or wake
+                    markOutage();
+                    core->onNetworkUnavailable();
+                    if (random() % 2U == 0U) core->onNetworkChanged();
+                    break;
+                case 1U: // split-policy supersession during next Prepare
+                    superseded = true;
+                    [[fallthrough]];
+                case 2U: // unavailable engine, possibly during initial readiness
+                    if (const auto* active = core->activeCandidate()) {
+                        markOutage();
+                        agent.inner.scriptHealth(active->id, HealthSnapshot::hardFailureSample());
+                    }
+                    stageFailure("engine_start_failure");
+                    break;
+                case 3U: // in-place signed profile and exit-intersection refresh
+                    std::swap(plan.front().priority, plan.back().priority);
+                    core->refreshConnectedPlan(plan, policy, 1U + second,
+                        std::unordered_set<std::string>{}, std::nullopt);
+                    break;
+                case 4U: // automatic cleanup debt under retained protection
+                    markOutage();
+                    core->disconnectProtected();
+                    stageFailure("stop_cleanup_pending");
+                    core->resumeAutomaticRecovery();
+                    break;
+                case 5U: { // service or GUI restart, with persisted user intent supplied by its owner
+                    markOutage();
+                    core->disconnectProtected();
+                    auto replacement = std::make_unique<FailoverController>(plan, policy, agent, clock);
+                    replacement->inheritRecoveryHistory(*core);
+                    core = std::move(replacement);
+                    installFence();
+                    stageFailure("recovery_failure");
+                    core->resumeAutomaticRecovery();
+                    break;
+                }
+                case 6U: // a lost health reply followed by an authenticated failure
+                    if (const auto* active = core->activeCandidate()) {
+                        markOutage();
+                        auto unknown = HealthSnapshot::softFailure();
+                        unknown.telemetryAvailable = false;
+                        agent.inner.scriptHealth(active->id, unknown);
+                        missedReplyUntil = clock.now() + 2s;
+                    }
+                    break;
+                case 7U: // retained owner whose data plane fails the routed proof
+                    if (const auto* active = core->activeCandidate()) {
+                        markOutage();
+                        auto failed = HealthSnapshot::online();
+                        failed.dnsHealthy = failed.egressProbeHealthy = false;
+                        failed.egressCheckFailed = true;
+                        agent.inner.scriptHealth(active->id, failed);
+                    }
+                    break;
+                case 8U: // native crash guard keeps protection and admits bounded retries
+                    markOutage();
+                    expect(core->adoptServiceOwnedCleanup(false, true), "fake crash guard lost ownership");
+                    stageFailure("protection_safe_mode");
+                    core->resumeAutomaticRecovery();
+                    break;
+                case 9U: // Normal lease proves fail-open, while the user intent remains Connected
+                    markOutage();
+                    expect(core->adoptServiceOwnedCleanup(false, false) && !agent.isKillSwitchEnabled(),
+                        "fake Normal expiry did not open protection");
+                    core->resumeAutomaticRecovery();
+                    break;
+                case 10U: // failed LAN roster restage, then replacement binding becomes available
+                    markOutage();
+                    core->disconnectProtected();
+                    stageFailure("profile_not_applied");
+                    replacementReadyAt = clock.now() + 5s;
+                    break;
+                case 11U: // protected Disconnect took effect, but its confirmation arrived late
+                    markOutage();
+                    core->disconnectProtected();
+                    lateConfirmation = true;
+                    replacementReadyAt = clock.now() + 4s;
+                    break;
+                }
+            }
+
+            core->pollHealth();
+            if (!agent.activeTunnel() && !lostAt) markOutage();
+            if (restoredByNativeAttempt && core->state() == ConnectionState::Online &&
+                core->lastHealthSample().egressVerified()) {
+                lostAt.reset();
+            }
+            const auto anchor = lostAt ? (std::max)(*lostAt, lastAttempt) : clock.now();
+            expect(clock.now() - anchor <= 30s,
+                "Connected intent exceeded native attempt cadence at seed " + std::to_string(seed) +
+                " second " + std::to_string(second));
+        }
+        expect(attempts > 20U, "composed replay did not exercise recovery");
+        core->disconnect();
+        const auto afterStop = attempts;
+        for (int second = 0; second < 60; ++second) {
+            clock.advance(1s);
+            if (second % 10 == 0) core->onNetworkChanged();
+            core->pollHealth();
+            expect(core->state() == ConnectionState::Disconnected &&
+                !core->automaticRecoveryPending() && attempts == afterStop,
+                "a recovery event resurrected intent after user Stop");
+        }
+    }
+    expect(std::ranges::all_of(coverage, [](const unsigned visits) { return visits >= 3U; }) &&
+        dialedRoutes.size() == candidates().size(), "composed recovery missed an injected event or route");
 }
 
 void engineExitHealthKeepsOnlyTheFixedFailureReason()
@@ -6060,9 +7414,9 @@ void engineExitHealthKeepsOnlyTheFixedFailureReason()
         auto failure = HealthSnapshot::hardFailureSample();
         failure.errorCode = reason;
         controller.onHealthSample(failure);
-        expect(controller.state() == ConnectionState::Disconnected &&
-            !agent.isKillSwitchEnabled(),
-            "exited engine retained a blocked or healthy path");
+        expect(controller.state() == ConnectionState::OfflineProtected &&
+                agent.isKillSwitchEnabled() && controller.automaticRecoveryPending() && !controller.activeCandidate(),
+            "exited engine retained a dead path or lost protected recovery");
         expect(controller.lastErrorCode() ==
             (std::string_view(reason) == "engine_exited" ? "engine_exited" : ""),
             "hard health lost its fixed cause or accepted arbitrary native output");
@@ -6088,28 +7442,44 @@ int main()
         {"empty controller stops backend session", emptyControllerCanStopAuthenticatedBackendSession},
         {"network change and missing event recovery", networkChangeReconnectsWithoutStateStoreAndLossRetriesWithoutEvent},
         {"new persistent network bypasses old backoff but honors Stop", newPersistentNetworkBypassesOldBackoffButHonorsStop},
-        {"automatic recovery cap thirty seconds", automaticRecoveryDelayNeverExceedsThirtySeconds},
+        {"retry deadline includes preflight before native Connect", retryDeadlineIncludesPreflightBeforeNativeConnect},
         {"one recovery probe when all candidates cool", allCoolingCandidatesStillGetOneBoundedRecoveryProbe},
         {"post-online egress failure retains entry without reserve proof", postOnlineEgressFailureRetainsEntryWithoutReserveProof},
         {"diagnostic outage waits for current independent reserve proof", diagnosticOutageWaitsForCurrentIndependentReserveProof},
-        {"diagnostic outage has no route-operation log or destructive events", diagnosticOutageDoesNotLogRouteOperationsOrDestroyOwnedPaths},
+        {"diagnostic outage logs periodic holds without route operations", diagnosticOutageLogsPeriodicHoldWithoutRouteOperations},
         {"diagnostic outage replaces dead reserve after backoff", diagnosticOutageReplacesDeadReserveAfterBackoff},
         {"native failure after diagnostic hold still recovers", nativeFailureAfterDiagnosticHoldStillRecovers},
         {"diagnostic hold preserves established peer for restored egress", diagnosticHoldPreservesEstablishedPeerForRestoredEgress},
         {"diagnostic outage cannot retain unowned active tunnel", diagnosticOutageCannotRetainAnUnownedActiveTunnel},
         {"fresh native peer evidence dominates failed payload replies", freshNativePeerEvidenceDominatesFailedPayloadReplies},
         {"egress optimization has separate bound and stable presentation", egressOptimizationUsesSeparateRateLimitAndKeepsStablePresentation},
-        {"native response loss fails over while egress checks fail", nativeResponseLossStillFailsOverWhileEgressChecksFail},
+        {"directional entry failures use proven reserves or bounded cold recovery", liveEntryDropReplayPromotesAndAppliesReturnPolicy},
+        {"proofless native reserve requires post-promotion HTTPS", prooflessNativeReserveRequiresPostPromotionHttps},
+        {"cold entry drop reconnect respects cooldown and preferred dwell", coldEntryDropReconnectRespectsEntryCooldownAndPreferredDwell},
+        {"0.5.19 provisional handover keeps independent reserve", live0519ProvisionalHandoverKeepsIndependentReserve},
+        {"repeated active egress failure hold expires and tries third route", repeatedActiveEgressFailureHoldExpiresAndTriesThirdRoute},
+        {"manifest reorder does not fabricate repeated egress failure", manifestReorderDoesNotFabricateRepeatedEgressFailure},
+        {"fresh bound UDP proof avoids emergency hold", freshBoundUdpProofAvoidsEmergencyHold},
+        {"confirmed entry cooldown survives restart and user retry", confirmedEntryCooldownSurvivesRestartAndUserRetry},
+        {"exhausted switch budget keeps working backup", exhaustedSwitchBudgetKeepsWorkingBackup},
+        {"cold stop recovers with full budget and every entry cooling", coldStopRecoversWithFullBudgetAndEveryEntryCooling},
         {"userspace Unknown retains only established owned path", userspaceUnknownCannotAuthenticateButRetainsAnEstablishedOwnedPath},
         {"unknown observation clears temporary country without entry churn", unknownObservationClearsTemporaryCountryWithoutEntryChurn},
-        {"permanent failures retain their cooldown", backgroundProbeDoesNotShortenPermanentFailureCooldowns},
+        {"split-policy supersession rearms Connecting recovery", splitPolicySupersessionRearmsConnectingRecovery},
+        {"pre-Online cleanup debt keeps recovery pending", preOnlineCleanupDebtKeepsRecoveryPending},
+        {"withdrawn active constraint falls back to published plan", withdrawnActiveConstraintFallsBackToPublishedPlan},
+        {"transient engine and adapter start failures retry before cooldown", transientEngineAndAdapterStartFailuresRetryBeforeCooldown},
+        {"inconclusive routed probes detect sparse owned-peer silence", inconclusiveRoutedProbesDetectSparseOwnedPeerSilence},
+        {"all-cooling escape rotates across agent preferences", allCoolingEscapeRotatesAcrossAgentPreferences},
+        {"Connected intent invariant across random recovery events until Stop", connectedIntentInvariantAcrossRandomRecoveryEventsUntilStop},
         {"initial attempts diversify protocol and entry", initialAttemptsDiversifyProtocolAndEntry},
+        {"application policy prefers WireGuard and retains supported fallback", applicationPolicyPrefersWireGuardAndRetainsSupportedFallback},
         {"unknown health never invents readiness or triggers failover", unknownHealthDoesNotInventReadinessOrTriggerFailover},
         {"engine exit health keeps only fixed failure reason", engineExitHealthKeepsOnlyTheFixedFailureReason},
         {"machine refusal never cools candidates", machineRefusalDoesNotCoolCandidatesAndRecovers},
         {"mobile machine health never cools active candidates", mobileMachineHealthNeverCoolsTheActiveCandidate},
-        {"foreign VPN prepare refusal needs a new user request", foreignVpnPrepareRefusalRequiresANewUserRequest},
-        {"foreign VPN refuses active and standby requests", foreignVpnRefusalStopsActiveAndStandbyRequests},
+        {"foreign VPN prepare refusal recovers when admission returns", foreignVpnPrepareRefusalRecoversWhenAdmissionReturns},
+        {"foreign VPN refusal keeps established recovery protected", foreignVpnRefusalKeepsEstablishedRecoveryProtected},
         {"unreadable advisory hints never block signed profile", unreadableAdvisoryHintsDoNotBlockSignedProfile},
         {"automatic recovery is bounded and Stop cancels", automaticRecoveryIsBoundedAndExplicitStopCancelsIt},
         {"manifest refresh preserves only unchanged active route", manifestRefreshKeepsOnlyThePublishedActiveRoute},
@@ -6125,7 +7495,8 @@ int main()
         {"negative connect grace rejected", negativeConnectingGraceIsRejected},
         {"initial connect selects highest priority", initialConnectSelectsHighestPriorityCandidate},
         {"threshold triggers protected failover", thresholdTriggersProtectedFailover},
-        {"soft failure waits for minimum dwell", softFailureWaitsForMinimumDwell},
+        {"soft failure dwell cannot delay native recovery beyond thirty seconds",
+         softFailureDwellCannotDelayNativeRecoveryBeyondThirtySeconds},
         {"hard failure bypasses minimum dwell", hardFailureBypassesMinimumDwell},
         {"hard sample is never online", contradictoryHardSampleCannotBecomeOnline},
         {"probe failures never gate or switch", probeFailuresNeverGateOrSwitch},
@@ -6133,16 +7504,17 @@ int main()
         {"protected reconnect retains failure protection and explicit Stop wins", protectedReconnectNeverReleasesOnFailureAndExplicitStopWins},
         {"empty candidate set releases protection", emptyCandidateSetReleasesProtectionAfterFailedStart},
         {"switch budget stops flapping", switchBudgetStopsFlapping},
-        {"attempt gate ends the request", attemptGateEndsRequestAndReleasesProtection},
+        {"attempt gate keeps established recovery protected", attemptGateKeepsEstablishedRecoveryProtected},
         {"own source nested veto retains Normal guard until explicit stop",ownSourceRefusalDuringPrepareRetainsNormalGuardUntilExplicitStop},
-        {"own source nested attempt refusal retains guard without retry",ownSourceAttemptGateRefusalRetainsGuardWithoutInstallingOrRetrying},
+        {"own source nested attempt refusal retains guard and retries when admitted",
+         ownSourceAttemptGateRefusalRetainsGuardAndRetriesWhenAdmitted},
         {"protected veto never installs a new guard", protectedVetoDoesNotInstallNewGuard},
         {"protected veto keeps healthy observation without new reserve",
          protectedVetoKeepsHealthyObservationWithoutStartingReserve},
         {"protected veto blocks all reserve states and permits unblocked retry",
          protectedVetoBlocksReadyPreparingUnavailableAndCoolingReserves},
-        {"signed restriction releases internet after network failure",
-         protectedVetoReleasesAfterScopedNetworkFailure},
+        {"signed restriction retains protection after network failure",
+         protectedVetoRetainsAfterScopedNetworkFailure},
         {"protected veto exceptions fail closed and allow user stop",
          protectedVetoExceptionsFailClosedAndUserStopStillReleases},
         {"signed restriction prevents activation and releases internet",
@@ -6212,6 +7584,7 @@ int main()
          standbyPoolPrefersActualActiveProtocolAcrossAllEngines},
         {"mixed-only standby does not require active self pair",
          mixedOnlyStandbyCapabilityDoesNotRequireActiveSelfPair},
+        {"superseded standby rebuilds without failure backoff", supersededStandbyRebuildsWithoutFailureBackoff},
         {"standby skips unsupported and cooling candidates",
          standbyPoolSkipsUnsupportedAndCoolingCandidates},
         {"empty standby eligibility is accepted as unavailable",
@@ -6226,6 +7599,8 @@ int main()
          standbyPrepareFailureRetriesAnotherEntryAfterBackoff},
         {"reserve prepare failure retries sole entry after cooldown",
          standbyPrepareFailureRetriesOnlyEntryAfterCooldown},
+        {"reserve cooldown expires during unknown primary telemetry",
+         standbyCooldownExpiresDuringUnknownPrimaryTelemetry},
         {"reserve prepare retry prefers other entry before same-entry protocol",
          standbyPrepareRetryPrefersAnotherEntryBeforeSameEntryProtocol},
         {"failed reserve cleanup retries before preparing another entry",
@@ -6242,6 +7617,9 @@ int main()
          reservePreparingObserverDisconnectCannotRestartReserve},
         {"hard failure promotes ready standby without dwell",
          hardFailurePromotesReadyStandbyWithoutDwell},
+        {"owner Stop fences an in-flight Ready reserve check", ownerStopDuringReadyReserveCheckFencesFailover},
+        {"signed refresh replaces reserve roster and promotes without restarting the primary",
+         refreshedPlanReplenishesAndPromotesWithoutRestartingPrimary},
         {"promoted standby uses native readiness without egress proof",
          promotedStandbyUsesNativeReadinessWithoutEgressProof},
         {"promoted path retains native and unknown evidence without public proof",
@@ -6305,10 +7683,10 @@ int main()
          failedStandbyDropKeepsCleanupDebtUntilRetry},
         {"non-WireGuard target falls back to break before make",
          nonWireGuardTargetFallsBackToBreakBeforeMake},
-        {"signed WireGuard same-entry target falls back to break before make",
-         signedWireGuardSameEntryTargetFallsBackToBreakBeforeMake},
-        {"signed WireGuard same-fault-domain target falls back to break before make",
-         signedWireGuardSameFaultDomainTargetFallsBackToBreakBeforeMake},
+        {"signed WireGuard same-entry target waits for cooldown",
+         signedWireGuardSameEntryTargetWaitsForCooldown},
+        {"signed WireGuard same-fault-domain target waits for cooldown",
+         signedWireGuardSameFaultDomainTargetWaitsForCooldown},
         {"tx-stall detector resets on sample gap",
          txStallDetectorResetsOnSampleGap},
         {"tx-stall detector resets on rx progress",

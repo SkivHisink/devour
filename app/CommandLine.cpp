@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <ranges>
 
 #ifdef _WIN32
@@ -35,6 +36,10 @@
 #endif
 #include <windows.h>
 #include <thread>
+#elif defined(__linux__)
+#include "app/cli-launcher/LinuxHeldConnectionStop.h"
+#include "agent/linux/LinuxOwnerRelease.h"
+#include <thread>
 #else
 #include <csignal>
 #endif
@@ -42,25 +47,56 @@
 namespace devour::app {
 namespace {
 
-// --connect --until-stopped ends on a stop request instead of a timer.
-std::atomic_bool stopRequested{false};
-std::atomic_int stopSignals{0};
-static_assert(std::atomic_bool::is_always_lock_free && std::atomic_int::is_always_lock_free,
-    "stop requests are set from a signal handler");
+#if defined(__linux__) && !defined(__ANDROID__)
+cli_launcher::LinuxHeldConnectionStop connectionStop;
+bool ownsLinuxConnectionProcess = false;
+constinit std::atomic<agent::LinuxAgentClock::time_point> heldOwnerShutdownDeadline{
+    agent::LinuxAgentClock::time_point::max()};
+constinit std::atomic<int> heldProcessExitCode{EXIT_FAILURE};
 
-#ifndef _WIN32
-void onStopSignal(int)
+[[nodiscard]] agent::LinuxAgentClock::time_point beginHeldOwnerShutdown()
 {
-    // The first signal asks for the normal clean disconnect; a second one
-    // means the user insists, so leave at once (the agent still owns cleanup).
-    if (stopSignals.fetch_add(1) >= 1) {
-        std::_Exit(130);
+    auto existing = agent::LinuxAgentClock::time_point::max();
+    const auto deadline = agent::LinuxAgentClock::now() + agent::LinuxOwnerReleaseBudget;
+    if (!ownsLinuxConnectionProcess) {
+        agent::beginLinuxHeldOwnerShutdown();
+        return deadline;
     }
-    stopRequested.store(true);
+    if (heldOwnerShutdownDeadline.compare_exchange_strong(existing, deadline)) {
+        // Controller, Qt and agent-worker destructors run after the command
+        // returns. This deadline covers their joins too. The process exit code
+        // stays unsuccessful until the command returns its actual result.
+        agent::armLinuxOwnerProcessExit(deadline + agent::LinuxOwnerProcessExitGrace, heldProcessExitCode);
+        existing = deadline;
+    }
+    agent::beginLinuxHeldOwnerShutdown();
+    return existing;
 }
+#else
+std::atomic_bool stopRequested{false};
 #endif
 
-void armStopRequests()
+[[nodiscard]] bool heldStopRequested()
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!connectionStop.requested()) return false;
+    static_cast<void>(beginHeldOwnerShutdown());
+    return true;
+#else
+    return stopRequested.load(std::memory_order_relaxed);
+#endif
+}
+
+[[nodiscard]] bool interruptibleConnect(const CommandLineRequest& request)
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    return request.kind == CommandLineRequest::Kind::Connect;
+#else
+    return request.holdUntilStopped;
+#endif
+}
+
+[[nodiscard]] bool armStopRequests()
 {
 #ifdef _WIN32
     // Devour.exe has no console, so Ctrl+C reaches only the devour-cli
@@ -70,22 +106,27 @@ void armStopRequests()
     // `Devour --disconnect` from another process still stops the service.
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     if (input == nullptr || input == INVALID_HANDLE_VALUE || GetFileType(input) != FILE_TYPE_PIPE) {
-        return;
+        return true;
     }
     std::thread([input] {
         char buffer[64];
         DWORD read = 0;
         while (ReadFile(input, buffer, sizeof buffer, &read, nullptr) && read > 0) {
         }
-        stopRequested.store(true);
+        stopRequested.store(true, std::memory_order_relaxed);
     }).detach();
+    return true;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    return ownsLinuxConnectionProcess || connectionStop.arm();
 #else
+    static_assert(std::atomic_bool::is_always_lock_free);
     struct sigaction action {};
-    action.sa_handler = onStopSignal;
+    action.sa_handler = [](int) { stopRequested.store(true, std::memory_order_relaxed); };
     sigemptyset(&action.sa_mask);
     for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
-        sigaction(signal, &action, nullptr);
+        if (sigaction(signal, &action, nullptr) != 0) return false;
     }
+    return true;
 #endif
 }
 
@@ -287,32 +328,40 @@ void reportConnection(const ApplicationController& controller, const QElapsedTim
 // operation budget. Returns false on timeout.
 [[nodiscard]] bool waitFor(
     ApplicationController& controller,
-    const std::function<bool()>& settled)
+    const std::function<bool()>& settled,
+    const bool interruptible = false,
+    const int timeoutMs = OperationTimeoutMs)
 {
-    if (settled()) {
+    const auto done = [&] {
+        if (interruptible && heldStopRequested()) {
+            controller.cancelExitSwitch();
+            return true;
+        }
+        return settled();
+    };
+    if (done()) {
         return true;
     }
     QEventLoop loop;
     bool timedOut = false;
     QTimer deadline;
     deadline.setSingleShot(true);
+    deadline.setTimerType(Qt::PreciseTimer);
     QObject::connect(&deadline, &QTimer::timeout, &loop, [&] {
         timedOut = true;
         loop.quit();
     });
+    const auto check = [&] { if (done()) loop.quit(); };
+    QTimer stopCheck;
+    if (interruptible) {
+        QObject::connect(&stopCheck, &QTimer::timeout, &loop, check);
+        stopCheck.start(500);
+    }
     const auto connection = QObject::connect(
-        &controller,
-        &ApplicationController::clientLifecycleChanged,
-        &loop,
-        [&] {
-            if (settled()) {
-                loop.quit();
-            }
-        });
+        &controller, &ApplicationController::clientLifecycleChanged, &loop, check);
     const auto connectionState = QObject::connect(
-        &controller, &ApplicationController::connectionChanged, &loop,
-        [&] { if (settled()) loop.quit(); });
-    deadline.start(OperationTimeoutMs);
+        &controller, &ApplicationController::connectionChanged, &loop, check);
+    deadline.start(timeoutMs);
     loop.exec();
     QObject::disconnect(connection);
     QObject::disconnect(connectionState);
@@ -326,14 +375,15 @@ void reportConnection(const ApplicationController& controller, const QElapsedTim
 // refusal (revoked, plan, a server Retry-After) ends the wait at once.
 constexpr int ProfileWaitTimeoutMs = 90000;
 
-void waitForClientProfile(ApplicationController& controller)
+void waitForClientProfile(ApplicationController& controller, const bool interruptible = false)
 {
     // recovery_required is included: the same agent refusal of a stale or
     // not-yet-trusted profile can land there, and a retry recovers it. An
     // interrupted enrolment reports nothing pending and ends the wait at once.
     const auto settled = [&] {
         const QString state = controller.clientLifecycleState();
-        return controller.clientProfileReady() || controller.clientPolicyRestricted() ||
+        return (interruptible && heldStopRequested()) || controller.clientProfileReady() ||
+            controller.clientPolicyRestricted() ||
             (!state.startsWith(QStringLiteral("enrolled")) && state != QStringLiteral("recovery_required"));
     };
     if (settled()) return;
@@ -353,7 +403,7 @@ void waitForClientProfile(ApplicationController& controller)
     QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
     QTimer tick;
     QObject::connect(&tick, &QTimer::timeout, &loop, [&] {
-        ask();
+        if (!done()) ask();
         if (done()) loop.quit();
     });
     const auto lifecycle = QObject::connect(&controller, &ApplicationController::clientLifecycleChanged,
@@ -440,18 +490,37 @@ void printExits(const ApplicationController& controller)
     out().flush();
 }
 
-[[nodiscard]] bool selectExit(ApplicationController& controller, const QString& code)
+[[nodiscard]] bool selectExit(ApplicationController& controller, const QString& code,
+    const bool interruptible = false)
 {
+    if (interruptible && heldStopRequested()) return false;
+    int printedSeconds = -1;
+    const auto printProgress = [&] {
+        if (!controller.exits().value(QStringLiteral("busy")).toBool()) return;
+        const int seconds = controller.exitSwitchElapsedSeconds();
+        if (seconds == printedSeconds) return;
+        printedSeconds = seconds;
+        out() << QStringLiteral("switching location\u2026 ") << QString::number(seconds) << " s\n";
+        out().flush();
+    };
+    const auto progress = QObject::connect(&controller, &ApplicationController::exitSwitchProgressChanged,
+        &controller, printProgress);
     controller.selectExit(code);
     const bool settled = waitFor(controller, [&] {
-        const QVariantMap exits = controller.exits();
-        return !exits.value(QStringLiteral("busy")).toBool() &&
-            (exits.value(QStringLiteral("current")).toString() == code ||
-             !exits.value(QStringLiteral("error")).toString().isEmpty());
-    });
+        return !controller.exits().value(QStringLiteral("busy")).toBool();
+    }, interruptible, static_cast<int>(
+        std::chrono::milliseconds(client::ExitSwitchTimeout + std::chrono::seconds(5)).count()));
+    QObject::disconnect(progress);
+    if (interruptible && heldStopRequested()) {
+        controller.cancelExitSwitch();
+        return false;
+    }
     const QVariantMap exits = controller.exits();
-    if (!settled || exits.value(QStringLiteral("current")).toString() != code) {
-        out() << "the location could not be switched to " << code << '\n';
+    QString reason = exits.value(QStringLiteral("error")).toString();
+    if (!settled || !reason.isEmpty() || exits.value(QStringLiteral("current")).toString() != code) {
+        if (reason.isEmpty()) reason = settled ? QStringLiteral("exit_switch_not_admitted")
+                                              : QStringLiteral("request_timeout");
+        out() << "the location could not be switched to " << code << " (" << reason << ")\n";
         out().flush();
         return false;
     }
@@ -464,6 +533,8 @@ void printExits(const ApplicationController& controller)
     const CommandLineRequest& request,
     ApplicationController& controller)
 {
+    const bool interruptible = interruptibleConnect(request);
+    const auto stopPending = [&] { return interruptible && heldStopRequested(); };
     // The list is fetched right after start-up; wait for it, not for luck.
     const bool needsExits = request.kind != CommandLineRequest::Kind::Disconnect &&
         request.kind != CommandLineRequest::Kind::Protocols &&
@@ -471,7 +542,7 @@ void printExits(const ApplicationController& controller)
     if (needsExits) {
         (void)waitFor(controller, [&] {
             return controller.exits().value(QStringLiteral("available")).toBool();
-        });
+        }, interruptible);
     }
     if (request.kind == CommandLineRequest::Kind::Exits) {
         printExits(controller);
@@ -491,20 +562,36 @@ void printExits(const ApplicationController& controller)
     if (request.kind == CommandLineRequest::Kind::Disconnect) {
         const bool confirmed = controller.disconnectServiceAndConfirm();
         out() << "disconnected:    " << (confirmed ? "yes (confirmed by service)" : "NO") << '\n';
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (const auto status = controller.linuxNetworkRestoreStatusCode(); !status.isEmpty())
+            out() << "network_restore: " << status << '\n';
+#endif
         if (!confirmed) out() << controller.serviceDisconnectError() << '\n';
         out().flush();
         return confirmed ? 0 : 1;
     }
 
     // --connect
-    if (request.holdUntilStopped) {
-        armStopRequests();
-    }
-    waitForClientProfile(controller);
+    waitForClientProfile(controller, interruptible);
+    if (stopPending()) return 130;
     const bool onlineAtAdmission = controller.online();
+#if defined(__linux__) && !defined(__ANDROID__)
+    const bool requireNewSession = ownsLinuxConnectionProcess;
+    const auto refuseExistingSession = [&] {
+        if (!requireNewSession || (!controller.online() && !controller.linuxCliObservedActiveSession())) return false;
+        out() << "cannot hold an existing Devour session; stop it before running --connect\n";
+        out().flush();
+        return true;
+    };
+    if (refuseExistingSession()) return 1;
+#endif
     if (!controller.clientProfileReady() || controller.clientPolicyRestricted() ||
         (!onlineAtAdmission && !controller.canStart())) {
         out() << "this device cannot connect right now\n";
+#if defined(__linux__) && !defined(__ANDROID__)
+        const auto recovery = controller.linuxStartupRecoveryStatus();
+        if (!recovery.isEmpty()) out() << recovery << '\n';
+#endif
         report(controller);
         return 1;
     }
@@ -537,6 +624,33 @@ void printExits(const ApplicationController& controller)
             return 1;
         }
     }
+    bool stopIssued = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    std::optional<agent::LinuxAgentClock::time_point> ownerStopDeadline;
+#endif
+    const auto stopConnection = [&] {
+        if (stopIssued) return;
+        stopIssued = true;
+#if defined(__linux__) && !defined(__ANDROID__)
+        ownerStopDeadline = beginHeldOwnerShutdown();
+        controller.setOwnerStopDeadline(*ownerStopDeadline);
+#endif
+        controller.stop();
+    };
+#if defined(__linux__) && !defined(__ANDROID__)
+    bool startRequested = onlineAtAdmission;
+    QTimer stopWatcher;
+    stopWatcher.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&stopWatcher, &QTimer::timeout, &controller, [&] {
+        // Connect and health work pump nested event loops while awaiting IPC.
+        // Issue the owner Stop there as well, before an outstanding call can
+        // return and allow the controller to start another path.
+        if (!stopPending()) return;
+        controller.cancelExitSwitch();
+        if (startRequested) stopConnection();
+    });
+    stopWatcher.start(agent::LinuxOwnerLossPoll);
+#endif
     const bool exitChanges = !request.exitCode.isEmpty() &&
         request.exitCode != controller.exits().value(QStringLiteral("current")).toString();
     const bool protocolChanges = explicitProtocol &&
@@ -557,9 +671,10 @@ void printExits(const ApplicationController& controller)
             setupSucceeded = false;
         }
     }
-    if (setupSucceeded && !request.exitCode.isEmpty() && !selectExit(controller, request.exitCode))
+    if (setupSucceeded && !stopPending() && !request.exitCode.isEmpty() &&
+        !selectExit(controller, request.exitCode, interruptible))
         setupSucceeded = false;
-    if (setupSucceeded && explicitProtocol && !controller.online()) {
+    if (setupSucceeded && !stopPending() && explicitProtocol && !controller.online()) {
         if (controller.setManagedProtocolPin(request.protocolCode)) {
             protocolPinApplied = true;
         } else {
@@ -584,11 +699,21 @@ void printExits(const ApplicationController& controller)
         }
         return restored;
     };
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (setupSucceeded && !stopPending() && refuseExistingSession()) {
+        (void)restoreProtocol();
+        return 1;
+    }
+#endif
     // Selection may have changed the session; use its current state rather
     // than the Online observation taken before applying route requirements.
-    if (setupSucceeded && !controller.online()) {
-        if (controller.canStart()) controller.start();
-        else {
+    if (setupSucceeded && !stopPending() && !controller.online()) {
+        if (controller.canStart()) {
+#if defined(__linux__) && !defined(__ANDROID__)
+            startRequested = true;
+#endif
+            controller.start();
+        } else {
             out() << "this device cannot start the requested route right now\n";
             out().flush();
             setupSucceeded = false;
@@ -600,12 +725,18 @@ void printExits(const ApplicationController& controller)
         out().flush();
         setupSucceeded = false;
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (requireNewSession && !startRequested) {
+        (void)restoreProtocol();
+        return stopPending() ? 130 : 1;
+    }
+#endif
     bool left = false;
     const auto online = [&] {
         return controller.connectionState() == QStringLiteral("Online");
     };
     const bool settled = !setupSucceeded || watchConnection(controller, request.connectTimeoutSeconds * 1000, [&] {
-        if (request.holdUntilStopped && stopRequested.load()) {
+        if (stopPending()) {
             return true;
         }
         const QString state = controller.connectionState();
@@ -653,13 +784,12 @@ void printExits(const ApplicationController& controller)
         bool ended = false;
         while (!ended) {
             ended = watchConnection(controller, 3600 * 1000, [&] {
-                if (stopRequested.load()) return true;
+                if (stopPending()) return true;
                 if (online()) {
                     disconnectedFor.invalidate();
                     return !requestedProtocolStillActive();
                 }
-                if (controller.connectionState() == QStringLiteral("Disconnected") &&
-                    !controller.serviceConnectionRecoveryPending()) {
+                if (controller.connectionState() == QStringLiteral("Disconnected") && !controller.hasConnectionIntent()) {
                     if (!disconnectedFor.isValid()) disconnectedFor.start();
                     return disconnectedFor.elapsed() >= UntilStoppedDisconnectedGraceMs;
                 }
@@ -667,9 +797,9 @@ void printExits(const ApplicationController& controller)
                 return false;
             }, &connectionElapsed);
         }
-        heldOnline = stopRequested.load() && !protocolMismatch;
+        heldOnline = stopPending() && !protocolMismatch;
         reportConnection(controller, &connectionElapsed);
-        if (!stopRequested.load() && !protocolMismatch) {
+        if (!stopPending() && !protocolMismatch) {
             out() << "the connection was lost and did not come back\n";
             out().flush();
         }
@@ -678,17 +808,17 @@ void printExits(const ApplicationController& controller)
               << " s\n";
         out().flush();
         (void)watchConnection(controller, request.holdSeconds * 1000, [&] {
+            if (stopPending()) return true;
             if (online() && requestedProtocolStillActive()) return false;
-            // Losing IPC can move the local path to Connecting while SCM
-            // restarts the service. Ending the hold here sent an owner Stop
-            // just as startup was restoring the saved AWG generation. Keep
-            // observing within this same finite hold; fresh Online must still
-            // satisfy the immutable protocol constraint before success.
-            if (!online() && controller.serviceConnectionRecoveryPending()) return false;
+            // Startup restore and local backoff can both leave the tunnel
+            // offline during a hold. Keep observing until its explicit
+            // deadline. Fresh Online still has to satisfy the requested protocol.
+            if (!online() && controller.hasConnectionIntent()) return false;
             heldOnline = false;
             return true;
         }, &connectionElapsed);
-        heldOnline = heldOnline && online() && !controller.serviceConnectionRecoveryPending() && requestedProtocolStillActive();
+        heldOnline = heldOnline && (stopPending() ||
+            (online() && !controller.serviceConnectionRecoveryPending() && requestedProtocolStillActive()));
         reportConnection(controller, &connectionElapsed);
         if (!heldOnline && !protocolMismatch) {
             out() << "connection was lost during hold\n";
@@ -696,18 +826,28 @@ void printExits(const ApplicationController& controller)
         }
     }
     // Always: a script must never leave the computer behind the leak guard.
-    controller.stop();
+    stopConnection();
 #ifdef _WIN32
     const bool released = controller.disconnectServiceAndConfirm();
     if (!released) out() << controller.serviceDisconnectError() << '\n';
 #else
-    // The desktop Windows composition has a process-independent authenticated
-    // Stop transport. Other platforms retain their existing in-process hold
-    // cleanup until their native composition supplies that control lane.
+    // Linux desktop Stop uses the authenticated service to remove the tunnel
+    // and release its leak guard. Give a queued or retried Stop time to settle.
     const auto disconnected = [&] {
-        return controller.connectionState() == QStringLiteral("Disconnected");
+        // The local display may already say Disconnected while a canceled
+        // Connect is unwinding and the queued Stop still owns its proof.
+        return !controller.stopping() && controller.connectionState() == QStringLiteral("Disconnected") &&
+            controller.protectionState() == QStringLiteral("Unprotected") &&
+            controller.serviceDisconnectError().isEmpty();
     };
-    const bool released = watchConnection(controller, 30000, disconnected, &connectionElapsed) && disconnected();
+    auto waitMilliseconds = 30000;
+#if defined(__linux__) && !defined(__ANDROID__)
+    waitMilliseconds = static_cast<int>((std::max)(std::chrono::milliseconds::zero(),
+        std::chrono::ceil<std::chrono::milliseconds>(*ownerStopDeadline - agent::LinuxAgentClock::now())).count());
+#endif
+    const bool released = disconnected() || (waitMilliseconds > 0 &&
+        watchConnection(controller, waitMilliseconds, disconnected, &connectionElapsed) && disconnected());
+    if (!released && !controller.serviceDisconnectError().isEmpty()) out() << controller.serviceDisconnectError() << '\n';
 #endif
     const bool restoredProtocol = restoreProtocol();
     out() << "disconnected:    " << (released ? "yes" : "NO - press Stop in the app") << '\n';
@@ -717,13 +857,38 @@ void printExits(const ApplicationController& controller)
         out().flush();
         return 3;
     }
-    if (request.holdUntilStopped && stopRequested.load() && !connected) {
+    if (stopPending() && !connected && released) {
         return 130; // stopped by the user before the connection came up
     }
     return connected && heldOnline && released && restoredProtocol ? 0 : 1;
 }
 
 } // namespace
+
+#if defined(__linux__) && !defined(__ANDROID__)
+bool armLinuxConnectionOwner()
+{
+    if (!connectionStop.arm()) return false;
+    ownsLinuxConnectionProcess = true;
+    // Detect launcher loss during application startup and shutdown as well as
+    // while the main thread is running the held command.
+    std::thread([] {
+        while (heldOwnerShutdownDeadline.load() == agent::LinuxAgentClock::time_point::max()) {
+            if (connectionStop.requested()) {
+                static_cast<void>(beginHeldOwnerShutdown());
+                return;
+            }
+            std::this_thread::sleep_for(agent::LinuxOwnerLossPoll);
+        }
+    }).detach();
+    return true;
+}
+
+void setHeldCommandExitCode(const int result) noexcept
+{
+    heldProcessExitCode.store(result, std::memory_order_release);
+}
+#endif
 
 bool commandLineProtocolMatches(
     const QString& requestedPublicCode, const QString& activeEngineCode)
@@ -951,7 +1116,7 @@ int runCommandLine(
               << "active in this process: " << (state.active ? "yes" : "no") << '\n'
               << "write failure: " << (state.writeFailed ? "yes" : "no") << '\n'
               << "dropped events: " << QString::number(state.dropped) << '\n'
-              << "Files: diagnostic-*.jsonl (current + three generations per client slot; up to four slots)\n"
+              << "Files: diagnostic-*.jsonl (current + three generations per series; up to four client slots)\n"
               << "No access keys, tokens, VPN configuration, addresses or payloads are recorded.\n"
               << "Each running client leases an independent file set; this reports only this process.\n";
         out().flush();
@@ -965,6 +1130,19 @@ int runCommandLine(
         return runConnectionCommand(request, controller);
     }
 
+    const bool interruptible = interruptibleConnect(request);
+    if (interruptible && !armStopRequests()) {
+        std::fputs("could not watch for a connection stop request\n", stderr);
+        return 1;
+    }
+    if (interruptible && heldStopRequested()) return 130;
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (request.kind == CommandLineRequest::Kind::Connect && ownsLinuxConnectionProcess) {
+        controller.requireNewLinuxCliSession();
+        agent::linuxHeldConnectProcess.store(true, std::memory_order_release);
+    }
+#endif
     // Status observes persisted state. It must not replay an unfinished
     // enrollment or submit API requests merely to report that it is pending.
     controller.startClientLifecycle(
@@ -981,14 +1159,20 @@ int runCommandLine(
             return request.kind != CommandLineRequest::Kind::Connect ||
                 !controller.clientProfileReady() || controller.clientPolicyRestricted() ||
                 !controller.serviceSessionDiscoveryPending();
-        })) {
+         }, interruptible)) {
         out() << "timed out waiting for the client to start up\n";
         out().flush();
         return 3;
     }
+    if (interruptible && heldStopRequested()) return 130;
 
     if (request.kind == CommandLineRequest::Kind::Status) {
         report(controller);
+#if defined(__linux__) && !defined(__ANDROID__)
+        const auto recovery = controller.linuxStartupRecoveryStatus();
+        if (!recovery.isEmpty()) out() << "VPN recovery:    " << recovery << '\n';
+        out().flush();
+#endif
         return 0;
     }
 

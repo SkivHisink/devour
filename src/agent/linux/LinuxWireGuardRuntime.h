@@ -1,5 +1,7 @@
 #pragma once
 
+#include "agent/linux/LinuxTrafficJournal.h"
+
 #include "agent/WireGuardConfiguration.h"
 
 #include <array>
@@ -9,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace devour::agent {
@@ -104,6 +107,10 @@ public:
     virtual ~ILinuxWireGuardRuntimeJournal() = default;
 };
 
+[[nodiscard]] std::optional<std::vector<LinuxWireGuardRuntimeJournalRecord>>
+readLinuxWireGuardRecoveryJournal(ILinuxWireGuardRuntimeJournal& journal,
+    std::string_view requiredInterface = {}) noexcept;
+
 struct LinuxWireGuardDeviceSnapshot {
     std::string interfaceName;
     std::uint32_t firewallMark{0U};
@@ -142,6 +149,9 @@ class ILinuxNftablesLeakGuardApi {
 public:
     [[nodiscard]] virtual bool install(
         const LinuxWireGuardNetworkPlan& plan) = 0;
+    // Cleanup may repair this guard before its native tunnel is withdrawn.
+    // Implementations with admission handover must leave other guards intact.
+    [[nodiscard]] virtual bool repair(const LinuxWireGuardNetworkPlan& plan) { return install(plan); }
     [[nodiscard]] virtual bool observe(
         const LinuxWireGuardNetworkPlan& plan) = 0;
     [[nodiscard]] virtual bool remove(
@@ -194,6 +204,7 @@ public:
     [[nodiscard]] virtual bool abandon(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool disconnect(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool releaseProtection() noexcept { return false; }
+    [[nodiscard]] virtual bool reloadRecoveryJournal() noexcept { return journalHealthy(); }
     [[nodiscard]] virtual LinuxWireGuardNativeHealth health(
         const std::string& interfaceName,
         std::int64_t nowUnixSeconds,
@@ -223,6 +234,7 @@ public:
     [[nodiscard]] bool abandon(const std::string& interfaceName) override;
     [[nodiscard]] bool disconnect(const std::string& interfaceName) override;
     [[nodiscard]] bool releaseProtection() noexcept override;
+    [[nodiscard]] bool reloadRecoveryJournal() noexcept override;
     [[nodiscard]] LinuxWireGuardNativeHealth health(
         const std::string& interfaceName,
         std::int64_t nowUnixSeconds,
@@ -232,6 +244,8 @@ public:
     [[nodiscard]] bool recoveryRequired() const noexcept override;
     [[nodiscard]] std::vector<std::string>
     pendingInterfaces() const override;
+
+    [[nodiscard]] std::optional<LinuxJournalUnderlay> trafficJournalUnderlay() const noexcept;
 
 private:
     struct Leg {
@@ -251,6 +265,7 @@ private:
     [[nodiscard]] bool topologyExact(
         Leg& leg, bool bindListenPort = false) noexcept;
     [[nodiscard]] bool cleanup(Leg& leg) noexcept;
+    [[nodiscard]] bool reloadRecoveryJournalUnlocked() noexcept;
 
     std::shared_ptr<ILinuxWireGuardNetlinkApi> netlink_;
     std::shared_ptr<ILinuxNftablesLeakGuardApi> leakGuard_;

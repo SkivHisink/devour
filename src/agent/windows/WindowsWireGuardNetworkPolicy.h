@@ -6,17 +6,22 @@
 #include "agent/WireGuardConfiguration.h"
 #include "agent/windows/WindowsWireGuardNtAdapter.h"
 #include "agent/windows/WindowsRouteDiagnostics.h"
+#include "agent/windows/WindowsInverseDns.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace devour::agent {
+
+class WindowsWireGuardRoutingRules;
 
 [[nodiscard]] bool isValidWindowsLanUnderlayRoute(const WindowsLanUnderlayRoute& route) noexcept;
 [[nodiscard]] bool isValidWindowsPhysicalEndpointRoute(const WindowsLanUnderlayRoute& route) noexcept;
@@ -42,6 +47,12 @@ struct WindowsBypassRoute {
     [[nodiscard]] bool operator==(const WindowsBypassRoute&) const noexcept = default;
 };
 
+[[nodiscard]] inline auto windowsBypassRouteIdentity(const WindowsBypassRoute& route)
+{
+    return std::tie(route.interfaceLuid, route.prefix.address.bytes, route.prefix.prefixLength,
+        route.nextHop.bytes, route.metric);
+}
+
 // A receipt is granted only after CreateIpForwardEntry2 reports success.
 // The protected journal binds the public route tuple to its interface GUID;
 // a metric, a matching row, or a recycled LUID alone grants no ownership.
@@ -50,7 +61,20 @@ struct WindowsBypassRouteReceipt {
     std::array<std::uint8_t, 16U> interfaceGuid{};
     [[nodiscard]] bool operator==(const WindowsBypassRouteReceipt&) const noexcept = default;
 };
-inline constexpr std::size_t MaximumWindowsBypassRoutes = 64U;
+inline constexpr std::size_t MaximumWindowsBypassRoutes = 32768U;
+inline constexpr std::size_t MaximumWindowsLegacyBypassRoutes = 64U;
+inline constexpr std::size_t MaximumWindowsRoutingRuleHosts = 512U;
+inline constexpr std::size_t MaximumWindowsRoutingRuleStagedHosts = 2U * MaximumWindowsRoutingRuleHosts + 16U;
+inline constexpr std::size_t MaximumWindowsWfpRoutingPrefixesPerFamily = 16'384U;
+struct WindowsRoutingRuleBlock {
+    WireGuardIpPrefix prefix;
+    RoutingRuleNetwork network{RoutingRuleNetwork::Any};
+    bool fallback{false};
+    [[nodiscard]] bool operator==(const WindowsRoutingRuleBlock&) const noexcept = default;
+};
+
+inline constexpr std::size_t MaximumWindowsRoutingRulePayloadRoutes =
+    MaximumWireGuardAllowedNetworks + MaximumWindowsRoutingRuleStagedHosts;
 class IWindowsBypassRouteJournal {
 public:
     [[nodiscard]] virtual std::optional<std::vector<WindowsBypassRouteReceipt>> load() = 0;
@@ -98,10 +122,29 @@ struct WindowsWireGuardNetworkPlan {
     std::optional<WindowsLanUnderlayRoute> physicalHostRoute;
     // Only the synthetic lease owns the host row/transport endpoint permit.
     std::optional<std::uint64_t> userspaceEndpointLease;
+    // The authenticated base precedes any DNS-learned tunnel host routes.
+    // Zero identifies a plan without the routing-rule extension.
+    std::uint8_t routingBaseRouteCount{0U};
+    [[nodiscard]] std::span<const WireGuardIpPrefix> baseRoutes() const noexcept
+    {
+        const std::span<const WireGuardIpPrefix> view(routes);
+        return routingBaseRouteCount ? view.first(routingBaseRouteCount) : view;
+    }
 
     [[nodiscard]] bool operator==(
         const WindowsWireGuardNetworkPlan&) const noexcept = default;
 };
+
+[[nodiscard]] constexpr std::size_t windowsWireGuardPayloadRouteLimit(
+    const bool inverseMode, const bool userspace, const std::uint8_t routingBaseRouteCount = 0U) noexcept
+{
+    if (inverseMode) return MaximumWindowsInverseRoutes;
+    if (userspace) return MaximumWindowsUserspacePayloadRoutes;
+    if (routingBaseRouteCount) return routingBaseRouteCount + MaximumWindowsRoutingRuleStagedHosts;
+    return MaximumWireGuardAllowedNetworks;
+}
+
+[[nodiscard]] bool windowsWireGuardRoutingRuleRoutesValid(const WindowsWireGuardNetworkPlan& plan) noexcept;
 
 struct WindowsWireGuardNetworkSnapshot {
     std::optional<std::uint32_t> ipv4Mtu;
@@ -119,6 +162,8 @@ makeWindowsWireGuardNetworkPlan(
 
 [[nodiscard]] WindowsWireGuardNetworkPlan makeWindowsWireGuardProbeStandbyPlan(
     const WireGuardConfiguration& configuration);
+void restrictWindowsWireGuardProbeFamilies(WindowsWireGuardNetworkPlan& plan,
+    std::span<const WireGuardIpPrefix> admittedAddresses) noexcept;
 
 class IWindowsWireGuardNetworkApi {
 public:
@@ -148,6 +193,11 @@ public:
     [[nodiscard]] virtual bool installLeakGuard(
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) = 0;
+    [[nodiscard]] virtual bool installLeakGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, bool endpointTcp)
+    { return !endpointTcp && installLeakGuard(interfaceLuid, endpoint); }
+    [[nodiscard]] virtual bool configureSessionIpv6Protection(std::uint64_t,
+        const WindowsWireGuardNetworkPlan&) noexcept { return true; }
 
     // Only active authenticated LAN profiles grant an exception. A backend
     // without this facility must refuse LAN, while clearing remains safe.
@@ -168,6 +218,15 @@ public:
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint,
         bool endpointTcp = false)
     { (void)interfaceLuid; (void)endpoint; (void)endpointTcp; return false; }
+    [[nodiscard]] virtual bool installStandbyTransportGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, std::uint64_t underlayLuid)
+    { (void)underlayLuid; return installEndpointOnlyLeakGuard(interfaceLuid, endpoint); }
+    [[nodiscard]] virtual bool supportsStandbyProbeGuard() const noexcept { return false; }
+    [[nodiscard]] virtual bool installStandbyProbeGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, std::uint64_t underlayLuid,
+        std::span<const WireGuardIpAddress> dnsServers)
+    { (void)dnsServers; return installStandbyTransportGuard(interfaceLuid, endpoint, underlayLuid); }
+    [[nodiscard]] virtual bool removeStandbyProbeGuard(std::uint64_t) noexcept { return true; }
     [[nodiscard]] virtual bool lanRoutesConflictFree(std::uint64_t interfaceLuid,
         const std::vector<WireGuardIpPrefix>& routes)
     { (void)interfaceLuid; (void)routes; return false; }
@@ -222,6 +281,25 @@ public:
     { (void)route; return false; }
     [[nodiscard]] virtual bool observeBypassRoute(const WindowsBypassRoute& route)
     { (void)route; return false; }
+    [[nodiscard]] virtual bool addRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& rows)
+    { return rows.empty(); }
+    [[nodiscard]] virtual bool observeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& rows)
+    { return rows.empty(); }
+    [[nodiscard]] virtual bool removeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& rows)
+    { return rows.empty(); }
+    [[nodiscard]] virtual bool setRoutingRules(std::uint64_t, const std::vector<WireGuardIpPrefix>&,
+        const std::vector<WireGuardIpPrefix>&, const std::vector<WindowsRoutingRuleBlock>&, std::uint64_t, bool, bool = false)
+    { return false; }
+    [[nodiscard]] virtual bool routingRulesPublicationStopped() const noexcept { return false; }
+    [[nodiscard]] virtual bool updateRoutingRules(std::uint64_t luid,
+        const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+        const std::vector<WindowsRoutingRuleBlock>& block, std::uint64_t underlay, bool lan)
+    { return setRoutingRules(luid, direct, proxy, block, underlay, true, lan); }
+    [[nodiscard]] virtual bool retireRoutingRulesForStop(std::uint64_t) noexcept { return false; }
+    [[nodiscard]] virtual bool observeStagedRoutingPayload(std::uint64_t luid, const WindowsWireGuardNetworkPlan& plan)
+    { return observe(luid, plan); }
+    [[nodiscard]] virtual bool observeRoutingRoutePreference(std::uint64_t,
+        std::span<const WireGuardIpPrefix>) { return true; }
     // WFP permits for the prefixes on one primary tunnel; empty withdraws them.
     [[nodiscard]] virtual bool setBypassPermits(std::uint64_t interfaceLuid,
         const std::vector<WireGuardIpPrefix>& prefixes)
@@ -427,6 +505,20 @@ public:
         std::vector<WireGuardIpAddress> dnsServers;
         std::vector<WireGuardIpAddress> sourceAddresses;
     };
+    struct WindowsProfileDnsTunnelBinding {
+        std::uint64_t interfaceLuid{0U};
+        std::uint64_t generation{0U};
+        std::vector<WireGuardIpAddress> dnsServers;
+        std::vector<WireGuardIpAddress> sourceAddresses;
+        bool lanAccess{false};
+        std::optional<std::uint64_t> lanUnderlayLuid;
+        std::vector<WireGuardIpPrefix> lanTunnelRoutes;
+        std::vector<WireGuardIpPrefix> lanDeniedRoutes;
+        bool blockingEnabled{true};
+        bool routingRulesActive{false};
+        bool routingRulesNeedDns{false};
+        std::vector<WindowsRouteInterfaceGuid> adapterGuids;
+    };
     // Install selected-address protection before admitting a connection or
     // returning a learned DNS answer. Protection outlives individual adapters.
     [[nodiscard]] bool synchronizeInversePolicy();
@@ -435,6 +527,23 @@ public:
         bool requireActiveBypass = false);
     [[nodiscard]] bool setInverseInfrastructurePrefixes(const std::vector<WireGuardIpPrefix>& prefixes);
     [[nodiscard]] std::optional<WindowsInverseTunnelBinding> activeInverseTunnel() const;
+    // With busy supplied the watchdog can retain its last observation during
+    // a native transaction and still expire an unresponsive loopback server.
+    [[nodiscard]] std::optional<WindowsProfileDnsTunnelBinding> activeProfileDnsTunnel(
+        bool blockingEnabled, bool* busy = nullptr) const;
+    [[nodiscard]] bool configureRoutingRules(const SplitTunnelPolicy&,
+        std::shared_ptr<const WindowsWireGuardRoutingRules>);
+    [[nodiscard]] LocalAgentError replaceRoutingRules(const SplitTunnelPolicy&,
+        std::shared_ptr<const WindowsWireGuardRoutingRules>);
+    [[nodiscard]] bool routingRulesSelected() const;
+    [[nodiscard]] bool routingRulesTunnelTarget(std::string_view host, const WireGuardIpAddress& address) const;
+    // Close publication immediately even when a native update is in flight.
+    // A false result leaves the gate closed and asks for a cleanup retry.
+    [[nodiscard]] bool suspendRoutingAnswers();
+    void resumeRoutingAnswers() noexcept;
+    [[nodiscard]] bool publishRoutingAnswers(std::string_view, std::span<const WindowsRoutingDnsAddress>,
+        WindowsInverseDnsTime, std::uint64_t tunnelLuid);
+    [[nodiscard]] bool routingDnsNameBlocked(std::string_view) const;
     [[nodiscard]] std::optional<WindowsInverseTunnelBinding> inverseTunnelBinding(std::uint64_t interfaceLuid) const;
     [[nodiscard]] std::optional<std::vector<WireGuardIpPrefix>> inversePlannedRoutes() const;
     WindowsWireGuardNetworkPolicy(
@@ -442,6 +551,8 @@ public:
         std::shared_ptr<IWindowsWireGuardNetworkJournal>
             journal,
         std::shared_ptr<SplitTunnelPolicyStore> splitTunnel = {});
+
+    [[nodiscard]] bool nativePayloadPolicySupported() const noexcept override;
 
     [[nodiscard]] bool registerAgentManagedEndpoint(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint) override;
@@ -462,6 +573,13 @@ public:
 
     [[nodiscard]] bool prepareProbeStandby(
         std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration,
+        const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids) override;
+
+    [[nodiscard]] bool prepareOwnedStandby(
+        std::uint64_t interfaceLuid, const WireGuardConfiguration& configuration,
+        const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids) override;
+    [[nodiscard]] bool retireStandbyProbePayload(std::uint64_t interfaceLuid,
         const WireGuardConfiguration& configuration,
         const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids) override;
 
@@ -498,10 +616,14 @@ public:
     [[nodiscard]] bool prepareAdoptingAddresses(
         std::uint64_t interfaceLuid,
         const WireGuardConfiguration& configuration) override;
+    [[nodiscard]] bool prepareAdoptingAddresses(std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration, bool endpointTcp) override;
 
     [[nodiscard]] bool commit(
         std::uint64_t interfaceLuid,
         const WireGuardConfiguration& configuration) override;
+    [[nodiscard]] bool commit(std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration, bool endpointTcp) override;
 
     [[nodiscard]] bool prepareLanAdoptingAddresses(std::uint64_t interfaceLuid,
         const WireGuardConfiguration& configuration, bool endpointTcp,
@@ -522,6 +644,9 @@ public:
 
     [[nodiscard]] bool observeCurrent(
         std::uint64_t interfaceLuid) override;
+
+    [[nodiscard]] VpnAdapterResult updateUserspaceCaptureRoutes(std::uint64_t interfaceLuid,
+        const std::vector<WireGuardIpPrefix>& routes) noexcept override;
 
     [[nodiscard]] std::shared_ptr<const WindowsWireGuardNetworkPlan> currentPayloadPlan(
         std::uint64_t interfaceLuid) const noexcept override;
@@ -559,6 +684,14 @@ public:
     pendingInterfaceLuids() const noexcept override;
 
 private:
+    struct RoutingFilters {
+        std::vector<WireGuardIpPrefix> direct, proxy;
+        std::vector<WindowsRoutingRuleBlock> block;
+        std::uint64_t underlayLuid{0U};
+    };
+    [[nodiscard]] bool prepareStandbyInternal(std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration,
+        const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids, bool exactOwnership);
     // One tunnel leg. `recovered` and `cleanupRequired` are per leg because
     // the obligations they describe are: an unreconciled leg from a previous
     // process says nothing about a leg this process brought up cleanly.
@@ -579,6 +712,10 @@ private:
         // In-process identity obtained when the owned adapter is prepared.
         // Recovery never exposes a DNS binding until a new owner prepares it.
         std::optional<WindowsRouteInterfaceGuid> inverseInterfaceGuid;
+        std::vector<WireGuardIpPrefix> userspaceCaptureRoutes;
+        bool routingRules{false};
+        std::vector<WireGuardIpPrefix> routingBaseRoutes;
+        RoutingFilters routingFilters;
     };
 
     [[nodiscard]] Leg* findLeg(std::uint64_t interfaceLuid) noexcept;
@@ -592,6 +729,7 @@ private:
     [[nodiscard]] bool userspaceLeaseObservedLocked(const Leg& leg) const;
     [[nodiscard]] bool leaseReferencedLocked(std::uint64_t leaseLuid) const noexcept;
     [[nodiscard]] bool installPayloadGuardLocked(Leg& leg);
+    [[nodiscard]] bool observePayloadLocked(const Leg& leg, bool staged = false) const;
     // True when an inverse leg is active and `address` is a selected
     // destination: a direct LAN transport there could only work through a
     // generic endpoint hole, which the selected-destination block outranks.
@@ -604,7 +742,8 @@ private:
     [[nodiscard]] bool interfaceVanishedLocked(
         std::uint64_t interfaceLuid) noexcept;
     [[nodiscard]] bool prepared(const Leg& leg) const noexcept;
-    [[nodiscard]] bool applicationProbeActiveRoutesPreferredLocked(std::uint64_t probeLuid,
+    [[nodiscard]] bool hasSuspendedActive(std::uint64_t reserveLuid) const noexcept;
+    [[nodiscard]] bool standbyProbeActiveRoutesPreferredLocked(std::uint64_t probeLuid,
         const std::vector<WireGuardIpPrefix>& routes) const;
     [[nodiscard]] bool persistCurrent(Leg& leg) noexcept;
     [[nodiscard]] bool persistNext(
@@ -634,10 +773,34 @@ private:
     [[nodiscard]] bool synchronizeBypassResolvedLocked(const std::vector<WireGuardIpPrefix>&,
         std::uint64_t activatingLuid = 0U, bool requireActive = false);
     [[nodiscard]] bool releaseBypassLocked(std::uint64_t interfaceLuid) noexcept;
+    struct RoutingHost {
+        WireGuardIpPrefix prefix;
+        RoutingRuleAction action;
+        bool operator==(const RoutingHost&) const = default;
+    };
+    struct RoutingAnswer {
+        std::string name;
+        WireGuardIpPrefix prefix;
+        WindowsInverseDnsTime expires;
+        std::optional<RoutingRuleAction> named;
+        bool allowDirect;
+        bool allowProxy;
+    };
+    [[nodiscard]] LocalAgentError applyRoutingRulesLocked(Leg&, const WindowsWireGuardRoutingRules*,
+        const std::vector<RoutingHost>&, bool incremental = false);
+    [[nodiscard]] bool setRoutingFiltersLocked(const Leg&, const RoutingFilters&, bool active,
+        bool incremental = false);
+    [[nodiscard]] bool routingFiltersLocked(const Leg&, const WindowsWireGuardRoutingRules&,
+        const std::vector<RoutingHost>&,
+        std::vector<WireGuardIpPrefix>& proxy, std::vector<WindowsRoutingRuleBlock>& block) const;
+    [[nodiscard]] std::vector<RoutingHost> projectRoutingAnswersLocked(
+        const WindowsWireGuardRoutingRules&, std::vector<RoutingAnswer>&) const;
+    [[nodiscard]] bool withdrawRoutingRulesDirectLocked(Leg&);
     [[nodiscard]] WindowsWireGuardNetworkPlan makePayloadPlan(const WireGuardConfiguration&) const;
     [[nodiscard]] WindowsWireGuardNetworkPlan makeProbePayloadPlan(const WireGuardConfiguration&) const;
     [[nodiscard]] bool synchronizeInversePolicyLocked(const std::vector<WireGuardIpPrefix>& learned);
-    [[nodiscard]] bool refreshInverseRoutesLocked(Leg&, const std::vector<WireGuardIpPrefix>&);
+    [[nodiscard]] bool refreshInverseRoutesLocked(Leg&, const std::vector<WireGuardIpPrefix>&,
+        bool verify = true);
 
     std::shared_ptr<IWindowsWireGuardNetworkApi> api_;
     std::shared_ptr<IWindowsWireGuardNetworkJournal> journal_;
@@ -652,6 +815,12 @@ private:
     std::vector<WireGuardIpPrefix> bypassLearnedPrefixes_;
     std::vector<std::uint64_t> bypassLegs_;
     bool bypassCleanupRequired_{false};
+    std::shared_ptr<const WindowsWireGuardRoutingRules> routingRules_;
+    SplitTunnelPolicy routingRulesSource_;
+    std::vector<RoutingAnswer> routingAnswers_;
+    std::vector<RoutingHost> routingHosts_;
+    std::atomic<bool> routingAnswersSuspended_{false};
+    std::vector<WindowsBypassRoute> routingBypassRoutes_;
     std::vector<WireGuardIpPrefix> inverseLearnedPrefixes_;
     std::vector<WireGuardIpPrefix> inverseInfrastructurePrefixes_;
     std::function<bool(const std::vector<WireGuardIpPrefix>&)> inverseRoutingPublisher_;

@@ -67,6 +67,10 @@ public:
 [[nodiscard]] std::optional<WindowsApplicationDnsPolicy> readWindowsApplicationDnsPolicy(
     std::span<const std::array<std::uint8_t, 16U>> excludedAdapterGuids) noexcept;
 
+// Discover the same Dnscache image and service-specific token match without
+// enumerating interfaces. LAN DNS already has its own verified resolver list.
+[[nodiscard]] std::optional<WindowsApplicationDnsPolicy> readWindowsApplicationDnsServiceIdentity() noexcept;
+
 // Supplemental dynamic AUTH_CONNECT permits only: exact svchost application,
 // Dnscache service token, configured resolver, TCP/UDP 53, and proved physical
 // local/next-hop interface. They acquire no new persistent role/tag identity.

@@ -225,6 +225,7 @@ message(STATUS "${relocation_output}")
 execute_process(COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
     -File "${DEVOUR_SOURCE_DIR}/tests/cmake/WindowsRelocationPublicationTests.ps1"
     -SourceDirectory "${DEVOUR_SOURCE_DIR}"
+    -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}"
     RESULT_VARIABLE publication_result OUTPUT_VARIABLE publication_output ERROR_VARIABLE publication_error)
 if(NOT publication_result EQUAL 0)
     message(FATAL_ERROR "Actual relocation publication fixtures failed: ${publication_output} ${publication_error}")

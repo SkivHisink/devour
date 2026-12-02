@@ -19,9 +19,8 @@ struct CliPlan {
     // The access key is never put on a command line: the launcher prompts for
     // it (or reads stdin) and feeds it to `Devour --activate -` on stdin.
     bool readsAccessKey{};
-    // `connect` stays connected until stopped. On Windows the launcher keeps
-    // the application's stdin pipe open and closes it on Ctrl+C to ask for the
-    // clean disconnect (the application has no console of its own).
+    // `connect` stays connected until stopped. The launcher keeps the
+    // application's stdin pipe open and closes it to request a clean disconnect.
     bool keepsStdinOpen{};
     std::string inlineAccessKey; // `activate <key>` for scripts; still sent via stdin
     std::string error;

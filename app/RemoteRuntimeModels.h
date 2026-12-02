@@ -91,9 +91,6 @@ class RemoteInstallerModel final : public RemoteObjectModel {
     Q_PROPERTY(bool remoteMayHaveChanged READ remoteMayHaveChanged NOTIFY changed)
     Q_PROPERTY(bool succeeded READ succeeded NOTIFY changed)
     Q_PROPERTY(int importedKeys READ importedKeys NOTIFY changed)
-    Q_PROPERTY(bool preparedWireGuardMode READ preparedWireGuardMode NOTIFY changed)
-    Q_PROPERTY(QString publicServerMetadata READ publicServerMetadata NOTIFY changed)
-    Q_PROPERTY(QString prerequisite READ prerequisite NOTIFY changed)
 public:
     explicit RemoteInstallerModel(QObject* parent = nullptr);
     [[nodiscard]] bool busy() const { return value("busy").toBool(); }
@@ -105,11 +102,7 @@ public:
     [[nodiscard]] bool remoteMayHaveChanged() const { return value("remoteMayHaveChanged").toBool(); }
     [[nodiscard]] bool succeeded() const { return value("succeeded").toBool(); }
     [[nodiscard]] int importedKeys() const { return value("importedKeys").toInt(); }
-    [[nodiscard]] bool preparedWireGuardMode() const { return value("preparedWireGuardMode").toBool(); }
-    [[nodiscard]] QString publicServerMetadata() const { return textValue("publicServerMetadata", {}); }
-    [[nodiscard]] QString prerequisite() const { return textValue("prerequisite", {}); }
     Q_INVOKABLE bool start(const QString& ip, int sshPort, const QString& login, QString password, const QString& domain, bool vless, bool shadowsocks, bool vmess, bool trojan);
-    Q_INVOKABLE bool startPreparedWireGuard(const QString& ip, int sshPort, const QString& login, QString password, bool enableDefaultIsolation);
     Q_INVOKABLE void confirmHostKey(bool accepted);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();

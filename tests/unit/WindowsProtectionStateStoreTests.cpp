@@ -626,6 +626,9 @@ void exactNormalTerminalCertificateIsIndependentAndPreservesItsOperationEpoch()
         expect(active.saved(), "Normal terminal certificate active seed");
         auto terminal = record(7U, 6U, ProtectionPhase::IdleOpen);
         terminal.modeExplicitlyChosen = explicitMode;
+        if (explicitMode) terminal.resumeSelection = SelectionReference{
+            .stagedSelectionDigest = digest(70U), .profileValidityAnchorDigest = digest(80U),
+            .stagedSelectionPresent = true, .profileValidityAnchorPresent = true, .originalValidityProofPreserved = true};
         terminal.idempotencyReceiptCount = 1U;
         terminal.idempotencyReceipts[0] = IdempotencyReceipt{
             .idempotency = {.keyDigest = digest(50U), .requestDigest = digest(60U)},
@@ -648,6 +651,7 @@ void exactNormalTerminalCertificateIsIndependentAndPreservesItsOperationEpoch()
         const auto restored = restarted.loadOwnerStop();
         expect(restored.tombstone && restored.tombstone->matches(record(7U, 6U)) &&
             restored.tombstone->releasedRecord.modeExplicitlyChosen == explicitMode &&
+            restored.tombstone->releasedRecord.resumeSelection == terminal.resumeSelection &&
             restored.tombstone->releasedRecord.idempotencyReceipts[0].generation == terminal.generation &&
             restored.tombstone->releasedRecord.idempotencyReceipts[0].idempotency == terminal.idempotencyReceipts[0].idempotency &&
             windowsProtectionNormalTerminalRelease(restored.tombstone->releasedRecord),

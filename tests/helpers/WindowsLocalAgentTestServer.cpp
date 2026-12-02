@@ -427,11 +427,14 @@ int wmain(int argc, wchar_t* argv[])
         const std::filesystem::path stateDirectory(argv[6]);
         if (mode == L"lan" || mode == L"lan-ack-fail" || mode == L"lan-no-ack" || mode == L"lan-wrong-ack") {
             const auto lan = std::make_shared<FakeLanSession>(mode == L"lan-ack-fail");
+            // The successful cross-process fixture must have time to admit
+            // and hash the client's image under concurrent CTest load.
+            const auto requestTimeout = mode == L"lan" ? std::chrono::milliseconds{3000} : std::chrono::milliseconds{500};
             WindowsNamedPipeAgentServer server({
                 .pipeName = argv[2], .allowedClientSid = argv[3], .allowedClientImageSha256 = narrowAscii(argv[4]),
                 .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
                     .maximumRequestBytes = MaximumAgentRequestBytes},
-                .acceptTimeout = std::chrono::seconds{5}, .requestTimeout = std::chrono::milliseconds{500},
+                .acceptTimeout = std::chrono::seconds{5}, .requestTimeout = requestTimeout,
                 .openVpnLanSession = lan, .openVpnLanCommandsOnly = true,
             });
             for (std::size_t index = 0U; index < connections; ++index) {

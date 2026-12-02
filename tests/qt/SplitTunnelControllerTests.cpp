@@ -846,6 +846,15 @@ void applicationActivationComposesWithSitesAndRejectsOppositeModes()
         expect(!controller.applicationRoutingAvailable() && controller.requestApplicationsEnabled(true) == "protocol",
             "unsupported protocol admitted application policy");
     }
+    controller.setApplicationProtocol("wireguard");
+    controller.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true});
+    expect(!controller.applicationRoutingAvailable(), "legacy capability granted WireGuard application routing");
+    controller.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+        .applicationSplitTunnelProtocols = std::vector<std::string>{"wg_adaptive", "xray_client"}});
+    expect(controller.applicationRoutingAvailable() && controller.applicationProtocol() == "wg_adaptive",
+        "WireGuard application capability did not enable its public route pin");
+    controller.setApplicationProtocol("amneziawg");
+    expect(!controller.applicationRoutingAvailable(), "WireGuard application grant leaked to AmneziaWG");
     controller.setApplicationProtocol("xray");
     expect(controller.applicationRoutingAvailable(), "public Xray route pin was not mapped to its canonical engine");
     std::vector<SplitTunnelPolicy> admitted;

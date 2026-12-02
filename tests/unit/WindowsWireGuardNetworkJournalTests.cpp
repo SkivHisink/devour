@@ -592,6 +592,55 @@ void managedAwgPhysicalReceiptRoundTrips()
         "physical host route evidence rebound to a replacement underlay GUID");
 }
 
+void routingRulesTunnelHostReceiptsRoundTripAtBound()
+{
+    using namespace devour::agent;
+    TemporaryDirectory temporary;
+    auto base = record();
+    for (std::size_t index = base.plan.routes.size(); index < MaximumWireGuardAllowedNetworks; ++index)
+        base.plan.routes.push_back(prefix(ipv4(192U, 0U, 2U, static_cast<std::uint8_t>(index)), 32U));
+    base.routesAdded = base.plan.routes;
+    base.routeCreationReceipts.emplace(base.routesAdded.size(), WindowsOwnedRouteReceipt::Created);
+    base.routeInterfaceGuid = WindowsRouteInterfaceGuid{0x11U};
+    WindowsWireGuardNetworkJournal journal(temporary.path());
+    expect(journal.save(base) == WindowsWireGuardNetworkJournalError::None, "ordinary base record save failed");
+
+    auto expected = base;
+    expected.plan.routingBaseRouteCount = static_cast<std::uint8_t>(base.plan.routes.size());
+    const auto appendHost = [&](const std::size_t index) {
+        expected.plan.routes.push_back(prefix(ipv4(8U, 9U, static_cast<std::uint8_t>(index / 256U),
+            static_cast<std::uint8_t>(index % 256U)), 32U));
+    };
+    constexpr auto legacyHostCount = 128U;
+    for (std::size_t index = 0U; index < legacyHostCount; ++index) appendHost(index);
+    expected.routesAdded = expected.plan.routes;
+    expected.routeCreationReceipts->resize(expected.routesAdded.size(), WindowsOwnedRouteReceipt::Created);
+    expect(journal.save(expected) == WindowsWireGuardNetworkJournalError::None &&
+        readAll(journal.journalPath(expected.interfaceLuid))[7U] == '8' &&
+        journal.load().records == std::vector{expected}, "small routing ledger lost version 8 compatibility");
+
+    for (std::size_t index = legacyHostCount; index < MaximumWindowsRoutingRuleStagedHosts; ++index) appendHost(index);
+    expected.routesAdded = expected.plan.routes;
+    expected.routeCreationReceipts->resize(expected.routesAdded.size(), WindowsOwnedRouteReceipt::Created);
+    auto ordinary = expected;
+    ordinary.plan.routingBaseRouteCount = 0U;
+    expect(journal.save(ordinary) == WindowsWireGuardNetworkJournalError::InvalidRecord,
+        "ordinary record accepted the learned host allowance");
+    expect(journal.save(expected) == WindowsWireGuardNetworkJournalError::None &&
+        readAll(journal.journalPath(expected.interfaceLuid))[7U] == '9' &&
+        journal.load().records == std::vector{expected}, "wide routing ledger lost staged host routes or ownership receipts");
+    auto changedBase = expected;
+    changedBase.plan.routes[2U] = prefix(ipv4(192U, 0U, 2U, 254U), 32U);
+    changedBase.routesAdded = changedBase.plan.routes;
+    expect(journal.save(changedBase) == WindowsWireGuardNetworkJournalError::Conflict,
+        "learned host allowance authorized rewriting the base routes");
+    appendHost(MaximumWindowsRoutingRuleStagedHosts);
+    expect(journal.save(expected) == WindowsWireGuardNetworkJournalError::InvalidRecord,
+        "native tunnel route ledger accepted one row above its bound");
+    expect(journal.save(base) == WindowsWireGuardNetworkJournalError::None &&
+        journal.load().records == std::vector{base}, "native tunnel route ledger could not retire learned routes");
+}
+
 void userspaceLeaseAndReferenceRoundTripAsVersionFiveAndCannotRebind()
 {
     constexpr auto key = (std::numeric_limits<std::uint64_t>::max)() - 1U;
@@ -2127,6 +2176,20 @@ void bypassReceiptsRoundTripCompareAndSwapAndRejectCorruption()
     auto onLink = receipt; onLink.route.nextHop = ipv4(0U,0U,0U,0U);
     expect(reopened.replace(desired, {onLink}) && reopened.load() == std::optional{std::vector{onLink}} &&
         reopened.replace({onLink}, desired), "a PPP on-link next hop lost its durable exact route receipt");
+    auto batch = desired;
+    for (unsigned index = 1U; index < 275U; ++index) {
+        auto item = receipt;
+        item.route.prefix = prefix(ipv4(8U, 9U, static_cast<std::uint8_t>(index / 256U),
+            static_cast<std::uint8_t>(index % 256U)), 32U);
+        batch.push_back(item);
+    }
+    expect(first.replace(desired, batch) && reopened.load() == std::optional{batch},
+        "routing rule batch did not survive a store restart beyond the v1 count field");
+    batch.push_back(receipt);
+    expect(!reopened.replace({}, batch), "duplicate routing rule receipt entered cleanup authority");
+    batch.pop_back();
+    expect(reopened.replace(batch, desired) && first.load() == std::optional{desired},
+        "routing rule cleanup did not return to the compatible small receipt format");
     const auto path = root / "bypass-created.v1";
     {
         std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
@@ -2147,6 +2210,7 @@ int main()
         {"roundtrip", recordRoundTripsAcrossInstances},
         {"managed AWG v6 route results", managedAwgCreatedReceiptsRoundTripAndMalformedResultsFailClosed},
         {"managed AWG v6 physical route receipt", managedAwgPhysicalReceiptRoundTrips},
+        {"routing rule native host route receipt bound", routingRulesTunnelHostReceiptsRoundTripAtBound},
         {"userspace v5 lease/reference exact generation", userspaceLeaseAndReferenceRoundTripAsVersionFiveAndCannotRebind},
         {"standby/suspended/promoted roundtrip", standbySuspendedAndPromotedRecordsRoundTrip},
         {"same-leg role transitions", sameLuidRoleTransitionsAreSameGeneration},

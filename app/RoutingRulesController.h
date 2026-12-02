@@ -10,12 +10,14 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace devour::app {
 
@@ -35,9 +37,15 @@ class RoutingRulesController final : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool protocolSupported READ protocolSupported NOTIFY changed)
     Q_PROPERTY(bool reconnectRequired READ reconnectRequired NOTIFY changed)
+    Q_PROPERTY(bool applyPending READ applyPending NOTIFY changed)
+    Q_PROPERTY(qulonglong appliedRevision READ appliedRevision NOTIFY changed)
+    // The selected protocol is WireGuard/AmneziaWG on Windows: TCP- or
+    // UDP-only rules work there only for Block.
+    Q_PROPERTY(bool nativeTunnel READ nativeTunnel NOTIFY changed)
     Q_PROPERTY(bool journalAvailable READ journalAvailable CONSTANT)
     Q_PROPERTY(bool journalEnabled READ journalEnabled NOTIFY journalChanged)
     Q_PROPERTY(QVariantList journal READ journal NOTIFY journalChanged)
+    Q_PROPERTY(QString journalState READ journalState NOTIFY journalChanged)
     Q_PROPERTY(QString journalError READ journalError NOTIFY journalChanged)
 
 public:
@@ -55,7 +63,6 @@ public:
     // Android: the VPN process reads the published rules at engine start.
     RoutingRulesController(Publisher publisher, ClientFactory journalClient,
         ConnectedProbe connected, QObject* parent = nullptr);
-    ~RoutingRulesController() override;
 
     [[nodiscard]] bool available() const noexcept { return split_ != nullptr || static_cast<bool>(publisher_); }
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
@@ -65,9 +72,13 @@ public:
     [[nodiscard]] QString error() const { return error_; }
     [[nodiscard]] bool protocolSupported() const noexcept { return protocolSupported_; }
     [[nodiscard]] bool reconnectRequired() const noexcept { return reconnectRequired_; }
+    [[nodiscard]] bool applyPending() const noexcept { return publicationQueued_ || publishing_; }
+    [[nodiscard]] qulonglong appliedRevision() const noexcept { return appliedRevision_; }
+    [[nodiscard]] bool nativeTunnel() const noexcept { return nativeTunnel_ && !applicationCapture_; }
     [[nodiscard]] bool journalAvailable() const noexcept { return static_cast<bool>(journalFactory_); }
     [[nodiscard]] bool journalEnabled() const noexcept { return journalEnabled_; }
     [[nodiscard]] QVariantList journal() const { return journal_; }
+    [[nodiscard]] QString journalState() const;
     [[nodiscard]] QString journalError() const { return journalError_; }
 
     // The connection policy while rules are on; nothing otherwise.
@@ -79,14 +90,23 @@ public:
     Q_INVOKABLE QString setEnabled(bool enabled);
     Q_INVOKABLE QString applyPreset(const QString& id);
     Q_INVOKABLE QString setFinalAction(const QString& action);
-    Q_INVOKABLE QString addRule(const QString& action, const QString& matchers);
-    Q_INVOKABLE QString updateRule(int index, const QString& action, const QString& matchers);
+    // network: "any" (TCP and UDP), "tcp" or "udp".
+    Q_INVOKABLE QString addRule(const QString& action, const QString& matchers,
+        const QString& network = QStringLiteral("any"));
+    Q_INVOKABLE QString updateRule(int index, const QString& action, const QString& matchers,
+        const QString& network = QStringLiteral("any"));
     Q_INVOKABLE QString removeRule(int index);
     Q_INVOKABLE QString moveRule(int from, int to);
     // A rule for one journal row, placed first so it wins.
     Q_INVOKABLE QString addRuleForTarget(const QString& target, const QString& action);
+    // A rule that is turned off stays in the list (and in exports, marked
+    // "enabled": false) but never reaches the connection policy.
+    Q_INVOKABLE QString setRuleEnabled(int index, bool enabled);
     Q_INVOKABLE QVariantMap importJson(const QString& text);
     Q_INVOKABLE QString exportJson() const;
+    // File variants of import/export for the page's file dialogs.
+    Q_INVOKABLE QVariantMap importFromFile(const QUrl& file);
+    Q_INVOKABLE QString exportToFile(const QUrl& file) const;
     Q_INVOKABLE QString validateMatchers(const QString& matchers) const;
 
     Q_INVOKABLE void setJournalEnabled(bool enabled);
@@ -101,36 +121,63 @@ signals:
 
 private:
     QString commit(agent::RoutingRulesDocument document, QString preset, std::optional<bool> enabled);
-    // "" when admitted, "disconnect" when a running engine must restart first.
-    [[nodiscard]] QString publish();
+    // As above, with the per-rule on/off flags that belong to `document`.
+    QString commit(agent::RoutingRulesDocument document, std::vector<bool> disabled, QString preset,
+        std::optional<bool> enabled);
+    // The rules that reach the policy: turned-off rules removed.
+    [[nodiscard]] agent::RoutingRulesDocument effectiveDocument() const;
+    [[nodiscard]] QString requestPublication();
+    [[nodiscard]] QString settlePublication();
+    [[nodiscard]] QString publish(const std::optional<agent::SplitTunnelPolicy>& next);
+    void applyQueuedPublication();
     void load();
     void save();
-    void pollJournal(std::optional<bool> setEnabled);
+    void initializeJournalTimers();
+    void pollJournal();
+    bool expireJournalRows();
     [[nodiscard]] static std::optional<agent::RoutingRuleAction> actionFromString(const QString& action);
     [[nodiscard]] static QString actionToString(agent::RoutingRuleAction action);
+    [[nodiscard]] static std::optional<agent::RoutingRuleNetwork> networkFromString(const QString& network);
+    [[nodiscard]] static QString networkToString(agent::RoutingRuleNetwork network);
     [[nodiscard]] static std::optional<agent::RoutingRule> parseRule(const QString& action, const QString& matchers,
-        QString* error);
+        QString* error, const QString& network = QStringLiteral("any"));
 
     QPointer<SplitTunnelController> split_;
     Publisher publisher_;
     std::optional<std::optional<agent::SplitTunnelPolicy>> published_;
     ClientFactory journalFactory_;
     ConnectedProbe connected_;
+    std::unique_ptr<agent::ILocalAgentClient> liveClient_;
     std::unique_ptr<agent::ILocalAgentClient> journalClient_;
     std::unique_ptr<QSettings> settings_;
     agent::RoutingRulesDocument document_;
+    // One flag per rule in document_.rules: true = turned off.
+    std::vector<bool> disabled_;
     QString preset_{QStringLiteral("all-vpn")};
     bool enabled_{false};
     QString error_;
     bool protocolSupported_{true};
     bool reconnectRequired_{false};
+    bool wasConnected_{false};
+    bool publicationQueued_{false};
+    bool publishing_{false};
+    bool publicationUncertain_{false};
+    qulonglong appliedRevision_{0U};
+    QTimer publicationTimer_;
+    bool nativeTunnel_{false};
+    bool applicationCapture_{false};
     bool journalEnabled_{false};
     bool journalActive_{false};
     bool journalBusy_{false};
+    bool journalDisablePending_{false};
     std::uint64_t journalSince_{0U};
+    std::uint64_t journalGeneration_{0U};
+    std::uint64_t journalNextSequence_{0U};
     QVariantList journal_;
+    agent::TrafficJournalState journalState_{agent::TrafficJournalState::Off};
     QString journalError_;
     QTimer journalTimer_;
+    QTimer journalExpiryTimer_;
 };
 
 } // namespace devour::app

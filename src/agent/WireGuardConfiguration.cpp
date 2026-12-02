@@ -369,7 +369,8 @@ template <typename T>
 
 [[nodiscard]] WireGuardConfigurationResult parseWireGuardConfigurationImpl(
     const profile::SecretBytes& encoded,
-    const std::optional<std::uint32_t> requiredVersion) noexcept
+    const std::optional<std::uint32_t> requiredVersion,
+    const WireGuardReservedPolicy reservedPolicy = WireGuardReservedPolicy::Refuse) noexcept
 {
     if (encoded.size() == 0U) {
         return {.error = WireGuardConfigurationError::Empty};
@@ -457,7 +458,8 @@ template <typename T>
         configuration.interfaceConfiguration.mtu =
             static_cast<std::uint16_t>(mtu);
 
-        if (!reader.readArray(5U) ||
+        std::size_t peerFields = 0U;
+        if (!reader.readArrayLength(5U, 6U, peerFields) ||
             !readPublicKey(reader, configuration.peer.publicKey)) {
             return {.error = WireGuardConfigurationError::InvalidPublicKey};
         }
@@ -523,6 +525,13 @@ template <typename T>
         }
         configuration.peer.persistentKeepaliveSeconds =
             static_cast<std::uint16_t>(keepalive);
+        if (peerFields == 6U) {
+            std::span<const std::uint8_t> bytes;
+            if (reservedPolicy != WireGuardReservedPolicy::Allow || !reader.readBytes(3U, bytes))
+                return {.error = WireGuardConfigurationError::InvalidReserved};
+            auto& reserved = configuration.peer.reserved.emplace();
+            std::ranges::copy(bytes, reserved.begin());
+        }
         if (fields >= 4U) {
             std::size_t members = 0U;
             if (!reader.readArrayLength(1U, MaximumWireGuardLocalNetworkMembers, members))
@@ -573,7 +582,13 @@ template <typename T>
 WireGuardConfigurationResult parseWireGuardConfiguration(
     const profile::SecretBytes& encoded) noexcept
 {
-    return parseWireGuardConfigurationImpl(encoded, std::nullopt);
+    return parseWireGuardConfiguration(encoded, WireGuardReservedPolicy::Refuse);
+}
+
+WireGuardConfigurationResult parseWireGuardConfiguration(
+    const profile::SecretBytes& encoded, const WireGuardReservedPolicy reservedPolicy) noexcept
+{
+    return parseWireGuardConfigurationImpl(encoded, std::nullopt, reservedPolicy);
 }
 
 WireGuardConfigurationResult parseWireGuardConfigurationV1(
@@ -624,6 +639,8 @@ std::string_view wireGuardConfigurationErrorCode(
         return "invalid_keepalive";
     case WireGuardConfigurationError::DuplicateValue:
         return "duplicate_value";
+    case WireGuardConfigurationError::InvalidReserved:
+        return "invalid_reserved";
     }
     return "unknown";
 }
@@ -752,7 +769,7 @@ bool isValidSavedWireGuardConfiguration(const WireGuardConfiguration& value) noe
 {
     return (value.version == WireGuardConfigurationVersionV1 ||
             value.version == WireGuardConfigurationVersionV2) &&
-        !value.ownLocalNetwork && value.localNetworkMemberAddresses.empty() &&
+        !value.ownLocalNetwork && value.localNetworkMemberAddresses.empty() && !value.peer.reserved &&
         value.interfaceConfiguration.listenPort == 0U &&
         value.interfaceConfiguration.mtu >= 1280U && value.interfaceConfiguration.mtu <= 9000U &&
         value.peer.allowedNetworks.size() == 2U &&
@@ -772,7 +789,7 @@ bool isValidLocalWireGuardConfiguration(const WireGuardConfiguration& value) noe
         !wireGuardIpPrefixIsLocalLan(interface.addresses.front()) ||
         interface.mtu < 1280U || interface.mtu > 9000U ||
         interface.dnsServers.empty() || interface.dnsServers.size() > MaximumWireGuardDnsServers ||
-        peer.endpointHostname || peer.endpoint.address.family != WireGuardAddressFamily::Ipv4 ||
+        peer.reserved || peer.endpointHostname || peer.endpoint.address.family != WireGuardAddressFamily::Ipv4 ||
         !validEndpointAddress(peer.endpoint.address) || peer.endpoint.port == 0U ||
         peer.endpoint.address.bytes[0] == 0U ||
         (peer.endpoint.address.bytes[0] == 100U && (peer.endpoint.address.bytes[1] & 0xc0U) == 64U) ||

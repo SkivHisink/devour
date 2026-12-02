@@ -98,6 +98,7 @@ public:
     [[nodiscard]] bool applicationRoutingAvailable() const noexcept;
     [[nodiscard]] QString applicationProtocol() const { return applicationProtocol_; }
     void setApplicationProtocol(QString protocol);
+    void setApplicationRoutingCapabilities(agent::LocalAgentCapabilities capabilities);
     Q_INVOKABLE QString requestApplicationsEnabled(bool enabled);
     using PolicyAdmission = std::function<QString(const agent::SplitTunnelPolicy&)>;
     void setPolicyAdmission(PolicyAdmission admission);
@@ -119,16 +120,12 @@ public:
     // Clear inactive preferences; preserve the inverse list while it is active.
     Q_INVOKABLE bool clearDrafts();
 
-    // Device routing rules (ROADMAP 19) live in their own controller. When
-    // the source returns a rules policy it is the connection policy; the
-    // legacy exclusion/inverse/application modes must then be off.
-    using RoutingRulesSource = std::function<std::optional<agent::SplitTunnelPolicy>()>;
-    void setRoutingRulesSource(RoutingRulesSource source);
-    // Re-evaluate after the rules source changed; "" when published,
-    // otherwise the admission/validation error code.
-    QString publishRoutingRules();
-    [[nodiscard]] bool legacyModesEnabled() const noexcept
-    { return enabled_ || inverseEnabled_ || applicationsEnabled_; }
+    // Accept only an acknowledged rules snapshot for subsequent Connect and
+    // Prepare operations. A null policy restores the plain connection policy.
+    void holdStoredRoutingRules();
+    QString publishRoutingRules(std::optional<agent::SplitTunnelPolicy> rules,
+        bool connected, agent::ILocalAgentClient* client);
+    [[nodiscard]] static QString agentPolicyError(agent::LocalAgentError error);
 
 signals:
     void changed();
@@ -161,7 +158,7 @@ private:
     void publishIntentEligibility();
     void updateAdmissionRetry();
 
-    RoutingRulesSource routingRulesSource_;
+    bool routingRulesOwnSnapshot_{false};
     std::shared_ptr<SplitTunnelSettings> shared_;
     std::unique_ptr<QSettings> settings_;
     ApplicationSplitDraft* applicationDraft_{nullptr};
@@ -176,6 +173,7 @@ private:
     bool applicationsEnabled_{false};
     bool pendingApplications_{false};
     QString applicationProtocol_;
+    std::optional<agent::LocalAgentCapabilities> applicationRoutingCapabilities_;
     QString policyError_;
     QString admissionError_;
     PolicyAdmission policyAdmission_;

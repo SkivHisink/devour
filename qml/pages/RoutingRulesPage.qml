@@ -2,19 +2,84 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import Devour
 
-// Device routing rules (ROADMAP 19): Xray-compatible, first match wins.
+// Device routing rules. The list scrolls on its own, so the page stays the
+// same size however many rules there are; rules are edited in a dialog and
+// changed from their right-click menu.
 Page {
     id: page
     required property var applicationController
     property var routingRules: null
     readonly property bool available: Boolean(routingRules) && routingRules.available === true
     property string actionError: ""
-    property int editingIndex: -1
+    property string notice: ""
+    property string search: ""
+    property string actionFilter: "all"
+    property string kindFilter: "all"
+    property string stateFilter: "all"
+    property bool filtersOpen: false
+    // The list keeps its rules in place when the controls above them change
+    // height, which would scroll the top out of view. While the user is at
+    // the top (or has not scrolled yet) the page stays at the top.
+    property bool keepTopInView: true
+    // Live apply: "Applying…" while the service works, then "Applied." briefly.
+    readonly property var appliedRevision: available ? routingRules.appliedRevision : 0
+    property bool justApplied: false
+    onAppliedRevisionChanged: if (appliedRevision > 0) { justApplied = true; appliedTimer.restart() }
+    Timer { id: appliedTimer; interval: 3000; onTriggered: page.justApplied = false }
+    // The service's DNS for name rules (0 unavailable, 1 active, 2 paused
+    // because its DNS stopped answering, 3 blocked by the kill switch).
+    readonly property int nameRulesDnsState: applicationController
+        && applicationController.nameRulesDnsState !== undefined
+        ? Number(applicationController.nameRulesDnsState) : 0
+    // Deferred calls bound to the page's own functions die with the page, so a
+    // late call never reaches a destroyed list.
+    function openAtTop() {
+        rulesList.positionViewAtBeginning()
+        keepTopInView = true
+    }
+    function returnToTopIfPinned() {
+        if (keepTopInView) rulesList.positionViewAtBeginning()
+    }
     signal backRequested()
     signal journalRequested()
+
+    readonly property var allRules: page.available && page.routingRules.rules ? page.routingRules.rules : []
+    // What the list shows: every rule keeps its real number and index.
+    readonly property var shownRules: {
+        const result = []
+        const needle = page.search.trim().toLowerCase()
+        for (let index = 0; index < page.allRules.length; ++index) {
+            const rule = page.allRules[index]
+            if (page.actionFilter !== "all" && rule.action !== page.actionFilter) continue
+            const on = rule.enabled !== false
+            if (page.stateFilter === "on" && !on) continue
+            if (page.stateFilter === "off" && on) continue
+            if (page.kindFilter !== "all" && (rule.kinds || []).indexOf(page.kindFilter) < 0) continue
+            if (needle.length > 0 && String(rule.text).toLowerCase().indexOf(needle) < 0) continue
+            result.push({index: index, rule: rule})
+        }
+        return result
+    }
+    readonly property bool filtering: page.search.trim().length > 0 || page.actionFilter !== "all"
+        || page.kindFilter !== "all" || page.stateFilter !== "all"
+    // TCP/UDP-only rules are applied only by the Windows agent for now.
+    readonly property bool networkChoice: Qt.platform.os === "windows"
+    readonly property var networkValues: ["any", "tcp", "udp"]
+    // Rules WireGuard/AmneziaWG cannot apply: Direct or Via VPN limited to one transport.
+    readonly property var nativeConflicts: {
+        const numbers = []
+        if (!page.available || !page.routingRules.nativeTunnel) return numbers
+        for (let index = 0; index < page.allRules.length; ++index) {
+            const rule = page.allRules[index]
+            if (rule.enabled !== false && rule.action !== "block" && (rule.network || "any") !== "any")
+                numbers.push(index + 1)
+        }
+        return numbers
+    }
 
     function errorText(code) {
         if (code.startsWith("invalid:"))
@@ -28,6 +93,11 @@ Page {
         case "admission": return qsTr("The VPN service did not accept the rules. Try again.")
         case "json": return qsTr("This is not valid JSON.")
         case "shape": return qsTr("No Xray routing rules found. Paste a config with a \"routing\" block.")
+        case "file": return qsTr("Could not read or write the file.")
+        case "routing_rules_apply_failed": return qsTr("Could not apply the routing rules. The previous rules are still active.")
+        case "routing_rules_rollback_failed": return qsTr("Could not verify the previous routing policy. VPN policy recovery is required.")
+        case "routing_rule_network_unsupported":
+            return qsTr("WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.")
         default: return qsTr("Could not change the rules. Try again.")
         }
     }
@@ -37,405 +107,868 @@ Page {
     function actionColor(action) {
         return action === "direct" ? Theme.warning : action === "block" ? Theme.danger : Theme.primary
     }
-    // Wheel over the config box: the box scrolls its own text while it can,
-    // then the page takes over, so the pointer never gets stuck on the box.
-    function wheelOverBox(box, wheel) {
-        const delta = wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : wheel.pixelDelta.y
-        const boxCanMove = box.contentHeight > box.height + 1
-            && (delta > 0 ? !box.atYBeginning : delta < 0 ? !box.atYEnd : false)
-        if (boxCanMove) {
-            wheel.accepted = false
-            return
-        }
-        const view = scroll.contentItem
-        const step = wheel.pixelDelta.y !== 0 ? wheel.pixelDelta.y : wheel.angleDelta.y / 120 * 3 * Theme.fontSubtitle
-        const bottom = view.originY + Math.max(0, view.contentHeight - view.height)
-        view.contentY = Math.max(view.originY, Math.min(bottom, view.contentY - step))
-        wheel.accepted = true
+    function networkLabel(network) {
+        return network === "tcp" ? qsTr("TCP only") : network === "udp" ? qsTr("UDP only") : qsTr("TCP and UDP")
+    }
+    function act(result) {
+        page.notice = ""
+        page.actionError = result
+    }
+    function openEditor(index) {
+        page.act("")
+        ruleDialog.editingIndex = index
+        const rule = index >= 0 ? page.allRules[index] : null
+        actionBox.currentIndex = rule ? Math.max(0, ["proxy", "direct", "block"].indexOf(rule.action)) : 0
+        networkBox.currentIndex = rule ? Math.max(0, page.networkValues.indexOf(rule.network || "any")) : 0
+        matcherInput.text = rule ? rule.text : ""
+        ruleDialog.error = ""
+        ruleDialog.open()
+    }
+    function openRuleMenu(item, entry, x, y) {
+        if (!page.available) return
+        ruleMenu.entry = entry
+        ruleMenu.popup(item, x, y)
+    }
+    function importResultText(result) {
+        return qsTr("Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).")
+            .arg(result.count).arg(result.skippedRules).arg(result.skippedValues)
+    }
+    function finishImport(result) {
+        page.act(result.error)
+        if (result.error.length === 0) page.notice = page.importResultText(result)
+        return result.error.length === 0
     }
 
     background: Rectangle { color: Theme.background }
     header: PageHeader {
         title: qsTr("Routing rules")
         subtitle: qsTr("Choose what goes through the VPN, directly or nowhere")
+        // The journal stays one tap away however long the page is.
+        actionIcon: page.available && page.routingRules.journalAvailable ? "sliders" : ""
+        actionName: qsTr("Traffic journal")
         onBackClicked: page.backRequested()
+        onActionClicked: page.journalRequested()
     }
 
-    ScrollView {
-        id: scroll
-        objectName: "routingRulesScroll"
+    ColumnLayout {
         anchors.fill: parent
-        clip: true
-        contentWidth: availableWidth
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ColumnLayout {
-            width: scroll.availableWidth
-            spacing: Theme.spacingSmall
+        spacing: 0
 
+        // The rules with their controls as the list header: never a page
+        // longer than the window, and the list keeps the space.
+        ListView {
+            id: rulesList
+            objectName: "routingRulesList"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            spacing: Theme.spacingTiny
+            boundsBehavior: Flickable.StopAtBounds
+            model: page.shownRules
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            // Any scroll by the user (drag, wheel, scroll bar) moves contentY; a header
+            // that grows moves only originY, so this tracks the user alone.
+            onContentYChanged: page.keepTopInView = rulesList.contentY <= rulesList.originY + 1
+            // While the header is still being laid out the view settles its first
+            // position; open the page at the top once that has happened.
+            Component.onCompleted: Qt.callLater(page.openAtTop)
+            onVisibleChanged: if (visible) Qt.callLater(page.openAtTop)
+            // Everything above the rules scrolls with them, so the rules get the
+            // whole height once the controls are scrolled away.
+            header: Component {
+                ColumnLayout {
+                    width: rulesList.width
+                    spacing: Theme.spacingSmall
+                    onHeightChanged: if (page.keepTopInView) Qt.callLater(page.returnToTopIfPinned)
+
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.margins: Theme.spacingLarge
+                        visible: !page.available
+                        text: qsTr("Routing rules are not available on this platform yet.")
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+
+                    ToggleRow {
+                        id: rulesToggle
+                        objectName: "routingRulesToggle"
+                        Layout.fillWidth: true
+                        visible: page.available
+                        text: qsTr("Use routing rules")
+                        description: qsTr("Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.")
+                        checked: page.available && page.routingRules.enabled
+                        onClicked: {
+                            page.act(page.routingRules.setEnabled(rulesToggle.checked))
+                            rulesToggle.checked = Qt.binding(function() { return page.available && page.routingRules.enabled })
+                        }
+                    }
+                    Label {
+                        objectName: "routingRulesBrowserDnsNotice"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: rulesToggle.checked
+                        text: qsTr("Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.")
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    NavigationRow {
+                        objectName: "routingRulesJournalRow"
+                        Layout.fillWidth: true
+                        visible: page.available && page.routingRules.journalAvailable
+                        iconName: "sliders"
+                        text: qsTr("Traffic journal")
+                        value: qsTr("See where each connection went")
+                        onClicked: page.journalRequested()
+                    }
+                    Label {
+                        objectName: "routingRulesProtocolNotice"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available
+                        text: Qt.platform.os === "windows"
+                            ? qsTr("On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.")
+                            : qsTr("Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.")
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesWireGuardNotice"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        // The details stay folded until asked for: the rules need the room.
+                        visible: page.available && Qt.platform.os === "windows" && wireGuardMore.expanded
+                        text: qsTr("With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.")
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    AppButton {
+                        id: wireGuardMore
+                        objectName: "routingRulesWireGuardMore"
+                        property bool expanded: false
+                        Layout.leftMargin: Theme.spacingLarge
+                        visible: page.available && Qt.platform.os === "windows"
+                        text: expanded ? qsTr("Less") : qsTr("More about WireGuard rules")
+                        onClicked: expanded = !expanded
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available && page.routingRules.enabled && !page.routingRules.protocolSupported
+                        text: qsTr("Choose a supported protocol in \"Protocol and routing\" or turn the rules off.")
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesNetworkWarning"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.nativeConflicts.length > 0
+                        text: qsTr("Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.")
+                            .arg(page.nativeConflicts.join(", "))
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesApplyState"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: text.length > 0
+                        text: !page.available || page.routingRules.reconnectRequired ? ""
+                            : page.routingRules.applyPending ? qsTr("Applying routing rules…")
+                            : page.justApplied ? qsTr("Applied.") : ""
+                        color: Theme.primary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available && page.routingRules.reconnectRequired
+                        text: qsTr("Saved. Reconnect the VPN to apply the new rules.")
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesDnsState"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: text.length > 0
+                        text: !page.available || !page.routingRules.enabled ? ""
+                            : page.nameRulesDnsState === 2
+                                ? qsTr("Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.")
+                            : page.nameRulesDnsState === 3
+                                ? qsTr("Name rules unavailable: DNS blocked by kill switch.")
+                            : ""
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesError"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        text: page.errorText(page.actionError.length > 0 ? page.actionError
+                            : page.available ? page.routingRules.error : "")
+                        visible: text.length > 0
+                        color: Theme.danger
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Label {
+                        objectName: "routingRulesNotice"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        text: page.notice
+                        visible: text.length > 0
+                        color: Theme.primary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+
+                    // Toolbar: add, import, export.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available
+                        spacing: Theme.spacingSmall
+                        AppButton {
+                            objectName: "routingRuleAdd"
+                            Layout.fillWidth: true
+                            highlighted: true
+                            text: qsTr("Add rule")
+                            onClicked: page.openEditor(-1)
+                        }
+                        AppButton {
+                            id: importButton
+                            objectName: "routingRulesImport"
+                            Layout.minimumWidth: implicitWidth
+                            text: qsTr("Import")
+                            onClicked: importMenu.popup(importButton, 0, importButton.height)
+                        }
+                        AppButton {
+                            id: exportButton
+                            objectName: "routingRulesExport"
+                            Layout.minimumWidth: implicitWidth
+                            text: qsTr("Export")
+                            onClicked: exportMenu.popup(exportButton, 0, exportButton.height)
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available
+                        spacing: Theme.spacingSmall
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Everything else")
+                            color: Theme.textPrimary
+                            font.pixelSize: Theme.fontLabel
+                        }
+                        AppComboBox {
+                            id: finalBox
+                            objectName: "routingRulesFinal"
+                            model: [qsTr("Via VPN"), qsTr("Direct")]
+                            currentIndex: page.available && page.routingRules.finalAction === "direct" ? 1 : 0
+                            onActivated: function(index) {
+                                page.act(page.routingRules.setFinalAction(index === 1 ? "direct" : "proxy"))
+                            }
+                        }
+                    }
+                    // Search, and the filters behind one button so the rules keep the room.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available
+                        spacing: Theme.spacingSmall
+                        TextField {
+                            id: searchField
+                            objectName: "routingRulesSearch"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Search rules: site, list or address")
+                            color: Theme.textPrimary
+                            placeholderTextColor: Theme.textSecondary
+                            font.pixelSize: Theme.fontLabel
+                            leftPadding: Theme.spacingMedium
+                            rightPadding: Theme.spacingMedium
+                            onTextEdited: page.search = text
+                            background: Rectangle {
+                                implicitHeight: Theme.controlHeight
+                                radius: height / 2
+                                color: Theme.surfaceElevated
+                                border.width: 1
+                                border.color: searchField.activeFocus ? Theme.primary : Theme.outline
+                            }
+                        }
+                        AppButton {
+                            objectName: "routingRulesFiltersButton"
+                            Layout.minimumWidth: implicitWidth
+                            text: qsTr("Filters")
+                            highlighted: page.filtersOpen || page.actionFilter !== "all" || page.kindFilter !== "all" || page.stateFilter !== "all"
+                            onClicked: page.filtersOpen = !page.filtersOpen
+                        }
+                    }
+                    GridLayout {
+                        objectName: "routingRulesFilters"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available && (page.filtersOpen || page.actionFilter !== "all"
+                            || page.kindFilter !== "all" || page.stateFilter !== "all")
+                        columns: page.width < 520 ? 1 : 3
+                        rowSpacing: Theme.spacingTiny
+                        columnSpacing: Theme.spacingSmall
+                        AppComboBox {
+                            id: actionFilterBox
+                            objectName: "routingRulesActionFilter"
+                            Layout.fillWidth: true
+                            readonly property var values: ["all", "proxy", "direct", "block"]
+                            model: [qsTr("Any action"), qsTr("Via VPN"), qsTr("Direct"), qsTr("Block")]
+                            currentIndex: Math.max(0, values.indexOf(page.actionFilter))
+                            onActivated: function(index) { page.actionFilter = values[index] }
+                        }
+                        AppComboBox {
+                            id: kindFilterBox
+                            objectName: "routingRulesKindFilter"
+                            Layout.fillWidth: true
+                            readonly property var values: ["all", "site", "pattern", "list", "address", "country"]
+                            model: [qsTr("Any type"), qsTr("Sites"), qsTr("Keywords and patterns"), qsTr("Site lists (geosite)"),
+                                    qsTr("Addresses and networks"), qsTr("Countries (geoip)")]
+                            currentIndex: Math.max(0, values.indexOf(page.kindFilter))
+                            onActivated: function(index) { page.kindFilter = values[index] }
+                        }
+                        AppComboBox {
+                            id: stateFilterBox
+                            objectName: "routingRulesStateFilter"
+                            Layout.fillWidth: true
+                            readonly property var values: ["all", "on", "off"]
+                            model: [qsTr("On and off"), qsTr("Only on"), qsTr("Only off")]
+                            currentIndex: Math.max(0, values.indexOf(page.stateFilter))
+                            onActivated: function(index) { page.stateFilter = values[index] }
+                        }
+                    }
+                    Label {
+                        objectName: "routingRulesCount"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available && page.allRules.length > 0
+                        text: page.filtering
+                            ? qsTr("Shown: %1 of %2. The numbers are the order in which the rules are checked.").arg(page.shownRules.length).arg(page.allRules.length)
+                            : qsTr("Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.").arg(page.allRules.length)
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    Item { Layout.preferredHeight: Theme.spacingTiny }
+                }
+            }
+            // The view places its delegates at x 0: the card keeps its margins
+            // inside a full-width slot.
+            delegate: Item {
+                id: ruleSlot
+                required property var modelData
+                width: rulesList.width
+                implicitHeight: ruleRow.implicitHeight
+                Rectangle {
+                    id: ruleRow
+                    readonly property var modelData: ruleSlot.modelData
+                    readonly property int ruleIndex: modelData.index
+                    readonly property var rule: modelData.rule
+                    readonly property bool ruleOn: rule.enabled !== false
+                    objectName: "routingRuleRow" + ruleIndex
+                    width: parent.width - 2 * Theme.spacingLarge
+                    x: Theme.spacingLarge
+                    implicitHeight: ruleLayout.implicitHeight + 2 * Theme.spacingSmall
+                    height: implicitHeight
+                    radius: Theme.radiusMedium
+                    color: ruleHover.hovered ? Theme.surfaceElevated : Theme.surface
+                    border.width: 1
+                    border.color: Theme.outline
+                    HoverHandler { id: ruleHover }
+                    RowLayout {
+                        id: ruleLayout
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: Theme.spacingMedium
+                        anchors.rightMargin: Theme.spacingSmall
+                        spacing: Theme.spacingSmall
+                        Label {
+                            objectName: "routingRuleNumber"
+                            Layout.minimumWidth: ruleMetrics.advanceWidth("64.")
+                            text: (ruleRow.ruleIndex + 1) + "."
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontLabel
+                            FontMetrics { id: ruleMetrics; font.pixelSize: Theme.fontLabel }
+                        }
+                        AppSwitch {
+                            objectName: "routingRuleEnabled"
+                            checked: ruleRow.ruleOn
+                            Accessible.name: ruleRow.ruleOn ? qsTr("Turn this rule off") : qsTr("Turn this rule on")
+                            ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: ruleRow.ruleOn ? qsTr("On: the rule is used") : qsTr("Off: the rule is kept but not used")
+                            onClicked: {
+                                page.act(page.routingRules.setRuleEnabled(ruleRow.ruleIndex, checked))
+                                checked = Qt.binding(function() { return ruleRow.ruleOn })
+                            }
+                        }
+                        // Action (and TCP/UDP limit) above the matchers, so the
+                        // matchers keep the card's width even on a phone.
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingTiny
+                            RowLayout {
+                                spacing: Theme.spacingSmall
+                                StatusBadge {
+                                    objectName: "routingRuleActionBadge"
+                                    showsDot: false
+                                    opacity: ruleRow.ruleOn ? 1 : 0.5
+                                    text: page.actionLabel(ruleRow.rule.action)
+                                    accentColor: page.actionColor(ruleRow.rule.action)
+                                }
+                                StatusBadge {
+                                    objectName: "routingRuleNetworkBadge"
+                                    visible: (ruleRow.rule.network || "any") !== "any"
+                                    showsDot: false
+                                    opacity: ruleRow.ruleOn ? 1 : 0.5
+                                    text: page.networkLabel(ruleRow.rule.network)
+                                    accentColor: Theme.textSecondary
+                                }
+                            }
+                            Label {
+                                objectName: "routingRuleText"
+                                Layout.fillWidth: true
+                                text: ruleRow.rule.text
+                                color: ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
+                                font.pixelSize: Theme.fontLabel
+                                font.strikeout: !ruleRow.ruleOn
+                                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                            }
+                        }
+                        AppButton {
+                            id: ruleMenuButton
+                            objectName: "routingRuleMenuButton"
+                            Layout.preferredWidth: Theme.controlHeight
+                            Layout.minimumWidth: Theme.controlHeight
+                            text: ""
+                            contentItem: Item {
+                                implicitWidth: 18
+                                implicitHeight: 18
+                                AppIcon {
+                                    anchors.centerIn: parent
+                                    width: 18
+                                    height: 18
+                                    name: "more"
+                                    color: Theme.textPrimary
+                                }
+                            }
+                            Accessible.name: qsTr("Rule actions")
+                            ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: qsTr("Edit, move, turn off or delete")
+                            onClicked: page.openRuleMenu(ruleMenuButton, ruleRow.modelData, 0, ruleMenuButton.height)
+                        }
+                    }
+                    // Right click on desktop, long press on touch screens; double click edits.
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: eventPoint => page.openRuleMenu(ruleRow, ruleRow.modelData,
+                            eventPoint.position.x, eventPoint.position.y)
+                    }
+                    TapHandler {
+                        acceptedButtons: Qt.LeftButton
+                        onDoubleTapped: page.openEditor(ruleRow.ruleIndex)
+                        onLongPressed: page.openRuleMenu(ruleRow, ruleRow.modelData, ruleRow.width / 2, ruleRow.height / 2)
+                    }
+                }
+            }
+            footer: Component {
+                Label {
+                    objectName: "routingRulesEmpty"
+                    x: Theme.spacingLarge
+                    width: rulesList.width - 2 * Theme.spacingLarge
+                    visible: page.available && rulesList.count === 0
+                    height: visible ? implicitHeight : 0
+                    topPadding: Theme.spacingLarge
+                    bottomPadding: Theme.spacingLarge
+                    text: page.allRules.length === 0
+                        ? qsTr("No rules yet: everything follows \"Everything else\". Add a rule or import a list.")
+                        : qsTr("No rules match the search and filters.")
+                    color: Theme.textSecondary
+                    font.pixelSize: Theme.fontCaption
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+    }
+
+    // One menu per rule, opened by right click or the ••• button.
+    AppMenu {
+        id: ruleMenu
+        objectName: "routingRuleMenu"
+        property var entry: null
+        readonly property int ruleIndex: entry ? entry.index : -1
+        readonly property bool ruleOn: entry ? entry.rule.enabled !== false : true
+        readonly property int last: page.allRules.length - 1
+        function move(to) { page.act(page.routingRules.moveRule(ruleMenu.ruleIndex, to)) }
+
+        Item {
+            implicitHeight: menuTitle.implicitHeight + Theme.spacingSmall * 2
+            Label {
+                id: menuTitle
+                objectName: "routingRuleMenuTitle"
+                anchors.fill: parent
+                anchors.margins: Theme.spacingSmall
+                anchors.leftMargin: Theme.spacingMedium
+                text: ruleMenu.entry ? qsTr("Rule %1: %2").arg(ruleMenu.ruleIndex + 1).arg(ruleMenu.entry.rule.text) : ""
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontLabel
+                font.bold: true
+                wrapMode: Text.WrapAnywhere
+                maximumLineCount: 2
+                elide: Text.ElideRight
+            }
+        }
+        MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.outline } }
+        AppMenuItem {
+            objectName: "routingRuleMenuEdit"
+            text: qsTr("Edit")
+            onTriggered: page.openEditor(ruleMenu.ruleIndex)
+        }
+        AppMenuItem {
+            objectName: "routingRuleMenuToggle"
+            text: ruleMenu.ruleOn ? qsTr("Turn off (keep the rule)") : qsTr("Turn on")
+            onTriggered: page.act(page.routingRules.setRuleEnabled(ruleMenu.ruleIndex, !ruleMenu.ruleOn))
+        }
+        MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.outline } }
+        AppMenuItem {
+            objectName: "routingRuleMenuTop"
+            text: qsTr("Move to the top (checked first)")
+            enabled: ruleMenu.ruleIndex > 0
+            onTriggered: ruleMenu.move(0)
+        }
+        AppMenuItem {
+            objectName: "routingRuleMenuUp"
+            text: qsTr("Move up")
+            enabled: ruleMenu.ruleIndex > 0
+            onTriggered: ruleMenu.move(ruleMenu.ruleIndex - 1)
+        }
+        AppMenuItem {
+            objectName: "routingRuleMenuDown"
+            text: qsTr("Move down")
+            enabled: ruleMenu.ruleIndex >= 0 && ruleMenu.ruleIndex < ruleMenu.last
+            onTriggered: ruleMenu.move(ruleMenu.ruleIndex + 1)
+        }
+        AppMenuItem {
+            objectName: "routingRuleMenuBottom"
+            text: qsTr("Move to the bottom (checked last)")
+            enabled: ruleMenu.ruleIndex >= 0 && ruleMenu.ruleIndex < ruleMenu.last
+            onTriggered: ruleMenu.move(ruleMenu.last)
+        }
+        MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.outline } }
+        AppMenuItem {
+            objectName: "routingRuleMenuDelete"
+            text: qsTr("Delete")
+            markColor: Theme.danger
+            onTriggered: page.act(page.routingRules.removeRule(ruleMenu.ruleIndex))
+        }
+    }
+
+    AppMenu {
+        id: importMenu
+        objectName: "routingRulesImportMenu"
+        AppMenuItem {
+            objectName: "routingRulesImportFile"
+            text: qsTr("From a file…")
+            onTriggered: openFileDialog.open()
+        }
+        AppMenuItem {
+            objectName: "routingRulesImportPaste"
+            text: qsTr("Paste Xray JSON…")
+            onTriggered: { jsonArea.text = ""; importDialog.importError = ""; importDialog.open() }
+        }
+    }
+    AppMenu {
+        id: exportMenu
+        objectName: "routingRulesExportMenu"
+        AppMenuItem {
+            objectName: "routingRulesExportFile"
+            text: qsTr("To a file…")
+            onTriggered: saveFileDialog.open()
+        }
+        AppMenuItem {
+            objectName: "routingRulesExportCopy"
+            text: qsTr("Copy to the clipboard")
+            onTriggered: {
+                clipboardHelper.text = page.routingRules.exportJson()
+                clipboardHelper.selectAll()
+                clipboardHelper.copy()
+                page.act("")
+                page.notice = qsTr("Rules copied to the clipboard.")
+            }
+        }
+    }
+    // Clipboard writes go through a text control.
+    TextEdit { id: clipboardHelper; visible: false }
+
+    FileDialog {
+        id: openFileDialog
+        objectName: "routingRulesOpenFile"
+        title: qsTr("Import routing rules")
+        fileMode: FileDialog.OpenFile
+        nameFilters: [qsTr("Rules files (*.json)"), qsTr("All files (*)")]
+        onAccepted: page.finishImport(page.routingRules.importFromFile(selectedFile))
+    }
+    FileDialog {
+        id: saveFileDialog
+        objectName: "routingRulesSaveFile"
+        title: qsTr("Export routing rules")
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: [qsTr("Rules files (*.json)")]
+        onAccepted: {
+            const error = page.routingRules.exportToFile(selectedFile)
+            page.act(error)
+            if (error.length === 0) page.notice = qsTr("Rules saved to the file.")
+        }
+    }
+
+    // Add or edit one rule.
+    AppDialog {
+        id: ruleDialog
+        objectName: "routingRuleDialog"
+        property int editingIndex: -1
+        property string error: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(page.width - 2 * Theme.spacingLarge, 560)
+        modal: true
+        title: editingIndex >= 0 ? qsTr("Edit rule %1").arg(editingIndex + 1) : qsTr("New rule")
+        onOpened: matcherInput.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSmall
+            Label {
+                text: qsTr("Action")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+            AppComboBox {
+                id: actionBox
+                objectName: "routingRuleAction"
+                Layout.fillWidth: true
+                model: [qsTr("Via VPN"), qsTr("Direct"), qsTr("Block")]
+            }
+            Label {
+                visible: page.networkChoice
+                text: qsTr("Traffic")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+            AppComboBox {
+                id: networkBox
+                objectName: "routingRuleNetwork"
+                Layout.fillWidth: true
+                visible: page.networkChoice
+                model: [qsTr("TCP and UDP"), qsTr("TCP only"), qsTr("UDP only")]
+            }
+            Label {
+                text: qsTr("Sites, lists and networks")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+            TextField {
+                id: matcherInput
+                objectName: "routingRuleMatchers"
+                Layout.fillWidth: true
+                maximumLength: 65536
+                placeholderText: "example.com, geosite:google, geoip:private, 10.0.0.0/8"
+                Accessible.name: qsTr("Sites, lists and networks for the rule")
+                color: Theme.textPrimary
+                placeholderTextColor: Theme.textSecondary
+                selectionColor: Theme.primary
+                selectedTextColor: Theme.background
+                font.pixelSize: Theme.fontLabel
+                leftPadding: Theme.spacingMedium
+                rightPadding: Theme.spacingMedium
+                onTextEdited: ruleDialog.error = ""
+                onAccepted: saveRuleButton.clicked()
+                background: Rectangle {
+                    implicitHeight: Theme.controlHeight
+                    radius: height / 2
+                    color: Theme.surfaceElevated
+                    border.width: 1
+                    border.color: matcherInput.activeFocus ? Theme.primary : Theme.outline
+                }
+            }
             Label {
                 Layout.fillWidth: true
-                Layout.margins: Theme.spacingLarge
-                visible: !page.available
-                text: qsTr("Routing rules are not available on this platform yet.")
+                text: qsTr("Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap
             }
-
-            ColumnLayout {
+            Label {
+                objectName: "routingRuleScope"
                 Layout.fillWidth: true
-                visible: page.available
+                text: page.available && page.routingRules.nativeTunnel && actionBox.currentIndex === 2
+                          && networkBox.currentIndex > 0
+                    ? qsTr("The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.")
+                    : networkBox.currentIndex === 1 ? qsTr("The rule covers TCP only, on every port and for every app.")
+                    : networkBox.currentIndex === 2 ? qsTr("The rule covers UDP only (including QUIC), on every port and for every app.")
+                    : qsTr("The rule covers TCP and UDP, every port and every app.")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                objectName: "routingRuleNetworkHint"
+                Layout.fillWidth: true
+                visible: page.networkChoice && networkBox.currentIndex !== 0 && actionBox.currentIndex !== 2
+                text: qsTr("WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.")
+                color: page.available && page.routingRules.nativeTunnel ? Theme.warning : Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                objectName: "routingRuleDialogError"
+                Layout.fillWidth: true
+                text: page.errorText(ruleDialog.error)
+                visible: text.length > 0
+                color: Theme.danger
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.spacingSmall
                 spacing: Theme.spacingSmall
-
-                ToggleRow {
-                    id: rulesToggle
-                    objectName: "routingRulesToggle"
-                    Layout.fillWidth: true
-                    text: qsTr("Use routing rules")
-                    description: qsTr("Rules are checked from top to bottom; the first match decides. They replace the other split tunneling modes.")
-                    checked: page.available && page.routingRules.enabled
+                Item { Layout.fillWidth: true }
+                AppButton {
+                    objectName: "routingRuleCancel"
+                    text: qsTr("Cancel")
+                    onClicked: ruleDialog.close()
+                }
+                AppButton {
+                    id: saveRuleButton
+                    objectName: "routingRuleSave"
+                    text: ruleDialog.editingIndex >= 0 ? qsTr("Save rule") : qsTr("Add rule")
+                    enabled: page.available && matcherInput.text.trim().length > 0
+                    highlighted: enabled
                     onClicked: {
-                        page.actionError = page.routingRules.setEnabled(rulesToggle.checked)
-                        rulesToggle.checked = Qt.binding(function() { return page.available && page.routingRules.enabled })
-                    }
-                }
-                Label {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    visible: page.available && page.routingRules.enabled && !page.routingRules.protocolSupported
-                    text: qsTr("Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in \"Protocol and routing\" or turn the rules off.")
-                    color: Theme.warning
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
-                Label {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    visible: page.available && page.routingRules.reconnectRequired
-                    text: qsTr("Saved. Reconnect the VPN to apply the new rules.")
-                    color: Theme.warning
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
-                Label {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    text: page.errorText(page.actionError.length > 0 ? page.actionError
-                        : page.available ? page.routingRules.error : "")
-                    visible: text.length > 0
-                    color: Theme.danger
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
-
-                Label {
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.topMargin: Theme.spacingMedium
-                    text: qsTr("RULES")
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    font.bold: true
-                    font.letterSpacing: Theme.letterSpacingWide
-                }
-                Repeater {
-                    model: page.available ? page.routingRules.rules : []
-                    // One card per rule: what it does and what it matches on
-                    // top, its buttons below. The buttons never shrink below
-                    // their labels, so each label is drawn exactly where its
-                    // button takes the click, and they stay outlined at rest.
-                    delegate: Rectangle {
-                        id: ruleRow
-                        required property var modelData
-                        required property int index
-                        objectName: "routingRuleRow" + index
-                        Layout.fillWidth: true
-                        Layout.leftMargin: Theme.spacingLarge
-                        Layout.rightMargin: Theme.spacingLarge
-                        implicitHeight: ruleLayout.implicitHeight + 2 * Theme.spacingMedium
-                        radius: Theme.radiusMedium
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.outline
-                        FontMetrics {
-                            id: ruleMetrics
-                            font.pixelSize: Theme.fontLabel
-                        }
-                        ColumnLayout {
-                            id: ruleLayout
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: Theme.spacingMedium
-                            spacing: Theme.spacingSmall
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: Theme.spacingSmall
-                                Label {
-                                    Layout.alignment: Qt.AlignTop
-                                    Layout.preferredHeight: actionBadge.implicitHeight
-                                    verticalAlignment: Text.AlignVCenter
-                                    text: (ruleRow.index + 1) + "."
-                                    color: Theme.textSecondary
-                                    font.pixelSize: Theme.fontLabel
-                                }
-                                StatusBadge {
-                                    id: actionBadge
-                                    Layout.alignment: Qt.AlignTop
-                                    showsDot: false
-                                    text: page.actionLabel(ruleRow.modelData.action)
-                                    accentColor: page.actionColor(ruleRow.modelData.action)
-                                }
-                                Label {
-                                    objectName: "routingRuleText"
-                                    Layout.fillWidth: true
-                                    Layout.alignment: Qt.AlignTop
-                                    // Centre the first line on the badge.
-                                    topPadding: Math.max(0, Math.round((actionBadge.implicitHeight - ruleMetrics.height) / 2))
-                                    text: ruleRow.modelData.text
-                                    color: Theme.textPrimary
-                                    font.pixelSize: Theme.fontLabel
-                                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                                    maximumLineCount: 4
-                                    elide: Text.ElideRight
-                                }
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: Theme.spacingSmall
-                                Item { Layout.fillWidth: true }
-                                AppButton {
-                                    objectName: "routingRuleMoveUp"
-                                    Layout.preferredWidth: Theme.controlHeight
-                                    Layout.minimumWidth: Theme.controlHeight
-                                    text: "↑"
-                                    enabled: ruleRow.index > 0
-                                    Accessible.name: qsTr("Move up")
-                                    onClicked: page.actionError = page.routingRules.moveRule(ruleRow.index, ruleRow.index - 1)
-                                }
-                                AppButton {
-                                    objectName: "routingRuleEdit"
-                                    Layout.minimumWidth: implicitWidth
-                                    text: qsTr("Edit")
-                                    onClicked: {
-                                        page.editingIndex = ruleRow.index
-                                        actionBox.currentIndex = ["proxy", "direct", "block"].indexOf(ruleRow.modelData.action)
-                                        matcherInput.text = ruleRow.modelData.text
-                                        matcherInput.forceActiveFocus()
-                                    }
-                                }
-                                AppButton {
-                                    objectName: "routingRuleDelete"
-                                    Layout.minimumWidth: implicitWidth
-                                    danger: true
-                                    text: qsTr("Delete")
-                                    onClicked: page.actionError = page.routingRules.removeRule(ruleRow.index)
-                                }
-                            }
+                        if (!enabled) return
+                        const action = ["proxy", "direct", "block"][actionBox.currentIndex]
+                        const network = page.networkValues[networkBox.currentIndex]
+                        const result = ruleDialog.editingIndex >= 0
+                            ? page.routingRules.updateRule(ruleDialog.editingIndex, action, matcherInput.text, network)
+                            : page.routingRules.addRule(action, matcherInput.text, network)
+                        ruleDialog.error = result
+                        if (result.length === 0) {
+                            page.act("")
+                            page.notice = ruleDialog.editingIndex >= 0 ? qsTr("Rule %1 saved.").arg(ruleDialog.editingIndex + 1)
+                                : qsTr("Rule added at the end of the list. Move it up if it should be checked earlier.")
+                            ruleDialog.close()
                         }
                     }
                 }
-                Label {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    visible: page.available && page.routingRules.rules.length === 0
-                    text: qsTr("No rules: everything follows the action below.")
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
+            }
+        }
+    }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    spacing: Theme.spacingSmall
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Everything else")
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontLabel
-                    }
-                    AppComboBox {
-                        id: finalBox
-                        model: [qsTr("Via VPN"), qsTr("Direct")]
-                        currentIndex: page.available && page.routingRules.finalAction === "direct" ? 1 : 0
-                        onActivated: function(index) {
-                            page.actionError = page.routingRules.setFinalAction(index === 1 ? "direct" : "proxy")
-                        }
-                    }
-                }
-
-                Label {
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.topMargin: Theme.spacingMedium
-                    text: page.editingIndex >= 0 ? qsTr("EDIT RULE %1").arg(page.editingIndex + 1) : qsTr("NEW RULE")
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    font.bold: true
-                    font.letterSpacing: Theme.letterSpacingWide
-                }
-                AppComboBox {
-                    id: actionBox
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    model: [qsTr("Via VPN"), qsTr("Direct"), qsTr("Block")]
-                }
-                TextField {
-                    id: matcherInput
-                    objectName: "routingRuleMatchers"
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    maximumLength: 65536
-                    placeholderText: "example.com, geosite:google, geoip:private, 10.0.0.0/8"
-                    Accessible.name: qsTr("Sites, lists and networks for the rule")
+    // Paste an Xray config or its routing block.
+    AppDialog {
+        id: importDialog
+        objectName: "routingRulesImportDialog"
+        property string importError: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(page.width - 2 * Theme.spacingLarge, 640)
+        height: Math.min(page.height - 2 * Theme.spacingLarge, 520)
+        modal: true
+        title: qsTr("Import rules from Xray JSON")
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSmall
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Paste a whole Xray config, its \"routing\" block or a \"rules\" array. The imported rules replace the current list.")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            ScrollView {
+                id: jsonScroll
+                objectName: "routingRulesJsonScroll"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                TextArea {
+                    id: jsonArea
+                    objectName: "routingRulesJson"
+                    placeholderText: qsTr("Paste an Xray config or its \"routing\" block here")
                     color: Theme.textPrimary
                     placeholderTextColor: Theme.textSecondary
-                    selectionColor: Theme.primary
-                    selectedTextColor: Theme.background
-                    font.pixelSize: Theme.fontLabel
-                    leftPadding: Theme.spacingMedium
-                    rightPadding: Theme.spacingMedium
-                    onTextEdited: page.actionError = ""
+                    font.family: "monospace"
+                    font.pixelSize: Theme.fontCaption
+                    wrapMode: TextEdit.WrapAnywhere
                     background: Rectangle {
-                        implicitHeight: Theme.controlHeight
-                        radius: height / 2
+                        radius: Theme.radiusMedium
                         color: Theme.surfaceElevated
                         border.width: 1
-                        border.color: matcherInput.activeFocus ? Theme.primary : Theme.outline
+                        border.color: jsonArea.activeFocus ? Theme.primary : Theme.outline
                     }
                 }
-                Label {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    text: qsTr("Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.")
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: page.errorText(importDialog.importError)
+                visible: text.length > 0
+                color: Theme.danger
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.spacingSmall
+                Item { Layout.fillWidth: true }
+                AppButton {
+                    text: qsTr("Cancel")
+                    onClicked: importDialog.close()
                 }
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    spacing: Theme.spacingSmall
-                    AppButton {
-                        Layout.fillWidth: true
-                        text: page.editingIndex >= 0 ? qsTr("Save rule") : qsTr("Add rule")
-                        enabled: page.available && matcherInput.text.trim().length > 0
-                        highlighted: enabled
-                        onClicked: {
-                            const action = ["proxy", "direct", "block"][actionBox.currentIndex]
-                            page.actionError = page.editingIndex >= 0
-                                ? page.routingRules.updateRule(page.editingIndex, action, matcherInput.text)
-                                : page.routingRules.addRule(action, matcherInput.text)
-                            if (page.actionError.length === 0) { matcherInput.text = ""; page.editingIndex = -1 }
-                        }
-                    }
-                    AppButton {
-                        visible: page.editingIndex >= 0
-                        text: qsTr("Cancel")
-                        onClicked: { page.editingIndex = -1; matcherInput.text = "" }
+                AppButton {
+                    objectName: "routingRulesImportApply"
+                    text: qsTr("Import")
+                    enabled: page.available && jsonArea.text.trim().length > 0
+                    highlighted: enabled
+                    onClicked: {
+                        const result = page.routingRules.importJson(jsonArea.text)
+                        importDialog.importError = result.error
+                        if (page.finishImport(result)) importDialog.close()
                     }
                 }
-
-                Label {
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.topMargin: Theme.spacingMedium
-                    text: qsTr("XRAY FORMAT")
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    font.bold: true
-                    font.letterSpacing: Theme.letterSpacingWide
-                }
-                Item {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    Layout.preferredHeight: 160
-                    ScrollView {
-                        id: jsonScroll
-                        objectName: "routingRulesJsonScroll"
-                        anchors.fill: parent
-                        TextArea {
-                            id: jsonArea
-                            objectName: "routingRulesJson"
-                            placeholderText: qsTr("Paste an Xray config or its \"routing\" block here")
-                            color: Theme.textPrimary
-                            placeholderTextColor: Theme.textSecondary
-                            font.family: "monospace"
-                            font.pixelSize: Theme.fontCaption
-                            wrapMode: TextEdit.WrapAnywhere
-                            background: Rectangle {
-                                radius: Theme.radiusMedium
-                                color: Theme.surfaceElevated
-                                border.width: 1
-                                border.color: jsonArea.activeFocus ? Theme.primary : Theme.outline
-                            }
-                        }
-                    }
-                    // Wheel only: clicks and text selection reach the box below.
-                    MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.NoButton
-                        onWheel: function(wheel) { page.wheelOverBox(jsonScroll.contentItem, wheel) }
-                    }
-                }
-                Label {
-                    id: importResult
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    visible: text.length > 0
-                    color: Theme.textSecondary
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
-                RowLayout {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Theme.spacingLarge
-                    Layout.rightMargin: Theme.spacingLarge
-                    spacing: Theme.spacingSmall
-                    AppButton {
-                        Layout.fillWidth: true
-                        text: qsTr("Import")
-                        enabled: page.available && jsonArea.text.trim().length > 0
-                        onClicked: {
-                            const result = page.routingRules.importJson(jsonArea.text)
-                            page.actionError = result.error
-                            importResult.text = result.error.length > 0 ? ""
-                                : qsTr("Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports, protocols and other conditions are not supported).")
-                                    .arg(result.count).arg(result.skippedRules).arg(result.skippedValues)
-                        }
-                    }
-                    AppButton {
-                        Layout.fillWidth: true
-                        text: qsTr("Export")
-                        enabled: page.available
-                        onClicked: {
-                            jsonArea.text = page.routingRules.exportJson()
-                            jsonArea.selectAll()
-                            jsonArea.copy()
-                            importResult.text = qsTr("Rules copied to the clipboard.")
-                        }
-                    }
-                }
-
-                NavigationRow {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Theme.spacingMedium
-                    visible: page.available && page.routingRules.journalAvailable
-                    iconName: "sliders"
-                    text: qsTr("Traffic journal")
-                    value: qsTr("See where each connection went")
-                    onClicked: page.journalRequested()
-                }
-                Item { Layout.preferredHeight: Theme.spacingLarge }
             }
         }
     }

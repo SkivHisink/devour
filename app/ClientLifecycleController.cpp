@@ -714,16 +714,22 @@ public:
         return {.apiError = client::ClientApiError::TransportFailure};
     }
 
-    [[nodiscard]] std::optional<client::DeviceExits> selectExit(
-        const std::string& code, const bool throughEntry) noexcept
+    [[nodiscard]] client::ClientApiResult<client::DeviceExits> selectExit(
+        const std::string& code, const bool throughEntry,
+        const client::ClientApiRequestControl& control) noexcept
     {
+        if (control.stopToken.stop_requested()) return {.error = client::ClientApiError::Cancelled};
+        if (control.deadline && std::chrono::steady_clock::now() >= *control.deadline)
+            return {.error = client::ClientApiError::RequestTimeout};
         try {
+            RequestScope request(runtime_.get(), control);
             if (runtime_ == nullptr) {
-                return std::nullopt;
+                return {.error = client::ClientApiError::CapabilityUnavailable};
             }
             return throughEntry ? runtime_->selectExitThroughEntry(code) : runtime_->selectExit(code);
         } catch (...) {
-            return std::nullopt;
+            return {.error = control.stopToken.stop_requested() ? client::ClientApiError::Cancelled
+                : client::ClientApiError::TransportFailure};
         }
     }
 
@@ -1132,6 +1138,15 @@ ClientLifecycleController::ClientLifecycleController(
         &QTimer::timeout,
         this,
         &ClientLifecycleController::requestCatalogRefresh);
+    exitSwitchProgressTimer_.setSingleShot(true);
+    exitSwitchProgressTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&exitSwitchProgressTimer_, &QTimer::timeout, this, [this] {
+        // Align each wakeup with the monotonic whole-second boundary, even
+        // when the platform timer rounded the previous interval down.
+        const auto remaining = 1000 - exitSwitchElapsed_.elapsed() % 1000;
+        exitSwitchProgressTimer_.start(static_cast<int>(remaining));
+        emit exitSwitchProgressChanged();
+    });
     if (!configured_) {
         return;
     }
@@ -1151,6 +1166,7 @@ ClientLifecycleController::~ClientLifecycleController()
     if (connectionProofPending_) detail::primaryProofWaiters.fetch_sub(1U, std::memory_order_release);
     clearEnrollmentRetryKey();
     backgroundStop_.request_stop();
+    exitSwitchStop_.request_stop();
     profileRetryTimer_.stop();
     cachedProfileRetryTimer_.stop();
     initializationRetryTimer_.stop();
@@ -2038,6 +2054,31 @@ QString ClientLifecycleController::exitError() const
     return exitError_;
 }
 
+int ClientLifecycleController::exitSwitchElapsedSeconds() const noexcept
+{
+    if (!exitBusy_) return 0;
+    return static_cast<int>((std::min)(exitSwitchElapsed_.elapsed() / 1000,
+        static_cast<qint64>(client::ExitSwitchTimeout.count())));
+}
+
+QString ClientLifecycleController::pendingExitCode() const
+{
+    return exitBusy_ ? exitIntentObservation_.requestedCode : QString{};
+}
+
+void ClientLifecycleController::cancelExitSwitch()
+{
+    if (!exitBusy_) return;
+    exitSwitchStop_.request_stop();
+    exitSwitchProgressTimer_.stop();
+    exitIntentObservation_.pending = false;
+    exitIntentObservation_.succeeded = false;
+    exitIntentObservation_.reason = QStringLiteral("request_cancelled");
+    exitBusy_ = false;
+    emit changed();
+    emit exitSwitchProgressChanged();
+}
+
 void ClientLifecycleController::applyExits(client::DeviceExits exits)
 {
     if (state_ != QStringLiteral("enrolled_online") &&
@@ -2192,9 +2233,17 @@ void ClientLifecycleController::selectExit(const QString& code)
     exitIntentObservation_.reason.clear();
     const auto sequence=exitIntentObservation_.sequence;
     cancelBackgroundRequests();
+    exitSwitchStop_ = std::stop_source{};
+    const client::ClientApiRequestControl control{
+        .stopToken = exitSwitchStop_.get_token(),
+        .deadline = std::chrono::steady_clock::now() + client::ExitSwitchTimeout,
+    };
+    exitSwitchElapsed_.start();
     exitBusy_ = true;
     exitError_.clear();
+    exitSwitchProgressTimer_.start(1000);
     emit changed();
+    emit exitSwitchProgressChanged();
 
     QPointer<ClientLifecycleController> guard(this);
     Worker* const worker = worker_;
@@ -2203,35 +2252,41 @@ void ClientLifecycleController::selectExit(const QString& code)
     // The list on screen decides the route: one the entry served goes back
     // to that entry, one the API served goes to the API.
     const bool throughEntry = exits_->fromEntry;
-    worker->enqueue([worker, guard, requested, generation, throughEntry, sequence] {
-            auto result = worker->selectExit(requested, throughEntry);
+    worker->enqueue([worker, guard, requested, generation, throughEntry, sequence, control] {
+            auto result = worker->selectExit(requested, throughEntry, control);
             if (guard.isNull()) {
                 return;
             }
             QMetaObject::invokeMethod(
                 guard,
-                [guard, generation, requested, sequence, result = std::move(result)]() mutable {
+                [guard, generation, requested, sequence, stop = control.stopToken,
+                    result = std::move(result)]() mutable {
                     // A key switch already cleared exitBusy_ and the exits
                     // of the key this request was made for.
-                    if (guard.isNull() || guard->accountGeneration_ != generation) {
+                    if (stop.stop_requested() || guard.isNull() || guard->accountGeneration_ != generation) {
                         return;
                     }
-                    if (guard->exitIntentObservation_.sequence==sequence &&
-                        guard->exitIntentObservation_.accountGeneration==generation) {
-                        guard->exitIntentObservation_.pending=false;
-                        guard->exitIntentObservation_.succeeded=result.has_value() && result->available &&
-                            result->current==requested;
-                        guard->exitIntentObservation_.reason=guard->exitIntentObservation_.succeeded ? QString{} :
-                            QStringLiteral("exit_switch_failed");
+                    if (guard->exitIntentObservation_.sequence != sequence) return;
+                    auto& observation = guard->exitIntentObservation_;
+                    observation.pending = false;
+                    const bool hasExits = result.succeeded() && result.value->available;
+                    observation.succeeded = hasExits && result.value->current == requested;
+                    if (!observation.succeeded) {
+                        observation.reason = !result.problemCode.empty()
+                            ? QString::fromStdString(result.problemCode)
+                            : result.error != client::ClientApiError::None
+                                ? QString::fromLatin1(client::clientApiErrorCode(result.error).data())
+                                : QStringLiteral("exit_switch_failed");
                     }
                     guard->exitBusy_ = false;
-                    if (result.has_value() && result->available) {
-                        guard->exitError_.clear();
-                        guard->applyExits(std::move(*result));
+                    guard->exitSwitchProgressTimer_.stop();
+                    guard->exitError_ = observation.reason;
+                    if (hasExits) {
+                        guard->applyExits(std::move(*result.value));
                     } else {
-                        guard->exitError_ = QStringLiteral("exit_switch_failed");
                         emit guard->changed();
                     }
+                    emit guard->exitSwitchProgressChanged();
                 },
                 Qt::QueuedConnection);
         });
@@ -3112,6 +3167,9 @@ void ClientLifecycleController::resetForAccountSwitch()
     policyBusy_ = false;
     policyFreshUntil_ = {};
     catalogBusy_ = false;
+    const bool wasSwitchingExit = exitBusy_;
+    exitSwitchStop_.request_stop();
+    exitSwitchProgressTimer_.stop();
     exitBusy_ = false;
     catalogBootstrapImmediate_ = false;
     catalogRefreshTimer_.stop();
@@ -3131,6 +3189,7 @@ void ClientLifecycleController::resetForAccountSwitch()
     subscription_.reset();
     exits_.reset();
     exitError_.clear();
+    if (wasSwitchingExit) emit exitSwitchProgressChanged();
     profileRefreshAfter_.reset();
     profileRefreshFailed_ = false;
     profileImportState_ = QStringLiteral("idle");

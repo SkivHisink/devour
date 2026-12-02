@@ -452,11 +452,16 @@ bool waitNativeProcessTree(HANDLE child,HANDLE job,ULONGLONG deadline,DWORD& wai
   if(childTerminal||waited==WAIT_FAILED)Sleep(static_cast<DWORD>(std::min<ULONGLONG>(100,deadline-now)));
  }
 }
-DWORD runBounded(std::string_view attempt,const std::wstring& executable,const std::vector<std::wstring>& arguments,const std::wstring& directory,DWORD budget=devour::installer::provisionerWaitBudgetMs,bool coordinator=false){
+enum class NativeJob { Provisioning, IndependentPolicyCleanup };
+DWORD runBounded(std::string_view attempt,const std::wstring& executable,const std::vector<std::wstring>& arguments,const std::wstring& directory,DWORD budget=devour::installer::provisionerWaitBudgetMs,bool coordinator=false,NativeJob jobKind=NativeJob::Provisioning){
  requireSystem();RetainedPaths platform;retainDirectoryChain(platform,systemDirectory(),false,true);
- if(hasNativeOperationDebt(attempt,false,coordinator))nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",L"NativeOperationStillPending",executable,ERROR_TIMEOUT);
+ const bool independent=jobKind==NativeJob::IndependentPolicyCleanup;
+ if(independent&&(coordinator||arguments.size()!=1||arguments.front()!=L"--remove-owned-network-policy"))
+  nativeFailure(L"RB_MSI_TRANSACTION_REFUSED",L"VerifyIndependentNetworkCleanupCommand",executable,ERROR_INVALID_PARAMETER);
+ if(!independent&&hasNativeOperationDebt(attempt,false,coordinator))nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",L"NativeOperationStillPending",executable,ERROR_TIMEOUT);
  PSECURITY_DESCRIPTOR jobDescriptor{};if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNRNX;;;HI)",SDDL_REVISION_1,&jobDescriptor,nullptr))nativeFailure(L"RB_MSI_PROCESS_FAILED",L"CreateRetainedJobDescriptor",executable);
- SECURITY_ATTRIBUTES jobAttributes{sizeof(jobAttributes),jobDescriptor,FALSE};Handle job;job.h=CreateJobObjectW(&jobAttributes,retainedNativeJobName);const auto jobError=GetLastError();LocalFree(jobDescriptor);if(!job.h)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"CreateJobObject",executable,jobError);
+ const auto jobName=independent?L"Global\\DevourInstallerNetworkCleanup-v1":retainedNativeJobName;
+ SECURITY_ATTRIBUTES jobAttributes{sizeof(jobAttributes),jobDescriptor,FALSE};Handle job;job.h=CreateJobObjectW(&jobAttributes,jobName);const auto jobError=GetLastError();LocalFree(jobDescriptor);if(!job.h)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"CreateJobObject",executable,jobError);
  PSECURITY_DESCRIPTOR observedDescriptor{};const auto descriptorError=GetSecurityInfo(job.h,SE_KERNEL_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,nullptr,nullptr,nullptr,nullptr,&observedDescriptor);
  const bool trustedJob=descriptorError==ERROR_SUCCESS&&safeDescriptor(observedDescriptor,false);if(observedDescriptor)LocalFree(observedDescriptor);if(!trustedJob)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"VerifyRetainedNativeJobDescriptor",executable,descriptorError==ERROR_SUCCESS?ERROR_ACCESS_DENIED:descriptorError);
  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION previous{};if(!QueryInformationJobObject(job.h,JobObjectBasicAccountingInformation,&previous,sizeof(previous),nullptr))nativeFailure(L"RB_MSI_PROCESS_FAILED",L"QueryRetainedNativeJob",executable);
@@ -484,15 +489,18 @@ DWORD runBounded(std::string_view attempt,const std::wstring& executable,const s
   // Before any privileged code runs, remove the destructive close policy.
   // A provisioner/tapctl may be in a non-cancellable PnP call; killing that
   // resumed process tree can strand native adapter state shared with other VPNs.
-  limits.BasicLimitInformation.LimitFlags=0;
-  if(!SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits))){const auto error=GetLastError();TerminateJobObject(job.h,error);WaitForSingleObject(child.h,5000);nativeFailure(L"RB_MSI_PROCESS_FAILED",L"ClearUnresumedJobKillPolicy",executable,error);}
+  // The independent verb only uses transactional WFP and NRPT policy APIs.
+  // Closing its job on timeout aborts uncommitted writes without orphaning PnP.
+  if(!independent){
+   limits.BasicLimitInformation.LimitFlags=0;
+   if(!SetInformationJobObject(job.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits))){const auto error=GetLastError();TerminateJobObject(job.h,error);WaitForSingleObject(child.h,5000);nativeFailure(L"RB_MSI_PROCESS_FAILED",L"ClearUnresumedJobKillPolicy",executable,error);}
+  }
   if(ResumeThread(thread.h)==static_cast<DWORD>(-1)){const auto error=GetLastError();TerminateJobObject(job.h,error);WaitForSingleObject(child.h,5000);nativeFailure(L"RB_MSI_PROCESS_FAILED",L"ResumeProcess",executable,error);}
    const auto deadline=GetTickCount64()+budget;DWORD waitError{};
   if(!waitNativeProcessTree(child.h,job.h,deadline,waitError)){
-    // The detached script helper retains pins/leases. Keep the job alive in
-    // its process membership, with no kill-on-close policy, and bound MSI's
-    // foreground wait. Rollback/retry checks the exact pending job/debt first.
-     guardLog(attempt,L"WaitForProcessDeadline",executable,ERROR_TIMEOUT,L"RetainedNativeOperationPendingNoKillNoCompensation");return ERROR_TIMEOUT;
+    // The detached provisioner keeps its pins/leases and process membership.
+    // A timed-out independent sweep releases its private job on return.
+     guardLog(attempt,L"WaitForProcessDeadline",executable,ERROR_TIMEOUT,independent?L"IndependentNetworkCleanupTimedOut":L"RetainedNativeOperationPendingNoKillNoCompensation");return ERROR_TIMEOUT;
   }
  DWORD exit{};if(!GetExitCodeProcess(child.h,&exit))nativeFailure(L"RB_MSI_PROCESS_FAILED",L"GetProcessExitCode",executable);
  // A terminal successful uninstall must not be undone after its destructive
@@ -625,10 +633,11 @@ void retainSystemImports(RetainedPaths& retained,HANDLE file,const std::wstring&
  if(!ended)invalid();retainDirectoryChain(retained,systemDirectory(),false,true);
  for(const auto& name:names)retainFile(retained,systemDirectory()+L"\\"+name);
 }
-template<class Verify,class Rejected>
-std::wstring selectCleanupAgentCandidate(const std::array<std::wstring,2>& candidates,Verify verify,Rejected rejected){
+template<std::size_t Count,class Verify,class Rejected>
+std::wstring selectCleanupAgentCandidate(const std::array<std::wstring,Count>& candidates,Verify verify,Rejected rejected){
  std::optional<NativeFailure> primary;
  for(const auto& path:candidates){
+  if(path.empty())continue;
   try{if(verify(path))return path;}
   catch(const NativeFailure& failure){if(!primary)primary=failure;rejected(failure);continue;}
   rejected(NativeFailure{L"RB_MSI_CLEANUP_AGENT_MISSING",L"LocateCleanupAgentCandidate",path,ERROR_FILE_NOT_FOUND});
@@ -638,9 +647,13 @@ std::wstring selectCleanupAgentCandidate(const std::array<std::wstring,2>& candi
  if(primary)throw *primary;
  nativeFailure(L"RB_MSI_CLEANUP_AGENT_MISSING",L"LocateCleanupAgent",candidates[0],ERROR_FILE_NOT_FOUND);
 }
-std::wstring retainCleanupAgent(RetainedPaths& retained,const std::wstring& root,std::string_view attempt){
+std::wstring retainCleanupAgent(RetainedPaths& retained,const std::wstring& root,std::string_view attempt,bool includeRollbackBridge=false){
  const auto pin=compiledAgentPin();
- const std::array<std::wstring,2> candidates{root+L"\\bin\\devour-vpn-agent.exe",known(FOLDERID_ProgramData)+L"\\DevourAgent\\DevourVpnAgent.exe"};
+ const auto privateRoot=known(FOLDERID_ProgramData)+L"\\DevourAgent";
+ const auto rollbackAgent=includeRollbackBridge
+  ?privateRoot+L"\\maintenance\\msi-transactions\\"+wide(attempt)+L"\\bridge\\bin\\devour-vpn-agent.exe"
+  :std::wstring{};
+ const std::array candidates{root+L"\\bin\\devour-vpn-agent.exe",rollbackAgent,privateRoot+L"\\DevourVpnAgent.exe"};
  return selectCleanupAgentCandidate(candidates,[&](const auto& path){
   // Rejected handles are scoped to this candidate. Only a fully verified
   // owner/path/hash/import set is transferred to the caller's retained lease.
@@ -816,17 +829,17 @@ void removeServicesNative(std::string_view attempt,const std::wstring& agent,boo
  struct RestoreOnFailure {std::string_view attempt;std::vector<OwnedService>& services;~RestoreOnFailure(){restoreServiceStarts(attempt,services);}} restore{attempt,services};
  std::optional<NativeFailure> primary;
  for(auto& service:services){try{stopOwnedService(service);}catch(const NativeFailure& error){guardLog(attempt,error.operation.c_str(),error.path,error.error,error.code.c_str());if(!primary)primary=error;}catch(...){if(!primary)primary=NativeFailure{L"RB_MSI_SERVICE_FAILED",L"StopOwnedService",service.name,ERROR_GEN_FAILURE};}}
- DWORD narrow=ERROR_GEN_FAILURE;try{narrow=runBounded(attempt,agent,{L"--remove-legacy-owned-wfp-policy"},std::filesystem::path(agent).parent_path().wstring(),30000);}catch(const NativeFailure& error){if(!primary)primary=error;guardLog(attempt,error.operation.c_str(),error.path,error.error,error.code.c_str());}
+ DWORD narrow=ERROR_GEN_FAILURE;try{narrow=runBounded(attempt,agent,{L"--remove-owned-network-policy"},std::filesystem::path(agent).parent_path().wstring(),30000);}catch(const NativeFailure& error){if(!primary)primary=error;guardLog(attempt,error.operation.c_str(),error.path,error.error,error.code.c_str());}
  // Stop failure never suppresses the independent narrow cleanup attempt. The
  // agent itself refuses unsafe running-service cases and reports that result.
- if(primary||narrow!=0){restoreServiceStarts(attempt,services);if(primary)throw *primary;nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"RemoveExactlyOwnedWfp",agent,narrow);}
+ if(primary||narrow!=0){restoreServiceStarts(attempt,services);if(primary)throw *primary;nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"RemoveExactlyOwnedNetworkPolicy",agent,narrow);}
  DWORD full{};try{full=runBounded(attempt,agent,{L"--prepare-protection-uninstall"},std::filesystem::path(agent).parent_path().wstring(),60000);}
  catch(...){restoreServiceStarts(attempt,services);throw;}
  if(full!=0){restoreServiceStarts(attempt,services);nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"PrepareProtectionUninstall",agent,full);}
  // Repeat absence proof after full debt/adapter cleanup. No foreign adapter,
  // route, product, driver, or service name is ever enumerated for deletion here.
- const auto proof=runBounded(attempt,agent,{L"--remove-legacy-owned-wfp-policy"},std::filesystem::path(agent).parent_path().wstring(),30000);
-  if(proof!=0){restoreServiceStarts(attempt,services);nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"VerifyExactlyOwnedWfpAbsent",agent,proof);}
+ const auto proof=runBounded(attempt,agent,{L"--remove-owned-network-policy"},std::filesystem::path(agent).parent_path().wstring(),30000);
+  if(proof!=0){restoreServiceStarts(attempt,services);nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"VerifyExactlyOwnedNetworkPolicyAbsent",agent,proof);}
   std::vector<std::wstring> names;
   // Verify every service before the first irreversible deletion. Once entered,
   // retain Disabled start types and independently attempt every remaining name.
@@ -843,7 +856,9 @@ void removeServicesNative(std::string_view attempt,const std::wstring& agent,boo
  for(const auto& name:names){for(;;){const auto check=OpenServiceW(manager.h,name.c_str(),SERVICE_QUERY_STATUS);if(!check){const auto error=GetLastError();if(error==ERROR_SERVICE_DOES_NOT_EXIST)break;if(error!=ERROR_SERVICE_MARKED_FOR_DELETE)nativeFailure(L"RB_MSI_SERVICE_DELETE_PENDING",L"VerifyServiceAbsent",name,error);}else CloseServiceHandle(check);
    if(GetTickCount64()>=until)nativeFailure(L"RB_MSI_SERVICE_DELETE_PENDING",L"WaitServiceAbsent",name,ERROR_TIMEOUT);Sleep(100);
   }}
- guardLog(attempt,L"NativeUninstall",canonicalAgent,ERROR_SUCCESS,L"ExactlyOwnedServicesAndWfpAbsentPrivateRecordsRetained");
+ // Native-only cleanup leaves the registry and file cleanup pending. Keep the
+ // installed maintenance image for a later full recovery with the provisioner.
+ guardLog(attempt,L"NativeUninstall",canonicalAgent,ERROR_SUCCESS,L"ExactlyOwnedServicesAndNetworkPolicyAbsentPrivateRecordsRetained");
 }
 DWORD runProvisioner(std::string_view attempt,const std::wstring& root,const wchar_t* operation,const std::wstring& cleanupAgent={}){
  requireScriptPolicy();RetainedPaths platform;const auto powershell=systemDirectory()+L"\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -875,7 +890,7 @@ std::vector<std::string> provisionerFailureDetails(std::string_view bytes){
    for(const auto* field:{"win32_error","native_error","hresult","source_line"})if(detail.contains(field)&&detail[field].is_number_integer())projected[field]=detail[field];
    if(detail.contains("native_command")&&detail["native_command"].is_string()){
     const auto command=detail["native_command"].get<std::string>();
-    if(command=="--remove-owned-wfp-policy"||command=="--remove-legacy-owned-wfp-policy")projected["native_command"]=command;
+    if(command=="--remove-owned-wfp-policy"||command=="--remove-legacy-owned-wfp-policy"||command=="--remove-owned-network-policy")projected["native_command"]=command;
    }
    if(detail.contains("native_exit_code")){
     const auto& exit=detail["native_exit_code"];
@@ -908,8 +923,8 @@ DWORD runUninstallWithSafety(std::string_view attempt,const std::wstring& root,c
   nativeFailure(L"RB_MSI_UNINSTALL_SCRIPT_FAILED",L"InstalledProvisionerUninstall",root+L"\\provision-agent.ps1",exit);
  }catch(...){
   // Preserve the primary failure. A timed-out/quarantined script still gets
-  // an independent pinned-agent attempt to remove exactly owned WFP policy.
-  try{const auto result=runBounded(attempt,agent,{L"--remove-legacy-owned-wfp-policy"},std::filesystem::path(agent).parent_path().wstring(),15000);
+  // an independent pinned-agent attempt to remove exactly owned WFP and NRPT.
+  try{const auto result=runBounded(attempt,agent,{L"--remove-owned-network-policy"},std::filesystem::path(agent).parent_path().wstring(),15000,false,NativeJob::IndependentPolicyCleanup);
    guardLog(attempt,L"UninstallFailureOwnedWfpCleanup",agent,result,result==0?L"OwnedPolicyAbsent":L"RecoveryRequired");
   }catch(const NativeFailure& error){guardLog(attempt,error.operation.c_str(),error.path,error.error,L"UninstallSafetyCleanupFailed");}catch(...){}
   throw;
@@ -919,19 +934,21 @@ void rollbackOwnedWfpSafety(MSIHANDLE h,std::string_view attempt,VerifiedBridge&
  try {
   RetainedPaths installed;
   // The bridge image has already passed the immutable bridge manifest/pin.
-  // If bridge validation itself failed, only the independently pinned canonical
-  // installed agent is admitted; never execute a path from a public property.
+  // When the mutable snapshot is unavailable, the fixed bridge agent or
+  // installed agent still qualifies by the same compiled pin.
   const auto agent=bridge.available?bridge.bridgeRoot+L"\\bin\\devour-vpn-agent.exe":
-   retainCleanupAgent(installed,known(FOLDERID_ProgramFiles)+L"\\Devour",attempt);
+   retainCleanupAgent(installed,known(FOLDERID_ProgramFiles)+L"\\Devour",attempt,true);
   if(bridge.available){const auto file=retainFile(bridge.retained,agent);
    if(hashHeld(file,agent)!=compiledAgentPin())nativeFailure(L"RB_MSI_PIN_REFUSED",L"VerifyRollbackCleanupAgentSha256",agent,ERROR_CRC);
    retainSystemImports(bridge.retained,file,agent);
   }
-  const auto result=runBounded(attempt,agent,{L"--remove-legacy-owned-wfp-policy"},std::filesystem::path(agent).parent_path().wstring(),15000);
+  const auto result=runBounded(attempt,agent,{L"--remove-owned-network-policy"},std::filesystem::path(agent).parent_path().wstring(),15000,false,NativeJob::IndependentPolicyCleanup);
   guardLog(attempt,L"RollbackFailureOwnedWfpCleanup",agent,result,result==0?L"OwnedPolicyAbsentStrictNeedsReconnect":L"RecoveryRequired");
   if(result==0){message(h,L"RB_ROLLBACK_PROTECTION_RELEASED",INSTALLMESSAGE_INFO);message(h,L"При откате блокировка интернета Devour снята, в том числе в строгом режиме. После устранения ошибки подключите VPN заново.",INSTALLMESSAGE_WARNING);}
+  if(result==0)return;
  }catch(const NativeFailure& error){guardLog(attempt,error.operation.c_str(),error.path,error.error,L"RollbackSafetyCleanupFailed");}
  catch(...){guardLog(attempt,L"RollbackFailureOwnedWfpCleanup",L"pinned Devour agent",ERROR_INVALID_DATA,L"RollbackSafetyCleanupFailed");}
+ try{message(h,L"Devour network cleanup during rollback could not be verified. Retry with the trusted installer.",INSTALLMESSAGE_WARNING);}catch(...){}
 }
 bool terminalTransactionForCleanup(const nlohmann::json& doc,std::string_view attempt,const std::string& root){
  return doc.is_object()&&doc.value("magic",std::string{})=="RBMSITXN1"&&doc.value("attempt",std::string{})==attempt&&
@@ -1250,7 +1267,7 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourRollbackInstallerTransacti
  try{
   attempt=attemptId(property(h,L"CustomActionData"));requireSystem();requireAttemptLog(attempt);
   if(retainedNativeJobPending()||hasNativeOperationDebt(attempt,true)){
-   allowSafety=false;guardLog(attempt,L"RollbackTransaction",L"retained native operation",ERROR_TIMEOUT,L"CompensationRefusedNativeOwnerAndProtectedDebtRetained");
+   guardLog(attempt,L"RollbackTransaction",L"retained native operation",ERROR_TIMEOUT,L"CompensationRefusedNativeOwnerAndProtectedDebtRetained");
    message(h,L"Windows ещё завершает операцию с драйвером или сетью Devour. Защищённые файлы и записи сохранены; повторите установку после завершения операции. Незавершённая операция не прерывалась.",INSTALLMESSAGE_WARNING);return ERROR_SUCCESS;
   }
   verifyBridge(bridge,attempt,true);
@@ -1261,7 +1278,9 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourRollbackInstallerTransacti
   verifyBridgeInventory(bridge);
   const auto exit=runProvisioner(attempt,bridge.bridgeRoot,L"-RollbackInstallerTransaction");
   if(exit!=0){reportProvisionerFailure(h,attempt,L"RollbackInstallerTransaction");nativeFailure(L"RB_MSI_ROLLBACK_FAILED",L"RollbackInstallerTransaction",bridge.bridgeRoot+L"\\provision-agent.ps1",exit);}
-  guardLog(attempt,L"RollbackTransaction",bridge.transactionRoot,ERROR_SUCCESS,L"ScriptCompensationSucceeded");return ERROR_SUCCESS;
+  // The provisioner already verified the owned network policy was absent
+  // before restoring the stopped service's original running state.
+  allowSafety=false;guardLog(attempt,L"RollbackTransaction",bridge.transactionRoot,ERROR_SUCCESS,L"ScriptCompensationSucceeded");return ERROR_SUCCESS;
  }catch(const NativeFailure& error){return guardedFailure(h,attempt,error);}
  catch(...){return guardedFailure(h,attempt,{L"RB_MSI_ROLLBACK_FAILED",L"VerifyRollbackTransaction",L"protected transaction",ERROR_INVALID_DATA});}
 }
@@ -1349,21 +1368,64 @@ void readUninstallTransaction(UninstallTransaction& transaction,std::string_view
  verifyBridgeInventory(transaction.bridge);transaction.bridge.available=true;transaction.available=true;
 }
 void saveUninstallPhase(UninstallTransaction& transaction,const char* phase){transaction.document["phase"]=phase;writeUninstallPrivate(transaction.bridge.transactionRoot+L"\\uninstall-v1.json",transaction.document.dump(),true);}
+struct UninstallProcessApi {
+    ULONGLONG now() const { return GetTickCount64(); }
+
+    std::optional<std::wstring> image(HANDLE process) const
+    {
+        wchar_t path[32768];
+        DWORD length = static_cast<DWORD>(std::size(path));
+        if (!QueryFullProcessImageNameW(process, 0, path, &length)) return std::nullopt;
+        return std::wstring(path, length);
+    }
+
+    bool waitForExit(HANDLE process, DWORD timeout) const
+    {
+        const auto result = WaitForSingleObject(process, timeout);
+        if (result == WAIT_FAILED && timeout != 0) Sleep(std::min<DWORD>(timeout, 100));
+        return result == WAIT_OBJECT_0;
+    }
+};
+template<class ProcessApi>
+void waitUninstallAgentProcess(HANDLE process, const std::wstring& expected, ULONGLONG deadline,
+    const ProcessApi& api)
+{
+    constexpr DWORD VerificationIntervalMs = 100;
+    bool verifiedOwned = false;
+    for (;;) {
+        if (!verifiedOwned) {
+            if (const auto image = api.image(process)) {
+                if (!same(*image, expected)) return;
+                verifiedOwned = true;
+            }
+        }
+        const auto now = api.now();
+        const DWORD remaining = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+        const auto wait = verifiedOwned ? remaining : std::min(remaining, VerificationIntervalMs);
+        if (api.waitForExit(process, wait)) return;
+        if (remaining == 0) {
+            nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",
+                verifiedOwned ? L"WaitUninstallAgentProcessExit" : L"VerifyUninstallAgentProcess",
+                expected, ERROR_TIMEOUT);
+        }
+    }
+}
 void waitUninstallAgentProcesses(DWORD budget){
- // SCM STOPPED can precede process/driver retirement. Retain and wait only
- // handles whose queried image is our exact canonical private agent. Never
- // terminate a process or wait on a foreign VPN image/root.
+ // SCM STOPPED can precede retirement, when an image query can be denied.
+ // Keep the handle across retries so PID reuse cannot change the observation.
+ // A basename only selects candidates. A verified foreign image is skipped.
+ const UninstallProcessApi api;const auto deadline=api.now()+budget;
  const auto expected=known(FOLDERID_ProgramData)+L"\\DevourAgent\\DevourVpnAgent.exe";Handle snapshot;snapshot.h=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snapshot.h==INVALID_HANDLE_VALUE)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"SnapshotUninstallAgentProcesses",expected);
  RetainedPaths processes;PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);if(!Process32FirstW(snapshot.h,&entry)){const auto error=GetLastError();if(error==ERROR_NO_MORE_FILES)return;nativeFailure(L"RB_MSI_PROCESS_FAILED",L"EnumerateUninstallAgentProcesses",expected,error);}
  size_t count{};for(;;){if(++count>32768)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"BoundUninstallProcessSnapshot",expected,ERROR_INVALID_DATA);
-  if(same(entry.szExeFile,L"DevourVpnAgent.exe")){Handle process;process.h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID);
-   if(!process.h){const auto error=GetLastError();if(error!=ERROR_INVALID_PARAMETER)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"OpenUninstallAgentProcess",expected,error);}
-   else {wchar_t image[32768]{};DWORD length=32768;if(!QueryFullProcessImageNameW(process.h,0,image,&length)){if(WaitForSingleObject(process.h,0)!=WAIT_OBJECT_0)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"VerifyUninstallAgentProcess",expected);}
-    else if(same(std::wstring(image,length),expected)){processes.add(process.h);process.h=INVALID_HANDLE_VALUE;}}
+  if(same(entry.szExeFile,L"DevourVpnAgent.exe")){
+   const auto opened=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID);
+   if(!opened){const auto error=GetLastError();if(error!=ERROR_INVALID_PARAMETER)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"OpenUninstallAgentProcess",expected,error);}
+   else {Handle process{opened};processes.add(process.h);process.h=INVALID_HANDLE_VALUE;}
   }
   if(Process32NextW(snapshot.h,&entry))continue;const auto error=GetLastError();if(error!=ERROR_NO_MORE_FILES)nativeFailure(L"RB_MSI_PROCESS_FAILED",L"EnumerateUninstallAgentProcesses",expected,error);break;
  }
- const auto deadline=GetTickCount64()+budget;for(const auto process:processes.handles){const auto now=GetTickCount64();const auto remaining=now>=deadline?0:static_cast<DWORD>(deadline-now);const auto result=WaitForSingleObject(process,remaining);if(result!=WAIT_OBJECT_0)nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",L"WaitUninstallAgentProcessExit",expected,result==WAIT_TIMEOUT?ERROR_TIMEOUT:GetLastError());}
+ for(const auto process:processes.handles)waitUninstallAgentProcess(process,expected,deadline,api);
 }
 void stageUninstallTransaction(UninstallTransaction& transaction,std::string_view attempt){
  readUninstallTransaction(transaction,attempt,true);if(transaction.available)return;
@@ -1393,27 +1455,42 @@ void prepareUninstallServices(UninstallTransaction& transaction){
   waitUninstallAgentProcesses(30000);
  },[&]{
   // MSI has not removed any payload yet. Release only exactly owned persistent
-  // WFP policy while a fully pinned cleanup program is still available. A later
+  // WFP and NRPT policy while a fully pinned cleanup program is still available. A later
   // commit read/hash failure can retain cleanup debt without stranding Strict.
   const auto agent=transaction.bridge.bridgeRoot+L"\\bin\\devour-vpn-agent.exe";
-  const auto result=runBounded(transaction.document.at("attempt").get<std::string>(),agent,{L"--remove-legacy-owned-wfp-policy"},transaction.bridge.bridgeRoot+L"\\bin",30000);
-  if(result!=0)nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"ReleaseOwnedWfpBeforePayloadRemoval",agent,result);
+  const auto result=runBounded(transaction.document.at("attempt").get<std::string>(),agent,{L"--remove-owned-network-policy"},transaction.bridge.bridgeRoot+L"\\bin",30000);
+  if(result!=0)nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"ReleaseOwnedNetworkBeforePayloadRemoval",agent,result);
  },[&]{saveUninstallPhase(transaction,"Stopped");});
 }
 void rollbackUninstallServices(UninstallTransaction& transaction){
- if(transaction.document.at("phase")=="RolledBack")return;if(transaction.document.at("phase")!="Prepared"&&transaction.document.at("phase")!="Stopped")nativeFailure(L"RB_MSI_TRANSACTION_REFUSED",L"RollbackUninstallPhase",transaction.bridge.transactionRoot,ERROR_INVALID_DATA);
- if(retainedNativeJobPending()||hasNativeOperationDebt(transaction.document.at("attempt").get<std::string>(),false))nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",L"RollbackUninstallNativeOwnerPending",transaction.bridge.transactionRoot,ERROR_TIMEOUT);
+ const auto phase=transaction.document.at("phase").get<std::string>();
+ if(phase=="RolledBack")return;
+ if(phase!="Prepared"&&phase!="Stopped")nativeFailure(L"RB_MSI_TRANSACTION_REFUSED",L"RollbackUninstallPhase",transaction.bridge.transactionRoot,ERROR_INVALID_DATA);
+ const auto attempt=transaction.document.at("attempt").get<std::string>();
  RetainedPaths image;const auto privateAgent=known(FOLDERID_ProgramData)+L"\\DevourAgent\\DevourVpnAgent.exe";
  const bool imagePresent=uninstallAgentImagePresent(transaction.document);
  if(imagePresent){retainDirectoryChain(image,std::filesystem::path(privateAgent).parent_path().wstring());const auto held=retainFile(image,privateAgent);if(hashHeld(held,privateAgent)!=transaction.document.at("agent_sha256").get<std::string>())nativeFailure(L"RB_MSI_PIN_REFUSED",L"VerifyUninstallRollbackAgentSha256",privateAgent,ERROR_CRC);retainSystemImports(image,held,privateAgent);}
  ServiceHandle manager;manager.h=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);if(!manager.h)nativeFailure(L"RB_MSI_SERVICE_FAILED",L"OpenServiceManager",L"SCM");auto services=openOwnedServices(manager.h,privateAgent);
  std::set<std::string> expected;for(const auto& entry:transaction.document.at("services"))expected.insert(entry.at("name").get<std::string>());
- for(auto& service:services){if(!expected.erase(utf8(service.name)))nativeFailure(L"RB_MSI_SERVICE_REFUSED",L"VerifyUninstallRollbackServices",service.name,ERROR_INVALID_DATA);
+ for(const auto& service:services)if(!expected.erase(utf8(service.name)))nativeFailure(L"RB_MSI_SERVICE_REFUSED",L"VerifyUninstallRollbackServices",service.name,ERROR_INVALID_DATA);
+ if(!expected.empty())nativeFailure(L"RB_MSI_SERVICE_REFUSED",L"VerifyUninstallRollbackServicePresent",L"SCM",ERROR_SERVICE_DOES_NOT_EXIST);
+ const bool allStopped=std::ranges::all_of(services,[](const auto& service){return serviceState(service.handle.h,service.name)==SERVICE_STOPPED;});
+ if(allStopped){
+  // Preparation can have stopped every owner and failed its first policy
+  // sweep before "Stopped" was published. Retry before restoring service start.
+  waitUninstallAgentProcesses(15000);
+  const auto agent=transaction.bridge.bridgeRoot+L"\\bin\\devour-vpn-agent.exe";
+  const auto result=runBounded(attempt,agent,{L"--remove-owned-network-policy"},transaction.bridge.bridgeRoot+L"\\bin",15000,false,NativeJob::IndependentPolicyCleanup);
+  if(result!=0)nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"ReleaseOwnedNetworkBeforeUninstallRollback",agent,result);
+ }else if(phase=="Stopped"){
+  nativeFailure(L"RB_MSI_SERVICE_STOP_TIMEOUT",L"VerifyUninstallRollbackStillStopped",L"SCM",ERROR_SERVICE_NOT_ACTIVE);
+ }
+ if(retainedNativeJobPending()||hasNativeOperationDebt(attempt,false))nativeFailure(L"RB_MSI_PROCESS_TIMEOUT",L"RollbackUninstallNativeOwnerPending",transaction.bridge.transactionRoot,ERROR_TIMEOUT);
+ for(auto& service:services){
   const auto entry=std::find_if(transaction.document.at("services").begin(),transaction.document.at("services").end(),[&](const auto& value){return value.at("name")==utf8(service.name);});const auto start=entry->at("start").get<DWORD>();
   const bool temporaryDemand=imagePresent&&service.name==L"DevourVpnAgent"&&entry->at("running").get<bool>()&&start==SERVICE_DISABLED;
   if(!ChangeServiceConfigW(service.handle.h,SERVICE_NO_CHANGE,imagePresent?(temporaryDemand?SERVICE_DEMAND_START:start):SERVICE_DISABLED,SERVICE_NO_CHANGE,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr))nativeFailure(L"RB_MSI_SERVICE_FAILED",L"RestoreUninstallServiceStart",service.name);
  }
- if(!expected.empty())nativeFailure(L"RB_MSI_SERVICE_REFUSED",L"VerifyUninstallRollbackServicePresent",L"SCM",ERROR_SERVICE_DOES_NOT_EXIST);
  for(auto& service:services){const auto entry=std::find_if(transaction.document.at("services").begin(),transaction.document.at("services").end(),[&](const auto& value){return value.at("name")==utf8(service.name);});const auto start=entry->at("start").get<DWORD>();
   // Helpers remain demand-started, as in the existing product rollback path.
   if(imagePresent&&service.name==L"DevourVpnAgent"&&entry->at("running").get<bool>()){
@@ -1436,14 +1513,40 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourRollbackUninstallTransacti
   rollbackUninstallServices(transaction);guardLog(attempt,L"RollbackUninstallTransaction",transaction.bridge.transactionRoot,ERROR_SUCCESS,uninstallAgentImagePresent(transaction.document)?L"OriginalServiceStartAndAgentRunningStateRestored":L"MissingOriginalImageOwnedServicesRemainDisabled");return ERROR_SUCCESS;
  }catch(const NativeFailure& error){return guardedFailure(h,attempt,error);}catch(...){return guardedFailure(h,attempt,{L"RB_MSI_ROLLBACK_FAILED",L"RollbackUninstallTransaction",L"protected uninstall transaction",ERROR_INVALID_DATA});}
 }
+bool matchesUninstallCleanupDebt(const nlohmann::json& doc, std::string_view attempt, bool requireComplete)
+{
+    const bool tracksSignIn = doc.contains("sign_in_pending") || doc.contains("sign_in_detail");
+    const bool tracksNetwork = doc.contains("network_pending") || doc.contains("nrpt_pending");
+    if (!doc.is_object() || doc.size() != 7U + (tracksSignIn ? 2U : 0U) + (tracksNetwork ? 2U : 0U) ||
+        doc.value("magic", std::string{}) != "RBUNINSTALLDEBT1" ||
+        doc.value("attempt", std::string{}) != attempt ||
+        !doc.at("registry_remaining").is_boolean() || !doc.at("files_pending").is_boolean() ||
+        !doc.at("recovery_pending").is_boolean()) return false;
+    if (tracksSignIn && (!doc.contains("sign_in_pending") || !doc.contains("sign_in_detail") ||
+        !doc.at("sign_in_pending").is_boolean() || !doc.at("sign_in_detail").is_string())) return false;
+    if (tracksNetwork && (!doc.contains("network_pending") || !doc.contains("nrpt_pending") ||
+        !doc.at("network_pending").is_boolean() || !doc.at("nrpt_pending").is_boolean())) return false;
+
+    const auto& services = doc.at("services_remaining");
+    if (!services.is_array() || services.size() > 3U) return false;
+    for (const auto& service : services) {
+        if (!service.is_string() || (service != "DevourVpnAgent" &&
+            service != "DevourAmneziaWireGuardTunnel" && service != "DevourAmneziaWireGuardReserveTunnel")) {
+            return false;
+        }
+    }
+
+    const auto state = doc.value("state", std::string{});
+    if (state == "PENDING") return !requireComplete;
+    return state == "COMPLETE" && services.empty() && !doc.at("registry_remaining").get<bool>() &&
+        !doc.at("files_pending").get<bool>() && !doc.at("recovery_pending").get<bool>() &&
+        (!tracksSignIn || !doc.at("sign_in_pending").get<bool>()) &&
+        (!tracksNetwork || (!doc.at("network_pending").get<bool>() && !doc.at("nrpt_pending").get<bool>()));
+}
 bool uninstallCleanupCommitted(std::string_view attempt,bool requireComplete=false) noexcept {
  try{
   const auto path=logRoot()+L"\\NativeOperations\\uninstall-cleanup-debt-v1.json";MutableTransactionRead read(path,true);if(read.file==INVALID_HANDLE_VALUE)return false;
-  const auto doc=strictTransactionJson(readHeld(read.file,path,8192));
-  if(!doc.is_object()||doc.size()!=7||doc.value("magic",std::string{})!="RBUNINSTALLDEBT1"||doc.value("attempt",std::string{})!=attempt||
-     (doc.value("state",std::string{})!="PENDING"&&doc.value("state",std::string{})!="COMPLETE")||!doc.at("registry_remaining").is_boolean()||!doc.at("files_pending").is_boolean()||!doc.at("recovery_pending").is_boolean()||!doc.at("services_remaining").is_array()||doc.at("services_remaining").size()>3)return false;
-  for(const auto& service:doc.at("services_remaining"))if(!service.is_string()||(service!="DevourVpnAgent"&&service!="DevourAmneziaWireGuardTunnel"&&service!="DevourAmneziaWireGuardReserveTunnel"))return false;
-   return !requireComplete||doc.at("state")=="COMPLETE";
+  return matchesUninstallCleanupDebt(strictTransactionJson(readHeld(read.file,path,8192)),attempt,requireComplete);
  }catch(...){return false;}
 }
 extern "C" __declspec(dllexport) UINT __stdcall DevourRemoveInstallerService(MSIHANDLE h) noexcept {

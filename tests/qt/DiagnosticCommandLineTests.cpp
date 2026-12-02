@@ -6,6 +6,9 @@
 #include "app/SplitTunnelController.h"
 #include "app/ResponsiveTunnelAgent.h"
 #include "agent/ProtocolDescriptor.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "agent/linux/LinuxAgentIpcContract.h"
+#endif
 #include "diagnostics/DiagnosticLog.h"
 
 #include <QCoreApplication>
@@ -136,8 +139,16 @@ public:
             .options = {{.code = "entry-a", .region = "de", .label = "A", .entries = {"fixture_entry"}},
                 {.code = "entry-b", .region = "de", .label = "B", .entries = {"fixture_other"}}}};
     }
-    std::optional<devour::client::DeviceExits> selectExit(const std::string& code) override
-    { if (code == "entry-a" || code == "entry-b") selectedExit_ = code; return refreshExits(); }
+    devour::client::ClientApiResult<devour::client::DeviceExits> selectExit(const std::string& code) override
+    {
+        if (code == "entry-c") {
+            QThread::msleep(1350);
+            return {.error = devour::client::ClientApiError::RequestInProgress,
+                .problemCode = "request_in_progress"};
+        }
+        if (code == "entry-a" || code == "entry-b") selectedExit_ = code;
+        return {.value = refreshExits()};
+    }
 private:
     int& bootstrapCalls_;
     bool issuedProfile_;
@@ -165,6 +176,34 @@ int probeCatalog(const QString& directory, const bool statusOnly, const bool iss
     return 0;
 }
 
+void cliExitSwitchReportsProgressAndServerRefusal(const QString& directory)
+{
+    using namespace devour::app;
+    const QString path = directory + "/exit-switch-transcript.txt";
+    qputenv("DEVOUR_CLI_TRANSCRIPT_PATH", path.toUtf8());
+    int bootstrapCalls = 0;
+    ApplicationController controller([&] {
+        return std::make_unique<CatalogRuntime>(bootstrapCalls, true, true, false, true);
+    });
+    bool progressPublished = false;
+    QObject::connect(&controller, &ApplicationController::exitSwitchProgressChanged,
+        &controller, [&] {
+            progressPublished |= controller.exitSwitchElapsedSeconds() >= 1 &&
+                controller.exits().value("busy").toBool();
+        });
+    expect(runCommandLine(parseCommandLine({"Devour", "--select-exit", "entry-c"}), controller) == 1,
+        "CLI reported a successful exit switch on a server refusal");
+    QFile transcript(path);
+    expect(transcript.open(QIODevice::ReadOnly), "exit switch transcript unavailable");
+    const auto output = transcript.readAll();
+    expect(progressPublished && controller.exitSwitchElapsedSeconds() == 0 &&
+        controller.exits().value("error").toString() == "request_in_progress" &&
+        output.contains(QStringLiteral("switching location\u2026 1 s").toUtf8()) &&
+        output.contains("(request_in_progress)"),
+        "controller or CLI lost exit switch progress or the server reason");
+    std::cout << "[PASS] exit switch progress and server refusal survive lifecycle and CLI publication\n";
+}
+
 struct ServiceStopObservation {
     devour::agent::LocalAgentSessionResult disconnect;
     devour::agent::LocalAgentSessionResult release;
@@ -172,6 +211,7 @@ struct ServiceStopObservation {
     std::vector<std::string> commands;
     std::function<void()> onDisconnect;
     std::function<void()> onRelease;
+    std::function<void()> onHeldOwnerDisconnect;
 };
 
 class SessionControlClient final : public devour::agent::ILocalAgentClient {
@@ -183,7 +223,19 @@ public:
     devour::agent::LocalAgentResult stageProfile(devour::agent::StageProfileRequest) override { return {}; }
     devour::agent::LocalAgentSessionResult disconnectSession(std::string key) override
     {
-        expect(key.starts_with("disconnect-session:"), "Stop used the wrong operation identity");
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (key.starts_with(devour::agent::LinuxOwnerDisconnectKeyPrefix)) {
+            expect(static_cast<bool>(observation_.onHeldOwnerDisconnect), "unexpected held-owner Disconnect");
+            observation_.commands.push_back("owner-disconnect");
+            observation_.onHeldOwnerDisconnect();
+            return observation_.disconnect;
+        }
+#endif
+        expect(key.starts_with("disconnect-session:")
+#if defined(__linux__) && !defined(__ANDROID__)
+            || key.starts_with(devour::agent::LinuxExplicitRecoveryDisconnectKeyPrefix)
+#endif
+            , "Stop used the wrong operation identity");
         observation_.commands.push_back("disconnect");
         if (observation_.onDisconnect) observation_.onDisconnect();
         return observation_.disconnect;
@@ -341,11 +393,13 @@ private:
     std::shared_ptr<CliStartupDiscovery> state_;
 };
 
-void cliConnectWaitsForDiscoveryAndAdoptsExistingSession(const QString& directory)
+void cliConnectWaitsForStartupDiscovery(const QString& directory, const bool exerciseLinuxOwner = false)
 {
     using namespace devour::app;
-    for (unsigned scenario = 0U; scenario < 3U; ++scenario) {
-        const bool alreadyConnected = scenario == 1U;
+    const unsigned scenarioCount = exerciseLinuxOwner ? 4U : 3U;
+    for (unsigned scenario = 0U; scenario < scenarioCount; ++scenario) {
+        const bool untilStopped = scenario == 3U;
+        const bool alreadyConnected = scenario == 1U || untilStopped;
         const bool restricted = scenario == 2U;
         auto state = std::make_shared<CliStartupDiscovery>();
         if (alreadyConnected) state->selection = devour::agent::LocalAgentSessionSelection{
@@ -375,13 +429,28 @@ void cliConnectWaitsForDiscoveryAndAdoptsExistingSession(const QString& director
         qputenv("DEVOUR_CLI_TRANSCRIPT_PATH", (directory + "/startup-connect-transcript.txt").toUtf8());
         QElapsedTimer elapsed;
         elapsed.start();
-        const int result = runCommandLine(parseCommandLine(
-            {"Devour", "--connect", "--hold", "0", "--connect-timeout", "2"}), controller);
+        QStringList args{"Devour", "--connect", "--connect-timeout", "2"};
+        if (untilStopped) args.append(QStringLiteral("--until-stopped"));
+        else args.append(QStringList{QStringLiteral("--hold"),
+            exerciseLinuxOwner && alreadyConnected ? QStringLiteral("1") : QStringLiteral("0")});
+        const int result = runCommandLine(parseCommandLine(args), controller);
         expect(readyBeforeDiscovery && bootstraps == 1,
             "CLI fixture did not publish cached Ready before initial discovery");
         if (restricted) {
+#if defined(__linux__) && !defined(__ANDROID__)
+            // Restricted Linux admission still probes startup recovery once.
+            expect(result == 1 && elapsed.elapsed() < 1000 && state->statusReads.load() == 1 &&
+                state->connects.load() == 0 && state->disconnects.load() == 0 && state->protectionReleases.load() == 0,
+                "CLI policy refusal did not complete with one read-only startup recovery probe");
+#else
             expect(result == 1 && elapsed.elapsed() < 1000 && state->statusReads.load() == 0 && state->connects.load() == 0,
                 "CLI policy refusal waited for irrelevant discovery or issued Connect");
+#endif
+        } else if (exerciseLinuxOwner && alreadyConnected) {
+            expect(result == 1 && elapsed.elapsed() < 1500 && !controller.serviceSessionDiscoveryPending() &&
+                state->statusReads.load() > 0 && state->selection && !controller.online() && !adoptedWithoutMutation &&
+                state->connects.load() == 0 && state->disconnects.load() == 0 && state->protectionReleases.load() == 0,
+                "Linux CLI accepted an existing hold, sent teardown, or failed to inspect the service");
         } else {
             expect(result == 0 && !controller.serviceSessionDiscoveryPending() && state->statusReads.load() > 0 &&
                 state->connects.load() == (alreadyConnected ? 0 : 1) && !state->selection,
@@ -390,7 +459,9 @@ void cliConnectWaitsForDiscoveryAndAdoptsExistingSession(const QString& director
                 "CLI adopted the existing service tunnel only after a destructive command");
         }
     }
-    std::cout << "[PASS] CLI waits for delayed startup discovery, adopts without Connect, and promptly refuses restricted policy\n";
+    std::cout << (exerciseLinuxOwner
+        ? "[PASS] Linux CLI waits for startup discovery, refuses both holds on an existing session, and promptly refuses restricted policy\n"
+        : "[PASS] CLI waits for delayed startup discovery, adopts without Connect, and promptly refuses restricted policy\n");
 }
 
 void cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(const QString& directory)
@@ -444,20 +515,49 @@ void cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(const Q
             });
         });
         qputenv("DEVOUR_CLI_TRANSCRIPT_PATH", (directory + "/hold-service-restart-" + QString::number(scenario) + ".txt").toUtf8());
+#ifdef _WIN32
+        const auto holdSeconds = expires || transientNearDeadline ? "1" : terminal ? "6" : "4";
+#else
+        const auto holdSeconds = expires || transientNearDeadline ? "1" : "4";
+#endif
         const int result = runCommandLine(parseCommandLine({"Devour", "--connect", "--protocol", "amneziawg",
-            "--hold", expires || transientNearDeadline ? "1" : "4", "--connect-timeout", "2"}), controller);
+            "--hold", holdSeconds, "--connect-timeout", "2"}), controller);
         QObject::disconnect(observedConnection);
         state->beforeDisconnect = {};
-        expect(outageScheduled && recoveryObserved && state->unavailableHealthReads > 0 && state->connects == 1,
-            "CLI recovery fixture never exercised unavailable IPC or silently reconnected itself");
+        expect(outageScheduled && recoveryObserved && state->unavailableHealthReads > 0,
+            "CLI recovery fixture never exercised unavailable IPC");
+#ifdef _WIN32
+        expect(terminal ? state->connects >= 2 : state->connects == 1,
+            "CLI did not attempt recovery after the failed startup receipt or duplicated a live adoption");
+#else
+        expect(state->connects == 1, "CLI duplicated a live native session");
+#endif
         if (restores) {
-            expect(result == 0 && restoredOnline && !stoppedBeforeRestoredOnline && held.elapsed() >= 3700 &&
-                !state->selection && state->disconnects > 0 && state->protectionReleases > 0,
-                "CLI hold sent Stop before service Online, failed read-only adoption, or left its first final Stop unclean");
+#if defined(__linux__) && !defined(__ANDROID__)
+            // The Linux held-owner Disconnect acknowledges the complete
+            // teardown. There is no separate protection Release on this lane.
+            const bool stopUsedExpectedLane = state->protectionReleases == 0;
+#else
+            const bool stopUsedExpectedLane = state->protectionReleases > 0;
+#endif
+            if (!(result == 0 && restoredOnline && !stoppedBeforeRestoredOnline && held.elapsed() >= 3700 &&
+                !state->selection && state->disconnects > 0 && stopUsedExpectedLane))
+                throw std::runtime_error("CLI hold failed read-only recovery or final Stop: result=" + std::to_string(result) +
+                    " restored=" + std::to_string(restoredOnline.load()) +
+                    " premature_stop=" + std::to_string(stoppedBeforeRestoredOnline.load()) +
+                    " elapsed=" + std::to_string(held.elapsed()) + " selected=" + std::to_string(state->selection.has_value()) +
+                    " disconnects=" + std::to_string(state->disconnects.load()) +
+                    " releases=" + std::to_string(state->protectionReleases.load()));
         } else if (terminal) {
+#ifdef _WIN32
+            expect(result == 1 && !restoredOnline && state->healthyReadsAfterOutage == 0 &&
+                held.elapsed() >= 5700 && held.elapsed() < 8200 && !state->selection && state->disconnects > 0,
+                "failed restore did not preserve the finite hold and bound its final Stop");
+#else
             expect(result == 1 && !restoredOnline && state->healthyReadsAfterOutage == 0 &&
                 held.elapsed() < 3900 && !state->selection && state->disconnects > 0,
                 "an authoritative failed restore was hidden until the hold deadline or started another connection");
+#endif
         } else if (expires) {
             // Permit the final cleanup only once the unchanged finite hold
             // expires. The fake service becomes reachable for that Stop.
@@ -477,7 +577,8 @@ void cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(const Q
     std::cout << "[PASS] AWG CLI hold preserves crash restore, requires fresh Online, remains finite, and honors explicit Stop\n";
 }
 
-void cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(const QString& directory)
+void cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(const QString& directory,
+    const bool exerciseLinuxOwner = false)
 {
     using namespace devour::app;
     const auto previousSettingsFormat = QSettings::defaultFormat();
@@ -515,6 +616,13 @@ void cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(const QString& d
         const int result = runCommandLine(parseCommandLine({"Devour", "--connect", "--exit",
             invalidExit ? "missing-exit" : "entry-b", "--protocol", absentProtocol ? "hysteria2" : "wireguard",
             "--hold", "0", "--connect-timeout", "2"}), controller);
+        if (exerciseLinuxOwner) {
+            expect(result == 1 && !adoptedWithoutMutation && state->selection && state->connects.load() == 0 &&
+                state->disconnects.load() == 0 && state->protectionReleases.load() == 0 &&
+                controller.exits().value(QStringLiteral("current")).toString() == QStringLiteral("entry-a") &&
+                controller.managedProtocolPin().isEmpty(), "Linux CLI changed an existing session to meet its route constraints");
+            continue;
+        }
         expect(adoptedWithoutMutation, "combined CLI routing destroyed the service session before adopting it");
         if (invalidExit || absentProtocol) {
             expect(result == 1 && state->connects.load() == 0 && state->disconnects.load() == 0 &&
@@ -530,7 +638,9 @@ void cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(const QString& d
                 "incompatible combined constraints started an unpinned route or skipped shared cleanup");
         }
     }
-    std::cout << "[PASS] adopted CLI exit/protocol constraints precede reconnect and every routed failure is cleaned up\n";
+    std::cout << (exerciseLinuxOwner
+        ? "[PASS] Linux CLI refuses to switch the route of an existing session\n"
+        : "[PASS] adopted CLI exit/protocol constraints precede reconnect and every routed failure is cleaned up\n");
 }
 
 struct SplitNativeObservation {
@@ -906,7 +1016,15 @@ void cliAndOpenGuiRetainRestoredSessionsAcrossBothPollOrders(const QString& dire
                             "recovery sent an automatic Connect, Disconnect or protection Release");
                         waitSplitCondition([&] { return !controller.stopping() && !agentCallInFlight() &&
                             controller.connectionState() == "Disconnected"; }, "final explicit Stop did not settle");
-                        expect(state->disconnects > 0 && state->releases > 0 && !controller.connectionRequestedForTesting(),
+#if defined(__linux__) && !defined(__ANDROID__)
+                        // The injected controller Stop uses the legacy GUI
+                        // lane. The CLI's own final Stop needs only Disconnect.
+                        const bool stopUsedExpectedLane = !cli || stopDuringRestore || stopBeforeFreshHealth
+                            ? state->releases > 0 : state->releases == 0;
+#else
+                        const bool stopUsedExpectedLane = state->releases > 0;
+#endif
+                        expect(state->disconnects > 0 && stopUsedExpectedLane && !controller.connectionRequestedForTesting(),
                             "explicit Stop failed to release the restored/pending session or retained its request");
                         {
                             const std::lock_guard lock(state->mutex);
@@ -1002,12 +1120,15 @@ void splitCliAndActivePolicyUseTheRealConnectLifecycle(const QString& directory)
     controller.setSplitTunnelRefreshCallback([&] { ++refreshCalls; split.refresh(); });
     QObject::connect(&split, &SplitTunnelController::policyUpdated, &controller, &ApplicationController::splitTunnelPolicyUpdated);
     ServiceStopObservation cleanup;
-    cleanup.onDisconnect = [native, shared] {
+    const auto observeDisconnect = [native, shared](const bool completeTeardown) {
         const auto policy = shared->policy();
         const std::lock_guard lock(native->mutex);
         native->calls.push_back({"disconnect", policy});
         native->connected = false;
+        if (completeTeardown) native->protection = false;
     };
+    cleanup.onDisconnect = [&] { observeDisconnect(false); };
+    cleanup.onHeldOwnerDisconnect = [&] { observeDisconnect(true); };
     cleanup.onRelease = [native, shared] {
         const auto policy = shared->policy();
         const std::lock_guard lock(native->mutex);
@@ -1018,6 +1139,10 @@ void splitCliAndActivePolicyUseTheRealConnectLifecycle(const QString& directory)
     qputenv("DEVOUR_CLI_TRANSCRIPT_PATH", (directory + "/split-connect-transcript.txt").toUtf8());
     expect(runCommandLine(parseCommandLine({"Devour", "--connect", "--hold", "0", "--connect-timeout", "2"}), controller) == 0,
         "actual CLI Connect did not complete with the temporary split-policy hook");
+#if defined(__linux__) && !defined(__ANDROID__)
+    expect(std::ranges::count(cleanup.commands, "owner-disconnect") == 1 && std::ranges::count(cleanup.commands, "release") == 0,
+        "Linux split-policy fixture did not confirm clean Stop on the held-owner lane");
+#endif
     const auto calls = native->snapshot();
     const auto connected = std::find_if(calls.begin(), calls.end(), [](const auto& call) { return call.command == "connect"; });
     expect(bootstrapCalls == 1 && refreshCalls > 0 && dnsStarts > 2 && split.resolving() && !calls.empty() && connected != calls.end() &&
@@ -1176,13 +1301,18 @@ struct ProtectedReconnectServiceState {
     std::optional<devour::agent::protection::Generation> reconnectEpoch;
     std::optional<devour::agent::LocalAgentSessionSelection> selection;
     std::atomic<int> connects{0}, disconnects{0}, legacyReleases{0}, typedReleases{0}, protectedDisconnects{0};
+    std::atomic<int> heldOwnerDisconnects{0};
     bool oldService{false};
-    bool failTeardown{false}, loseDisconnectReply{false};
+    bool failTeardown{false};
+    std::atomic<bool> loseDisconnectReply{false};
+    std::atomic<bool> loseReconnectStatus{false};
+    std::string protectedDisconnectKey;
     std::atomic<bool> failConnect{false};
     std::atomic<bool> openDuringReconnect{false};
     std::function<void()> duringProtectedDisconnect;
     std::function<void()> duringProtectionStatus;
     std::atomic<bool> protectedStatusArmed{true};
+    std::atomic<unsigned> protectedStatusReadsToSkip{0U};
 };
 
 // An entirely in-memory IPC boundary. The application uses its production
@@ -1216,15 +1346,27 @@ public:
         ++state_->protection.generation.value;
         return result();
     }
-    devour::agent::LocalAgentSessionResult disconnectSession(std::string) override
-    { const std::lock_guard lock(state_->mutex); ++state_->disconnects; state_->selection.reset(); return result(); }
+    devour::agent::LocalAgentSessionResult disconnectSession([[maybe_unused]] std::string key) override
+    {
+        const std::lock_guard lock(state_->mutex);
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (key.starts_with(devour::agent::LinuxOwnerDisconnectKeyPrefix)) ++state_->heldOwnerDisconnects;
+#endif
+        ++state_->disconnects;
+        state_->selection.reset();
+        return result();
+    }
     devour::agent::LocalAgentSessionResult releaseProtection(std::string) override
     { const std::lock_guard lock(state_->mutex); ++state_->legacyReleases; return result(); }
     devour::agent::ProtectionSnapshot protectionStatus() override
     {
         std::function<void()> delayed;
         { const std::lock_guard lock(state_->mutex);
-          if (state_->protectedStatusArmed) delayed = std::move(state_->duringProtectionStatus); }
+          if (state_->protectedStatusReadsToSkip) --state_->protectedStatusReadsToSkip;
+          else {
+              state_->protectedStatusArmed = true;
+              delayed = std::move(state_->duringProtectionStatus);
+          } }
         if (delayed) delayed();
         const std::lock_guard lock(state_->mutex);
         return state_->protection;
@@ -1232,6 +1374,7 @@ public:
     devour::agent::ProtectionSnapshot protectionStatusForReconnect(
         devour::agent::protection::Generation epoch) override
     {
+        if (state_->loseReconnectStatus) return {};
         auto snapshot = protectionStatus();
         const std::lock_guard lock(state_->mutex);
         if (!state_->reconnectEpoch || *state_->reconnectEpoch != epoch)
@@ -1239,12 +1382,19 @@ public:
         return snapshot;
     }
     devour::agent::ProtectionSnapshot mutateProtection(devour::agent::ProtectionOperation operation,
-        devour::agent::ProtectionMutation mutation, std::string) override
+        devour::agent::ProtectionMutation mutation, std::string idempotencyKey) override
     {
         using namespace devour::agent;
         using namespace devour::agent::protection;
         std::unique_lock lock(state_->mutex);
         auto& snapshot = state_->protection;
+        if (operation == ProtectionOperation::DisconnectProtected && state_->reconnectEpoch &&
+            state_->protectedDisconnectKey == idempotencyKey) {
+            if (state_->loseDisconnectReply) return {};
+            auto replay = snapshot;
+            replay.reconnectEpoch = state_->reconnectEpoch;
+            return replay;
+        }
         if (mutation.expected != snapshot.generation) {
             auto stale = snapshot; stale.error = ProtectionError::StaleGeneration; return stale;
         }
@@ -1269,7 +1419,10 @@ public:
             auto unsupported = snapshot; unsupported.error = ProtectionError::Unavailable; return unsupported;
         }
         ++snapshot.generation.value;
-        if (operation == ProtectionOperation::DisconnectProtected) state_->reconnectEpoch = snapshot.generation;
+        if (operation == ProtectionOperation::DisconnectProtected) {
+            state_->reconnectEpoch = snapshot.generation;
+            state_->protectedDisconnectKey = std::move(idempotencyKey);
+        }
         else if (operation == ProtectionOperation::Release) {
             state_->reconnectEpoch.reset();
             snapshot.lastOwnerStop = snapshot.generation;
@@ -1521,17 +1674,27 @@ private:
 // restart. There is no failed health/IPC prefix to set recovery-pending first.
 class RestartReleaseCatalogRuntime final : public devour::app::IClientLifecycleRuntime {
 public:
-    RestartReleaseCatalogRuntime(int& calls, std::shared_ptr<ExternalStopFixture> fixture, const std::string& protocol)
-        : inner_(calls, true, true, false, false, true, protocol), service_(std::move(fixture), true) {}
-    devour::app::ClientLifecycleSnapshot bootstrap() override { return inner_.bootstrap(); }
-    devour::app::ClientLifecycleSnapshot observe() override { return inner_.observe(); }
+    RestartReleaseCatalogRuntime(int& calls, std::shared_ptr<ExternalStopFixture> fixture,
+        const std::string& protocol, const bool independentEntries = false)
+        : inner_(calls, true, true, false, false, true, protocol), service_(std::move(fixture), true),
+          independentEntries_(independentEntries) {}
+    devour::app::ClientLifecycleSnapshot bootstrap() override { return withRecoveryPlan(inner_.bootstrap()); }
+    devour::app::ClientLifecycleSnapshot observe() override { return withRecoveryPlan(inner_.observe()); }
     devour::agent::ProtectionSnapshot protectionStatus() override { return service_.protectionStatus(); }
     devour::agent::ProtectionSnapshot mutateProtection(devour::agent::ProtectionOperation operation,
         devour::agent::ProtectionMutation mutation, const std::string& key) override
     { return service_.mutateProtection(operation, mutation, key); }
 private:
+    devour::app::ClientLifecycleSnapshot withRecoveryPlan(devour::app::ClientLifecycleSnapshot snapshot) const
+    {
+        // The A/B/C fence fixture needs three independently eligible entries.
+        // The shared catalog otherwise puts its last two choices on one entry.
+        if (independentEntries_) snapshot.connectionCandidates.front().entryCode = "fixture_third";
+        return snapshot;
+    }
     CatalogRuntime inner_;
     ExternalStopServiceClient service_;
+    bool independentEntries_;
 };
 
 void successfulStatusAcrossRestartDoesNotCancelServiceRestore(const QString& directory)
@@ -1773,6 +1936,14 @@ void successfulStatusAcrossRestartDoesNotCancelServiceRestore(const QString& dir
                         "final explicit Stop did not settle the restart-release case");
                     expect(service->connects == 1 && (outcome != 0U || restoredOnline),
                         "restart-release matrix duplicated Connect or skipped restored Online proof");
+#if defined(__linux__) && !defined(__ANDROID__)
+                    if (cli) {
+                        const std::lock_guard lock(service->mutex);
+                        expect(service->heldOwnerDisconnects == 1 && !service->selection &&
+                            service->typedReleases == (ownerStop || stopBeforeRestore ? 1 : 0) && service->legacyReleases == 0,
+                            "final Linux CLI Stop did not clear the session with its owner Disconnect acknowledgement");
+                    } else
+#endif
                     expect(service->typedReleases > 0 && service->legacyReleases == 0,
                         "final Stop did not complete through the typed owner release lane");
                     controller.shutdownForTesting();
@@ -1890,7 +2061,7 @@ void recoveredSessionFailureThenMissingHealthFailsOverAgain(const QString& direc
     std::atomic<int> healthSeconds{0};
     int bootstraps = 0;
     ApplicationController controller([&] {
-        return std::make_unique<RestartReleaseCatalogRuntime>(bootstraps, fixture, "");
+        return std::make_unique<RestartReleaseCatalogRuntime>(bootstraps, fixture, "", true);
     }, [&](LocalAgentVpnProfileBinding binding) {
         return std::make_unique<LocalAgentVpnAgent>(std::move(binding), managed, ids,
             [&] { return healthBase + std::chrono::seconds(healthSeconds.load()); });
@@ -1969,6 +2140,7 @@ void recoveredSessionFailureThenMissingHealthFailsOverAgain(const QString& direc
     std::cout << "[PASS] recovered A engine_exited -> B accepted Connect -> B native-health timeout -> C Online; same intent=1\n";
 }
 
+#ifdef _WIN32
 void externalCliStopRetiresObservedGuiIntent(const QString& directory, const bool restored = false,
     const unsigned recoveryFirst = 0U)
 {
@@ -2293,6 +2465,8 @@ void externalCliStopRetiresObservedGuiIntent(const QString& directory, const boo
     }
     expect(rows==6U,"external global Stop matrix omitted mode/poll order");
 }
+
+#endif
 
 enum class ExternalStopNetworkScenario {
     StopWhileWaitingForUnderlay,
@@ -2939,6 +3113,7 @@ void repeatedReadOnlyAdoptionKeepsOneHealthDeadline(const QString& directory)
     }
 }
 
+#ifdef _WIN32
 void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
 {
     using namespace devour::app;
@@ -2965,6 +3140,7 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
                 state->oldService = scenarioName == "old_service";
                 state->failTeardown = scenarioName == "teardown_failure";
                 state->loseDisconnectReply = scenarioName == "lost_disconnect_reply_after_apply";
+                state->loseReconnectStatus = state->loseDisconnectReply.load();
                 state->protection = {.available = true, .mode = mode,
                     .phase = mode == ProtectionMode::Strict ? ProtectionPhase::DisconnectedProtected : ProtectionPhase::IdleOpen,
                     .capabilities = {.status = true, .mode = true, .guardedEngineAvailable = true},
@@ -2995,7 +3171,7 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
                         controller.routePreferenceError().toStdString() + " state=" + controller.connectionState().toStdString());
                 controller.start();
                 waitSplitCondition([&] { return controller.online(); }, "protected service fixture did not initially connect");
-                state->failConnect = scenarioName == "failure" || state->failTeardown || state->loseDisconnectReply;
+                state->failConnect = scenarioName == "failure" || state->failTeardown;
                 std::atomic<bool> stopped{false}, timedOut{false};
                 const auto deliverStop = [&] {
                     QMetaObject::invokeMethod(&controller, [&] { controller.stop(); stopped = true; }, Qt::QueuedConnection);
@@ -3011,10 +3187,7 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
                         // initial status read. The separate preflight read
                         // now has its own Stop scenario above.
                         state->protectedStatusArmed = false;
-                        QObject::connect(&controller, &ApplicationController::connectionChanged, &controller, [&] {
-                            if (!controller.connectionRequestedForTesting() && !controller.stopping())
-                                state->protectedStatusArmed = true;
-                        });
+                        state->protectedStatusReadsToSkip = 1U;
                     }
                 }
                 if (pathName == "entry") (void)controller.reconnectWithEntryPool({"fixture_other"});
@@ -3036,7 +3209,15 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
                     if (pathName == "entry" || pathName == "protocol")
                         expect(controller.routePreferenceError() == "protection_reconnect_unsupported", "old service reconnect lost its explicit refusal reason");
                     else expect(!controller.homeActionError().isEmpty(), "old service automatic reconnect lost its waiting explanation");
-                } else if (state->failTeardown || state->loseDisconnectReply) {
+                } else if (state->loseDisconnectReply) {
+                    expect(controller.connectionRequestedForTesting() && state->connects == 1 &&
+                        state->protectedDisconnects == 1, "ambiguous receipt lost intent or replayed teardown");
+                    state->loseDisconnectReply = false;
+                    state->loseReconnectStatus = false;
+                    controller.refreshProtectionStatus();
+                    waitSplitCondition([&] { return controller.online() && state->connects == 2; },
+                        "late protected-disconnect confirmation did not autonomously resume the replacement", 6000);
+                } else if (state->failTeardown) {
                     // An applied teardown with an error or lost reply leaves
                     // the old GUI handle ambiguous. Exercise its real health
                     // grace and terminal replacement path without wall time.
@@ -3081,6 +3262,7 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
     }
     std::cout << "[PASS] protected service reconnect 96 cases: four paths, three modes, success/failure/old-service/Stop/preflight-Stop/typed-status-Stop/teardown-error/lost-reply\n";
 }
+#endif
 
 void serviceOwnedDisconnectRegression(const QString& directory)
 {
@@ -3164,6 +3346,22 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationName("DevourDiagnosticTests");
     try {
         const auto arguments = application.arguments();
+        if (arguments.size() == 2 && arguments[1] == "--probe-exit-switch") {
+            QTemporaryDir temporary;
+            expect(temporary.isValid(), "temporary directory unavailable");
+            cliExitSwitchReportsProgressAndServerRefusal(temporary.path());
+            return 0;
+        }
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (arguments.size() == 2 && arguments[1] == "--probe-linux-held-admission") {
+            QTemporaryDir temporary;
+            expect(temporary.isValid(), "temporary directory unavailable");
+            expect(devour::app::armLinuxConnectionOwner(), "could not arm the Linux CLI owner process");
+            cliConnectWaitsForStartupDiscovery(temporary.path(), true);
+            cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(temporary.path(), true);
+            return 0;
+        }
+#endif
 #ifdef _WIN32
         if (arguments.size() == 2 && arguments[1] == "--external-administrative-cleanup") {
             QTemporaryDir temporary; expect(temporary.isValid(), "temporary directory unavailable");
@@ -3179,6 +3377,7 @@ int main(int argc, char** argv)
             return 0;
         }
 #endif
+#ifdef _WIN32
         if(arguments.size()==2&&arguments[1]=="--external-global-stop") {
             QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
             externalCliStopRetiresObservedGuiIntent(temporary.path());return 0;
@@ -3195,6 +3394,7 @@ int main(int argc, char** argv)
             QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
             externalCliStopRetiresObservedGuiIntent(temporary.path(),true,2U);return 0;
         }
+#endif
         if(arguments.size()==2&&(arguments[1]=="--probe-external-stop-underlay"||
             arguments[1]=="--probe-external-stop-yielding-teardown"||
             arguments[1]=="--probe-network-return-no-stop"||arguments[1]=="--probe-offline-fresh-start"||
@@ -3218,10 +3418,12 @@ int main(int argc, char** argv)
                 : ExternalStopNetworkScenario::ReentrantStartDuringStopRetirement;
             externalStopNetworkOrderingRegression(temporary.path(),scenario);return 0;
         }
+#ifdef _WIN32
         if(arguments.size()==2&&arguments[1]=="--protected-service-reconnect") {
             QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
             protectedServiceReconnectAndOldServiceFallback(temporary.path());return 0;
         }
+#endif
         if(arguments.size()==2&&arguments[1]=="--transient-service-health") {
             QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
             transientServiceHealthFailureKeepsEstablishedOnline(temporary.path());return 0;
@@ -3233,6 +3435,10 @@ int main(int argc, char** argv)
         if(arguments.size()==2&&arguments[1]=="--service-recovery-hold") {
             QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
             cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(temporary.path());return 0;
+        }
+        if(arguments.size()==2&&arguments[1]=="--startup-restore-ordering") {
+            QTemporaryDir temporary;expect(temporary.isValid(),"temporary directory unavailable");
+            cliAndOpenGuiRetainRestoredSessionsAcrossBothPollOrders(temporary.path());return 0;
         }
         if (arguments.size() == 2 && arguments[1] == "--restart-release-race") {
             QTemporaryDir temporary; expect(temporary.isValid(), "temporary directory unavailable");
@@ -3356,6 +3562,7 @@ int main(int argc, char** argv)
 
         QTemporaryDir temporary;
         expect(temporary.isValid(), "temporary directory unavailable");
+        cliExitSwitchReportsProgressAndServerRefusal(temporary.path());
 #ifdef _WIN32
         productionCompositionAuthoritySmoke(temporary.path(), false);
         productionCompositionAuthoritySmoke(temporary.path(), true);
@@ -3364,16 +3571,18 @@ int main(int argc, char** argv)
         externalAdministrativeCleanupRevokesPriorAuthority(temporary.path());
 #endif
         serviceOwnedDisconnectRegression(temporary.path());
-        cliConnectWaitsForDiscoveryAndAdoptsExistingSession(temporary.path());
+        cliConnectWaitsForStartupDiscovery(temporary.path());
         cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(temporary.path());
         cliAndOpenGuiRetainRestoredSessionsAcrossBothPollOrders(temporary.path());
         successfulStatusAcrossRestartDoesNotCancelServiceRestore(temporary.path());
         freshRequestNativeFailureAfterRecovery(temporary.path());
         recoveredSessionFailureThenMissingHealthFailsOverAgain(temporary.path());
+#ifdef _WIN32
         externalCliStopRetiresObservedGuiIntent(temporary.path());
         externalCliStopRetiresObservedGuiIntent(temporary.path(),true);
         externalCliStopRetiresObservedGuiIntent(temporary.path(),true,1U);
         externalCliStopRetiresObservedGuiIntent(temporary.path(),true,2U);
+#endif
         externalStopNetworkOrderingRegression(temporary.path(),ExternalStopNetworkScenario::StopWhileWaitingForUnderlay);
         externalStopNetworkOrderingRegression(temporary.path(),ExternalStopNetworkScenario::StopDuringYieldingDisconnect);
         externalStopNetworkOrderingRegression(temporary.path(),ExternalStopNetworkScenario::NetworkReturnWithoutStop);
@@ -3387,7 +3596,9 @@ int main(int argc, char** argv)
         cliCombinesExitAndProtocolBeforeReconnectingAdoptedSession(temporary.path());
         splitCliAndActivePolicyUseTheRealConnectLifecycle(temporary.path());
         explicitStopDuringSplitPolicyReconnectNeverRestarts(temporary.path());
+#ifdef _WIN32
         protectedServiceReconnectAndOldServiceFallback(temporary.path());
+#endif
         QProcess child;
 #ifdef _WIN32
         child.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) { args->flags |= CREATE_NO_WINDOW; });

@@ -1,0 +1,42 @@
+[Unit]
+Description=Devour authorized network restore
+After=dbus.service
+Requires=dbus.service
+
+[Service]
+Type=dbus
+BusName=app.devour.client.NetworkRestore1
+ExecStart=@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent --restore-network-service
+User=root
+Group=root
+UMask=0077
+RuntimeDirectory=devour-network-restore
+RuntimeDirectory=devour-network-ownership
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=7s
+TimeoutStopSec=5s
+KillMode=control-group
+# Resolve1's effective DefaultRoute does not distinguish explicit false.
+# Read the per-link resolver state to preserve independent DNS policy.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+# The package and main service initialize the root-only state directory.
+ReadWritePaths=-/var/lib/devour-vpn
+# Use the system bus for the fixed VPN-unit stop. This avoids granting the
+# helper CAP_SYS_ADMIN to communicate with systemd's private socket.
+InaccessiblePaths=-/run/systemd/private
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

@@ -1,0 +1,497 @@
+#include "app/RoutingRulesController.h"
+#include "app/ApplicationSplitDraft.h"
+#include "app/SplitTunnelController.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QEventLoop>
+#include <QMetaObject>
+#include <QTemporaryDir>
+
+#include <deque>
+#include <iostream>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace devour::agent;
+using devour::app::RoutingRulesController;
+using devour::app::SplitTunnelController;
+using devour::app::SplitTunnelSettings;
+
+void expect(const bool condition, const char* message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct JournalScript {
+    std::deque<std::optional<TrafficJournalSnapshot>> replies;
+    std::vector<TrafficJournalQuery> requests;
+    std::function<void()> beforeReply;
+};
+
+class ScriptedJournalClient final : public ILocalAgentClient {
+public:
+    explicit ScriptedJournalClient(JournalScript& script) : script_(script) {}
+
+    LocalAgentCapabilities capabilities() override { return {}; }
+    LocalAgentResult stageProfile(StageProfileRequest) override { return {}; }
+
+    std::optional<TrafficJournalSnapshot> trafficJournal(const TrafficJournalQuery& query) override
+    {
+        script_.requests.push_back(query);
+        if (script_.beforeReply) script_.beforeReply();
+        if (script_.replies.empty()) return std::nullopt;
+        auto reply = std::move(script_.replies.front());
+        script_.replies.pop_front();
+        return reply;
+    }
+
+private:
+    JournalScript& script_;
+};
+
+TrafficJournalEntry tunnelRow(const std::uint64_t sequence, const std::int64_t time)
+{
+    return {
+        .sequence = sequence, .unixMilliseconds = time, .network = "tcp",
+        .destination = "192.0.2.19:443", .domain = "site.example", .rule = "tunnel",
+        .outbound = "proxy", .app = "sample.exe", .engine = "wireguard",
+    };
+}
+
+TrafficJournalSnapshot journalReply(const TrafficJournalState state, const std::uint64_t generation,
+    const std::uint64_t nextSequence, std::vector<TrafficJournalEntry> entries = {}, std::string error = {})
+{
+    TrafficJournalSnapshot reply;
+    reply.enabled = state != TrafficJournalState::Off;
+    reply.nextSequence = nextSequence;
+    reply.entries = std::move(entries);
+    reply.state = state;
+    reply.error = std::move(error);
+    reply.generation = generation;
+    return reply;
+}
+
+void stateAndRows()
+{
+    JournalScript script;
+    bool connected = false;
+    RoutingRulesController controller(RoutingRulesController::Publisher{},
+        [&script] { return std::make_unique<ScriptedJournalClient>(script); }, [&connected] { return connected; });
+    expect(controller.property("journalState").toString() == QStringLiteral("off"), "journal should start off");
+    controller.refreshJournal();
+    expect(script.requests.empty(), "off journal sent a poll");
+
+    script.replies.push_back(journalReply(TrafficJournalState::NotConnected, 13U, 1U));
+    controller.setJournalEnabled(true);
+    expect(controller.journalState() == QStringLiteral("not-connected") && controller.journalError().isEmpty(),
+        "disconnected reply did not update QML state");
+
+    connected = true;
+    script.replies.push_back(journalReply(TrafficJournalState::Unavailable, 13U, 1U, {}, "etw-start-5"));
+    controller.refreshJournal();
+    expect(controller.journalState() == QStringLiteral("unavailable") &&
+        controller.journalError() == QStringLiteral("etw-start-5"), "observer error was not exposed");
+
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 3U,
+        {tunnelRow(1U, now - TrafficJournalRetentionMilliseconds - 1), tunnelRow(2U, now)}));
+    controller.refreshJournal();
+    expect(controller.journalState() == QStringLiteral("recording") && controller.journalError().isEmpty(),
+        "observer recovery did not clear its previous error");
+    const auto rows = controller.journal();
+    expect(rows.size() == 1, "controller retained an expired row");
+    const auto row = rows.front().toMap();
+    expect(row.value(QStringLiteral("sequence")).toULongLong() == 2U &&
+        row.value(QStringLiteral("target")) == QStringLiteral("site.example") &&
+        row.value(QStringLiteral("app")) == QStringLiteral("sample.exe") &&
+        row.value(QStringLiteral("engine")) == QStringLiteral("wireguard") &&
+        row.value(QStringLiteral("rule")) == QStringLiteral("tunnel"), "v2 row fields did not reach QML");
+
+    connected = false;
+    script.replies.push_back(journalReply(TrafficJournalState::NotConnected, 13U, 3U));
+    controller.refreshJournal();
+    expect(controller.journalState() == QStringLiteral("not-connected") && controller.journalError().isEmpty(),
+        "disconnect did not change the recording state");
+
+    script.replies.push_back(std::nullopt);
+    script.replies.push_back(journalReply(TrafficJournalState::Off, 13U, 3U));
+    controller.setJournalEnabled(false);
+    expect(!controller.journalEnabled() && controller.journalState() == QStringLiteral("unavailable") &&
+        !controller.journalError().isEmpty() && controller.journal().isEmpty(),
+        "a lost disable reply kept rows or reported a confirmed off state");
+    controller.refreshJournal();
+    expect(!controller.journalEnabled() && controller.journalState() == QStringLiteral("off") &&
+        controller.journalError().isEmpty() && controller.journal().isEmpty() &&
+        script.requests.back().setEnabled == false, "disabling did not clear the journal and notify the source");
+}
+
+void restartsFromTheBeginning()
+{
+    JournalScript script;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    RoutingRulesController controller(RoutingRulesController::Publisher{},
+        [&script] { return std::make_unique<ScriptedJournalClient>(script); }, [] { return true; });
+
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 5U, {tunnelRow(4U, now)}));
+    controller.setJournalEnabled(true);
+    expect(controller.journal().size() == 1, "initial generation did not deliver rows");
+
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 14U, 9U, {tunnelRow(8U, now)}));
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 14U, 9U,
+        {tunnelRow(1U, now), tunnelRow(8U, now)}));
+    controller.refreshJournal();
+    expect(controller.journal().isEmpty() && script.requests.back().since == 4U,
+        "old journal rows survived a generation change");
+    QCoreApplication::processEvents();
+    expect(controller.journal().size() == 2 && script.requests.back().since == 0U &&
+        script.requests.back().setEnabled == true, "restart did not refetch the new journal from sequence zero");
+}
+
+void legacyAndReentrantDisable()
+{
+    JournalScript script;
+    bool connected = false;
+    RoutingRulesController controller(RoutingRulesController::Publisher{},
+        [&script] { return std::make_unique<ScriptedJournalClient>(script); }, [&connected] { return connected; });
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 0U, 1U));
+    controller.setJournalEnabled(true);
+    expect(controller.journalState() == QStringLiteral("not-connected"), "v1 did not use the connection probe");
+
+    connected = true;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    auto legacyRow = tunnelRow(3U, now);
+    legacyRow.app.clear();
+    legacyRow.engine.clear();
+    legacyRow.rule = "final";
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 0U, 4U, {legacyRow}));
+    controller.refreshJournal();
+    expect(controller.journalState() == QStringLiteral("recording") && controller.journal().size() == 1,
+        "v1 journal rows were not displayed");
+
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 0U, 1U));
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 0U, 1U));
+    controller.refreshJournal();
+    QCoreApplication::processEvents();
+    expect(controller.journal().isEmpty() && script.requests.back().since == 0U,
+        "legacy sequence rollback did not clear the old cursor");
+
+    bool disableOnNextReply = true;
+    script.beforeReply = [&] {
+        if (!disableOnNextReply) return;
+        disableOnNextReply = false;
+        QMetaObject::invokeMethod(&controller, [&controller] { controller.setJournalEnabled(false); },
+            Qt::BlockingQueuedConnection);
+    };
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 0U, 4U, {legacyRow}));
+    script.replies.push_back(journalReply(TrafficJournalState::Off, 0U, 4U));
+    controller.refreshJournal();
+    QCoreApplication::processEvents();
+    expect(controller.journalState() == QStringLiteral("off") && controller.journal().isEmpty() &&
+        script.requests.back().setEnabled == false, "a recording reply overrode a newer off request");
+}
+
+void quickReenableClearsTheSource()
+{
+    JournalScript script;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    RoutingRulesController controller(RoutingRulesController::Publisher{},
+        [&script] { return std::make_unique<ScriptedJournalClient>(script); }, [] { return true; });
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 3U, {tunnelRow(2U, now)}));
+    controller.setJournalEnabled(true);
+
+    bool toggleOnNextReply = true;
+    script.beforeReply = [&] {
+        if (!toggleOnNextReply) return;
+        toggleOnNextReply = false;
+        QMetaObject::invokeMethod(&controller, [&controller] {
+            controller.setJournalEnabled(false);
+            controller.setJournalEnabled(true);
+        }, Qt::BlockingQueuedConnection);
+    };
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 3U));
+    script.replies.push_back(journalReply(TrafficJournalState::Off, 13U, 3U));
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 4U, {tunnelRow(3U, now)}));
+    controller.refreshJournal();
+    QCoreApplication::processEvents();
+    QCoreApplication::processEvents();
+    expect(script.requests.size() == 4 && script.requests[2].setEnabled == false &&
+        script.requests[3].setEnabled == true && script.requests[3].since == 0U,
+        "quick re-enable bypassed the source's disable and clear");
+    expect(controller.journalState() == QStringLiteral("recording") && controller.journal().size() == 1 &&
+        controller.journal().front().toMap().value(QStringLiteral("sequence")).toULongLong() == 3U,
+        "quick re-enable retained the preceding recording's rows");
+}
+
+struct RulesScript {
+    bool capable{true};
+    bool available{true};
+    std::vector<SplitTunnelPolicy> applied;
+    std::vector<SplitTunnelPolicy> requested;
+    LocalAgentError nextError{LocalAgentError::None};
+    std::function<void()> duringApply;
+};
+
+class ScriptedRulesClient final : public ILocalAgentClient {
+public:
+    explicit ScriptedRulesClient(RulesScript& script) : script_(script) {}
+
+    LocalAgentCapabilities capabilities() override
+    {
+        return {.available = script_.available, .liveRoutingRulesAvailable = script_.capable};
+    }
+
+    LocalAgentResult stageProfile(StageProfileRequest) override { return {}; }
+
+    LocalAgentResult setSplitTunnelPolicy(SplitTunnelPolicy policy) override
+    {
+        script_.requested.push_back(policy);
+        const auto callback = std::exchange(script_.duringApply, {});
+        if (callback) callback();
+        const auto error = std::exchange(script_.nextError, LocalAgentError::None);
+        if (error == LocalAgentError::None) script_.applied.push_back(std::move(policy));
+        return {.error = error};
+    }
+
+private:
+    RulesScript& script_;
+};
+
+void waitForPublication(RoutingRulesController& rules)
+{
+    if (!rules.applyPending()) return;
+    QEventLoop loop;
+    QTimer::singleShot(4000, &loop, &QEventLoop::quit);
+    QObject::connect(&rules, &RoutingRulesController::changed, &loop, [&] {
+        if (!rules.applyPending()) loop.quit();
+    });
+    loop.exec();
+    expect(!rules.applyPending(), "rules publication did not settle");
+}
+
+void publishesLiveAndCoalescesEdits()
+{
+    QSettings settings;
+    settings.clear();
+    settings.sync();
+    auto snapshot = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController split(snapshot);
+    RulesScript script;
+    RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedRulesClient>(script); },
+        [] { return true; });
+    int restarts = 0;
+    QObject::connect(&split, &SplitTunnelController::policyUpdated, &rules, [&] { ++restarts; });
+
+    expect(rules.setEnabled(true).isEmpty() &&
+        rules.addRule(QStringLiteral("direct"), QStringLiteral("a.example")).isEmpty() &&
+        rules.addRule(QStringLiteral("block"), QStringLiteral("b.example"), QStringLiteral("tcp")).isEmpty() &&
+        rules.moveRule(1, 0).isEmpty() &&
+        rules.updateRule(0, QStringLiteral("block"), QStringLiteral("b.example"), QStringLiteral("udp")).isEmpty() &&
+        rules.setFinalAction(QStringLiteral("direct")).isEmpty(), "queued edits were rejected");
+    expect(rules.applyPending() && rules.appliedRevision() == 0U && script.requested.empty(),
+        "edited rules applied before the coalescing window");
+    waitForPublication(rules);
+    expect(script.applied.size() == 1U && script.applied.back().routingRulesEnabled &&
+        script.applied.back().routingFinal == RoutingRuleAction::Direct &&
+        script.applied.back().routingRules.size() == 2U &&
+        script.applied.back().routingRules.front().network == RoutingRuleNetwork::Udp &&
+        script.applied.back().routingRules.front().action == RoutingRuleAction::Block &&
+        script.applied.back().routingRules.back().action == RoutingRuleAction::Direct &&
+        snapshot->policy() == script.applied.back() && rules.appliedRevision() == 1U &&
+        !rules.reconnectRequired(), "coalesced live policy lost a change or requested a reconnect");
+
+    expect(rules.setRuleEnabled(0, false).isEmpty() && rules.removeRule(1).isEmpty(),
+        "rule toggle and deletion were rejected");
+    waitForPublication(rules);
+    expect(script.applied.size() == 2U && script.applied.back().routingRules.empty() &&
+        script.applied.back().routingFinal == RoutingRuleAction::Direct &&
+        rules.appliedRevision() == 2U, "disabled and deleted rules reached the applied policy");
+
+    expect(rules.setEnabled(false).isEmpty(), "master Off was rejected");
+    waitForPublication(rules);
+    expect(script.applied.size() == 3U && script.applied.back() == SplitTunnelPolicy{} &&
+        snapshot->snapshot().noIntentReleaseAllowed && rules.appliedRevision() == 3U,
+        "master Off did not restore the plain connection snapshot");
+
+    const auto imported = rules.importJson(QStringLiteral(
+        R"([{"type":"field","domain":["full:import.example"],"outboundTag":"block","enabled":false},)"
+        R"({"type":"field","ip":["192.168.77.66"],"outboundTag":"block","network":"tcp"}])"));
+    expect(imported.value(QStringLiteral("error")).toString().isEmpty() &&
+        rules.setEnabled(true).isEmpty(), "import or master On was rejected");
+    waitForPublication(rules);
+    expect(script.applied.size() == 4U && script.applied.back().routingRules.size() == 1U &&
+        script.applied.back().routingRules.front().network == RoutingRuleNetwork::Tcp &&
+        snapshot->policy() == script.applied.back() && !rules.reconnectRequired() &&
+        rules.appliedRevision() == 4U, "import or second master On lost the effective policy");
+
+    script.nextError = LocalAgentError::RoutingRulesApplyFailed;
+    expect(rules.setFinalAction(QStringLiteral("direct")).isEmpty(), "failing update was not queued");
+    waitForPublication(rules);
+    expect(rules.error() == QStringLiteral("routing_rules_apply_failed") && !rules.reconnectRequired() &&
+        snapshot->policy() == script.applied.back() && rules.appliedRevision() == 4U,
+        "rejected apply advanced the snapshot/revision or asked to reconnect");
+
+    script.duringApply = [&] {
+        QMetaObject::invokeMethod(&rules, [&] {
+            (void)rules.setEnabled(true);
+            (void)rules.setRuleEnabled(0, true);
+        }, Qt::BlockingQueuedConnection);
+    };
+    expect(rules.setEnabled(false).isEmpty(), "second master Off was rejected");
+    waitForPublication(rules);
+    expect(script.applied.size() == 6U && script.applied[4] == SplitTunnelPolicy{} &&
+        script.applied.back().routingRulesEnabled && script.applied.back().routingRules.size() == 2U &&
+        script.applied.back().routingFinal == RoutingRuleAction::Direct &&
+        rules.appliedRevision() == 6U && snapshot->policy() == script.applied.back() &&
+        rules.error().isEmpty() && !rules.reconnectRequired() && restarts == 0,
+        "a late apply lost a newer edit or emitted the legacy restart signal");
+
+    script.nextError = LocalAgentError::RoutingRulesRollbackFailed;
+    expect(rules.setEnabled(false).isEmpty(), "failure to restore was not queued");
+    waitForPublication(rules);
+    expect(rules.error() == QStringLiteral("routing_rules_rollback_failed") && !rules.reconnectRequired() &&
+        snapshot->policy() == script.applied.back() && !snapshot->validationError().empty() &&
+        rules.appliedRevision() == 6U && restarts == 0,
+        "failed rollback authorized a new snapshot or silently scheduled a restart");
+}
+
+void oldAgentNeedsReconnect()
+{
+    QSettings settings;
+    settings.clear();
+    settings.sync();
+    auto snapshot = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController split(snapshot);
+    RulesScript script{.capable = false, .available = false};
+    bool connected = true;
+    std::vector<SplitTunnelPolicy> offlineAdmissions;
+    split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy& policy) {
+        offlineAdmissions.push_back(policy);
+        return QString{};
+    });
+    RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedRulesClient>(script); },
+        [&] { return connected; });
+    expect(rules.setEnabled(true).isEmpty(), "rule enable was rejected");
+    waitForPublication(rules);
+    expect(rules.error() == QStringLiteral("admission") && !rules.reconnectRequired(),
+        "agent transport failure was classified as a legacy agent");
+
+    script.available = true;
+    expect(rules.setEnabled(true).isEmpty(), "retry against old agent was rejected");
+    waitForPublication(rules);
+    expect(rules.reconnectRequired() && rules.error().isEmpty() && rules.appliedRevision() == 0U &&
+        script.requested.empty() && snapshot->policy() == SplitTunnelPolicy{},
+        "legacy agent received a live mutation or skipped the reconnect fallback");
+    connected = false;
+    rules.connectionChanged();
+    expect(!rules.reconnectRequired() && rules.error().isEmpty() &&
+        offlineAdmissions.size() == 1U && snapshot->policy() == offlineAdmissions.back() &&
+        snapshot->policy().routingRulesEnabled,
+        "saved legacy draft was not admitted after disconnect");
+}
+
+void savedRulesOwnStartupPublication()
+{
+    QSettings settings;
+    settings.clear();
+    settings.setValue(QStringLiteral("RoutingRules/enabled"), true);
+    settings.setValue(QStringLiteral("RoutingRules/final"), QStringLiteral("direct"));
+    settings.sync();
+    auto snapshot = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController split(snapshot);
+    int legacyAdmissions = 0;
+    split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy&) { ++legacyAdmissions; return QString{}; });
+    RulesScript script;
+    RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedRulesClient>(script); },
+        [] { return true; });
+    split.refresh();
+    expect(rules.applyPending() && legacyAdmissions == 0 && !snapshot->snapshot().noIntentReleaseAllowed,
+        "startup refresh reconciled Off before saved rules could apply");
+    waitForPublication(rules);
+    expect(script.applied.size() == 1U && script.applied.back().routingRulesEnabled &&
+        script.applied.back().routingRules.empty() && script.applied.back().routingFinal == RoutingRuleAction::Direct,
+        "saved final action without explicit rules did not apply on startup");
+}
+
+#ifdef _WIN32
+void overlaysRulesOnApplicationCapture()
+{
+    for (const auto& mode : {QStringLiteral("include"), QStringLiteral("exclude")}) {
+        QSettings settings;
+        settings.clear();
+        settings.sync();
+        auto snapshot = std::make_shared<SplitTunnelSettings>();
+        SplitTunnelController split(snapshot);
+        split.setApplicationProtocol(QStringLiteral("wg_adaptive"));
+        split.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+            .applicationSplitTunnelProtocols = std::vector<std::string>{"wg_adaptive"}});
+        split.setRuntimePolicyAdmission([](const SplitTunnelPolicy&) { return QString{}; });
+        auto* apps = qobject_cast<devour::app::ApplicationSplitDraft*>(split.applicationDraft());
+        expect(apps && apps->setMode(mode).isEmpty() &&
+            apps->addExecutable(QStringLiteral("C:\\Apps\\browser.exe")).isEmpty() &&
+            split.requestApplicationsEnabled(true).isEmpty(), "application capture fixture could not be enabled");
+        auto original = snapshot->policy();
+        expect(original.applicationsMode != SplitTunnelMode::Off && original.executables.size() == 1U,
+            "application selectors were not admitted");
+        // An adopted policy can differ from the editor's saved selectors.
+        original.executables = {"C:\\Apps\\adopted.exe"};
+        snapshot->set(original);
+
+        RulesScript script;
+        RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedRulesClient>(script); },
+            [] { return true; });
+        rules.setProtocol(QStringLiteral("wireguard"));
+        expect(rules.protocolSupported() && !rules.nativeTunnel(),
+            "the public WireGuard pin did not resolve to the application's capture path");
+        int restarts = 0;
+        QObject::connect(&split, &SplitTunnelController::policyUpdated, &rules, [&] { ++restarts; });
+        expect(rules.addRule(QStringLiteral("direct"), QStringLiteral("capture.example"), QStringLiteral("tcp")).isEmpty() &&
+            rules.setEnabled(true).isEmpty(), "routing rules could not be enabled over application capture");
+        waitForPublication(rules);
+        expect(script.applied.size() == 1U && script.applied.back().routingRulesEnabled &&
+            script.applied.back().routingRules.size() == 1U &&
+            script.applied.back().routingRules.front().network == RoutingRuleNetwork::Tcp &&
+            script.applied.back().applicationsMode == original.applicationsMode &&
+            script.applied.back().executables == original.executables && snapshot->policy() == script.applied.back() &&
+            split.applicationsEnabled() && !rules.reconnectRequired(), "routing rules replaced the application selectors");
+        expect(rules.setEnabled(false).isEmpty(), "routing rules Off was refused on the capture path");
+        waitForPublication(rules);
+        expect(script.applied.size() == 2U && script.applied.back() == original && snapshot->policy() == original &&
+            split.applicationsEnabled() && !rules.reconnectRequired() && restarts == 0,
+            "routing rules Off failed to restore the application-only snapshot live");
+    }
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("DevourTests"));
+    QCoreApplication::setApplicationName(QStringLiteral("RoutingRulesControllerJournal"));
+    QTemporaryDir settings;
+    try {
+        expect(settings.isValid(), "isolated settings directory was unavailable");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
+        stateAndRows();
+        restartsFromTheBeginning();
+        legacyAndReentrantDisable();
+        quickReenableClearsTheSource();
+        publishesLiveAndCoalescesEdits();
+        oldAgentNeedsReconnect();
+        savedRulesOwnStartupPublication();
+#ifdef _WIN32
+        overlaysRulesOnApplicationCapture();
+#endif
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

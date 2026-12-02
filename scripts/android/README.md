@@ -30,7 +30,7 @@ powershell -NoProfile -File scripts/android/build-combined-go.ps1 -Step headers
 & $python scripts/android/record-combined-go-provenance.py
 powershell -NoProfile -File scripts/android/test-qml.ps1
 powershell -NoProfile -File scripts/android/build-apk.ps1
-& $python scripts/android/audit-apk.py out/android/artifacts/Devour-0.4.7-android-0.1.0-arm64-unsigned.apk --version 0.4.7-android-0.1.0
+& $python scripts/android/audit-apk.py out/android/artifacts/Devour-0.6.0-6000100-arm64-unsigned.apk --version 0.6.0
 ```
 
 Capture Go test/build output in `out/diag/m047b/build-flow-go-test.log` and
@@ -44,9 +44,10 @@ contracts; it does not start the product. The tunmux tests include in-memory and
 localhost-only protocol fixtures inherited from A4. `test-qml.ps1` exercises
 `tst_AndroidResponsive` with the existing desktop host QuickTest runner and a
 hashed copy of the live production QML, substituting the platform selector.
-APK configure uses the
-freshly built combined runtime, measured source receipts and unchanged historical
-OpenVPN3 candidate. All download/restore paths are offline: Go uses its imported
+APK configure uses the freshly built combined runtime and measured source
+receipts. It builds OpenVPN3 from the exact `out/android/src-git/openvpn3`
+checkout, with a generated include overlay for the Android TUN journal hooks.
+All download/restore paths are offline: Go uses its imported
 file cache with `,off`, Gradle initialization forces offline mode, SDK download
 is disabled by imported Gradle properties, and vcpkg manifest installation is
 disabled. `configure-apk.ps1` can be run separately for configure-only diagnosis.
@@ -83,3 +84,6 @@ above to compare with a previous Android APK. Its combined Go check admits only
 the measured raw library or its exact NDK `--strip-unneeded` derivative.
 `build-apk.ps1` copies the final unsigned APK into `out/android/artifacts` under
 its display version and refuses to overwrite a differing previous artifact.
+Use `build-apk.ps1 -JournalTest` with a fresh `DEVOUR_ANDROID_BUILD_ROOT` to
+verify the unsigned package with provider lifecycle disabled and no provider
+verification inputs. This build uses the `journal-test-unsigned.apk` suffix.

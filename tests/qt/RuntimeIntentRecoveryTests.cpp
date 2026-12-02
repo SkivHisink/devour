@@ -133,7 +133,7 @@ public:
     }
     agent::ProtectionSnapshot protectionStatus() override
     { const std::lock_guard lock(value_->mutex); return value_->protectionSnapshot; }
-    std::optional<client::DeviceExits> selectExit(const std::string&) override
+    client::ClientApiResult<client::DeviceExits> selectExit(const std::string&) override
     { ++value_->exitSelections; return {}; }
 private:
     std::shared_ptr<NativeObservation> value_;

@@ -270,7 +270,7 @@ void RemoteRuntimeAdapter::publishChanges(const QVariantMap& before,bool languag
     if(groups.contains("routeDataChanged")){groups.remove("unavailableProtocolMessagesChanged");groups.remove("routeValidationContextChanged");}
     if(groups.contains("keyPoolChanged"))groups.remove("routeValidationContextChanged");
     const QList<QByteArray> order{"keyPoolChanged","applicationResetChanged","devicePairingChanged","routeDataChanged",
-        "clientLifecycleChanged","connectionChanged","openVpnLanChanged","diagnosticsChanged","subscriptionDataChanged",
+        "clientLifecycleChanged","exitSwitchProgressChanged","connectionChanged","openVpnLanChanged","diagnosticsChanged","subscriptionDataChanged",
         "clientProfileReadyChanged","presentationChanged","unavailableProtocolMessagesChanged","homeActionTextChanged",
         "clientAccountsChanged","routeValidationContextChanged"};
     for(const auto& group:order)if(groups.contains(group))QMetaObject::invokeMethod(this,group.constData(),Qt::DirectConnection);
@@ -313,6 +313,9 @@ void RemoteRuntimeAdapter::detach()
 }
 QString RemoteRuntimeAdapter::metadataUnavailableReason(const QString& path) const
 {
+    if (path == QStringLiteral("openVpnLanProfileCaAndServerEkuOnly") ||
+        path == QStringLiteral("openVpnLanProfileInspecting"))
+        return QStringLiteral("local_file_inspection_required");
     const auto explicitReason=runtimePresentationUnavailableReason(presentation_,path);
     return !explicitReason.isEmpty()?explicitReason:(presentation_.isEmpty()?QStringLiteral("runtime_unavailable"):QString{});
 }

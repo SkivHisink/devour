@@ -48,7 +48,7 @@ private:std::string audience_;std::shared_ptr<Shared> shared_;
 void oldAccountDropped(){
     QTemporaryDir directory;expect(directory.isValid(),"account fixture path");
 #ifdef _WIN32
-    auto path=std::filesystem::path(directory.path().toStdWString());
+    auto path=std::filesystem::path(directory.path().toStdWString()).make_preferred();
 #else
     auto path=std::filesystem::path(directory.path().toStdString());
 #endif

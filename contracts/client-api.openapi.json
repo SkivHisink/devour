@@ -231,7 +231,7 @@
             "name": "X-Devour-Client-Version",
             "in": "header",
             "required": false,
-            "description": "Current binary version, not necessarily its enrollment version. Capability advertisement only; device authentication remains DPoP. Schema-2 issuance requires version 0.3.0 or newer and may upgrade a persisted legacy profile. Omission uses the enrollment version.",
+            "description": "Current binary version, not necessarily its enrollment version. Capability advertisement only; device authentication remains DPoP. Schema-2 issuance requires version 0.3.0 or newer and may upgrade a persisted legacy profile. Omission uses the enrollment version. Optional candidate descriptions require the current request header to prove version 0.5.26 or newer.",
             "schema": {
               "type": "string",
               "maxLength": 64,
@@ -403,6 +403,56 @@
         }
       }
     },
+    "/v1/locations": {
+      "get": {
+        "summary": "Fetch the signed device-scoped list of exit locations",
+        "description": "Available with locations-v1 capability when enabled for the authenticated subject. Location rows use pinned public labels and may also include the exit's operator description for a client advertising version 0.5.26 or newer.",
+        "operationId": "getDeviceLocations",
+        "security": [
+          {
+            "DpopAccessToken": [],
+            "DpopProof": []
+          }
+        ],
+        "parameters": [
+          {"$ref": "#/components/parameters/RequestId"},
+          {"$ref": "#/components/parameters/DpopProof"},
+          {"$ref": "#/components/parameters/ServerDescriptionClientVersion"},
+          {
+            "name": "X-RB-Locations-Capabilities",
+            "in": "header",
+            "required": true,
+            "schema": {"const": "locations-v1"}
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {"type": "string", "maxLength": 128}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed exit location list.",
+            "headers": {
+              "ETag": {"schema": {"type": "string"}},
+              "X-RB-Locations-Version": {"schema": {"type": "string"}}
+            },
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "./locations.schema.json"}
+              }
+            }
+          },
+          "304": {"description": "The current signed list matches If-None-Match."},
+          "400": {"$ref": "#/components/responses/ApiError"},
+          "401": {"$ref": "#/components/responses/ApiError"},
+          "404": {"$ref": "#/components/responses/ApiError"},
+          "429": {"$ref": "#/components/responses/ApiError"},
+          "503": {"$ref": "#/components/responses/ApiError"}
+        }
+      }
+    },
     "/v1/exits": {
       "get": {
         "summary": "Exits the authenticated device may use (optional capability)",
@@ -420,6 +470,9 @@
           },
           {
             "$ref": "#/components/parameters/DpopProof"
+          },
+          {
+            "$ref": "#/components/parameters/ServerDescriptionClientVersion"
           }
         ],
         "responses": {
@@ -463,6 +516,9 @@
           },
           {
             "$ref": "#/components/parameters/DpopProof"
+          },
+          {
+            "$ref": "#/components/parameters/ServerDescriptionClientVersion"
           }
         ],
         "requestBody": {
@@ -637,6 +693,17 @@
       }
     },
     "parameters": {
+      "ServerDescriptionClientVersion": {
+        "name": "X-Devour-Client-Version",
+        "in": "header",
+        "required": false,
+        "description": "Current client version. The version also negotiates the exits schema on /v1/exits. A valid version of 0.5.26 or newer enables configured descriptions. With no proven version, descriptions are omitted.",
+        "schema": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        }
+      },
       "LanCapabilities": {
         "name": "X-RB-LAN-Capabilities",
         "in": "header",
@@ -791,6 +858,7 @@
           },
           "app_version": {
             "type": "string",
+            "description": "Enrollment challenges proving version 0.5.26 or newer can issue manifests with operator entry descriptions.",
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
           }
         }

@@ -31,10 +31,6 @@ public:
     [[nodiscard]] virtual SelfHostedSshCommandReply execute(
         const QByteArray& command, std::stop_token stop,
         std::chrono::seconds budget) = 0;
-    // Bounded public deployment bundle on SSH stdin, never shell arguments.
-    [[nodiscard]] virtual SelfHostedSshCommandReply executeWithInput(
-        const QByteArray&, const QByteArray&, std::stop_token,
-        std::chrono::seconds) { return {}; }
     virtual void close() noexcept = 0;
 };
 
@@ -45,8 +41,7 @@ public:
     Libssh2SelfHostedInstallRemote();
     Libssh2SelfHostedInstallRemote(
         std::unique_ptr<ISelfHostedInstallSshSession> session,
-        QByteArray embeddedInstaller, QByteArray preparedInstaller = {},
-        QByteArray preparedBundle = {});
+        QByteArray embeddedInstaller);
     ~Libssh2SelfHostedInstallRemote() override;
 
     [[nodiscard]] SelfHostedInstallHost connect(
@@ -67,8 +62,6 @@ private:
     [[nodiscard]] bool matchesConnection(const SelfHostedInstallPlan& plan) const noexcept;
     std::unique_ptr<ISelfHostedInstallSshSession> session_;
     QByteArray installer_;
-    QByteArray preparedInstaller_;
-    QByteArray preparedBundle_;
     std::string ipv4_;
     std::string login_;
     std::uint16_t port_{0U};
@@ -76,7 +69,6 @@ private:
     bool authenticated_{false};
     bool preflightAccepted_{false};
     QByteArray approvedPlan_;
-    std::optional<SelfHostedPreparedServer> approvedServer_;
 };
 
 } // namespace devour::client

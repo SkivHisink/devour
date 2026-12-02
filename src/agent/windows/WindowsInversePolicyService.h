@@ -91,6 +91,10 @@ struct WindowsInversePolicyOperations {
 // releases policy: only an authenticated explicit Off may do so.
 class WindowsInversePolicyService final {
 public:
+    // nullopt means there is no owned active tunnel. Commit is called only
+    // after the active and reserve dataplanes have accepted the replacement.
+    using LiveRoutingRulesApply = std::function<std::optional<LocalAgentError>(
+        const SplitTunnelPolicy&, const SplitTunnelPolicy&, const std::function<bool()>& commit)>;
     WindowsInversePolicyService(std::shared_ptr<SplitTunnelPolicyStore>,
         std::shared_ptr<IWindowsInversePolicyState>, WindowsInversePolicyOperations);
     [[nodiscard]] bool restore() noexcept;
@@ -105,7 +109,8 @@ public:
     [[nodiscard]] LocalAgentError validateConnectionPolicy(const AuthenticatedDiagnosticActor&,
         const SplitTunnelPolicy&) noexcept;
     [[nodiscard]] LocalAgentError apply(const AuthenticatedDiagnosticActor&,
-        const SplitTunnelPolicy&, bool explicitPolicyUpdate = true) noexcept;
+        const SplitTunnelPolicy&, bool explicitPolicyUpdate = true,
+        const LiveRoutingRulesApply& = {}) noexcept;
     // Called BEFORE a DNS response escapes. Persistence and native protection
     // both have to succeed. Busy mutations reject the response without waiting
     // on a worker which an explicit Off may currently be joining.

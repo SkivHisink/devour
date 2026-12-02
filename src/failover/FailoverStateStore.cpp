@@ -63,6 +63,7 @@ bool isStructurallyValidPersistedFailoverState(
 {
     if (!isValidFailoverSessionTimePoint(state.writtenAt) ||
         state.candidateCooldowns.size() > MaximumPersistedCandidates ||
+        state.failedEntries.size() > MaximumPersistedCandidates ||
         state.automaticSwitchAgesSeconds.size() >
             MaximumPersistedSwitches) {
         return false;
@@ -76,6 +77,25 @@ bool isStructurallyValidPersistedFailoverState(
             cooldown.remainingSeconds >
                 MaximumPersistedDurationSeconds ||
             !candidateIds.insert(cooldown.candidateId).second) {
+            return false;
+        }
+    }
+
+    for (const auto& failed : state.failedEntries) {
+        if (failed.entryCode.empty() || failed.entryCode.size() > 32U ||
+            failed.faultDomain.size() > 64U ||
+            !std::ranges::all_of(failed.entryCode, [](const char character) {
+                return (character >= 'a' && character <= 'z') ||
+                    (character >= '0' && character <= '9') ||
+                    character == '-' || character == '_';
+            }) ||
+            !std::ranges::all_of(failed.faultDomain, [](const char character) {
+                return (character >= 'a' && character <= 'z') ||
+                    (character >= '0' && character <= '9') ||
+                    character == '-' || character == '_' || character == '.' || character == '/';
+            }) ||
+            failed.remainingSeconds == 0U ||
+            failed.remainingSeconds > MaximumPersistedDurationSeconds) {
             return false;
         }
     }

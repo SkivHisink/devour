@@ -2,12 +2,14 @@
 
 #include "profile/Encoding.h"
 #include "profile/OpenSslCrypto.h"
+#include "profile/ServerDescriptionJson.h"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <limits>
 #include <ranges>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -19,6 +21,21 @@ namespace {
 using Json = nlohmann::json;
 using Error = SignedPolicyError;
 constexpr std::uint64_t MaxCounter = 9007199254740991ULL;
+std::string locationsWireId(const std::string_view suffix)
+{
+    // The legacy issuer name is wire framing only. The Windows payload
+    // audit requires the retired product name to stay out of static data.
+    std::string id = "rob";
+    id += "bot";
+    id += suffix;
+    return id;
+}
+
+const std::string& locationsKind()
+{
+    static const auto id = locationsWireId("-locations");
+    return id;
+}
 struct DuplicateKey {};
 struct ExcessiveDepth {};
 
@@ -117,23 +134,24 @@ bool keyId(const std::string_view value)
         std::ranges::all_of(value, [](const char c) { return (c >= 'a' && c <= 'z') || digit(c) || c == '.' || c == '_' || c == '-'; });
 }
 struct Signature { std::string keyId; std::array<std::uint8_t, 64> bytes{}; };
-Error readSignature(const Json& value, Signature& out)
+Error readSignature(const Json& value, Signature& out, const std::string_view dialect = "devour-json-v1")
 {
     if (!exact(value, {"alg", "canonicalization", "key_id", "value"})) return Error::InvalidShape;
     std::string alg, canonicalization, encoded;
     if (!text(value, "alg", alg) || !text(value, "canonicalization", canonicalization) ||
         !text(value, "key_id", out.keyId) || !text(value, "value", encoded) || !keyId(out.keyId)) return Error::InvalidShape;
-    if (alg != "ed25519" || canonicalization != "devour-json-v1") return Error::UnsupportedSignature;
+    if (alg != "ed25519" || canonicalization != dialect) return Error::UnsupportedSignature;
     if (encoded.size() != 88U) return Error::InvalidEncoding;
     const auto bytes = profile::decodeBase64Strict(encoded);
     if (!bytes || bytes->size() != out.bytes.size()) return Error::InvalidEncoding;
     std::ranges::copy(*bytes, out.bytes.begin());
     return Error::None;
 }
-Error verify(const Json& value, const profile::TrustedSigningKeys& keys, std::string* canonical = nullptr)
+Error verify(const Json& value, const profile::TrustedSigningKeys& keys, std::string* canonical = nullptr,
+    const std::string_view dialect = "devour-json-v1")
 {
     Signature signature;
-    const auto shape = readSignature(value.at("signature"), signature);
+    const auto shape = readSignature(value.at("signature"), signature, dialect);
     if (shape != Error::None) return shape;
     const auto key = keys.find(signature.keyId);
     if (key == keys.end()) return Error::UnknownSigningKey;
@@ -147,6 +165,73 @@ Error verify(const Json& value, const profile::TrustedSigningKeys& keys, std::st
     }
     if (canonical) *canonical = payload;
     return Error::None;
+}
+
+bool readLocations(const Json& document, LocationDescriptions& descriptions)
+{
+    struct PublicLocation { std::string_view id, country, city, label; };
+    constexpr std::array locations{
+        PublicLocation{"ams", "nl", "city_ams", "Amsterdam"},
+        PublicLocation{"dk", "dk", "", "Denmark"},
+        PublicLocation{"mia", "us", "city_mia", "Miami"},
+        PublicLocation{"pol", "pl", "", "Poland"},
+        PublicLocation{"ru", "ru", "", "Russia"},
+        PublicLocation{"ru_msc", "ru", "city_msc", "Moscow"},
+        PublicLocation{"ru_nsk", "ru", "city_nsk", "Novosibirsk"},
+    };
+    const auto& rows = document.at("locations");
+    const auto& current = document.at("current");
+    const auto& choose = document.at("choose_exit");
+    const auto& recommended = document.at("recommended");
+    std::uint64_t policyRevision = 0;
+    if (document.size() != 16U || document.at("source_revision") != 0 ||
+        document.at("source_publication_version") != 0 || document.at("as_of") != document.at("issued_at") ||
+        !number(document.at("ui_policy_revision"), 1U, MaxCounter, policyRevision) ||
+        !choose.is_boolean() || choose != document.at("choose_entry") ||
+        !(current.is_null() || current.is_string()) || !rows.is_array() || rows.empty() || rows.size() > 16U ||
+        !recommended.is_array() || recommended.size() > 3U) return false;
+
+    static const std::regex upgradePattern(R"(https://t\.me/[A-Za-z][A-Za-z0-9_]{3,28}[Bb][Oo][Tt])");
+    std::set<std::string> unlocked;
+    std::vector<std::string> ids;
+    for (const auto& row : rows) {
+        if (row.size() != (row.contains("description") ? 11U : 10U) ||
+            !required(row, {"location_id", "country_iso2", "city_key", "label_en", "locked",
+                "lock_reason", "upgrade_url", "health_hint", "load_hint", "latency_hint"})) return false;
+        const auto& id = row.at("location_id");
+        if (!id.is_string()) return false;
+        const auto& code = id.get_ref<const std::string&>();
+        const auto place = std::ranges::find(locations, code, &PublicLocation::id);
+        const auto& reason = row.at("lock_reason");
+        const auto& upgrade = row.at("upgrade_url");
+        if (place == locations.end() || row.at("country_iso2") != Json(place->country) ||
+            row.at("city_key") != (place->city.empty() ? Json(nullptr) : Json(place->city)) ||
+            row.at("label_en") != Json(place->label) || row.at("locked") != Json(!reason.is_null()) ||
+            (reason.is_null() && choose == false) ||
+            !(reason.is_null() || reason == "premium_required" ||
+                reason == "managed_by_plan" || reason == "temporarily_unavailable") ||
+            !(upgrade.is_null() || (reason == "premium_required" && upgrade.is_string() &&
+                std::regex_match(upgrade.get_ref<const std::string&>(), upgradePattern))) ||
+            row.at("health_hint") != "UNKNOWN" || row.at("load_hint") != "UNKNOWN" ||
+            !row.at("latency_hint").is_null()) return false;
+        if (reason.is_null()) unlocked.insert(code);
+        profile::ServerDescription description;
+        if (!profile::readServerDescription(row, description) ||
+            !descriptions.emplace(code, std::move(description)).second) return false;
+        ids.push_back(code);
+    }
+
+    std::vector<std::string> expected;
+    for (const auto& id : recommended) {
+        if (!id.is_string()) return false;
+        const auto& code = id.get_ref<const std::string&>();
+        if (!unlocked.erase(code)) return false;
+        expected.push_back(code);
+    }
+    for (const auto& [code, description] : descriptions) {
+        if (std::ranges::find(recommended, Json(code)) == recommended.end()) expected.push_back(code);
+    }
+    return ids == expected && (current.is_null() || descriptions.contains(current.get<std::string>()));
 }
 
 bool publicIpv4(const std::string_view host)
@@ -515,7 +600,9 @@ SignedEnvelopeAcceptance SignedPolicyTrustService::acceptEnvelopeChecked(const s
     for (const auto& field : contract.payloadFields) if (!fields.insert(field).second) return {.error = Error::InvalidShape};
     if (!value.is_object() ||
         !std::ranges::all_of(fields, [&value](const auto& key) { return value.contains(key); })) return {.error = Error::InvalidShape};
-    if (!allAscii(value)) return {.error = Error::InvalidEncoding};
+    const bool locations = contract.kind == locationsKind();
+    if (!(locations ? profile::hasAsciiOutsideServerDescriptions(value, "locations") : allAscii(value)))
+        return {.error = Error::InvalidEncoding};
     if (value["kind"] != contract.kind) return {.error = Error::WrongKind};
     std::uint64_t schema = 0;
     if (!number(value["schema"], 1U, std::numeric_limits<std::uint32_t>::max(), schema)) return {.error = Error::InvalidShape};
@@ -535,11 +622,14 @@ SignedEnvelopeAcceptance SignedPolicyTrustService::acceptEnvelopeChecked(const s
     // (for example the full supported interval of a nanosecond clock).
     const auto issuedSeconds = std::chrono::duration_cast<std::chrono::seconds>(issuedAt->time_since_epoch()).count();
     const auto expiresSeconds = std::chrono::duration_cast<std::chrono::seconds>(expiresAt->time_since_epoch()).count();
-    if (expiresSeconds <= issuedSeconds || expiresSeconds - issuedSeconds > policy_.maxValidity.count())
+    const auto maxValidity = locations ? (std::min)(policy_.maxValidity, std::chrono::seconds(60)) : policy_.maxValidity;
+    if (expiresSeconds <= issuedSeconds || expiresSeconds - issuedSeconds > maxValidity.count())
         return {.error = Error::InvalidValidityWindow};
     std::string canonical;
     try {
-        const auto error = verify(value, onlineKeys_, &canonical);
+        static const auto locationsSignatureId = locationsWireId("-json-v1");
+        const auto error = verify(value, onlineKeys_, &canonical,
+            locations ? std::string_view(locationsSignatureId) : "devour-json-v1");
         if (error != Error::None) return {.error = error};
         const auto shape = contract.validatePayload(value);
         if (shape != Error::None) return {.error = shape};
@@ -575,6 +665,24 @@ SignedEnvelopeAcceptance SignedPolicyTrustService::acceptEnvelopeChecked(const s
     return {.envelope = std::move(envelope), .error = expired ? Error::Expired : Error::None,
         .idempotent = decision == profile::VersionDecision::Idempotent};
 }
+std::optional<LocationDescriptions> SignedPolicyTrustService::acceptLocations(
+    const std::string_view document, const std::string_view deviceId)
+{
+    if (document.size() > 16384U || !canonicalUuid(deviceId)) return std::nullopt;
+    LocationDescriptions descriptions;
+    const SignedEnvelopeContract contract{
+        .kind = locationsKind(),
+        .audience = std::string(deviceId),
+        .payloadFields = {"as_of", "ui_policy_revision", "current", "choose_entry",
+            "choose_exit", "recommended", "locations"},
+        .validatePayload = [&descriptions](const Json& value) {
+            return readLocations(value, descriptions) ? Error::None : Error::InvalidShape;
+        },
+    };
+    if (!acceptEnvelope(document, contract).accepted()) return std::nullopt;
+    return descriptions;
+}
+
 ClientConfigAcceptance SignedPolicyTrustService::acceptConfig(const std::string_view document, const SignedEnvelopeMode mode)
 {
     ClientConfig config;

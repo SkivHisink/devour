@@ -2,11 +2,13 @@
 
 #if defined(__linux__)
 
-#include "agent/TrafficJournal.h"
+#include "agent/linux/LinuxOpenVpnLogReadiness.h"
+#include "agent/linux/LinuxTunnelInterfaceApi.h"
 
 #include <openssl/evp.h>
 
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -314,6 +316,22 @@ private:
 #endif
 }
 
+[[nodiscard]] bool dropResolverStateReadCapability() noexcept
+{
+    // Resolve1's private per-link state is read by the agent only. Keep
+    // uid 0 exec from reacquiring this capability through the bounding set.
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) return false;
+    __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3]{};
+    if (syscall(SYS_capget, &header, caps) != 0) return false;
+
+    constexpr auto bit = 1U << CAP_DAC_READ_SEARCH;
+    caps[0].effective &= ~bit;
+    caps[0].permitted &= ~bit;
+    caps[0].inheritable &= ~bit;
+    return syscall(SYS_capset, &header, caps) == 0;
+}
+
 void markDescriptorsCloseOnExec(const int first) noexcept
 {
 #if defined(SYS_close_range) && defined(CLOSE_RANGE_CLOEXEC)
@@ -368,6 +386,8 @@ struct ProcessState {
     FileDescriptor pidDescriptor;
     FileDescriptor logDescriptor;
     ConfigurationAlias configurationAlias;
+    LinuxUserspaceReadyLogFormat readyLogFormat{LinuxUserspaceReadyLogFormat::Marker};
+    LinuxOpenVpnLogReadiness openVpnReadiness;
     std::vector<std::string> markers;
     std::vector<bool> observedMarkers;
     std::string logBuffer;
@@ -376,9 +396,6 @@ struct ProcessState {
     bool quiesceRequested{false};
     bool exitObserved{false};
     bool reaped{false};
-    // Unterminated tail of engine output for the traffic journal.
-    std::string journalLine;
-    bool journalLineOverflow{false};
     // Owned-response evidence (LinuxUserspaceProcessConfiguration). Sticky
     // for this exact child once observed; parsing stops after that.
     std::string authenticationMessage;
@@ -387,47 +404,7 @@ struct ProcessState {
     bool authenticationObserved{false};
 };
 
-constexpr std::size_t MaximumJournalLineBytes = 4096U;
-
-// Routing decisions for the RAM traffic journal (ROADMAP 18). Only Xray's
-// dispatcher lines with Devour outbounds are kept; other engines' output is
-// ignored by the parser. Nothing is read or kept while the journal is off.
-void feedTrafficJournal(ProcessState& state, std::string_view chunk) noexcept try
-{
-    auto& journal = TrafficJournal::instance();
-    if (!journal.enabled()) {
-        state.journalLine.clear();
-        state.journalLineOverflow = false;
-        return;
-    }
-    const auto now = trafficJournalNowMilliseconds();
-    while (!chunk.empty()) {
-        const auto newline = chunk.find('\n');
-        const auto part = chunk.substr(0U, newline);
-        if (state.journalLineOverflow || state.journalLine.size() + part.size() > MaximumJournalLineBytes) {
-            state.journalLine.clear();
-            state.journalLineOverflow = true;
-        } else {
-            state.journalLine.append(part);
-        }
-        if (newline == std::string_view::npos) {
-            return;
-        }
-        if (!state.journalLineOverflow) {
-            std::string_view line(state.journalLine);
-            if (!line.empty() && line.back() == '\r') line.remove_suffix(1U);
-            journal.observeXrayLine(line, now);
-        }
-        state.journalLine.clear();
-        state.journalLineOverflow = false;
-        chunk.remove_prefix(newline + 1U);
-    }
-}
-catch (...) {
-    // The journal is best effort; it never affects engine readiness.
-    state.journalLine.clear();
-    state.journalLineOverflow = true;
-}
+constexpr std::size_t MaximumAuthenticationLineBytes = 4096U;
 
 // Complete lines only: a partial read can never satisfy the exact-line
 // classifier, and an overlong line is discarded through its newline.
@@ -440,7 +417,7 @@ void observeAuthentication(ProcessState& state, std::string_view chunk) noexcept
         const auto newline = chunk.find('\n');
         const auto part = chunk.substr(0U, newline);
         if (state.authenticationLineOverflow ||
-            state.authenticationLine.size() + part.size() > MaximumJournalLineBytes) {
+            state.authenticationLine.size() + part.size() > MaximumAuthenticationLineBytes) {
             state.authenticationLine.clear();
             state.authenticationLineOverflow = true;
         } else {
@@ -600,13 +577,15 @@ void drainLogs(ProcessState& state) noexcept
         const ssize_t count = read(
             state.logDescriptor.get(), buffer.data(), buffer.size());
         if (count > 0) {
+            const std::string_view chunk(buffer.data(), static_cast<std::size_t>(count));
+            if (state.readyLogFormat == LinuxUserspaceReadyLogFormat::OpenVpnMachineReadable) {
+                state.openVpnReadiness.consumeChunk(chunk);
+                state.ready = state.openVpnReadiness.ready();
+                continue;
+            }
             try {
-                feedTrafficJournal(state, std::string_view(
-                    buffer.data(), static_cast<std::size_t>(count)));
-                observeAuthentication(state, std::string_view(
-                    buffer.data(), static_cast<std::size_t>(count)));
-                state.logBuffer.append(
-                    buffer.data(), static_cast<std::size_t>(count));
+                observeAuthentication(state, chunk);
+                state.logBuffer.append(chunk);
                 if (state.logBuffer.size() > MaximumCapturedLogBytes) {
                     state.logBuffer.erase(
                         0U,
@@ -758,14 +737,20 @@ public:
             arguments.push_back(argument.data());
         }
         arguments.push_back(nullptr);
-        std::array<char*, 6U> environment{
+        std::array<char*, 7U> environment{
             const_cast<char*>("PATH=/usr/sbin:/usr/bin"),
             const_cast<char*>("LANG=C.UTF-8"),
             const_cast<char*>("LC_ALL=C.UTF-8"),
             const_cast<char*>("HYSTERIA_DISABLE_UPDATE_CHECK=1"),
             const_cast<char*>("LOG_LEVEL=verbose"),
+            configuration.ownedTunnelInterface == "DevourHy2"
+                ? const_cast<char*>("DEVOUR_AGENT_OWNS_ROUTING=1") : nullptr,
             nullptr,
         };
+
+        const auto tunnel = configuration.ownedTunnelInterface.empty() ? std::nullopt
+            : createLinuxOwnedTun(configuration.ownedTunnelInterface);
+        if (!configuration.ownedTunnelInterface.empty() && !tunnel) return std::nullopt;
 
         const pid_t parent = getpid();
         const pid_t child = fork();
@@ -775,6 +760,7 @@ public:
         if (child == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 ||
                 getppid() != parent || setpgid(0, 0) != 0 ||
+                !dropResolverStateReadCapability() ||
                 dup2(nullInput.get(), STDIN_FILENO) < 0 ||
                 dup2(logWrite.get(), STDOUT_FILENO) < 0 ||
                 dup2(logWrite.get(), STDERR_FILENO) < 0 ||
@@ -798,6 +784,8 @@ public:
             .pidDescriptor = FileDescriptor(openPidDescriptor(child)),
             .logDescriptor = std::move(logRead),
             .configurationAlias = std::move(*configurationAlias),
+            .readyLogFormat = configuration.readyLogFormat,
+            .openVpnReadiness = {},
             .markers = configuration.readyLogMarkers,
             .observedMarkers =
                 std::vector<bool>(configuration.readyLogMarkers.size()),
@@ -814,6 +802,10 @@ public:
             drainLogs(state);
             if (state.ready &&
                 !processExited(state.process, state.pidDescriptor.get())) {
+                if (tunnel && findLinuxOwnedTunnelLink(tunnel->name, deadline) != tunnel) {
+                    if (!terminate(state)) states_.push_back(std::move(state));
+                    return std::nullopt;
+                }
                 const std::uint64_t token = state.token;
                 state.logBuffer.clear();
                 states_.push_back(std::move(state));
@@ -846,7 +838,7 @@ public:
             (void)poll(&descriptor, 1U, 50);
         }
         std::fputs("Devour Linux engine readiness timed out\n", stderr);
-        (void)terminate(state);
+        if (!terminate(state)) states_.push_back(std::move(state));
         return std::nullopt;
     }
 
@@ -923,6 +915,16 @@ public:
                 (state->readyImpliesAuthenticated ||
                  state->authenticationObserved),
         };
+    }
+
+    std::uint32_t trafficJournalProcess() noexcept override
+    {
+        std::scoped_lock lock(mutex_);
+        if (states_.size() != 1U) return 0U;
+        const auto& state = states_.front();
+        if (state.quiesceRequested || state.exitObserved || state.reaped ||
+            processExited(state.process, state.pidDescriptor.get())) return 0U;
+        return static_cast<std::uint32_t>(state.process);
     }
 
 private:

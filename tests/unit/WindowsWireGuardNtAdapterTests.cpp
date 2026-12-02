@@ -36,6 +36,7 @@ using devour::agent::AgentProfileCandidate;
 using devour::agent::IWindowsWireGuardEndpointResolver;
 using devour::agent::IWindowsWireGuardNetworkPolicy;
 using devour::agent::IWindowsWireGuardNtApi;
+using devour::agent::SplitTunnelMode;
 using devour::agent::WindowsWireGuardAdapterError;
 using devour::agent::WindowsWireGuardAdapterOpenResult;
 using devour::agent::WindowsWireGuardAdapterOpenStatus;
@@ -400,6 +401,12 @@ public:
         std::vector<std::string>& events)
         : events_(events)
     {
+    }
+
+    SplitTunnelMode applicationsMode{SplitTunnelMode::Off};
+    bool nativePayloadPolicySupported() const noexcept override
+    {
+        return applicationsMode == SplitTunnelMode::Off;
     }
 
     [[nodiscard]] bool prepare(
@@ -985,15 +992,17 @@ void standbyLifecycleUsesEndpointOnlyPolicyAndFreshHandshake()
     api->statistics = {
         .txBytes = 512U,
         .rxBytes = 0U,
-        .lastHandshakeWindowsFileTime = nowValue - 150U * 10'000'000U,
+        // Leave margin for the real FILETIME clock and scheduler between this
+        // sample and the adapter's freshness check.
+        .lastHandshakeWindowsFileTime = nowValue - 145U * 10'000'000U,
     };
     const auto boundary = adapter.health(standby.handle);
     expect(boundary.engineHealthy && boundary.nativeAuthenticated &&
             !boundary.rxObserved && !boundary.receiveRequired &&
             !boundary.hardFailure,
-        "standby did not accept a 150-second handshake without rx payload");
+        "standby did not accept a fresh handshake without rx payload");
     api->statistics.lastHandshakeWindowsFileTime =
-        nowValue - 151U * 10'000'000U;
+        nowValue - 155U * 10'000'000U;
     expect(!adapter.health(standby.handle).nativeAuthenticated,
         "standby accepted a handshake older than 150 seconds");
 
@@ -1395,6 +1404,39 @@ void lifecycleOrderingIsGuarded()
                                               "close",
                                               "release"},
            "cleanup ordering changed");
+}
+
+void executablePolicyRefusesNativeAdapterStart()
+{
+    std::vector<std::string> events;
+    auto api = std::make_shared<FakeApi>(events);
+    auto policy = std::make_shared<FakePolicy>(events);
+    auto config = adapterConfiguration();
+    config.instances = 2U;
+    WindowsWireGuardNtAdapter adapter(config, api, policy);
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        policy->applicationsMode = mode;
+        expect(adapter.create(candidate(), wireGuardPlaintext()).error ==
+                WindowsWireGuardAdapterError::BackendUnavailable &&
+            adapter.createStandby(candidate(), wireGuardPlaintext()).error ==
+                WindowsWireGuardAdapterError::BackendUnavailable &&
+            events.empty() && adapter.instances().empty() && policy->pendingLuids.empty(),
+            "executable selection reached the WireGuard driver or network policy");
+    }
+    policy->applicationsMode = SplitTunnelMode::Off;
+    const auto active = adapter.create(candidate(), wireGuardPlaintext());
+    const auto standby = adapter.createStandby(candidate(), wireGuardPlaintext());
+    expect(active.created() && standby.created() && adapter.suspendActive(active.handle).succeeded(),
+        "refused executable policy consumed the native slot");
+    events.clear();
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        policy->applicationsMode = mode;
+        expect(adapter.promoteStandby(standby.handle).error == WindowsWireGuardAdapterError::BackendUnavailable &&
+            adapter.resumeActive(active.handle).error == WindowsWireGuardAdapterError::BackendUnavailable &&
+            events.empty(), "executable selection reached a native payload transition");
+    }
+    expect(adapter.destroy(standby.handle).succeeded() && adapter.destroy(active.handle).succeeded(),
+        "refused executable policy blocked native cleanup");
 }
 
 void invalidConfigurationNeverTouchesBackend()
@@ -2423,9 +2465,10 @@ void nativeWireGuardAdmitsOnlyProvenIsolatedUserspaceRows()
         const auto reserve = adapter.createStandby(reserveCandidate, wireGuardPlaintext(0x44U));
         expect(reserve.created(), "known inert userspace debt blocked WG reserve beside live WG");
         expect(std::ranges::any_of(journal->records, [](const auto& record) {
-            return record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby && record.committed &&
-                record.routeCreationReceipts.has_value() && !record.dnsChanged;
-        }), "WG reserve bypassed diagnostic payload ownership while unrelated userspace debt remained");
+            return record.plan.role == WindowsWireGuardNetworkPlanRole::Standby && record.plan.endpointOnly &&
+                record.routeCreationReceipts.has_value() && record.addressesAdded.empty() &&
+                record.routesAdded.empty() && !record.dnsChanged && !record.committed;
+        }), "WG reserve published payload state or lacked endpoint ownership");
         const auto pending = policy->pendingInterfaceLuids();
         expect(std::ranges::find(pending, lease) != pending.end() &&
             (kind != Kind::DetachedPayload || std::ranges::find(pending, 1001U) != pending.end()),
@@ -2636,6 +2679,7 @@ int main()
         {"late native DOWN releases only after route rollback", aLateNativeDownReleasesOnlyAfterCompleteRouteRollback},
         {"native close waits for exact DOWN", nativeCloseWaitsForTheExactDownEvenBeforeItsLeaseStarts},
         {"native WG isolated userspace policy boundary", nativeWireGuardAdmitsOnlyProvenIsolatedUserspaceRows},
+        {"executable policy refuses native WG start before mutation", executablePolicyRefusesNativeAdapterStart},
         {"native packing", nativePackingContainsExactSecrets},
         {"statistics parser", statisticsParserEnforcesPinnedAbi},
         {"native health", nativeHealthIsFreshBoundedAndFailClosed},

@@ -15,8 +15,11 @@ namespace {
 using devour::agent::ILinuxPolkitAuthorityTransport;
 using devour::agent::LinuxAgentAuthorizationAction;
 using devour::agent::LinuxAgentAuthorizationResult;
+using devour::agent::LinuxNetworkRestoreStatus;
 using devour::agent::LinuxPolkitAuthorizer;
 using devour::agent::LinuxPolkitAuthorityResult;
+using devour::agent::LinuxRestoreSession;
+using devour::agent::restoreLinuxNetworkWithPolkit;
 
 void expect(const bool condition, const std::string& message)
 {
@@ -30,6 +33,19 @@ public:
     std::deque<LinuxPolkitAuthorityResult> results;
     std::vector<std::tuple<std::string, std::string, bool>> calls;
     bool throwOnCall{false};
+    std::deque<std::optional<LinuxRestoreSession>> sessions;
+    std::vector<std::string> sessionCalls;
+
+    [[nodiscard]] std::optional<std::uint32_t> senderUid(const std::string&) override { return 1000U; }
+
+    [[nodiscard]] std::optional<LinuxRestoreSession> restoreSession(const std::string& sender) override
+    {
+        sessionCalls.push_back(sender);
+        if (sessions.empty()) return std::nullopt;
+        const auto result = sessions.front();
+        sessions.pop_front();
+        return result;
+    }
 
     [[nodiscard]] LinuxPolkitAuthorityResult checkAuthorization(
         const std::string& uniqueSender,
@@ -114,6 +130,8 @@ void everyAgentActionCanAuthorizeWithoutInteraction()
          "app.devour.client.agent.connect"},
         {LinuxAgentAuthorizationAction::Disconnect,
          "app.devour.client.agent.disconnect"},
+        {LinuxAgentAuthorizationAction::ManageOtherOwner,
+         "app.devour.client.agent.manage-other-owner"},
     };
     for (const auto& [action, actionId] : actions) {
         expect(
@@ -136,6 +154,7 @@ void everyAgentActionKeepsChallengeAndDenialClosed()
         LinuxAgentAuthorizationAction::StageProfile,
         LinuxAgentAuthorizationAction::Connect,
         LinuxAgentAuthorizationAction::Disconnect,
+        LinuxAgentAuthorizationAction::ManageOtherOwner,
     };
     for (const auto action : actions) {
         auto transport = std::make_shared<FakeTransport>();
@@ -200,6 +219,90 @@ void authorityExceptionFailsClosed()
         "authority exception escaped or authorized mutation");
 }
 
+void activeSessionOwnerCanRestoreWithoutPrompt()
+{
+    auto transport = std::make_shared<FakeTransport>();
+    const LinuxRestoreSession active{.senderUid = 1000U, .sessionUid = 1000U, .activeLocal = true};
+    transport->sessions = {active, active, active, active};
+    LinuxPolkitAuthorizer authorizer(transport);
+    unsigned mutations = 0U;
+    const std::vector<std::string> fixedDebt{"table:inet:devour_journal"};
+    const auto restore = [&] {
+        return ++mutations == 1U ? fixedDebt : std::vector<std::string>{};
+    };
+    const auto partial = restoreLinuxNetworkWithPolkit(authorizer, ":1.42", true, restore);
+    expect(partial.status == LinuxNetworkRestoreStatus::Incomplete && partial.remaining == fixedDebt && mutations == 1U,
+        "authorized teardown lost its named debt");
+    const auto clean = restoreLinuxNetworkWithPolkit(authorizer, ":1.42", false, restore);
+    expect(clean.status == LinuxNetworkRestoreStatus::Restored && clean.remaining.empty() && mutations == 2U,
+        "authorized teardown failed to prove the restored baseline");
+    expect(transport->calls == std::vector<std::tuple<std::string, std::string, bool>>(2U,
+               {":1.42", "app.devour.client.agent.restore-network", false}),
+        "restore changed its PolicyKit sender, action or interaction option");
+    expect(transport->sessionCalls == std::vector<std::string>(4U, ":1.42"),
+        "restore did not recheck the same bus sender before teardown");
+}
+
+void inactiveAndSshSessionsMustAuthenticate()
+{
+    using Authority = LinuxPolkitAuthorityResult;
+    using Status = LinuxNetworkRestoreStatus;
+    const LinuxRestoreSession inactive{.senderUid = 1000U, .sessionUid = 1000U};
+    const LinuxRestoreSession withoutSeat{.senderUid = 1000U};
+    for (const auto& session : {inactive, withoutSeat}) {
+        auto transport = std::make_shared<FakeTransport>();
+        transport->sessions = {session, session, session, session, session, session};
+        transport->results = {
+            Authority::Challenge,                           // no interaction requested
+            Authority::Challenge, Authority::Denied,        // challenge dismissed
+            Authority::Challenge, Authority::Unavailable,   // unavailable authentication agent
+            Authority::Authorized,                          // blanket or cached grant
+            Authority::Challenge, Authority::Authorized,    // new authentication
+        };
+        LinuxPolkitAuthorizer authorizer(transport);
+        unsigned mutations = 0U;
+        const auto restore = [&] {
+            ++mutations;
+            return std::vector<std::string>{};
+        };
+        expect(restoreLinuxNetworkWithPolkit(authorizer, ":1.42", false, restore).status == Status::Denied,
+            "off-seat caller was allowed to restore without an interactive request");
+        for (const auto status : {Status::Denied, Status::Unavailable, Status::Denied}) {
+            expect(restoreLinuxNetworkWithPolkit(authorizer, ":1.42", true, restore).status == status && mutations == 0U,
+                "cancelled, unavailable or unconditional authorization mutated the network");
+        }
+        expect(restoreLinuxNetworkWithPolkit(authorizer, ":1.42", true, restore).status == Status::Restored && mutations == 1U,
+            "a fresh interactive authorization did not permit restoration");
+        const auto action = "app.devour.client.agent.restore-network-interactive";
+        expect(transport->calls == std::vector<std::tuple<std::string, std::string, bool>>{
+               {":1.42", action, false}, {":1.42", action, false}, {":1.42", action, true},
+               {":1.42", action, false}, {":1.42", action, true}, {":1.42", action, false},
+               {":1.42", action, false}, {":1.42", action, true}},
+            "off-seat restore did not use its one-shot administrator challenge");
+    }
+}
+
+void mismatchedOrVanishedOwnerCannotRestore()
+{
+    using Status = LinuxNetworkRestoreStatus;
+    auto transport = std::make_shared<FakeTransport>();
+    const LinuxRestoreSession stranger{.senderUid = 1001U, .sessionUid = 1000U, .activeLocal = true};
+    const LinuxRestoreSession owner{.senderUid = 1000U, .sessionUid = 1000U, .activeLocal = true};
+    const LinuxRestoreSession inactive{.senderUid = 1000U, .sessionUid = 1000U};
+    transport->sessions = {stranger, std::nullopt, owner, std::nullopt, owner, inactive, owner, stranger};
+    LinuxPolkitAuthorizer authorizer(transport);
+    unsigned mutations = 0U;
+    const auto restore = [&] {
+        ++mutations;
+        return std::vector<std::string>{};
+    };
+    for (const auto status : {Status::Denied, Status::Unavailable, Status::Unavailable, Status::Denied, Status::Denied}) {
+        expect(restoreLinuxNetworkWithPolkit(authorizer, ":1.42", true, restore).status == status && mutations == 0U,
+            "missing or mismatched session authorized network mutation");
+    }
+    expect(transport->calls.size() == 3U, "missing or mismatched initial session reached PolicyKit");
+}
+
 } // namespace
 
 int main()
@@ -212,6 +315,9 @@ int main()
         {"invalid sender stops before authority", invalidSenderStopsBeforeAuthority},
         {"none action stops before authority", noneActionStopsBeforeAuthority},
         {"authority exception fails closed", authorityExceptionFailsClosed},
+        {"active logind session owner can restore without a prompt", activeSessionOwnerCanRestoreWithoutPrompt},
+        {"off-seat restore needs fresh interactive authorization", inactiveAndSshSessionsMustAuthenticate},
+        {"session ownership must survive authorization", mismatchedOrVanishedOwnerCannotRestore},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

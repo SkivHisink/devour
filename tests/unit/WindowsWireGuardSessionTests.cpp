@@ -4709,7 +4709,11 @@ void replacementRestoresRealSelectionProofAfterOldServiceRelease(
             fixture.durable->load().record == terminal.record,
             "OLD failed recovery invented a ReleaseProtection WAL or changed its terminated Connect");
     } else {
-        expect(fixture.coordinator->recordOrderlyServiceStop(), "OLD orderly Stop failed");
+        // The deployed Normal service discarded its native locator on SCM
+        // shutdown. Exercise the same real release path without the new
+        // retained-orderly marker so this fixture still creates the old WAL.
+        if (mode != ProtectionMode::Normal)
+            expect(fixture.coordinator->recordOrderlyServiceStop(), "OLD orderly Stop failed");
         (void)fixture.coordinator->stopForService(false);
     }
     const auto released = fixture.durable->load();
@@ -5489,7 +5493,8 @@ void serviceDisconnectWaitsForOwnedRetirementAndStillProvesClean()
             if (outcome == Outcome::Retired) {
                 expect(disconnected.session && disconnected.session->succeeded() && elapsed == 250ms &&
                     disconnected.session->state == LocalAgentConnectionState::Disconnected &&
-                    coordinator.snapshot().record.phase == ProtectionPhase::DisconnectedProtected,
+                    coordinator.snapshot().record.phase == ProtectionPhase::IdleOpen &&
+                    retainsReconnectProtection(coordinator.snapshot().record),
                     "service rejected a successful owned background retirement");
             } else {
                 expect(disconnected.session && !disconnected.session->succeeded() &&

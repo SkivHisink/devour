@@ -40,7 +40,8 @@ public final class DevourVpnIpcContractTests {
         oversizedRenewalResponseIsWiped();
         trailingRenewalResponseIsWiped();
         allocatedHandoffIsWipedWhenParcelReadThrows();
-        System.out.println("18/18 Java private VPN Binder/lifetime contract tests passed");
+        journalUsesTheExistingPrivateBinder();
+        System.out.println("19/19 Java private VPN Binder/lifetime contract tests passed");
     }
 
     private static byte[] signedPayload() {
@@ -86,6 +87,34 @@ public final class DevourVpnIpcContractTests {
         expectRejected(() -> endpoint(new DevourVpnService()).transact(4, request, Parcel.obtain(), 0),
                 "trailing Stop bytes were accepted");
         request.recycle();
+    }
+
+    private static void journalUsesTheExistingPrivateBinder() throws Exception {
+        resetConnection();
+        DevourVpnService service = new DevourVpnService();
+        IBinder owner = endpoint(service);
+        Context.binderForContract = owner;
+        try {
+            Context ui = new Context();
+            byte[] enabled = DevourVpnIpc.trafficJournal(ui, 0L, 1);
+            expect(enabled != null, "journal reply did not cross Binder");
+            String encoded = new String(enabled, StandardCharsets.ISO_8859_1);
+            expect(encoded.contains("traffic_journal_v2") && encoded.contains("not-connected"),
+                    "journal Binder reply did not include v2 idle state");
+            byte[] disabled = DevourVpnIpc.trafficJournal(ui, Long.MAX_VALUE, 0);
+            expect(disabled != null && new String(disabled, StandardCharsets.ISO_8859_1).contains("off"),
+                    "journal Binder clear was not acknowledged");
+            Parcel malformed = request();
+            try {
+                malformed.writeLong(0L);
+                malformed.writeInt(2);
+                expectRejected(() -> owner.transact(12, malformed, Parcel.obtain(), 0), "accepted invalid journal toggle");
+            } finally { malformed.recycle(); }
+        } finally {
+            service.onDestroy();
+            Context.binderForContract = null;
+            resetConnection();
+        }
     }
 
     private static void signedContextMismatchWipesAllCandidates() {

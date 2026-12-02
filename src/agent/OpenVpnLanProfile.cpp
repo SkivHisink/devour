@@ -583,8 +583,10 @@ bool isValidOpenVpnLanRoutes(const std::span<const WireGuardIpPrefix> routes) no
     return true;
 }
 
-OpenVpnLanProfileResult parseOpenVpnLanProfile(
-    const profile::SecretBytes& ovpn, const View routesText, const View serverNameOverride) noexcept
+namespace {
+
+OpenVpnLanProfileResult parseProfile(
+    const profile::SecretBytes& ovpn, const std::optional<View> routesText, const View serverNameOverride) noexcept
 {
     try {
         if (ovpn.size() == 0U) return {.errorCode = "empty_profile"};
@@ -592,7 +594,9 @@ OpenVpnLanProfileResult parseOpenVpnLanProfile(
         View source(reinterpret_cast<const char*>(ovpn.bytes().data()), ovpn.size());
         if (!printableText(source)) return {.errorCode = "invalid_text"};
         OpenVpnLanProfile result;
-        if (const auto* error = parseRoutes(routesText, result.routes)) return {.errorCode = error};
+        if (routesText) {
+            if (const auto* error = parseRoutes(*routesText, result.routes)) return {.errorCode = error};
+        }
         result.configuration.mtu = 1500U;
         auto& config = result.configuration;
         config.localImportPolicy.emplace();
@@ -794,6 +798,20 @@ OpenVpnLanProfileResult parseOpenVpnLanProfile(
     } catch (...) {
         return {.errorCode = "import_failed"};
     }
+}
+
+} // namespace
+
+OpenVpnLanProfileResult parseOpenVpnLanProfile(
+    const profile::SecretBytes& ovpn, const View routesText, const View serverNameOverride) noexcept
+{
+    return parseProfile(ovpn, routesText, serverNameOverride);
+}
+
+bool openVpnLanProfileUsesCaAndServerEkuOnly(const profile::SecretBytes& ovpn) noexcept
+{
+    const auto result = parseProfile(ovpn, std::nullopt, {});
+    return result.parsed() && result.profile->configuration.localImportPolicy->caAndServerEkuOnly;
 }
 
 } // namespace devour::agent

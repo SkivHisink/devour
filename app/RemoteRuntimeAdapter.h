@@ -32,7 +32,13 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(QString activeRouteSummary READ activeRouteSummary NOTIFY presentationChanged)
     Q_PROPERTY(QString activeProtocolName READ activeProtocolName NOTIFY connectionChanged)
     Q_PROPERTY(QString standbyState READ standbyState NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyProofState READ standbyProofState NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyProofKind READ standbyProofKind NOTIFY connectionChanged)
+    Q_PROPERTY(double standbyProofAgeMilliseconds READ standbyProofAgeMilliseconds NOTIFY connectionChanged)
+    Q_PROPERTY(quint32 standbyLastProofError READ standbyLastProofError NOTIFY connectionChanged)
+    Q_PROPERTY(ClientOrchestrator::NameRulesDnsState nameRulesDnsState READ nameRulesDnsState NOTIFY connectionChanged)
     Q_PROPERTY(QString standbyUnavailableReason READ standbyUnavailableReason NOTIFY connectionChanged)
+    Q_PROPERTY(QString standbyErrorCode READ standbyErrorCode NOTIFY connectionChanged)
     Q_PROPERTY(QString standbyRouteSummary READ standbyRouteSummary NOTIFY presentationChanged)
     Q_PROPERTY(int standbyEligibleCandidateCount READ standbyEligibleCandidateCount NOTIFY connectionChanged)
     Q_PROPERTY(QString connectionProgress READ connectionProgress NOTIFY presentationChanged)
@@ -45,6 +51,7 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(bool busy READ busy NOTIFY connectionChanged)
     Q_PROPERTY(bool stopping READ stopping NOTIFY connectionChanged)
     Q_PROPERTY(bool stopRetryAvailable READ stopRetryAvailable NOTIFY connectionChanged)
+    Q_PROPERTY(int automaticReconnectSeconds READ automaticReconnectSeconds NOTIFY connectionChanged)
     Q_PROPERTY(bool offlineProtected READ offlineProtected NOTIFY connectionChanged)
     Q_PROPERTY(bool prototypeProtectionEnabled READ prototypeProtectionEnabled NOTIFY connectionChanged)
     Q_PROPERTY(QString protectionState READ protectionState NOTIFY connectionChanged)
@@ -84,6 +91,8 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(QString openVpnLanState READ openVpnLanState NOTIFY openVpnLanChanged)
     Q_PROPERTY(QString openVpnLanError READ openVpnLanError NOTIFY openVpnLanChanged)
     Q_PROPERTY(QStringList openVpnLanRoutes READ openVpnLanRoutes NOTIFY openVpnLanChanged)
+    Q_PROPERTY(bool openVpnLanProfileCaAndServerEkuOnly READ openVpnLanProfileCaAndServerEkuOnly NOTIFY openVpnLanProfileInspectionChanged)
+    Q_PROPERTY(bool openVpnLanProfileInspecting READ openVpnLanProfileInspecting NOTIFY openVpnLanProfileInspectionChanged)
     Q_PROPERTY(QString openVpnComponentState READ openVpnComponentState NOTIFY openVpnLanChanged)
     Q_PROPERTY(QString openVpnLegacyVersion READ openVpnLegacyVersion NOTIFY openVpnLanChanged)
     Q_PROPERTY(QString openVpnUnavailableReason READ openVpnUnavailableReason NOTIFY openVpnLanChanged)
@@ -125,6 +134,7 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(QString temporaryExitRegion READ temporaryExitRegion NOTIFY connectionChanged)
     Q_PROPERTY(QVariantMap subscription READ subscription NOTIFY subscriptionDataChanged)
     Q_PROPERTY(QVariantMap exits READ exits NOTIFY clientLifecycleChanged)
+    Q_PROPERTY(int exitSwitchElapsedSeconds READ exitSwitchElapsedSeconds NOTIFY exitSwitchProgressChanged)
 public:
     using Send = std::function<bool(const QByteArray&)>;
     using Now = std::function<qint64()>;
@@ -170,7 +180,15 @@ public:
     QString activeRouteSummary() const { return values_.value("activeRouteSummary").value<QString>(); }
     QString activeProtocolName() const { return values_.value("activeProtocolName").value<QString>(); }
     QString standbyState() const { return values_.value("standbyState").value<QString>(); }
+    ClientOrchestrator::NameRulesDnsState nameRulesDnsState() const {
+        return static_cast<ClientOrchestrator::NameRulesDnsState>(values_.value("nameRulesDnsState").toInt());
+    }
     QString standbyUnavailableReason() const { return values_.value("standbyUnavailableReason").value<QString>(); }
+    QString standbyErrorCode() const { return values_.value("standbyErrorCode").value<QString>(); }
+    QString standbyProofState() const { return values_.value("standbyProofState").toString(); }
+    QString standbyProofKind() const { return values_.value("standbyProofKind", QStringLiteral("none")).toString(); }
+    double standbyProofAgeMilliseconds() const { return values_.value("standbyProofAgeMilliseconds", -1.0).toDouble(); }
+    quint32 standbyLastProofError() const { return values_.value("standbyLastProofError").toUInt(); }
     QString standbyRouteSummary() const { return values_.value("standbyRouteSummary").value<QString>(); }
     int standbyEligibleCandidateCount() const { return values_.value("standbyEligibleCandidateCount").value<int>(); }
     QString connectionProgress() const { return values_.value("connectionProgress").value<QString>(); }
@@ -183,6 +201,7 @@ public:
     bool busy() const { return localBusy_ || values_.value("busy").toBool(); }
     bool stopping() const { return localStopping_ || values_.value("stopping").toBool(); }
     bool stopRetryAvailable() const { return values_.value("stopRetryAvailable").value<bool>(); }
+    int automaticReconnectSeconds() const { return values_.value("automaticReconnectSeconds", -1).toInt(); }
     bool offlineProtected() const { return values_.value("offlineProtected").value<bool>(); }
     bool prototypeProtectionEnabled() const { return values_.value("prototypeProtectionEnabled").value<bool>(); }
     QString protectionState() const { return values_.value("protectionState",QStringLiteral("Unknown")).toString(); }
@@ -222,6 +241,8 @@ public:
     QString openVpnLanState() const { return values_.value("openVpnLanState").value<QString>(); }
     QString openVpnLanError() const { return values_.value("openVpnLanError").value<QString>(); }
     QStringList openVpnLanRoutes() const { return values_.value("openVpnLanRoutes").value<QStringList>(); }
+    bool openVpnLanProfileCaAndServerEkuOnly() const { return false; }
+    bool openVpnLanProfileInspecting() const { return false; }
     QString openVpnComponentState() const { return values_.value("openVpnComponentState").value<QString>(); }
     QString openVpnLegacyVersion() const { return values_.value("openVpnLegacyVersion").value<QString>(); }
     QString openVpnUnavailableReason() const { return values_.value("openVpnUnavailableReason").value<QString>(); }
@@ -263,6 +284,7 @@ public:
     QString temporaryExitRegion() const { return values_.value("temporaryExitRegion").value<QString>(); }
     QVariantMap subscription() const { return values_.value("subscription").value<QVariantMap>(); }
     QVariantMap exits() const { return values_.value("exits").value<QVariantMap>(); }
+    int exitSwitchElapsedSeconds() const { return values_.value("exitSwitchElapsedSeconds").toInt(); }
     Q_INVOKABLE bool resetApplicationData(QObject* splitDrafts = nullptr, QObject* preferences = nullptr) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool connectPoolKey(const QString& keyId) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool useOperatorProfile() { refuse("capability_unavailable"); return false; }
@@ -273,6 +295,7 @@ public:
     Q_INVOKABLE void refreshOpenVpnLanStatus() { refuse("capability_unavailable"); }
     Q_INVOKABLE void installOpenVpnComponent() { refuse("capability_unavailable"); }
     Q_INVOKABLE void connectOpenVpnLanFile( const QUrl& file, const QString& routes, const QString& serverNameOverride) { refuse("capability_unavailable"); }
+    Q_INVOKABLE void inspectOpenVpnLanFile(const QUrl&) {}
     Q_INVOKABLE void disconnectOpenVpnLan() { refuse("capability_unavailable"); }
     Q_INVOKABLE void releaseOpenVpnLanProtection() { refuse("capability_unavailable"); }
     Q_INVOKABLE void resetLocalKeys() { refuse("capability_unavailable"); }
@@ -329,6 +352,7 @@ signals:
     void devicePairingChanged();
     void connectionChanged();
     void clientLifecycleChanged();
+    void exitSwitchProgressChanged();
     void clientProfileReadyChanged();
     void applicationResetChanged();
     void homeActionErrorChanged();
@@ -336,6 +360,7 @@ signals:
     void routeValidationContextChanged();
     void diagnosticsChanged();
     void openVpnLanChanged();
+    void openVpnLanProfileInspectionChanged();
     void subscriptionDataChanged();
     void actionFinished(const QString& operationId,const QString& state,const QString& errorCode);
 private:

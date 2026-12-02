@@ -17,12 +17,11 @@ Drawer {
     readonly property bool busy: installer !== null && installer.busy
     readonly property bool awaitingHostKey: installer !== null && installer.awaitingHostKey
     readonly property bool hasDomain: domainInput.text.trim().length > 0
-    readonly property bool preparedWireGuard: modeChoice.currentIndex === 1
     readonly property bool formValid: ipInput.text.trim().length > 0
         && /^\d+$/.test(portInput.text) && Number(portInput.text) >= 1
         && Number(portInput.text) <= 65535 && loginInput.text.trim() === "root"
         && passwordInput.text.length > 0
-        && (preparedWireGuard || vlessChoice.checked || shadowsocksChoice.checked
+        && (vlessChoice.checked || shadowsocksChoice.checked
             || hasDomain && (vmessChoice.checked || trojanChoice.checked))
     readonly property string stageText: {
         if (!installer) return ""
@@ -30,7 +29,7 @@ Drawer {
         case "connection": return qsTr("Connecting to the server…")
         case "authentication": return qsTr("Signing in over SSH…")
         case "preflight": return qsTr("Checking the server…")
-        case "installation": return preparedWireGuard ? qsTr("Enabling local networks…") : qsTr("Installing and checking protocols…")
+        case "installation": return qsTr("Installing and checking protocols…")
         case "import": return qsTr("Saving keys securely…")
         case "complete": return installer.succeeded ? qsTr("Installation finished.") : ""
         default: return busy ? qsTr("Preparing installation…") : ""
@@ -48,8 +47,7 @@ Drawer {
         case "connection_failed": return qsTr("Could not connect to the SSH server. Check the IP address and port.")
         case "invalid_request": return qsTr("Check the IP address, SSH port, root login, domain and selected protocols.")
         case "preflight_failed":
-        case "preflight_rejected": return preparedWireGuard ? preparedFailureText
-            : qsTr("This server is not ready. Use a fresh supported Debian or Ubuntu server with the required ports free.")
+        case "preflight_rejected": return qsTr("This server is not ready. Use a fresh supported Debian or Ubuntu server with the required ports free.")
         case "import_failed":
         case "storage_write_failed":
         case "catalog_rejected": return installer.remoteMayHaveChanged
@@ -58,18 +56,6 @@ Drawer {
         case "storage_unavailable":
         case "pool_unavailable": return qsTr("Server installation or protected key storage is unavailable.")
         default: return qsTr("Installation could not be completed. Check the server before starting a new attempt.")
-        }
-    }
-    readonly property string preparedFailureText: {
-        const code = installer && installer.prerequisite ? installer.prerequisite : ""
-        switch (code) {
-        case "cryptography": return qsTr("The server needs its existing Python cryptography module. Install it separately; this mode downloads no packages.")
-        case "wg0":
-        case "peers": return qsTr("Prepare wg0 with one private IPv4 address and at least two distinct peers, each with one private /32 address. No device keys are created here.")
-        case "target_conflict": return qsTr("Local network installation files already exist on this server. Ask its administrator to inspect them before another attempt.")
-        case "isolation_guard": return qsTr("Default isolation needs the prepared firewall loader contract and boot guard. Ask the administrator to follow the deployment guide, or leave isolation disabled.")
-        case "control_port": return qsTr("TCP port 8462 is already in use on the server. Free it before enabling local networks.")
-        default: return qsTr("The server needs Linux, root, Python 3.9+, cryptography, wg0, ip, iptables, ip6tables, ipset, flock and systemd. This check changes nothing and installs no packages.")
         }
     }
 
@@ -94,15 +80,10 @@ Drawer {
         attempted = true
         cancelConfirmation = false
         try {
-            if (preparedWireGuard) {
-                installer.startPreparedWireGuard(ipInput.text.trim(), Number(portInput.text),
-                    loginInput.text.trim(), passwordInput.text, isolationChoice.checked)
-            } else {
-                installer.start(ipInput.text.trim(), Number(portInput.text),
-                    loginInput.text.trim(), passwordInput.text, domainInput.text.trim(),
-                    vlessChoice.checked, shadowsocksChoice.checked,
-                    hasDomain && vmessChoice.checked, hasDomain && trojanChoice.checked)
-            }
+            installer.start(ipInput.text.trim(), Number(portInput.text),
+                loginInput.text.trim(), passwordInput.text, domainInput.text.trim(),
+                vlessChoice.checked, shadowsocksChoice.checked,
+                hasDomain && vmessChoice.checked, hasDomain && trojanChoice.checked)
         } finally {
             passwordInput.clear()
         }
@@ -123,8 +104,6 @@ Drawer {
             portInput.text = "22"
             loginInput.text = "root"
             domainInput.clear()
-            modeChoice.currentIndex = 0
-            isolationChoice.checked = false
             vlessChoice.checked = true
             shadowsocksChoice.checked = true
             vmessChoice.checked = false
@@ -174,9 +153,7 @@ Drawer {
                 Label {
                     Layout.fillWidth: true
                     visible: !dialog.attempted
-                    text: dialog.preparedWireGuard
-                        ? qsTr("Enable local networks on a prepared WireGuard server. Import each device's own WG configuration afterwards. Xray keys are not converted, and no packages or peer keys are created.")
-                        : qsTr("Install Xray on a fresh Debian or Ubuntu server. This server is its own entry and exit, separate from your subscription.")
+                    text: qsTr("Install Xray on a fresh Debian or Ubuntu server. This server is its own entry and exit, separate from your subscription.")
                     color: Theme.textSecondary
                     font.pixelSize: Theme.fontCaption
                     wrapMode: Text.WordWrap
@@ -186,14 +163,6 @@ Drawer {
                     visible: !dialog.attempted
                     enabled: !dialog.busy
                     spacing: Theme.spacingSmall
-                    AppComboBox {
-                        id: modeChoice
-                        objectName: "installerMode"
-                        Layout.fillWidth: true
-                        model: [qsTr("Install Xray on a fresh server"), qsTr("Enable LAN on an existing WG server")]
-                        Accessible.name: qsTr("Server operation")
-                        font.pixelSize: Theme.fontCaption
-                    }
                     InstallField {
                         id: ipInput
                         objectName: "installerIp"
@@ -257,7 +226,6 @@ Drawer {
                     }
                     InstallField {
                         id: domainInput
-                        visible: !dialog.preparedWireGuard
                         objectName: "installerDomain"
                         placeholderText: qsTr("Domain for TLS (optional)")
                         maximumLength: 253
@@ -272,34 +240,29 @@ Drawer {
                     Label {
                         Layout.fillWidth: true
                         text: qsTr("Protocols to install")
-                        visible: !dialog.preparedWireGuard
                         color: Theme.textPrimary
                         font.bold: true
                     }
                     InstallChoice {
                         id: vlessChoice
-                        visible: !dialog.preparedWireGuard
                         objectName: "installerVless"
                         text: qsTr("VLESS + Reality")
                         checked: true
                     }
                     InstallChoice {
                         id: shadowsocksChoice
-                        visible: !dialog.preparedWireGuard
                         objectName: "installerShadowsocks"
                         text: qsTr("Shadowsocks-2022")
                         checked: true
                     }
                     InstallChoice {
                         id: vmessChoice
-                        visible: !dialog.preparedWireGuard
                         objectName: "installerVmess"
                         text: qsTr("VMess + TLS")
                         enabled: dialog.hasDomain
                     }
                     InstallChoice {
                         id: trojanChoice
-                        visible: !dialog.preparedWireGuard
                         objectName: "installerTrojan"
                         text: qsTr("Trojan + TLS")
                         enabled: dialog.hasDomain
@@ -307,7 +270,6 @@ Drawer {
                     Label {
                         Layout.fillWidth: true
                         text: qsTr("VMess and Trojan require a domain pointing to this server and free port 80 for a Let's Encrypt certificate. VLESS + Reality and Shadowsocks need no domain.")
-                        visible: !dialog.preparedWireGuard
                         color: Theme.textSecondary
                         font.pixelSize: Theme.fontCaption
                         wrapMode: Text.WordWrap
@@ -315,23 +277,7 @@ Drawer {
                     Label {
                         Layout.fillWidth: true
                         text: qsTr("Allow the selected ports in your provider's firewall: Reality 443, Shadowsocks 8388, VMess 8443, Trojan 9443. The installer does not change firewall rules.")
-                        visible: !dialog.preparedWireGuard
                         color: Theme.textSecondary
-                        font.pixelSize: Theme.fontCaption
-                        wrapMode: Text.WordWrap
-                    }
-                    InstallChoice {
-                        id: isolationChoice
-                        objectName: "installerDefaultIsolation"
-                        visible: dialog.preparedWireGuard
-                        checked: false
-                        text: qsTr("Enable default isolation between WG peers on this server")
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        visible: dialog.preparedWireGuard
-                        text: qsTr("Isolation changes access for every WG peer on this server: only members of the same local network may reach each other. Internet and entry access stay available. It requires a prepared boot and firewall restore guard. Without it, existing peer access remains open.")
-                        color: Theme.warning
                         font.pixelSize: Theme.fontCaption
                         wrapMode: Text.WordWrap
                     }
@@ -352,7 +298,7 @@ Drawer {
                     AppButton {
                         objectName: "startSelfHostedInstall"
                         Layout.fillWidth: true
-                        text: dialog.preparedWireGuard ? qsTr("Check and enable local networks") : qsTr("Connect and install")
+                        text: qsTr("Connect and install")
                         highlighted: true
                         enabled: dialog.installer !== null && dialog.storageAvailable
                             && !dialog.sourceLocked && !dialog.busy && dialog.formValid
@@ -433,42 +379,10 @@ Drawer {
                         visible: !dialog.busy && dialog.installer
                             && (dialog.installer.succeeded || dialog.failureText.length > 0)
                         text: dialog.installer && dialog.installer.succeeded
-                            ? (dialog.preparedWireGuard
-                                ? qsTr("Local network control is ready. Copy this public server descriptor and import it with each device's individual WG configuration in Saved keys.")
-                                : qsTr("Server ready. Saved keys: %1. Choose a key in Saved keys to connect.").arg(dialog.installer.importedKeys))
+                            ? qsTr("Server ready. Saved keys: %1. Choose a key in Saved keys to connect.").arg(dialog.installer.importedKeys)
                             : dialog.failureText
                         color: dialog.installer && dialog.installer.succeeded ? Theme.primary : Theme.danger
                         wrapMode: Text.WordWrap
-                    }
-                    TextArea {
-                        id: metadataOutput
-                        objectName: "installerPublicServerMetadata"
-                        Layout.fillWidth: true
-                        visible: dialog.preparedWireGuard && dialog.installer && dialog.installer.succeeded
-                        text: visible && dialog.installer.publicServerMetadata ? dialog.installer.publicServerMetadata : ""
-                        readOnly: true
-                        selectByMouse: true
-                        textFormat: TextEdit.PlainText
-                        wrapMode: TextEdit.WrapAnywhere
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontCaption
-                        Accessible.name: qsTr("Public server descriptor")
-                    }
-                    Label {
-                        objectName: "installerIsolationDisabled"
-                        Layout.fillWidth: true
-                        visible: metadataOutput.visible && !isolationChoice.checked
-                        text: qsTr("Default isolation is disabled. Existing WG peers can still reach each other outside local networks.")
-                        color: Theme.warning
-                        font.pixelSize: Theme.fontCaption
-                        wrapMode: Text.WordWrap
-                    }
-                    AppButton {
-                        objectName: "copyInstallerPublicServerMetadata"
-                        Layout.fillWidth: true
-                        visible: metadataOutput.visible
-                        text: qsTr("Copy public server descriptor")
-                        onClicked: { metadataOutput.selectAll(); metadataOutput.copy(); metadataOutput.deselect() }
                     }
                     Label {
                         objectName: "installerPartialChanges"

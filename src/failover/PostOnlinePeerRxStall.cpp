@@ -41,50 +41,97 @@ bool validPolicy(const FailoverPolicy& policy) noexcept
 
 void PostOnlinePeerRxStall::reset() noexcept { window_.reset(); }
 
-bool PostOnlinePeerRxStall::observe(
+PeerRxStallEvidence PostOnlinePeerRxStall::observe(
     const FailoverPolicy& policy, const std::uint64_t generation,
     const std::uint64_t ownedHandle, const bool handleMatches,
-    const HealthSnapshot& snapshot, const MonotonicTimePoint now) noexcept
+    const HealthSnapshot& snapshot, const MonotonicTimePoint now,
+    const bool failedActiveProbeWithReadyReserve, const bool activeProbeInconclusive) noexcept
 {
     if (!validPolicy(policy) || generation == 0U || ownedHandle == 0U ||
         !handleMatches || !snapshot.isOnline() || !snapshot.rxObserved ||
-        !snapshot.peerStatisticsAvailable || !snapshot.counterIdentity.isPeer() ||
-        (snapshot.nativeAuthenticated && snapshot.handshakeAgeBucket == 2U)) {
+        !snapshot.peerStatisticsAvailable || !snapshot.counterIdentity.isPeer()) {
         reset();
-        return false;
+        return PeerRxStallEvidence::None;
     }
+    const bool freshHandshake = snapshot.nativeAuthenticated && snapshot.handshakeAgeBucket == 2U;
     const auto baseline = [&] {
         window_ = Window{.generation = generation, .handle = ownedHandle,
             .identity = snapshot.counterIdentity, .rx = snapshot.rxBytes,
-            .tx = snapshot.txBytes, .sampledAt = now};
+            .tx = snapshot.txBytes, .sampledAt = now, .slowRequiresBaseline = freshHandshake,
+            .freshHandshake = freshHandshake};
     };
     if (!window_ || window_->generation != generation || window_->handle != ownedHandle ||
         window_->identity != snapshot.counterIdentity || now <= window_->sampledAt ||
         elapsed(now, window_->sampledAt) > ticks(policy.postOnlineRxStallMaxSampleGap) ||
         snapshot.rxBytes < window_->rx || snapshot.txBytes < window_->tx) {
         baseline();
-        return false;
+        return PeerRxStallEvidence::None;
     }
     auto& window = *window_;
     const auto previousSample = window.sampledAt;
     const auto delta = snapshot.txBytes - window.tx;
     const bool received = snapshot.rxBytes > window.rx;
+    const bool newHandshake = freshHandshake && !window.freshHandshake;
+    window.freshHandshake = freshHandshake;
     window.rx = snapshot.rxBytes;
     window.tx = snapshot.txBytes;
     window.sampledAt = now;
+    if (freshHandshake) window.slowRequiresBaseline = true;
     const auto clearDemand = [&] {
         window.demandSince.reset(); window.lastDemandAt.reset();
         window.qualifiedBytes = 0U; window.qualifiedSamples = 0U;
     };
     if (received) {
         clearDemand();
-        return false;
+        window.slowRequiresBaseline = freshHandshake;
+        window.probeFailureSince.reset();
+        window.probeDemandAt.reset();
+        window.inconclusiveDemandAt.reset();
+        return PeerRxStallEvidence::None;
+    }
+    if (!activeProbeInconclusive || newHandshake) {
+        window.inconclusiveDemandAt.reset();
+    } else {
+        // A peer can be owned with no usable routed probe. Give qualified
+        // payload TX time to receive a reply, even when traffic is sparse.
+        // Idle peers and control-sized packets do not start this window.
+        if (!window.inconclusiveDemandAt && delta >= policy.postOnlineRxStallMinTxDelta)
+            window.inconclusiveDemandAt = now;
+        if (window.inconclusiveDemandAt &&
+            elapsed(now, *window.inconclusiveDemandAt) >= ticks(std::chrono::seconds(4)))
+            return PeerRxStallEvidence::SustainedDemand;
+    }
+    if (failedActiveProbeWithReadyReserve) {
+        if (!window.probeFailureSince || elapsed(now, previousSample) > ticks(std::chrono::seconds(3))) {
+            window.probeFailureSince = now;
+            window.probeDemandAt.reset();
+        } else if (delta != 0U && (!window.probeDemandAt ||
+            elapsed(now, *window.probeDemandAt) > ticks(std::chrono::seconds(5)))) {
+            window.probeDemandAt = now;
+        }
+        // A cached failed probe and TX from before the verdict could be a
+        // recovered transient. Observe further demand, then give the same
+        // peer time to answer. Authenticated control packets advance RX too.
+        if (window.probeDemandAt &&
+            elapsed(now, *window.probeDemandAt) >= ticks(std::chrono::seconds(1)) &&
+            elapsed(now, *window.probeDemandAt) <= ticks(std::chrono::seconds(5)) &&
+            elapsed(now, *window.probeFailureSince) >= ticks(std::chrono::seconds(2))) {
+            return PeerRxStallEvidence::FailedProbe;
+        }
+    } else {
+        window.probeFailureSince.reset();
+        window.probeDemandAt.reset();
+    }
+    if (window.slowRequiresBaseline) {
+        clearDemand();
+        window.slowRequiresBaseline = freshHandshake;
+        return PeerRxStallEvidence::None;
     }
     if (window.lastDemandAt &&
         elapsed(now, *window.lastDemandAt) >= ticks(policy.postOnlineRxStallMaxDemandGap)) {
         clearDemand();
     }
-    if (delta < policy.postOnlineRxStallMinTxDelta) return false;
+    if (delta < policy.postOnlineRxStallMinTxDelta) return PeerRxStallEvidence::None;
     if (!window.demandSince) window.demandSince = previousSample;
     window.lastDemandAt = now;
     const auto maximumBytes = (std::numeric_limits<std::uint64_t>::max)();
@@ -94,7 +141,8 @@ bool PostOnlinePeerRxStall::observe(
         ++window.qualifiedSamples;
     return elapsed(now, *window.demandSince) >= ticks(policy.postOnlineRxStallTimeout) &&
         window.qualifiedBytes >= policy.postOnlineRxStallMinTxBytes &&
-        window.qualifiedSamples >= policy.postOnlineRxStallMinGrowthSamples;
+        window.qualifiedSamples >= policy.postOnlineRxStallMinGrowthSamples
+        ? PeerRxStallEvidence::SustainedDemand : PeerRxStallEvidence::None;
 }
 
 } // namespace devour::failover

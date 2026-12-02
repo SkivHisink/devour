@@ -4,6 +4,7 @@
 
 #include <QDBusConnection>
 
+#include <functional>
 #include <memory>
 
 namespace devour::agent {
@@ -11,7 +12,9 @@ namespace devour::agent {
 class QtLinuxPrivilegedAgentHost final {
 public:
     explicit QtLinuxPrivilegedAgentHost(
-        std::shared_ptr<LinuxPrivilegedAgentService> service);
+        std::shared_ptr<LinuxPrivilegedAgentService> service,
+        std::function<LinuxStartupRecoveryPhase()> startupRecoveryPhase = {},
+        bool previousStartupFailure = false);
     ~QtLinuxPrivilegedAgentHost();
 
     QtLinuxPrivilegedAgentHost(const QtLinuxPrivilegedAgentHost&) = delete;

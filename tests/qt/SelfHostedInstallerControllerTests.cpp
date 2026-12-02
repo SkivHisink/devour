@@ -7,8 +7,6 @@
 #include <QMetaProperty>
 #include <QSignalSpy>
 #include <QUuid>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QtTest>
 
 #include <algorithm>
@@ -42,14 +40,6 @@ profile::SecretBytes secret(const std::string_view value)
 QString existingLink()
 {
     return QStringLiteral("trojan://synthetic-existing-password@old.example:443?sni=old.example#Existing");
-}
-
-client::SelfHostedPreparedServer preparedServer(const client::SelfHostedInstallPlan& plan)
-{
-    client::SelfHostedPreparedServer result{plan.serverId, plan.entryCode, "10.22.0.1", 8462U,
-        {}, plan.ipv4, 51820U, plan.enableDefaultIsolation};
-    result.serverPublicKey.fill(0x41U);
-    return result;
 }
 
 std::string installedLink(const client::SelfHostedInstallPlan& plan,
@@ -207,7 +197,7 @@ public:
         return state_->authenticated;
     }
 
-    client::SelfHostedInstallPreflight preflight(const client::SelfHostedInstallPlan& plan,
+    client::SelfHostedInstallPreflight preflight(const client::SelfHostedInstallPlan&,
         const std::stop_token, const std::chrono::seconds budget) override
     {
         ++state_->preflights;
@@ -215,12 +205,7 @@ public:
         if (!open_ || state_->authentications != 1) state_->sameConnection = false;
         checkBudget(budget, false);
         state_->passwordClearedBeforePreflight = password_ && password_->size() == 0U;
-        auto result = state_->checks;
-        if (plan.mode == client::SelfHostedInstallMode::PreparedWireGuardLan) {
-            result.preparedWireGuardReady = true;
-            result.preparedServer = preparedServer(plan);
-        }
-        return result;
+        return state_->checks;
     }
 
     client::SelfHostedInstallReply install(const client::SelfHostedInstallPlan& plan,
@@ -245,8 +230,6 @@ public:
         if (state_->mode == InstallMode::Throw) throw std::runtime_error("synthetic remote failure");
         client::SelfHostedInstallReply reply;
         reply.completed = state_->mode == InstallMode::Complete;
-        if (plan.mode == client::SelfHostedInstallMode::PreparedWireGuardLan)
-            reply.preparedServer = preparedServer(plan);
         // Reverse the selected protocols so the GUI path also exercises typed
         // matching rather than relying on the order of remote results.
         for (auto it = plan.selections.rbegin(); it != plan.selections.rend(); ++it)
@@ -349,39 +332,6 @@ private slots:
         QCOMPARE(persisted.catalog->size(), std::size_t(3U));
     }
 
-    void preparedModeReturnsPublicDescriptorWithoutImportingSharedKeys()
-    {
-        auto store = std::make_shared<MemoryStore>();
-        auto remote = std::make_shared<RemoteState>();
-        app::KeyPoolController pool(options(store, remote));
-        QVERIFY(pool.available());
-        auto* installer = qobject_cast<app::SelfHostedInstallerController*>(pool.installer());
-        QVERIFY(installer);
-        const auto saves = store->saveCalls;
-        QVERIFY(installer->startPreparedWireGuard(QStringLiteral("203.0.113.10"), 2222,
-            QStringLiteral("root"), QString::fromLatin1(SshPassword.data(),
-                static_cast<qsizetype>(SshPassword.size())), false));
-        QTRY_VERIFY_WITH_TIMEOUT(installer->awaitingHostKey(), 5000);
-        QCOMPARE(remote->authentications.load(), 0);
-        installer->confirmHostKey(true);
-        QTRY_VERIFY_WITH_TIMEOUT(!installer->busy(), 5000);
-        QVERIFY(installer->succeeded());
-        QVERIFY(installer->preparedWireGuardMode());
-        QVERIFY(installer->remoteMayHaveChanged());
-        QCOMPARE(installer->importedKeys(), 0);
-        QCOMPARE(store->saveCalls, saves);
-        QCOMPARE(pool.keys().size(), 0);
-        const auto metadata = QJsonDocument::fromJson(installer->publicServerMetadata().toUtf8()).object();
-        QCOMPARE(metadata.size(), 8);
-        QCOMPARE(metadata.value("controlPort").toInt(), 8462);
-        QCOMPARE(metadata.value("entryCode").toString(), QStringLiteral("own"));
-        QCOMPARE(metadata.value("endpointIpv4").toString(), QStringLiteral("203.0.113.10"));
-        QVERIFY(!installer->publicServerMetadata().contains(QString::fromLatin1(SshPassword.data(),
-            static_cast<qsizetype>(SshPassword.size()))));
-        QVERIFY(!installer->publicServerMetadata().contains(QStringLiteral("private"), Qt::CaseInsensitive));
-        installer->reset();
-        QVERIFY(installer->publicServerMetadata().isEmpty());
-    }
     void firstUseConfirmsSameConnectionAndPublishesAllKeysAfterProtectedSave()
     {
         auto store = std::make_shared<MemoryStore>();

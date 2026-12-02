@@ -15,6 +15,9 @@ public:
     [[nodiscard]] virtual VpnInstanceResult start(
         std::string_view candidateId,
         XrayRealityConfiguration configuration) = 0;
+    [[nodiscard]] virtual VpnInstanceResult startWireGuard(
+        std::string_view, WireGuardConfiguration)
+    { return {.error = VpnAdapterError::BackendUnavailable}; }
     [[nodiscard]] virtual bool supportsStandby() const noexcept { return false; }
     [[nodiscard]] virtual VpnInstanceResult startStandby(
         std::string_view candidateId, XrayRealityConfiguration configuration)
@@ -22,6 +25,15 @@ public:
         (void)candidateId; (void)configuration;
         return {.error = VpnAdapterError::BackendUnavailable};
     }
+    [[nodiscard]] virtual VpnInstanceResult startWireGuardStandby(
+        std::string_view, WireGuardConfiguration)
+    { return {.error = VpnAdapterError::BackendUnavailable}; }
+    [[nodiscard]] virtual VpnInstanceResult startHysteria2(
+        std::string_view, Hysteria2Configuration, bool)
+    { return {.error = VpnAdapterError::BackendUnavailable}; }
+    [[nodiscard]] virtual VpnInstanceResult startAmneziaWireGuard(
+        std::string_view, AmneziaWireGuardConfiguration, bool)
+    { return {.error = VpnAdapterError::BackendUnavailable}; }
     [[nodiscard]] virtual VpnAdapterResult armStandbyReadiness(
         VpnInstanceHandle handle, const VpnStandbyProbeContext& context) noexcept
     {

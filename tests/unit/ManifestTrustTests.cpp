@@ -626,6 +626,19 @@ void schema2CanonicalPayloadMatchesIndependentFixture()
         "schema-2 canonical payload drifted from the independent fixture");
 }
 
+void signedDescriptionIsAuthenticatedBeforeExposure()
+{
+    auto document = schema2Document();
+    document["candidates"][0]["description"] = {{"en", "Google via EU"}, {"ja", "\xe6\x97\xa5\xf0\x9f\x8c\x8f"}};
+    const auto signedDocument = signManifest(document);
+    TestContext context;
+    expect(context.accept(signedDocument).accepted(), "description-bearing manifest failed signature verification");
+
+    auto tampered = Json::parse(signedDocument);
+    tampered["candidates"][0]["description"]["ja"] = "Changed";
+    expectRejectedBeforeVersionStore(tampered.dump(), ManifestError::BadSignature);
+}
+
 void badSignatureIsRejected()
 {
     Json document = loadGoldenJson();
@@ -1229,6 +1242,7 @@ int main()
         {"probe policy tokens exactly mapped", probePolicyTokensAreExactlyMapped},
         {"canonical payload matches independent fixture", canonicalPayloadMatchesIndependentFixture},
         {"schema-2 canonical payload matches independent fixture", schema2CanonicalPayloadMatchesIndependentFixture},
+        {"signed description is authenticated", signedDescriptionIsAuthenticatedBeforeExposure},
         {"bad signature rejected", badSignatureIsRejected},
         {"unsupported signature metadata rejected", unsupportedSignatureMetadataIsRejected},
         {"unknown signing key rejected", unknownSigningKeyIsRejected},

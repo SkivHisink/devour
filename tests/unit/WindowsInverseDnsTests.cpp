@@ -318,6 +318,112 @@ void nativeShapedEdnsAnswersAreAcceptedAndSanitized()
     expect(rcode(answer) == 0U && published && answer[7] == 2U && answer[11] == 0U,
         "native EDNS OPT shape refused or leaked unguarded Additional data");
 }
+void routingAnswersPublishOriginalNameAndSanitizeRecords()
+{
+    auto backend = std::make_shared<Backend>();
+    std::string publishedName;
+    std::vector<WireGuardIpPrefix> publishedHosts;
+    unsigned publications = 0U;
+    bool allow = false;
+    WindowsInverseDnsController controller(backend, {}, {}, [&](const auto name, const auto hosts, auto, auto) {
+        if (hosts.empty()) return true;
+        ++publications;
+        publishedName = name;
+        publishedHosts.clear();
+        for (const auto& host : hosts) publishedHosts.push_back(host.prefix);
+        return allow;
+    });
+    const auto now = WindowsInverseDnsTime{};
+    expect(controller.setRoutingRules(), "routing rules DNS mode refused");
+    const auto request = query("Original.Unrelated.test");
+    expect(controller.answer(request, now).empty() && backend->calls == 0U,
+        "root DNS forwarded a query without an admitted tunnel");
+    controller.setNetwork(network());
+    backend->action = [](auto q, bool) {
+        if (queryName(q) == "edge.other.test") return address(q, 30U, 24U);
+        auto out = base(q);
+        Bytes alias; name(alias, "edge.other.test");
+        record(out, queryName(q), 5U, 50U, alias);
+        out[11] = 2U;
+        record(out, "edge.other.test", 1U, 20U, {192U, 0U, 2U, 11U});
+        record(out, "unrelated.other.test", 1U, 20U, {192U, 0U, 2U, 12U});
+        return out;
+    };
+    expect(rcode(controller.answer(request, now)) == 2U && publications == 1U &&
+        controller.lastDiagnostic().reason == WindowsInverseDnsReason::PublicationFailure,
+        "an unpublished routing answer escaped");
+    allow = true;
+    const auto response = controller.answer(request, now);
+    expect(rcode(response) == 0U && response[7] == 2U && response[9] == 0U && response[11] == 0U &&
+        publications == 2U && publishedName == "original.unrelated.test" && publishedHosts.size() == 1U &&
+        publishedHosts.front().prefixLength == 32U && publishedHosts.front().address.bytes[3] == 24U &&
+        backend->hosts.back() == "edge.other.test",
+        "routing answer lost the original name, skipped CNAME verification, or exposed additional addresses");
+
+    backend->action = [](auto q, bool) { return address(q); };
+    const auto v6 = controller.answer(query("other.test", 28U), now);
+    expect(rcode(v6) == 0U && v6[7] == 1U && publications == 3U && publishedHosts.size() == 1U &&
+        publishedHosts.front().prefixLength == 128U, "IPv6 answer skipped routing publication");
+    const auto exchanges = backend->calls;
+    controller.refresh(now + std::chrono::hours(1));
+    expect(backend->calls == exchanges && publications == 3U, "routing DNS made an unobserved background request");
+    expect(controller.setDomains({"example.test"}) &&
+        rcode(controller.answer(query("other.test"), now)) == 5U,
+        "switch from routing mode left catch-all admission enabled");
+}
+void routingDnsForwardsNonAddressRecordsAndObservesHints()
+{
+    const auto backend = std::make_shared<Backend>();
+    std::vector<WireGuardIpPrefix> published;
+    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto) {
+        published.clear();
+        for (const auto& host : hosts) published.push_back(host.prefix);
+        return true;
+    });
+    expect(controller.setRoutingRules(), "routing DNS setup");
+    controller.setNetwork(network());
+    const auto now = WindowsInverseDnsTime{};
+    const auto verify = [&](std::uint16_t type, const Bytes& data) {
+        backend->action = [&](auto q, bool) {
+            auto reply = base(q);
+            record(reply, queryName(q), type, 30U, data);
+            return reply;
+        };
+        const auto request = query("service.test", type);
+        const auto reply = controller.answer(request, now);
+        expect(rcode(reply) == 0U && reply[7] == 1U &&
+            std::ranges::equal(std::span(reply).last(data.size()), data),
+            "routing rules did not forward a non-address record");
+    };
+    verify(16U, {3U, 't', 'x', 't'});
+    Bytes target; name(target, "target.test");
+    verify(12U, target);
+    Bytes mx; put(mx, 10U); mx.insert(mx.end(), target.begin(), target.end());
+    verify(15U, mx);
+    Bytes srv; put(srv, 0U); put(srv, 10U); put(srv, 443U);
+    srv.insert(srv.end(), target.begin(), target.end());
+    verify(33U, srv);
+    Bytes hints{0U, 1U, 0U, 0U, 4U, 0U, 4U, 192U, 0U, 2U, 64U,
+        0U, 6U, 0U, 16U, 0x20U, 0x01U, 0x0dU, 0xb8U};
+    hints.resize(hints.size() + 12U, 0U);
+    hints.back() = 65U;
+    Bytes aliasMode;
+    put(aliasMode, 0U);
+    aliasMode.insert(aliasMode.end(), target.begin(), target.end());
+    put(aliasMode, 4U); put(aliasMode, 4U);
+    aliasMode.insert(aliasMode.end(), {192U, 0U, 2U, 65U});
+    for (const auto type : {64U, 65U}) {
+        published.clear();
+        verify(type, hints);
+        expect(published.size() == 2U && published.front().address.bytes[3] == 64U &&
+            published.back().prefixLength == 128U && published.back().address.bytes.back() == 65U,
+            "routing policy did not observe both service binding address hint families");
+        published.clear();
+        verify(type, aliasMode);
+        expect(published.size() == 1U && published.front().address.bytes[3] == 65U,
+            "routing policy did not observe an AliasMode address hint");
+    }
+}
 #ifdef _WIN32
 void nativeLifecycleCleansMarkedRulesForBothDirectionsAndRetriesReload()
 {
@@ -398,17 +504,146 @@ void admittedNativeStartCannotUndoNewerStop()
         expect(service.stopAndDisarm() && ownedRules == 0U, "final Stop left DNS authority");
     }
 }
+void routingListenerStartsAndStopsWithoutPublishing()
+{
+    unsigned updates = 0U;
+    const WindowsInverseDnsService::Operations operations{.updateRules = [&](const auto& domains) {
+        ++updates;
+        return domains.empty();
+    }};
+    WindowsInverseDnsService service(std::make_shared<Backend>(), {}, operations,
+        [](const auto, const auto&, auto, auto) { return true; });
+    for (unsigned cycle = 0U; cycle < 6U; ++cycle) {
+        service.setNetwork(network());
+        expect(static_cast<bool>(service.startRoutingRules()), "routing listener did not restart after Stop");
+        expect(service.stopRoutingRules() && updates == 0U, "routing listener touched NRPT directly");
+    }
+    service.interruptAnswers();
+    const auto stopped = service.startRoutingRules();
+    expect(!stopped && stopped.stage == WindowsInverseDnsStartStage::Interrupted && stopped.error != 0U,
+        "listener start while explicitly interrupted lacked a typed failure");
+}
+
+void routingWatchdogRestoresAndRearms()
+{
+    WindowsRoutingDnsWatchdog watchdog;
+    unsigned publishes = 0U, restores = 0U, retires = 0U;
+    bool healthy = false, loopback = false, canRestore = true;
+    const WindowsRoutingDnsWatchdog::Operations operations{
+        [&] { ++restores; if (canRestore) loopback = false; return canRestore; }, [] { return true; },
+        [&] { return healthy; }, [&] { ++publishes; loopback = true; return true; }, [&] { ++retires; }};
+    const auto t = WindowsInverseDnsTime{};
+    watchdog.poll(t, operations);
+    expect(!loopback && !watchdog.active() && publishes == 0U && restores == 1U && retires == 1U,
+        "failed self-test put loopback on the DNS path");
+    healthy = true;
+    watchdog.poll(t + std::chrono::seconds(3), operations);
+    expect(loopback && watchdog.active() && publishes == 1U, "successful proof did not publish DNS");
+    healthy = false;
+    canRestore = false;
+    watchdog.poll(t + std::chrono::seconds(6), operations);
+    expect(!watchdog.active() && watchdog.needsRestore() && retires == 1U,
+        "watchdog closed the listener before withdrawing loopback");
+    canRestore = true;
+    watchdog.poll(t + std::chrono::seconds(9), operations);
+    expect(!loopback && !watchdog.active() && !watchdog.needsRestore() && retires >= 2U,
+        "watchdog did not restore profile DNS after the stalled resolver");
+    healthy = true;
+    watchdog.poll(t + std::chrono::seconds(12), operations);
+    expect(loopback && watchdog.active() && publishes == 2U, "healthy routing DNS did not re-arm");
+}
 #endif
+
+void firstRoutingQueryAndLanTraffic()
+{
+    auto backend = std::make_shared<Backend>();
+    unsigned publications = 0U;
+    bool lanAddressCanBeDirect = true;
+    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto) {
+        ++publications;
+        if (publications == 3U) lanAddressCanBeDirect = hosts.front().allowDirect;
+        return true;
+    });
+    expect(controller.setRoutingRules(), "routing mode setup failed");
+    const auto now = WindowsInverseDnsTime{};
+    const auto probe = windowsInverseDnsHealthQuery(10U);
+    expect(controller.answer(probe, now).empty() && backend->calls == 0U &&
+        controller.lastDiagnostic().reason == WindowsInverseDnsReason::NoNetwork,
+        "first query before binding returned a cacheable refusal or forwarded");
+    controller.setNetwork(network());
+    expect(windowsInverseDnsHealthAnswer(probe, controller.answer(probe, now)) && publications == 1U,
+        "normal UDP traffic stopped after first NoNetwork outcome");
+    expect(windowsInverseDnsHealthAnswer(probe, controller.answer(probe, now, true)) && backend->tcpCalls == 1U,
+        "TCP proof did not traverse real upstream TCP");
+    expect(!windowsInverseDnsHealthAnswer(probe, base(probe, 0U, 3U)), "negative answer admitted the listener");
+    const auto policyBlock = base(probe, 0U, 3U);
+    expect(windowsInverseDnsHealthAnswer(probe, policyBlock, true) &&
+        !windowsInverseDnsHealthAnswer(windowsInverseDnsHealthQuery(11U), policyBlock, true) &&
+        !windowsInverseDnsHealthAnswer(probe, base(probe, 0U, 2U), true),
+        "blocked probe name did not require a matching local NXDOMAIN");
+
+    WindowsInverseDnsNetwork lan{18U, {{.bytes = {192U, 168U, 77U, 3U}}, {.bytes = {192U, 168U, 77U, 8U}}},
+        70U, {{.bytes = {192U, 168U, 77U, 140U}}}};
+    controller.setLanNamespace(WindowsInverseDnsLanNamespace{lan,
+        {"example.local", "_msdcs.example.local", "77.168.192.in-addr.arpa"}});
+    backend->action = [](auto q, bool) {
+        auto response = base(q);
+        Bytes target; put(target, 0U); put(target, 100U); put(target, 389U); name(target, "dc1.example.local");
+        record(response, queryName(q), 33U, 30U, target);
+        return response;
+    };
+    const auto srv = query("_ldap._tcp.dc._msdcs.example.local", 33U);
+    expect(controller.answer(srv, now) == backend->action(srv, false) && backend->seen == lan && publications == 2U,
+        "LAN SRV was filtered or projected as an ordinary routing rule");
+    backend->action = [](auto q, bool) { return address(q); };
+    expect(rcode(controller.answer(query("manager.example.local"), now)) == 0U &&
+        backend->seen == lan && publications == 3U && !lanAddressCanBeDirect,
+        "overlapping routing domain overrode corporate DNS ownership");
+    backend->action = [](auto q, bool) { return base(q, 0U, 3U); };
+    const auto before = backend->calls;
+    expect(rcode(controller.answer(query("example.local.invalid"), now)) == 3U && backend->seen == network() &&
+        backend->calls == before + 1U, "public NXDOMAIN retried on LAN DNS");
+}
+void firefoxCanaryUsesLocalNegativeAnswerOnlyInRoutingMode()
+{
+    auto backend = std::make_shared<Backend>();
+    unsigned publications = 0U;
+    WindowsInverseDnsController controller(backend, [](const auto&) { return true; }, {},
+        [&](auto, const auto&, auto, auto) { ++publications; return true; });
+    const auto now = WindowsInverseDnsTime{};
+    controller.setNetwork(network());
+    expect(controller.setRoutingRules(), "routing rules DNS mode refused");
+    const auto checkCanary = [&](const Bytes& request, bool tcp) {
+        expect(controller.answer(request, now, tcp) == base(request, 0U, 3U),
+            "routing rules DNS did not return canary NXDOMAIN with the original question");
+    };
+    checkCanary(query("Use-Application-DNS.Net"), false);
+    checkCanary(query("use-application-dns.net", 28U), true);
+    checkCanary(query("use-application-dns.net", 65U), false);
+    expect(backend->calls == 0U && publications == 0U, "canary escaped into upstream DNS or WFP publication");
+
+    expect(rcode(controller.answer(query("sub.use-application-dns.net"), now)) == 0U && backend->calls == 1U,
+        "canary must match the exact domain only");
+    expect(controller.setDomains({"use-application-dns.net"}), "split DNS setup failed");
+    expect(rcode(controller.answer(query("use-application-dns.net"), now)) == 0U && backend->calls == 2U,
+        "ordinary split DNS applied the routing rules canary");
+}
 } // namespace
 int main()
 {
     try {
+        firefoxCanaryUsesLocalNegativeAnswerOnlyInRoutingMode();
         lifecycleAndTtl(); errorsAndFallback(); cname(); negativeTtlAndCapacity(); additionalAddresses(); primesBothFamilies(); bindingIdentityAndDomainLimit();
         excludedDomainsPublishEveryActualAnswerBeforeReturning();
         numericDiagnosticsIdentifyEveryGateAndRemainBounded(); nativeShapedEdnsAnswersAreAcceptedAndSanitized();
+        routingDnsForwardsNonAddressRecordsAndObservesHints();
+        routingAnswersPublishOriginalNameAndSanitizeRecords();
+        firstRoutingQueryAndLanTraffic();
 #ifdef _WIN32
         nativeLifecycleCleansMarkedRulesForBothDirectionsAndRetriesReload();
         admittedNativeStartCannotUndoNewerStop();
+        routingListenerStartsAndStopsWithoutPublishing();
+        routingWatchdogRestoresAndRearms();
 #endif
         std::cout << "[PASS] inverse DNS: suffix/IPv4/IPv6/order/TTL/down/reconnect/NXDOMAIN/SOA/CNAME/TCP/errors/capacity\n"; return 0;
     } catch (const std::exception& error) { std::cerr << "[FAIL] " << error.what() << '\n'; return 1; }

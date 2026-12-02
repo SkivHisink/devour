@@ -4,8 +4,11 @@
 // `sudo devour-cli ...` runs as the invoking user, so it is this rule that lets
 // it connect over SSH. Everyone else keeps the .policy defaults.
 polkit.addRule(function (action, subject) {
-    if (action.id.indexOf("app.devour.client.agent.") === 0 &&
-        (subject.isInGroup("sudo") || subject.isInGroup("wheel") || subject.isInGroup("admin"))) {
+    if ((action.id === "app.devour.client.agent.stage-profile" ||
+         action.id === "app.devour.client.agent.connect" ||
+         action.id === "app.devour.client.agent.disconnect" ||
+         action.id === "app.devour.client.agent.manage-other-owner") &&
+        (subject.user === "root" || subject.isInGroup("sudo") || subject.isInGroup("wheel") || subject.isInGroup("admin"))) {
         return polkit.Result.YES;
     }
     return polkit.Result.NOT_HANDLED;

@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxSystemBusAgentClient.h"
+#include "agent/linux/LinuxNetworkRestoreReceipt.h"
 
 #include <openssl/crypto.h>
 
@@ -8,12 +9,28 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace devour::agent {
 namespace {
 
 constexpr std::size_t MaximumBusNameBytes = 255U;
+
+// The held process shares Qt's system-bus connection across its Connect
+// and Stop clients, including while the Connect handler is stalled.
+struct HeldConnectAdmission {
+    std::mutex mutex;
+    std::string requestId;
+    std::string nonce;
+};
+HeldConnectAdmission heldConnectAdmission;
+
+[[nodiscard]] bool isStartupRecoveryStatus(const LocalAgentSessionError error, const std::string_view code)
+{
+    return (error == LocalAgentSessionError::RecoveryFailure && code == LinuxStartupRecoveryFailedCode) ||
+        (error == LocalAgentSessionError::RecoveryRequired && code == LinuxStartupRecoveryPendingCode);
+}
 
 void clearWireBytes(LocalAgentWireBytes& bytes) noexcept
 {
@@ -248,7 +265,8 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::connectSession(
         auto context = requestContext(std::move(idempotencyKey));
         const std::string requestId = context.requestId;
         auto response = call(
-            encodeConnectSessionRequest(context, selection), requestId);
+            encodeConnectSessionRequest(context, selection), requestId,
+            std::chrono::milliseconds::max(), false, true, true);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }
@@ -280,7 +298,8 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::connectSession(
         auto context = requestContext(std::move(idempotencyKey));
         const std::string requestId = context.requestId;
         auto response = call(
-            encodeConnectSessionRequest(context, selection, policy), requestId);
+            encodeConnectSessionRequest(context, selection, policy), requestId,
+            std::chrono::milliseconds::max(), false, true, true);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }
@@ -319,11 +338,13 @@ ProtectionSnapshot LinuxSystemBusAgentClient::protectionStatusForOwnerRelease()
     try {
         auto context = requestContext({});
         const std::string requestId = context.requestId;
-        auto response = call(encodeProtectionStatusRequest(context, true), requestId);
+        auto response = call(encodeProtectionStatusRequest(context, true), requestId, LinuxOwnerReleaseExchange, false, true);
         // Only the pinned agent's own refusal counts; a lost reply never
         // selects the legacy lane.
         ownerReleaseStatusCapabilityRefused_ = response.has_value() &&
-            response->error == LocalAgentError::CapabilityUnavailable;
+            (response->error == LocalAgentError::CapabilityUnavailable ||
+                (response->session && isStartupRecoveryStatus(response->session->sessionError,
+                    response->session->adapterErrorCode)));
         if (!response.has_value() || response->error != LocalAgentError::None ||
             !response->protection.has_value()) {
             return {};
@@ -338,17 +359,61 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::disconnectSession(
     std::string idempotencyKey)
 {
     try {
+        if (linuxHeldConnectProcess.load(std::memory_order_acquire)) {
+            for (const auto prefix : {LinuxDisconnectKeyPrefix, LinuxExplicitRecoveryDisconnectKeyPrefix}) {
+                if (idempotencyKey.starts_with(prefix)) {
+                    idempotencyKey.replace(0U, prefix.size(), LinuxHeldDisconnectKeyPrefix);
+                    break;
+                }
+            }
+        }
+        const bool ownerRelease = idempotencyKey.starts_with(LinuxOwnerDisconnectKeyPrefix);
+        const bool explicitRecoveryRetry = ownerRelease || idempotencyKey.starts_with(LinuxExplicitRecoveryDisconnectKeyPrefix);
         auto context = requestContext(std::move(idempotencyKey));
         const std::string requestId = context.requestId;
+        if (ownerRelease) {
+            if (ownerReleaseOperation_ != requestId) {
+                const std::scoped_lock lock(heldConnectAdmission.mutex);
+                ownerReleaseOperation_ = requestId;
+                ownerReleaseConnectRequest_ = heldConnectAdmission.requestId;
+                ownerReleaseAdmission_ = heldConnectAdmission.nonce;
+            }
+            if (!ownerReleaseConnectRequest_.empty()) {
+                if (const auto peer = acceptedPeer()) {
+                    auto nonce = connectAdmission(*peer, ownerReleaseConnectRequest_);
+                    if (!nonce.empty()) {
+                        ownerReleaseAdmission_ = std::move(nonce);
+                        ownerReleaseConnectRequest_.clear();
+                    }
+                }
+            }
+            if (!ownerReleaseAdmission_.empty()) context.idempotencyKey += ':' + ownerReleaseAdmission_;
+        }
+        std::optional<LinuxSystemBusPeerIdentity> respondingPeer;
         auto response = call(
-            encodeDisconnectSessionRequest(context), requestId);
+            encodeDisconnectSessionRequest(context), requestId, std::chrono::milliseconds::max(), ownerRelease, true,
+            false, &respondingPeer);
         if (!response.has_value()) {
+            if (ownerRelease && !ownerReleaseAdmission_.empty() && lastError_ == LinuxSystemBusAgentClientError::CallFailure) {
+                // Independent PolicyKit authorization can release an idle
+                // guard after ordinary teardown revoked this admission. The
+                // backend refuses this operation while native work is owned.
+                const auto idle = releaseProtection("release-protection:" + requestId);
+                if (idle.succeeded() && idle.state == LocalAgentConnectionState::Disconnected &&
+                    !idle.selection && idle.adapterErrorCode.empty()) return idle;
+            }
             return {.error = LocalAgentError::Unavailable};
         }
-        if (response->error != LocalAgentError::None ||
-            !response->session.has_value()) {
+        if (response->error != LocalAgentError::None) {
             return {.error = response->error};
         }
+        if (!response->session) {
+            lastError_ = LinuxSystemBusAgentClientError::InvalidResponse;
+            return {.error = LocalAgentError::InvalidRequest};
+        }
+        if (explicitRecoveryRetry && isStartupRecoveryStatus(response->session->sessionError, response->session->adapterErrorCode) &&
+            (!ownerRelease || response->session->adapterErrorCode == LinuxStartupRecoveryFailedCode))
+            return retryStartupRecovery(context, *response->session, std::move(respondingPeer), ownerRelease);
         return std::move(*response->session);
     } catch (...) {
         return {.error = LocalAgentError::Unavailable};
@@ -361,13 +426,16 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::sessionStatus()
         auto context = requestContext({});
         const std::string requestId = context.requestId;
         auto response = call(
-            encodeSessionStatusRequest(context), requestId);
+            encodeSessionStatusRequest(context), requestId, std::chrono::milliseconds::max(), false, true);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }
-        if (response->error != LocalAgentError::None ||
-            !response->session.has_value()) {
+        if (response->error != LocalAgentError::None) {
             return {.error = response->error};
+        }
+        if (!response->session) {
+            lastError_ = LinuxSystemBusAgentClientError::InvalidResponse;
+            return {.error = LocalAgentError::InvalidRequest};
         }
         return std::move(*response->session);
     } catch (...) {
@@ -381,7 +449,7 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::releaseProtection(
     try {
         auto context = requestContext(std::move(idempotencyKey));
         const std::string requestId = context.requestId;
-        auto response = call(encodeReleaseProtectionRequest(context), requestId);
+        auto response = call(encodeReleaseProtectionRequest(context), requestId, std::chrono::milliseconds::max(), false, true);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }
@@ -396,6 +464,59 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::releaseProtection(
     } catch (...) {
         return {.error = LocalAgentError::Unavailable};
     }
+}
+
+LinuxExplicitStopResult LinuxSystemBusAgentClient::stopAndRestoreNetwork(const std::string& operationId)
+{
+    if (linuxHeldConnectProcess.load(std::memory_order_acquire)) return {};
+    LinuxExplicitStopResult result;
+    const auto native = [&] {
+        struct RestoreDeadline {
+            LinuxAgentClock::time_point previous;
+            ~RestoreDeadline() { linuxOwnerReleaseDeadline = previous; }
+        } restore{linuxOwnerReleaseDeadline};
+        linuxOwnerReleaseDeadline = (std::min)(restore.previous, LinuxAgentClock::now() + LinuxExplicitStopNativeBudget);
+        const auto clean = [](const LocalAgentSessionResult& value) {
+            return value.succeeded() && value.adapterErrorCode.empty() &&
+                value.state == LocalAgentConnectionState::Disconnected && !value.selection;
+        };
+        result.stage = 1U;
+        result.session = disconnectSession(std::string(LinuxExplicitRecoveryDisconnectKeyPrefix) + operationId);
+        if (!clean(result.session)) return false;
+        result.stage = 2U;
+        result.session = releaseProtection("release-protection:" + operationId);
+        if (!clean(result.session)) return false;
+        result.stage = 3U;
+        result.session = sessionStatus();
+        return clean(result.session);
+    };
+    result.confirmed = native();
+    if (!result.confirmed) {
+        result.stage = 5U;
+        result.restore = restoreNetwork();
+        result.confirmed = result.restore->status == LinuxNetworkRestoreStatus::Restored;
+        if (result.confirmed) result.session = {};
+    }
+    return result;
+}
+
+LinuxNetworkRestoreResult LinuxSystemBusAgentClient::restoreNetwork()
+{
+    try {
+        // Only the explicit Stop/Restore lane can activate the separate unit.
+        if (linuxHeldConnectProcess.load(std::memory_order_acquire) ||
+            !transport_->activateNetworkRestore(LinuxNetworkRestoreActivationWait)) return {};
+        const auto peer = acceptedPeer(LinuxNetworkRestoreService);
+        if (!peer) return {};
+        const auto id = requestIds_.nextUuid();
+        const LocalAgentWireBytes request(id.begin(), id.end());
+        const auto reply = transport_->invoke(*peer, LinuxNetworkRestorePath, LinuxNetworkRestoreService,
+            LinuxNetworkRestoreMethod, request, LinuxNetworkRestoreCallWait);
+        if (!reply || reply->empty() || acceptedPeer(LinuxNetworkRestoreService) != peer) return {};
+        return decodeLinuxNetworkRestoreReply({reinterpret_cast<const char*>(reply->data()), reply->size()});
+    } catch (...) {
+    }
+    return {};
 }
 
 LocalAgentHealthResult LinuxSystemBusAgentClient::sessionHealth()
@@ -438,7 +559,10 @@ LocalAgentTunnelRouteResult LinuxSystemBusAgentClient::tunnelRoute()
 std::optional<LocalAgentWireResponse>
 LinuxSystemBusAgentClient::call(
     LocalAgentWireBytes frame,
-    const std::string& requestId)
+    const std::string& requestId,
+    const std::chrono::milliseconds maximumWait, const bool ownerRelease,
+    const bool reportStartupRecovery, const bool connect,
+    std::optional<LinuxSystemBusPeerIdentity>* const respondingPeer)
 {
     lastError_ = LinuxSystemBusAgentClientError::None;
     lastIdentityFailure_ = LinuxAgentIdentityFailure::None;
@@ -447,10 +571,24 @@ LinuxSystemBusAgentClient::call(
         clearWireBytes(frame);
         return std::nullopt;
     }
-    const auto peer = acceptedPeer();
+    const auto exchangeTimeout = [&] {
+        const auto ordinaryTimeout = (std::min)(configuration_.requestTimeout, maximumWait);
+        if (linuxOwnerReleaseDeadline == LinuxAgentClock::time_point::max()) return ordinaryTimeout;
+        const auto scopedTimeout = maximumWait == std::chrono::milliseconds::max() &&
+            (ownerRelease || linuxHeldConnectProcess.load(std::memory_order_acquire))
+            ? (std::min)(ordinaryTimeout, LinuxOwnerReleaseExchange) : ordinaryTimeout;
+        return (std::min)({scopedTimeout,
+            std::chrono::ceil<std::chrono::milliseconds>(linuxOwnerReleaseDeadline - LinuxAgentClock::now())});
+    };
+    const auto peer = linuxAgentCallCancelled() ? std::nullopt : acceptedPeer();
     if (!peer.has_value()) {
         clearWireBytes(frame);
         return std::nullopt;
+    }
+    const bool trackAdmission = connect && linuxHeldConnectProcess.load(std::memory_order_acquire);
+    if (trackAdmission) {
+        const std::scoped_lock lock(heldConnectAdmission.mutex);
+        heldConnectAdmission.requestId = requestId;
     }
     auto responseFrame = transport_->invoke(
         *peer,
@@ -458,7 +596,7 @@ LinuxSystemBusAgentClient::call(
         configuration_.interfaceName,
         std::string(LinuxAgentExchangeMethod),
         frame,
-        configuration_.requestTimeout);
+        exchangeTimeout());
     clearWireBytes(frame);
     if (!responseFrame.has_value()) {
         lastError_ = LinuxSystemBusAgentClientError::CallFailure;
@@ -478,6 +616,27 @@ LinuxSystemBusAgentClient::call(
         lastError_ = LinuxSystemBusAgentClientError::MismatchedResponse;
         return std::nullopt;
     }
+    if (respondingPeer) *respondingPeer = peer;
+    if (decoded.value->health && !decoded.value->health->snapshot &&
+        isStartupRecoveryStatus(decoded.value->health->sessionError, decoded.value->health->adapterErrorCode)) {
+        // The pinned peer can report a stateless refusal when its normal
+        // acknowledgement lane cannot run.
+        if (reportStartupRecovery)
+            return LocalAgentWireResponse{.requestId = requestId, .session = LocalAgentSessionResult{
+                .sessionError = decoded.value->health->sessionError,
+                .adapterErrorCode = std::move(decoded.value->health->adapterErrorCode),
+                .state = LocalAgentConnectionState::CleanupRequired}};
+        return LocalAgentWireResponse{.requestId = requestId, .error = LocalAgentError::Unavailable};
+    }
+    if (!ownerRelease && linuxAgentReplyIsStateless(*decoded.value))
+        return std::move(*decoded.value);
+    if (trackAdmission && decoded.value->session && decoded.value->session->succeeded()) {
+        auto nonce = connectAdmission(*peer, requestId);
+        if (!nonce.empty()) {
+            const std::scoped_lock lock(heldConnectAdmission.mutex);
+            if (heldConnectAdmission.requestId == requestId) heldConnectAdmission.nonce = std::move(nonce);
+        }
+    }
 
     auto acknowledgement = encodeResponseAcknowledgement(requestId);
     auto receiptFrame = transport_->invoke(
@@ -486,7 +645,7 @@ LinuxSystemBusAgentClient::call(
         configuration_.interfaceName,
         std::string(LinuxAgentAcknowledgeMethod),
         acknowledgement,
-        configuration_.requestTimeout);
+        exchangeTimeout());
     clearWireBytes(acknowledgement);
     if (!receiptFrame.has_value()) {
         lastError_ =
@@ -495,6 +654,21 @@ LinuxSystemBusAgentClient::call(
     }
     if (!peerStillAccepted(*peer)) {
         clearWireBytes(*receiptFrame);
+        return std::nullopt;
+    }
+    if (ownerRelease) {
+        auto snapshot = decodeLocalAgentResponse(*receiptFrame);
+        clearWireBytes(*receiptFrame);
+        if (snapshot.decoded() && snapshot.value->requestId == requestId) {
+            if (snapshot.value->session) return std::move(*snapshot.value);
+            if (snapshot.value->health && !snapshot.value->health->snapshot &&
+                snapshot.value->health->sessionError == LocalAgentSessionError::RecoveryRequired)
+                return LocalAgentWireResponse{.requestId = requestId, .session = LocalAgentSessionResult{
+                    .sessionError = LocalAgentSessionError::RecoveryRequired,
+                    .adapterErrorCode = std::move(snapshot.value->health->adapterErrorCode),
+                    .state = LocalAgentConnectionState::CleanupRequired}};
+        }
+        lastError_ = LinuxSystemBusAgentClientError::AcknowledgementFailure;
         return std::nullopt;
     }
     const auto receipt =
@@ -508,15 +682,69 @@ LinuxSystemBusAgentClient::call(
     return std::move(*decoded.value);
 }
 
+std::string LinuxSystemBusAgentClient::connectAdmission(const LinuxSystemBusPeerIdentity& peer,
+    const std::string& requestId)
+{
+    const LocalAgentWireBytes frame(requestId.begin(), requestId.end());
+    const auto reply = transport_->invoke(peer, configuration_.objectPath, configuration_.interfaceName,
+        std::string(LinuxConnectAdmissionMethod), frame, LinuxOwnerReleaseExchange);
+    if (!reply || reply->size() != LinuxAdmissionNonceBytes ||
+        !std::ranges::all_of(*reply, [](const std::uint8_t digit) {
+            return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+        }) || !peerStillAccepted(peer)) return {};
+    return std::string(reply->begin(), reply->end());
+}
+
+LocalAgentSessionResult LinuxSystemBusAgentClient::retryStartupRecovery(const LocalAgentRequestContext& context,
+    const LocalAgentSessionResult& failure, std::optional<LinuxSystemBusPeerIdentity> respondingPeer, const bool ownerRelease)
+{
+    struct RestoreDeadline {
+        LinuxAgentClock::time_point previous;
+        ~RestoreDeadline() { linuxOwnerReleaseDeadline = previous; }
+    } restore{linuxOwnerReleaseDeadline};
+    linuxOwnerReleaseDeadline = (std::min)(restore.previous, LinuxAgentClock::now() + LinuxStartupRecoveryRetryWait);
+    auto status = failure;
+    std::optional<LinuxSystemBusPeerIdentity> predecessor;
+    while (!linuxAgentCallCancelled()) {
+        if (status.adapterErrorCode == LinuxStartupRecoveryFailedCode && respondingPeer && !predecessor) {
+            predecessor = std::move(respondingPeer);
+            auto retry = requestContext(context.idempotencyKey);
+            retry.requestId = context.requestId;
+            const auto reply = transport_->invoke(*predecessor, configuration_.objectPath, configuration_.interfaceName,
+                std::string(LinuxRetryStartupRecoveryMethod), encodeDisconnectSessionRequest(retry), LinuxAuthorizedExchange);
+            if (reply == LocalAgentWireBytes{'0'} && peerStillAccepted(*predecessor))
+                return {.error = LocalAgentError::AuthenticationRequired};
+            // The reply can be lost to automatic or authorized retirement.
+            // The superseded generation cannot supply this Stop's outcome.
+            status = {.error = LocalAgentError::Unavailable};
+        }
+        std::this_thread::sleep_until((std::min)(linuxOwnerReleaseDeadline, LinuxAgentClock::now() + LinuxOwnerLossPoll));
+        const auto replacement = acceptedPeer();
+        if (!replacement || (predecessor && *replacement == *predecessor)) continue;
+        auto disconnect = requestContext(context.idempotencyKey);
+        disconnect.requestId = context.requestId;
+        respondingPeer.reset();
+        const auto response = call(encodeDisconnectSessionRequest(disconnect), disconnect.requestId,
+            LinuxAuthorizedExchange, ownerRelease, true, false, &respondingPeer);
+        if (response && response->session && (!predecessor || respondingPeer != predecessor)) {
+            status = *response->session;
+            if (status.adapterErrorCode == LinuxStartupRecoveryPendingCode) continue;
+            if (status.adapterErrorCode != LinuxStartupRecoveryFailedCode || predecessor) return status;
+        }
+        if (response && response->error != LocalAgentError::None) return {.error = response->error};
+    }
+    return status;
+}
+
 std::optional<LinuxSystemBusPeerIdentity>
-LinuxSystemBusAgentClient::acceptedPeer()
+LinuxSystemBusAgentClient::acceptedPeer(const std::string& serviceName)
 {
     if (!transport_->connected()) {
         lastError_ = LinuxSystemBusAgentClientError::BusUnavailable;
         lastIdentityFailure_ = LinuxAgentIdentityFailure::BusUnavailable;
         return std::nullopt;
     }
-    auto resolved = transport_->resolvePeer(configuration_.serviceName);
+    auto resolved = transport_->resolvePeer(serviceName);
     if (!resolved.peer.has_value()) {
         lastIdentityFailure_ = resolved.failure == LinuxAgentIdentityFailure::None
             ? LinuxAgentIdentityFailure::OwnerUnavailable : resolved.failure;
@@ -563,15 +791,27 @@ bool LinuxSystemBusAgentClient::peerStillAccepted(
 LocalAgentRequestContext LinuxSystemBusAgentClient::requestContext(
     std::string idempotencyKey)
 {
-    const auto timeout = configuration_.requestTimeout.count();
+    auto budget = configuration_.requestTimeout;
+    if (linuxOwnerReleaseDeadline != LinuxAgentClock::time_point::max()) {
+        // If service dispatch is delayed, obsolete retries must expire
+        // before they can occupy the service's mutation lane.
+        budget = (std::min)({budget, LinuxOwnerReleaseRequestLifetime,
+            std::chrono::ceil<std::chrono::milliseconds>(linuxOwnerReleaseDeadline - LinuxAgentClock::now())});
+    }
+    const auto timeout = budget.count();
     const auto now = unixMilliseconds();
     if (timeout <= 0 || now < 0 ||
         timeout >
             (std::numeric_limits<std::int64_t>::max)() - now) {
         throw std::runtime_error("invalid request deadline");
     }
+    // The acknowledgement carries only a request ID. Keep it bound to the
+    // same release nonce when issuing a fresh request deadline after loss.
+    auto requestId = idempotencyKey.starts_with(LinuxOwnerDisconnectKeyPrefix)
+        ? idempotencyKey.substr(LinuxOwnerDisconnectKeyPrefix.size())
+        : requestIds_.nextUuid();
     return {
-        .requestId = requestIds_.nextUuid(),
+        .requestId = std::move(requestId),
         .deadlineUnixMilliseconds = now + timeout,
         .idempotencyKey = std::move(idempotencyKey),
     };

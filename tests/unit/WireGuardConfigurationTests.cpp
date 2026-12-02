@@ -50,6 +50,7 @@ struct EncodedConfiguration {
         };
     std::vector<std::uint64_t> allowedPrefixes{0U, 0U};
     std::uint64_t keepalive{25U};
+    std::optional<std::vector<std::uint8_t>> reserved;
     std::optional<std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>>> localNetworkMembers;
 };
 
@@ -152,7 +153,7 @@ void appendPrefix(
     }
     appendUnsigned(output, configuration.mtu);
 
-    appendArray(output, 5U);
+    appendArray(output, configuration.reserved ? 6U : 5U);
     appendBytes(output, configuration.publicKey);
     if (configuration.hasPresharedKey) {
         appendBytes(output, configuration.presharedKey);
@@ -179,6 +180,7 @@ void appendPrefix(
                      configuration.allowedPrefixes.at(index));
     }
     appendUnsigned(output, configuration.keepalive);
+    if (configuration.reserved) appendBytes(output, *configuration.reserved);
     if (configuration.localNetworkMembers) {
         appendArray(output, configuration.localNetworkMembers->size());
         for (const auto& address : *configuration.localNetworkMembers) {
@@ -287,7 +289,7 @@ void configurationV2MatchesIssuerVector()
         "830285582011111111111111111111111111111111111111111111111111111111"
         "1111111100818304440a4200021820828204440101010182044408080808190500"
         "8558202222222222222222222222222222222222222222222222222222222222"
-        "222222f6827577672d6e736b2d30312e6578616d706c652e6e657419ca6c8283"
+        "222222f6827577672d656e782d30312e6578616d706c652e6e657419ca6c8283"
         "0444000000000083065000000000000000000000000000000000001819";
     expect(encoded.size() == 159U && hex(encoded) == expected,
            "C++ fixture diverged from the Python v2 issuer vector");
@@ -596,6 +598,35 @@ void protocolPolicyAcceptsHostnameV2()
            "policy rejected an authenticated v2 hostname target");
 }
 
+void reservedWireGuardBytesRequireExplicitEngineAdmission()
+{
+    using namespace devour::agent;
+    for (const std::uint64_t version : {1U, 2U}) {
+        EncodedConfiguration configuration;
+        configuration.version = version;
+        configuration.reserved = std::vector<std::uint8_t>{0U, 125U, 255U};
+        const SecretBytes encoded(encode(configuration));
+        const auto xray = validateProtocolConfiguration(wireGuardCandidate(), encoded, WireGuardReservedPolicy::Allow);
+        expect(xray.validated() && xray.wireGuard->peer.reserved == std::array<std::uint8_t, 3U>{0U, 125U, 255U},
+               "Xray admission discarded authenticated reserved bytes");
+        expect(!validateProtocolConfiguration(wireGuardCandidate(), encoded).validated() &&
+               parseWireGuardConfiguration(encoded).error == WireGuardConfigurationError::InvalidReserved &&
+               !isValidSavedWireGuardConfiguration(*xray.wireGuard),
+               "native or saved WireGuard admitted reserved bytes without a supporting engine");
+
+        auto malformed = encode(configuration);
+        expect(malformed[malformed.size() - 4U] == 0x43U, "invalid reserved fixture");
+        malformed[malformed.size() - 4U] = 0x83U;
+        expect(parseWireGuardConfiguration(SecretBytes(std::move(malformed)), WireGuardReservedPolicy::Allow).error ==
+                   WireGuardConfigurationError::InvalidReserved,
+               "reserved accepted an array instead of a canonical byte string");
+        configuration.reserved->pop_back();
+        expect(parseWireGuardConfiguration(SecretBytes(encode(configuration)), WireGuardReservedPolicy::Allow).error ==
+                   WireGuardConfigurationError::InvalidReserved,
+               "reserved accepted the wrong length");
+    }
+}
+
 void protocolPolicyRejectsUnsupportedInputs()
 {
     auto unsupported = devour::agent::validateProtocolConfiguration(
@@ -818,6 +849,7 @@ int main()
         {"exact dual-stack LAN and tunnel DNS policy", lanPolicyRequiresExactInternetComplementAndDerivedDnsOnly},
         {"authenticated exact local-network routes", localNetworkRoutesAreAuthenticatedExactAndBounded},
         {"protocol hostname policy", protocolPolicyAcceptsHostnameV2},
+        {"Xray-only authenticated reserved bytes", reservedWireGuardBytesRequireExplicitEngineAdmission},
         {"protocol allowlist", protocolPolicyRejectsUnsupportedInputs},
         {"protocol dual-stack policy",
          protocolPolicyRequiresDualStackLeakBoundary},

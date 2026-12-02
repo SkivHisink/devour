@@ -19,10 +19,12 @@ constexpr auto AgentObjectPath = "/app/devour/client/Agent1";
 } // namespace
 
 QtLinuxPrivilegedAgentHost::QtLinuxPrivilegedAgentHost(
-    std::shared_ptr<LinuxPrivilegedAgentService> service)
+    std::shared_ptr<LinuxPrivilegedAgentService> service,
+    std::function<LinuxStartupRecoveryPhase()> startupRecoveryPhase,
+    const bool previousStartupFailure)
     : bus_(QDBusConnection::systemBus())
     , object_(std::make_unique<QtLinuxSystemBusAgentObject>(
-          std::move(service)))
+          std::move(service), nullptr, std::move(startupRecoveryPhase), previousStartupFailure))
 {
 }
 
@@ -45,11 +47,13 @@ bool QtLinuxPrivilegedAgentHost::start()
     if (!bus_.isConnected() || busInterface == nullptr) {
         return false;
     }
+    if (!object_->watchSenderDepartures(bus_)) return false;
     objectRegistered_ = bus_.registerObject(
         QString::fromLatin1(AgentObjectPath),
         object_.get(),
-        QDBusConnection::ExportAllSlots);
+        QDBusConnection::ExportScriptableSlots);
     if (!objectRegistered_) {
+        object_->stopWatchingSenderDepartures(bus_);
         return false;
     }
     const QDBusReply<QDBusConnectionInterface::RegisterServiceReply> reply =
@@ -61,6 +65,7 @@ bool QtLinuxPrivilegedAgentHost::start()
         reply.value() == QDBusConnectionInterface::ServiceRegistered;
     if (!serviceRegistered_) {
         bus_.unregisterObject(QString::fromLatin1(AgentObjectPath));
+        object_->stopWatchingSenderDepartures(bus_);
         objectRegistered_ = false;
     }
     return serviceRegistered_;
@@ -74,7 +79,9 @@ void QtLinuxPrivilegedAgentHost::stop() noexcept
     }
     if (objectRegistered_) {
         bus_.unregisterObject(QString::fromLatin1(AgentObjectPath));
+        object_->stopWatchingSenderDepartures(bus_);
         objectRegistered_ = false;
+        object_->drain();
     }
 }
 

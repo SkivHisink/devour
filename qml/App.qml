@@ -267,6 +267,12 @@ ApplicationWindow {
     }
 
     function tryAutoConnect() {
+        const controller = window.applicationController
+        // An owner Stop can be discovered before profile or protocol restore.
+        if (controller.stopping === true || controller.connectionState === "StoppedWithCleanupPending") {
+            window.autoConnectSettled = true
+            return
+        }
         if (window.protocolRestoreInProgress) {
             return
         }
@@ -276,11 +282,8 @@ ApplicationWindow {
                 || !(window.protocolRestoreSettled || window.protocolRestoreTimedOut)) {
             return
         }
-        const controller = window.applicationController
-        // A tunnel already running at launch (adopted from the service, or
-        // being stopped) settles the one-shot: the user's later Stop must not
-        // be followed by an automatic Start.
-        if (controller.online || controller.busy || controller.stopping === true) {
+        // A tunnel already running at launch settles the one-shot.
+        if (controller.online || controller.busy) {
             window.autoConnectSettled = true
             return
         }

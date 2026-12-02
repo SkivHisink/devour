@@ -3003,6 +3003,10 @@
             <source>The provider has no available connections for this device. Contact your VPN provider.</source>
             <translation>प्रदाता के पास इस डिवाइस के लिए कोई उपलब्ध कनेक्शन नहीं है। VPN प्रदाता से संपर्क करें।</translation>
         </message>
+        <message>
+            <source>The app could not verify the VPN service endpoint. Run the installer to repair Devour.</source>
+            <translation>ऐप VPN सेवा के एंडपॉइंट को सत्यापित नहीं कर सका। Devour ठीक करने के लिए इंस्टॉलर चलाएँ।</translation>
+        </message>
     </context>
     <context>
         <name>HomePage</name>
@@ -3546,7 +3550,23 @@
             <source>Reported by server for this device: %1 GB</source>
             <translation>इस डिवाइस के लिए सर्वर की रिपोर्ट: %1 GB</translation>
         </message>
-</context>
+        <message>
+            <source>Reconnecting…</source>
+            <translation>फिर से कनेक्ट हो रहा है…</translation>
+        </message>
+        <message>
+            <source>Next attempt in %1 s</source>
+            <translation>%1 सेकंड में अगला प्रयास</translation>
+        </message>
+        <message>
+            <source>Another VPN is active</source>
+            <translation>दूसरा VPN सक्रिय है</translation>
+        </message>
+        <message>
+            <source>CLEANUP</source>
+            <translation>सफ़ाई</translation>
+        </message>
+    </context>
     <context>
         <name>LabeledField</name>
         <message>
@@ -3663,6 +3683,10 @@
         <message>
             <source>CONNECTION</source>
             <translation>कनेक्शन</translation>
+        </message>
+        <message>
+            <source>The connection comes back by itself when the switch finishes.</source>
+            <translation>बदलाव पूरा होते ही कनेक्शन अपने आप लौट आएगा।</translation>
         </message>
     </context>
     <context>
@@ -4098,7 +4122,11 @@
             <source>Certificate name (optional)</source>
             <translation>प्रमाणपत्र का नाम (वैकल्पिक)</translation>
         </message>
-</context>
+        <message>
+            <source>This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.</source>
+            <translation>यह प्रोफ़ाइल केवल प्रमाणन प्राधिकरण (CA) और सर्वर प्रमाणपत्र की भूमिका जाँचती है। उसी CA से जारी किसी दूसरे मान्य सर्वर प्रमाणपत्र वाला सर्वर इस VPN सर्वर का रूप धर सकता है। अगर आपको अपेक्षित प्रमाणपत्र का नाम पता है, तो उसे दर्ज करें।</translation>
+        </message>
+    </context>
     <context>
         <name>PageHeader</name>
         <message>
@@ -4291,6 +4319,14 @@
         <message>
             <source>The saved server is also your exit point.</source>
             <translation>सहेजा गया सर्वर आपका निकास बिंदु भी है।</translation>
+        </message>
+        <message>
+            <source>Switching the exit point... %1 s</source>
+            <translation>निकास बिंदु बदला जा रहा है... %1 से.</translation>
+        </message>
+        <message>
+            <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
+            <translation>प्रतीक्षा खत्म होने तक सेवा अभी भी निकास बिंदु बदल रही थी। एक मिनट बाद निकास फिर से जाँचें।</translation>
         </message>
     </context>
     <context>
@@ -5652,6 +5688,34 @@
             <source>Could not update the exceptions. Connect again.</source>
             <translation>अपवाद अपडेट नहीं हो सके। फिर कनेक्ट करें।</translation>
         </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.</source>
+            <translation>WireGuard और AmneziaWG केवल "ब्लॉक करें" नियमों को TCP या UDP तक सीमित कर सकते हैं। रूटिंग नियमों में "सीधे" और "VPN से" नियमों को "TCP और UDP" पर सेट करें या उन्हें बंद करें।</translation>
+        </message>
+        <message>
+            <source>This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.</source>
+            <translation>यह VPN सेवा AmneziaWG को ऐप के हिसाब से रूट नहीं कर सकती। VPN सेवा अपडेट करें, WireGuard चुनें या ऐप के हिसाब से रूटिंग बंद करें।</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.</source>
+            <translation>इस VPN सेवा के साथ चुने गए प्रोटोकॉल के लिए ऐप के हिसाब से रूटिंग उपलब्ध नहीं है। अपनी ऐप नीति बनाए रखने के लिए कोई समर्थित प्रोटोकॉल चुनें।</translation>
+        </message>
+        <message>
+            <source>Stopped, finishing cleanup</source>
+            <translation>रोका गया, सफ़ाई पूरी की जा रही है</translation>
+        </message>
+        <message>
+            <source>The VPN service is finishing cleanup.</source>
+            <translation>VPN सेवा सफ़ाई पूरी कर रही है।</translation>
+        </message>
+        <message>
+            <source>Emergency network cleanup finished. The VPN service is completing the Stop.</source>
+            <translation>नेटवर्क की आपात सफ़ाई पूरी हो गई। VPN सेवा रोकने की प्रक्रिया पूरी कर रही है।</translation>
+        </message>
+        <message>
+            <source>The VPN service could not finish emergency cleanup.</source>
+            <translation>VPN सेवा आपात सफ़ाई पूरी नहीं कर सकी।</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6229,8 +6293,8 @@
             <translation>Xray प्रोग्राम के सटीक पथ मिलाता है। केवल VPN मोड में साइट या ऐप में से किसी का भी मेल होने पर VPN इस्तेमाल होता है।</translation>
         </message>
         <message>
-            <source>Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.</source>
-            <translation>Windows पर ऐप रूटिंग के लिए VLESS, VMess, Trojan या Shadowsocks चाहिए। यह WireGuard, AmneziaWG और Hysteria 2 के साथ उपलब्ध नहीं है। पहले समर्थित प्रोटोकॉल चुनें।</translation>
+            <source>Per-application routing is unavailable with WireGuard, AmneziaWG and Hysteria 2 on Windows. Choose VLESS, VMess, Trojan or Shadowsocks to route by application. With WireGuard or AmneziaWG, use Routing rules to route by site or address for all applications.</source>
+            <translation>Windows पर WireGuard, AmneziaWG और Hysteria 2 के साथ ऐप के हिसाब से रूटिंग उपलब्ध नहीं है। इसके लिए VLESS, VMess, Trojan या Shadowsocks चुनें। WireGuard या AmneziaWG के साथ सभी ऐप के लिए साइट या पते के आधार पर रूटिंग करने के लिए ‘रूटिंग नियम’ का उपयोग करें।</translation>
         </message>
         <message>
             <source>Application lists are available on Windows only.</source>
@@ -6312,7 +6376,23 @@
             <source>Add %1</source>
             <translation>%1 जोड़ें</translation>
         </message>
-</context>
+        <message>
+            <source>Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.</source>
+            <translation>ऐप के हिसाब से रूटिंग इस्तेमाल करने के लिए WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan या Shadowsocks चुनें।</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.</source>
+            <translation>मौजूदा VPN सेवा के साथ इस कनेक्शन के लिए ऐप के हिसाब से रूटिंग उपलब्ध नहीं है। कोई समर्थित प्रोटोकॉल चुनें या VPN सेवा अपडेट करें।</translation>
+        </message>
+        <message>
+            <source>Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.</source>
+            <translation>Xray प्रोग्राम के सटीक पथों का मिलान करता है। केवल-VPN मोड में किसी साइट या ऐप का मिलान काफ़ी है।</translation>
+        </message>
+        <message>
+            <source>Executable unavailable. This application is skipped.</source>
+            <translation>निष्पादन योग्य फ़ाइल उपलब्ध नहीं है। यह ऐप छोड़ दिया गया है।</translation>
+        </message>
+    </context>
     <context>
         <name>InverseSplitDraftPanel</name>
         <message>
@@ -7637,8 +7717,20 @@
             <translation>नियम ऊपर से नीचे जाँचे जाते हैं; पहला मिलान तय करता है। ये स्प्लिट टनलिंग के बाकी मोड की जगह लेते हैं।</translation>
         </message>
         <message>
-            <source>Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in "Protocol and routing" or turn the rules off.</source>
-            <translation>नियम केवल VLESS, VMess, Trojan और Shadowsocks के साथ काम करते हैं। "प्रोटोकॉल और रूटिंग" में इनमें से एक चुनें या नियम बंद करें।</translation>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG. Hysteria 2 is unsupported.</source>
+            <translation>Windows पर रूटिंग नियम VLESS, VMess, Trojan, Shadowsocks, WireGuard और AmneziaWG के साथ काम करते हैं। Hysteria 2 समर्थित नहीं है।</translation>
+        </message>
+        <message>
+            <source>Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.</source>
+            <translation>रूटिंग नियम VLESS, VMess, Trojan और Shadowsocks के साथ काम करते हैं। Hysteria 2 समर्थित नहीं है।</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. Per-application routing is unavailable.</source>
+            <translation>WireGuard और AmneziaWG के साथ नाम वाले नियम उन DNS क्वेरी पर लागू होते हैं जिन्हें VPN संभालता है। जब तक कोई पता VPN को DNS जवाब में नहीं दिखता, तब तक कैश या बाहरी DNS से मिले पते और सीधे दिए गए पते IP नियमों का पालन करते हैं। अगर कई नामों का पता एक ही है, तो प्राथमिकता का क्रम ‘ब्लॉक करें’, ‘VPN से’ और ‘सीधे’ है। ‘सीधे’ चुने जाने पर IPv6 ट्रैफ़िक ब्लॉक हो जाता है। कुछ आरक्षित IPv4 पतों के लिए ‘सीधे’ उपलब्ध नहीं है। ऐप के हिसाब से रूटिंग उपलब्ध नहीं है।</translation>
+        </message>
+        <message>
+            <source>Choose a supported protocol in "Protocol and routing" or turn the rules off.</source>
+            <translation>“प्रोटोकॉल और रूटिंग” में कोई समर्थित प्रोटोकॉल चुनें या नियम बंद करें।</translation>
         </message>
         <message>
             <source>Saved. Reconnect the VPN to apply the new rules.</source>
@@ -7732,6 +7824,298 @@
             <source>See where each connection went</source>
             <translation>देखें हर कनेक्शन कहाँ गया</translation>
         </message>
+        <message>
+            <source>Could not read or write the file.</source>
+            <translation>फ़ाइल पढ़ी या लिखी नहीं जा सकी।</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.</source>
+            <translation>WireGuard और AmneziaWG केवल "ब्लॉक करें" नियमों को TCP या UDP तक सीमित कर सकते हैं। "सीधे" और "VPN से" नियमों के लिए "TCP और UDP" चुनें।</translation>
+        </message>
+        <message>
+            <source>TCP only</source>
+            <translation>केवल TCP</translation>
+        </message>
+        <message>
+            <source>UDP only</source>
+            <translation>केवल UDP</translation>
+        </message>
+        <message>
+            <source>TCP and UDP</source>
+            <translation>TCP और UDP</translation>
+        </message>
+        <message>
+            <source>Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).</source>
+            <translation>आयात किए गए नियम: %1. छोड़े गए नियम: %2, छोड़ी गई प्रविष्टियाँ: %3 (पोर्ट और अन्य शर्तें समर्थित नहीं हैं)।</translation>
+        </message>
+        <message>
+            <source>Less</source>
+            <translation>कम दिखाएँ</translation>
+        </message>
+        <message>
+            <source>More about WireGuard rules</source>
+            <translation>WireGuard नियमों के बारे में और जानें</translation>
+        </message>
+        <message>
+            <source>Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.</source>
+            <translation>नियम %1 "सीधे" या "VPN से" को TCP या UDP तक सीमित करते हैं। WireGuard और AmneziaWG ऐसा नहीं कर सकते, इसलिए VPN कनेक्ट नहीं होगा: इन नियमों को "TCP और UDP" पर सेट करें या इन्हें बंद करें।</translation>
+        </message>
+        <message>
+            <source>Search rules: site, list or address</source>
+            <translation>नियम खोजें: साइट, सूची या पता</translation>
+        </message>
+        <message>
+            <source>Any action</source>
+            <translation>कोई भी कार्रवाई</translation>
+        </message>
+        <message>
+            <source>Any type</source>
+            <translation>कोई भी प्रकार</translation>
+        </message>
+        <message>
+            <source>Sites</source>
+            <translation>साइटें</translation>
+        </message>
+        <message>
+            <source>Keywords and patterns</source>
+            <translation>कीवर्ड और पैटर्न</translation>
+        </message>
+        <message>
+            <source>Site lists (geosite)</source>
+            <translation>साइट सूचियाँ (geosite)</translation>
+        </message>
+        <message>
+            <source>Addresses and networks</source>
+            <translation>पते और नेटवर्क</translation>
+        </message>
+        <message>
+            <source>Countries (geoip)</source>
+            <translation>देश (geoip)</translation>
+        </message>
+        <message>
+            <source>On and off</source>
+            <translation>चालू और बंद</translation>
+        </message>
+        <message>
+            <source>Only on</source>
+            <translation>केवल चालू</translation>
+        </message>
+        <message>
+            <source>Only off</source>
+            <translation>केवल बंद</translation>
+        </message>
+        <message>
+            <source>Shown: %1 of %2. The numbers are the order in which the rules are checked.</source>
+            <translation>दिखाए गए: %2 में से %1. संख्याएँ वह क्रम हैं जिसमें नियम जाँचे जाते हैं।</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ⋯ to change it.</source>
+            <translation>नियम: %1. ये संख्या 1 से क्रम में जाँचे जाते हैं। किसी नियम को बदलने के लिए उस पर राइट-क्लिक करें या ⋯ दबाएँ।</translation>
+        </message>
+        <message>
+            <source>Turn this rule off</source>
+            <translation>यह नियम बंद करें</translation>
+        </message>
+        <message>
+            <source>Turn this rule on</source>
+            <translation>यह नियम चालू करें</translation>
+        </message>
+        <message>
+            <source>On: the rule is used</source>
+            <translation>चालू: नियम लागू है</translation>
+        </message>
+        <message>
+            <source>Off: the rule is kept but not used</source>
+            <translation>बंद: नियम सहेजा गया है, पर लागू नहीं है</translation>
+        </message>
+        <message>
+            <source>Rule actions</source>
+            <translation>नियम की कार्रवाइयाँ</translation>
+        </message>
+        <message>
+            <source>Edit, move, turn off or delete</source>
+            <translation>बदलें, खिसकाएँ, बंद करें या हटाएँ</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else" below. Add a rule or import a list.</source>
+            <translation>अभी कोई नियम नहीं: सब कुछ नीचे "बाकी सब" के अनुसार चलता है। नियम जोड़ें या सूची आयात करें।</translation>
+        </message>
+        <message>
+            <source>No rules match the search and filters.</source>
+            <translation>खोज और फ़िल्टर से कोई नियम मेल नहीं खाता।</translation>
+        </message>
+        <message>
+            <source>Rule %1: %2</source>
+            <translation>नियम %1: %2</translation>
+        </message>
+        <message>
+            <source>Turn off (keep the rule)</source>
+            <translation>बंद करें (नियम बना रहेगा)</translation>
+        </message>
+        <message>
+            <source>Turn on</source>
+            <translation>चालू करें</translation>
+        </message>
+        <message>
+            <source>Move to the top (checked first)</source>
+            <translation>सबसे ऊपर ले जाएँ (पहले जाँचा जाएगा)</translation>
+        </message>
+        <message>
+            <source>Move down</source>
+            <translation>नीचे ले जाएँ</translation>
+        </message>
+        <message>
+            <source>Move to the bottom (checked last)</source>
+            <translation>सबसे नीचे ले जाएँ (आखिर में जाँचा जाएगा)</translation>
+        </message>
+        <message>
+            <source>From a file…</source>
+            <translation>फ़ाइल से…</translation>
+        </message>
+        <message>
+            <source>Paste Xray JSON…</source>
+            <translation>Xray JSON चिपकाएँ…</translation>
+        </message>
+        <message>
+            <source>To a file…</source>
+            <translation>फ़ाइल में…</translation>
+        </message>
+        <message>
+            <source>Import routing rules</source>
+            <translation>रूटिंग नियम आयात करें</translation>
+        </message>
+        <message>
+            <source>Rules files (*.json)</source>
+            <translation>नियम फ़ाइलें (*.json)</translation>
+        </message>
+        <message>
+            <source>All files (*)</source>
+            <translation>सभी फ़ाइलें (*)</translation>
+        </message>
+        <message>
+            <source>Export routing rules</source>
+            <translation>रूटिंग नियम निर्यात करें</translation>
+        </message>
+        <message>
+            <source>Rules saved to the file.</source>
+            <translation>नियम फ़ाइल में सहेजे गए।</translation>
+        </message>
+        <message>
+            <source>Edit rule %1</source>
+            <translation>नियम %1 बदलें</translation>
+        </message>
+        <message>
+            <source>New rule</source>
+            <translation>नया नियम</translation>
+        </message>
+        <message>
+            <source>Action</source>
+            <translation>कार्रवाई</translation>
+        </message>
+        <message>
+            <source>Traffic</source>
+            <translation>ट्रैफ़िक</translation>
+        </message>
+        <message>
+            <source>Sites, lists and networks</source>
+            <translation>साइटें, सूचियाँ और नेटवर्क</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP only, on every port and for every app.</source>
+            <translation>नियम केवल TCP पर, हर पोर्ट और हर ऐप के लिए लागू होता है।</translation>
+        </message>
+        <message>
+            <source>The rule covers UDP only (including QUIC), on every port and for every app.</source>
+            <translation>नियम केवल UDP (QUIC सहित) पर, हर पोर्ट और हर ऐप के लिए लागू होता है।</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP and UDP, every port and every app.</source>
+            <translation>नियम TCP और UDP पर, हर पोर्ट और हर ऐप के लिए लागू होता है।</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.</source>
+            <translation>WireGuard और AmneziaWG केवल "ब्लॉक करें" नियमों को TCP या UDP तक सीमित कर सकते हैं। इनके साथ यह नियम VPN को कनेक्ट नहीं होने देता; VLESS, VMess, Trojan और Shadowsocks के साथ यह काम करता है।</translation>
+        </message>
+        <message>
+            <source>Rule %1 saved.</source>
+            <translation>नियम %1 सहेजा गया।</translation>
+        </message>
+        <message>
+            <source>Rule added at the end of the list. Move it up if it should be checked earlier.</source>
+            <translation>नियम सूची के अंत में जोड़ा गया। अगर इसे पहले जाँचा जाना चाहिए, तो इसे ऊपर ले जाएँ।</translation>
+        </message>
+        <message>
+            <source>Import rules from Xray JSON</source>
+            <translation>Xray JSON से नियम आयात करें</translation>
+        </message>
+        <message>
+            <source>Paste a whole Xray config, its "routing" block or a "rules" array. The imported rules replace the current list.</source>
+            <translation>पूरा Xray कॉन्फ़िग, उसका "routing" ब्लॉक या "rules" ऐरे चिपकाएँ। आयात किए गए नियम मौजूदा सूची की जगह ले लेंगे।</translation>
+        </message>
+        <message>
+            <source>Copy to the clipboard</source>
+            <translation>क्लिपबोर्ड पर कॉपी करें</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.</source>
+            <translation>नियम: %1. ये संख्या 1 से क्रम में जाँचे जाते हैं। किसी नियम को बदलने के लिए उस पर राइट-क्लिक करें या ••• दबाएँ।</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else". Add a rule or import a list.</source>
+            <translation>अभी कोई नियम नहीं: सब कुछ "बाकी सब" के अनुसार चलता है। नियम जोड़ें या सूची आयात करें।</translation>
+        </message>
+        <message>
+            <source>Filters</source>
+            <translation>फ़िल्टर</translation>
+        </message>
+        <message>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>Windows पर रूटिंग नियम VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG और Hysteria 2 के साथ काम करते हैं।</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>WireGuard और AmneziaWG के साथ नाम वाले नियम उन DNS क्वेरी पर लागू होते हैं जिन्हें VPN संभालता है। जब तक कोई पता VPN को DNS जवाब में नहीं दिखता, तब तक कैश या बाहरी DNS से मिले पते और सीधे दिए गए पते IP नियमों का पालन करते हैं। अगर कई नामों का पता एक ही है, तो प्राथमिकता का क्रम ‘ब्लॉक करें’, ‘VPN से’ और ‘सीधे’ है। ‘सीधे’ चुने जाने पर IPv6 ट्रैफ़िक ब्लॉक हो जाता है। कुछ आरक्षित IPv4 पतों के लिए ‘सीधे’ उपलब्ध नहीं है। ये रूटिंग नियम सभी ऐप्स पर लागू होते हैं।</translation>
+        </message>
+        <message>
+            <source>Could not apply the routing rules. The previous rules are still active.</source>
+            <translation>रूटिंग नियम लागू नहीं हो सके। पिछले नियम अभी भी लागू हैं।</translation>
+        </message>
+        <message>
+            <source>Could not verify the previous routing policy. VPN policy recovery is required.</source>
+            <translation>पिछली रूटिंग नीति की जाँच नहीं हो सकी। VPN नीति को बहाल करना ज़रूरी है।</translation>
+        </message>
+        <message>
+            <source>Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.</source>
+            <translation>नियम ऊपर से नीचे जाँचे जाते हैं; पहला मिलान तय करता है। इनके चालू रहने तक साइट के हिसाब से स्प्लिट टनलिंग बंद रहती है और ऐप के हिसाब से रूटिंग रुकी रहती है; नियम बंद करने पर वह लौट आती है।</translation>
+        </message>
+        <message>
+            <source>Applying routing rules…</source>
+            <translation>रूटिंग नियम लागू किए जा रहे हैं…</translation>
+        </message>
+        <message>
+            <source>Applied.</source>
+            <translation>लागू हो गया।</translation>
+        </message>
+        <message>
+            <source>Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.</source>
+            <translation>नाम वाले नियम रुके हुए हैं: DNS उपलब्ध नहीं है। इंटरनेट चलता रहेगा और IP नियम लागू रहेंगे। DNS के फिर से जवाब देने पर नाम वाले नियम दोबारा लागू होंगे।</translation>
+        </message>
+        <message>
+            <source>Name rules unavailable: DNS blocked by kill switch.</source>
+            <translation>नाम वाले नियम उपलब्ध नहीं हैं: किल स्विच ने DNS रोक दिया है।</translation>
+        </message>
+        <message>
+            <source>Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.</source>
+            <translation>ब्राउज़र में सेट सुरक्षित DNS (DNS over HTTPS) नाम वाले नियमों को बायपास कर सकता है। ब्राउज़र को सिस्टम DNS इस्तेमाल करने के लिए सेट करें।</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>WireGuard और AmneziaWG के साथ नाम वाले नियम उन DNS क्वेरी पर लागू होते हैं जिन्हें VPN संभालता है। TCP/UDP का चुनाव चाहे जो हो, ब्लॉक किए गए नामों का जवाब NXDOMAIN होता है। अगर VPN को ‘सीधे’ वाले नाम और ‘VPN से’ वाले नाम का पता एक ही दिखता है, तो दोनों जवाब मान्य रहने तक VPN को प्राथमिकता मिलती है। IP नियम लागू रहते हैं। कैश या बाहरी DNS से मिले पते और सीधे दिए गए पते नाम वाले नियमों से छूट सकते हैं। ‘सीधे’ वाले नामों के IPv6 जवाब VPN से जाते हैं। ‘सीधे’ चुनने वाले IPv6 IP नियम ट्रैफ़िक ब्लॉक करते हैं। कुछ आरक्षित IPv4 पतों के लिए ‘सीधे’ उपलब्ध नहीं है। ये रूटिंग नियम सभी ऐप पर लागू होते हैं।</translation>
+        </message>
+        <message>
+            <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
+            <translation>TCP/UDP का चुनाव केवल IP ब्लॉक को सीमित करता है। DNS नाम ब्लॉक TCP और UDP दोनों पर लागू होते हैं।</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -7776,12 +8160,8 @@
             <translation>जर्नल रिकॉर्ड करें</translation>
         </message>
         <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works while connected with routing rules (VLESS, VMess, Trojan, Shadowsocks).</source>
-            <translation>केवल इस डिवाइस की मेमोरी में 15 मिनट रहता है और बंद करने पर मिट जाता है। रूटिंग नियमों के साथ कनेक्ट होने पर काम करता है (VLESS, VMess, Trojan, Shadowsocks)।</translation>
-        </message>
-        <message>
-            <source>No data yet: connect the VPN with routing rules turned on.</source>
-            <translation>अभी कोई डेटा नहीं: रूटिंग नियम चालू करके VPN कनेक्ट करें।</translation>
+            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
+            <translation>केवल इस डिवाइस की मेमोरी में 15 मिनट रहता है और बंद करने पर मिट जाता है। हर प्रोटोकॉल के साथ काम करता है।</translation>
         </message>
         <message>
             <source>All</source>
@@ -7792,8 +8172,12 @@
             <translation>खोजें: साइट या पता</translation>
         </message>
         <message>
-            <source>Rule added at the top. Reconnect the VPN to apply it.</source>
-            <translation>नियम सबसे ऊपर जोड़ा गया। लागू करने के लिए VPN फिर से कनेक्ट करें।</translation>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>नियम सूची में सबसे ऊपर जोड़ दिया गया है। दोबारा कनेक्ट करने पर यह VLESS, VMess, Trojan, Shadowsocks, WireGuard और AmneziaWG पर लागू होगा। Hysteria 2 समर्थित नहीं है।</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>नियम सूची में सबसे ऊपर जोड़ दिया गया है। दोबारा कनेक्ट करने पर यह VLESS, VMess, Trojan और Shadowsocks पर लागू होगा। Hysteria 2 समर्थित नहीं है।</translation>
         </message>
         <message>
             <source>Could not add the rule.</source>
@@ -7812,12 +8196,103 @@
             <translation>ब्लॉक करें</translation>
         </message>
         <message>
-            <source>No connections yet</source>
-            <translation>अभी कोई कनेक्शन नहीं</translation>
+            <source>Rule for this address: any port, every app</source>
+            <translation>इस पते के लिए नियम: कोई भी पोर्ट, सभी ऐप</translation>
+        </message>
+        <message>
+            <source>Rule for this site and its subdomains, every app</source>
+            <translation>इस साइट और इसके सबडोमेन के लिए नियम, सभी ऐप</translation>
+        </message>
+        <message>
+            <source>Show new connections: %1</source>
+            <translation>नए कनेक्शन दिखाएँ: %1</translation>
         </message>
         <message>
             <source>Clear the list</source>
             <translation>सूची साफ़ करें</translation>
+        </message>
+        <message>
+            <source>all traffic via VPN</source>
+            <translation>सारा ट्रैफ़िक VPN से</translation>
+        </message>
+        <message>
+            <source>split tunneling</source>
+            <translation>स्प्लिट टनलिंग</translation>
+        </message>
+        <message>
+            <source>kill switch</source>
+            <translation>किल स्विच</translation>
+        </message>
+        <message>
+            <source>no rule</source>
+            <translation>कोई नियम नहीं</translation>
+        </message>
+        <message>
+            <source>Turn the journal on to see where new connections go.</source>
+            <translation>नए कनेक्शन कहाँ जाते हैं, यह देखने के लिए जर्नल चालू करें।</translation>
+        </message>
+        <message>
+            <source>Connect the VPN: the journal records connections while it is on.</source>
+            <translation>VPN कनेक्ट करें: VPN चालू रहने तक जर्नल कनेक्शन रिकॉर्ड करता है।</translation>
+        </message>
+        <message>
+            <source>The journal could not start on this device.</source>
+            <translation>इस डिवाइस पर जर्नल शुरू नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>Nothing matches the filter</source>
+            <translation>फ़िल्टर से कुछ मेल नहीं खाता</translation>
+        </message>
+        <message>
+            <source>Recording. New connections appear here within a few seconds.</source>
+            <translation>रिकॉर्डिंग जारी है। नए कनेक्शन कुछ ही सेकंड में यहाँ दिखेंगे।</translation>
+        </message>
+        <message>
+            <source>Reason: %1</source>
+            <translation>कारण: %1</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2 after you reconnect.</source>
+            <translation>नियम सबसे ऊपर जोड़ा गया। दोबारा कनेक्ट करने के बाद यह VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG और Hysteria 2 पर लागू होगा।</translation>
+        </message>
+        <message>
+            <source>Group repeated connections</source>
+            <translation>दोहराए गए कनेक्शन एक साथ दिखाएँ</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>नियम सबसे ऊपर जोड़ा गया। यह VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG और Hysteria 2 पर तुरंत लागू होता है।</translation>
+        </message>
+        <message>
+            <source>Tunnel ingress</source>
+            <translation>टनल में भेजा गया</translation>
+        </message>
+        <message>
+            <source>Engine decision unavailable</source>
+            <translation>इंजन का निर्णय उपलब्ध नहीं</translation>
+        </message>
+    </context>
+    <context>
+        <name>devour::app::ClientOrchestrator</name>
+        <message>
+            <source>The VPN service is checking for leftover tunnel state.</source>
+            <translation>VPN सेवा जाँच रही है कि टनल की कोई स्थिति बची है या नहीं।</translation>
+        </message>
+        <message>
+            <source>VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.</source>
+            <translation>VPN की पुनर्प्राप्ति विफल रही। रोकें दबाएँ, «इंटरनेट बहाल करें» चुनें या devour-cli disconnect चलाएँ।</translation>
+        </message>
+        <message>
+            <source>Permission to restore internet access was denied.</source>
+            <translation>इंटरनेट बहाल करने की अनुमति नहीं मिली।</translation>
+        </message>
+        <message>
+            <source>The VPN network restoration service could not be reached.</source>
+            <translation>VPN नेटवर्क बहाली सेवा से संपर्क नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>Devour could not remove or verify these network objects: %1</source>
+            <translation>Devour इन नेटवर्क ऑब्जेक्ट को हटा या सत्यापित नहीं कर सका: %1</translation>
         </message>
     </context>
 </TS>

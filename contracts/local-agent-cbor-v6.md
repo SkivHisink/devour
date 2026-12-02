@@ -20,6 +20,12 @@ health evidence and error conventions of
 specified here. Every message's first element and the reported capability
 version are now `6`. v5 messages and six-field stage payloads are rejected.
 
+Before decoding, every frame is limited to seven nested arrays and 10,013
+CBOR items, including container headers. Seven levels cover a routing-rule
+matcher list within a connection-owned split policy. The largest item count
+covers a reply with 1,000 nine-field v2 traffic journal rows. Byte and text
+strings count as one item each and still fall under the frame byte limit.
+
 ## Connection-owned split policy
 
 ConnectSession and PrepareStandby accept these exact tagged payloads while
@@ -199,6 +205,11 @@ durable split preference. A client with truly absent user intent may send one
 explicit authenticated Off update and retry the primary Connect once. Other
 errors, enabled/empty user intent, foreign owners and reserve preparation do
 not authorize this recovery. Old clients reject the unknown error safely.
+
+Outer error `11=routing_rule_network_unsupported` means a WireGuard or
+AmneziaWG Connect or Prepare requested a TCP- or UDP-only Direct or Proxy
+rule. Windows routes cannot select the transport protocol. The client can
+set that rule to Any or use a destination-routing engine that supports it.
 
 Existing values `0` through `13` are unchanged. Both session and health
 results additionally accept:
@@ -386,6 +397,95 @@ an explicit separate user operation after verified cleanup.
 
 Commands above the assigned extension range remain unassigned and fail closed.
 
+## Active name-rule DNS state
+
+Command `34` (`EgressHealth`) retains its null request payload and existing
+response for legacy clients. With an empty idempotency key the client can
+send the exact request payload `["name_rules_dns_v1"]`. A successful active
+health snapshot then uses these six fields.
+
+```text
+["counter_health_v4", health, counter_identity, liveness, actual_exit_region,
+ name_rules_dns_state]
+```
+
+The first five fields retain the `counter_health_v3` layout apart from the
+tag. The final unsigned integer is 0 for unavailable (including rules off
+and unsupported runtimes), 1 for active, 2 for paused with profile DNS and 3
+for unavailable with Strict protection. A name-rule DNS state does not change
+the tunnel health verdict. Legacy reads and reserve observations carry no
+name-rule DNS state. A client falls back to the null request when the agent
+does not support the extension.
+
+## Standby egress proof diagnostics and refresh
+
+Command `35` (`StandbyHealthProof`) accepts the existing CBOR null payload
+and returns the existing five-element `standby_health_v2` response. A client
+may opt into proof age using this exact two-element request payload with an
+empty idempotency key.
+
+```text
+["standby_proof_age_v1", expected_reserve_identity_or_null]
+```
+
+An identity has the same shape as the full reserve identity in
+`PromoteStandby` and requires both a nonzero generation and the full nonzero
+interface LUID. A null identity reads the health and age. Supplying an
+identity requests an asynchronous proof cycle only when the current owned
+reserve matches that identity. The response is a health observation at the
+time of the call. Subsequent health queries observe the finished cycle.
+
+The opt-in response payload is this exact six-element array.
+
+```text
+["standby_health_v3", session_error, adapter_error_code, standby_status,
+ reserve_health_or_null, last_successful_proof_age_milliseconds_or_null]
+```
+
+The four fields after the tag retain their v2 shapes. The final field is a
+CBOR unsigned integer up to 32 bits, measured on the agent's monotonic
+clock from the last successful egress proof for the owned reserve. Age zero
+is valid. Age may be reported even after the latest cycle fails or the proof
+is too old for promotion. A CBOR null represents an unavailable age, and
+age must be null when reserve health is absent. The numeric missing-age
+marker in local diagnostics has no special meaning on the wire.
+
+Clients can also request the last proof error using this exact two-element
+request and receive a seven-element response. The identity rules above apply.
+
+```text
+["standby_proof_diagnostics_v1", expected_reserve_identity_or_null]
+["standby_health_v4", session_error, adapter_error_code, standby_status,
+ reserve_health_or_null, last_successful_proof_age_milliseconds_or_null,
+ last_proof_error]
+```
+
+The first six response fields retain the v3 shapes apart from the tag.
+The last field is an unsigned 32-bit Windows system, Winsock, WinHTTP, or
+Schannel error. Zero means the latest cycle succeeded or no error is
+available. It must be zero when reserve health is absent. The age and error
+describe the same owned reserve and may describe different cycles.
+
+Clients can request the transport of the last successful reserve proof
+using this two-element request and receive an eight-element response.
+
+```text
+["standby_proof_diagnostics_v2", expected_reserve_identity_or_null]
+["standby_health_v5", session_error, adapter_error_code, standby_status,
+ reserve_health_or_null, last_successful_proof_age_milliseconds_or_null,
+ last_proof_error, proof_kind]
+```
+
+The first seven fields retain the v4 shapes apart from the tag. Proof kind
+is a CBOR unsigned integer: 0 for unavailable, 1 for HTTPS, and 2 for
+bound UDP DNS. A nonzero kind requires reserve health and proof age. The
+kind and age refer to the same successful cycle. The latest error may
+describe a later cycle.
+
+Clients can fall back through the v4 and v3 requests to a null-payload
+read when the agent rejects an opt-in shape. Each opt-in request can
+schedule an on-demand proof with a matching reserve identity.
+
 ## Upgrade and acceptance
 
 Protocol v5 envelopes are incompatible with v6, including schema-1 envelopes:
@@ -448,12 +548,24 @@ is local and has no account or premium requirement.
 ## Optional local application routing — command `37`
 
 `ApplicationSplitTunnelCapabilities` (`37`) is a read-only identity-scope
-extension with null payload and empty idempotency key. Its exact response is
-`["application_split_capabilities_v1", available_bool]`. A valid false response
+extension with an empty idempotency key. The legacy null request payload returns
+`["application_split_capabilities_v1", available_bool]`. A client may request
+`["application_split_protocols_v1"]` to receive the same response with a third
+field containing a bounded, unique array of canonical protocol codes. Clients
+retry with a null payload on earlier agents. The legacy boolean grants only the
+original Xray protocols. `wg_adaptive`, `amneziawg` and the canonical Hysteria 2
+codes require an explicit per-protocol grant.
+A valid false response
 establishes the modern extension grammar but grants no routing capability;
 unknown/malformed/absent responses establish neither. Readiness requires the
 patched Xray component and healthy durable/native policy. Modern explicit Off
 repair remains possible when readiness is false.
+
+With application policy enabled on Windows, `wg_adaptive`, `amneziawg` and
+Hysteria 2 use the pinned capture runtime. AmneziaWG uses the AmneziaWG-Go
+device and preserves every obfuscation field accepted by the signed V1/V2
+schema. Agents without the AmneziaWG capture grant return
+`ApplicationSplitAmneziaWireGuardUnsupported` (error 12).
 
 Legacy no-application Off/Exclude/Include encodings above retain their bytes.
 When application mode is active, append one exact element to that policy:
@@ -498,3 +610,36 @@ prefixes and is published before any DNS/probe acknowledgement. Full-capture
 routes never become selected prefixes. Snapshot or process-identity failure
 conservatively chooses VPN. Shared Windows DNS is infrastructure and cannot
 attribute a query to its originating application.
+
+## Optional device routing rules
+
+Rules mode uses one tagged extension and excludes site selectors. Connect,
+Prepare and Set carry the same policy representation. Windows Xray capture
+can keep a previously admitted application-only Include or Exclude policy
+alongside the rules extension. The rules take precedence while enabled.
+
+```text
+[0, [], ["routing_rules_v1", final_action, [rule, ...]]]
+rule = [action, domain_matchers, ip_matchers, optional_network]
+```
+
+Actions are `1=direct`, `2=proxy` and `3=block`. The final action is Direct
+or Proxy. The optional network is an unsigned integer, `0=any`, `1=tcp`,
+or `2=udp`. An omitted network is Any, and Any is encoded in that legacy
+three-element form. Older agents refuse four-element rules. Invalid values
+or surplus fields invalidate the request. The client sends enabled rules
+only, in evaluation order.
+
+Windows command 42 (`LiveRoutingRulesCapabilities`) takes a null payload and
+an empty idempotency key. Its successful response payload is
+`["live_routing_rules_capabilities_v1", available]`, where `available` is
+a boolean. Older agents can close the optional query as an unknown command.
+The base capability payload and standalone Set request format are unchanged.
+
+With the capability, an authenticated session owner can replace or disable
+the rules through command 13 without replacing the active tunnel. The agent
+serializes the application with Prepare and Promote, updates the standing
+reserve, and acknowledges after the dataplane and durable policy agree.
+The two appended errors are `13=routing_rules_apply_failed` for a refused
+update with the previous policy retained, and `14=routing_rules_rollback_failed`
+when previous state could not be verified.

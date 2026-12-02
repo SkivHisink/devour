@@ -1,3 +1,4 @@
+#include "client/PairingContract.h"
 #include "profile/ManifestParser.h"
 
 #include <nlohmann/json.hpp>
@@ -55,6 +56,71 @@ void expect(const bool condition, const std::string& message)
 [[nodiscard]] devour::profile::ManifestParseResult parse(const Json& document)
 {
     return ManifestParser::parse(document.dump(), 5U * 1024U * 1024U, 8);
+}
+
+void parsesServerDescriptionsWithBotCanonicalBytes()
+{
+    const auto vectors = Json::parse(fixture("server-description-profile-vectors.json"));
+    for (const auto& vector : vectors) {
+        const auto& document = vector.at("input");
+        const auto wire = document.dump(2, ' ', true);
+        const auto parsed = ManifestParser::parse(wire, 5U * 1024U * 1024U, 8);
+        expect(parsed.parsed.has_value(), "valid server description did not parse");
+        expect(parsed.parsed->canonicalUnsignedPayload == vector.at("unsigned_bytes").get<std::string>(),
+            "canonical UTF-8 bytes differ from the bot");
+        expect(devour::client::signedManifestSha256(parsed.parsed->canonicalUnsignedPayload) ==
+            vector.at("unsigned_sha256").get<std::string>(),
+            "unsigned UTF-8 digest differs from the bot");
+        expect(document.dump() == vector.at("signed_bytes").get<std::string>() &&
+            devour::client::signedManifestSha256(wire) == vector.at("signed_sha256").get<std::string>(),
+            "pairing receipt digest differs from the bot");
+        const auto& description = parsed.parsed->manifest.candidates.front().description;
+        const auto& expected = document.at("candidates").at(0).at("description");
+        expect(description.size() == expected.size() &&
+            devour::profile::localizedServerDescription(description, "ja") == expected.at("ja").get<std::string>() &&
+            devour::profile::localizedServerDescription(description, "de") == expected.at("en").get<std::string>(),
+            "description model lost a translation or English fallback");
+
+        auto legacy = document;
+        legacy["candidates"][0].erase("description");
+        expect(parse(legacy).parsed.has_value(), "old manifest must still parse");
+
+        std::string emojiText;
+        for (int i = 0; i < 48; ++i) emojiText += "\xf0\x9f\x8c\x8f";
+        auto boundary = document;
+        boundary["candidates"][0]["description"]["en"] = emojiText;
+        expect(parse(boundary).parsed.has_value(), "48 non-BMP code points must parse");
+        boundary["candidates"][0]["description"]["en"] = emojiText + "a";
+        expect(!parse(boundary).parsed, "49 code points must fail");
+    }
+}
+
+void rejectsMalformedServerDescriptions()
+{
+    for (const Json& invalid : std::vector<Json>{
+             nullptr, "description", Json::array(), Json::object(), {{"ru", "text"}},
+             {{"en", 3}}, {{"en", ""}}, {{"en", std::string(49U, 'x')}},
+             {{"en", "en"}, {"ENG", "text"}}, {{"en", "en"}, {"zz", false}},
+             {{"en", "en"}, {"aa", "a"}, {"ab", "b"}, {"ac", "c"}, {"ad", "d"},
+                 {"ae", "e"}, {"af", "f"}, {"ag", "g"}, {"ah", "h"}},
+             {{"en", "bad\nline"}}, {{"en", "x\x7f"}}, {{"en", "x\xc2\x80"}},
+             {{"en", "x\xc2\x85"}}, {{"en", "x\xc2\x9b"}}, {{"en", "x\xc2\x9f"}},
+             {{"en", "x\xe2\x80\xa8"}}, {{"en", "x\xe2\x80\xa9"}},
+             {{"en", " leading"}}, {{"en", "trailing\xe3\x80\x80"}}}) {
+        auto document = schema2();
+        document["candidates"][0]["description"] = invalid;
+        expect(!parse(document).parsed, "accepted invalid server description: " + invalid.dump());
+    }
+    auto document = schema2();
+    document["candidates"][0]["description"] = {{"en", "surrogate-marker"}};
+    auto wire = document.dump();
+    wire.replace(wire.find("surrogate-marker"), std::string_view("surrogate-marker").size(), "\\ud83d");
+    expect(ManifestParser::parse(wire, 5U * 1024U * 1024U, 8).error == ManifestError::InvalidJson,
+        "accepted a lone surrogate");
+
+    document["candidates"][0].erase("description");
+    document["candidates"][0]["display_name"] = "Google \xd0\x95\xd0\xa1";
+    expect(!parse(document).parsed, "non-ASCII outside descriptions must fail");
 }
 
 void parsesSignedBootIdentityIntoCanonicalPayload()
@@ -244,6 +310,8 @@ void acceptsFortyCandidatesAndRejectsTheFortyFirst()
 int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
+        {"server descriptions match the bot canonical UTF-8", parsesServerDescriptionsWithBotCanonicalBytes},
+        {"malformed server descriptions fail closed", rejectsMalformedServerDescriptions},
         {"boot identity is signed canonical payload", parsesSignedBootIdentityIntoCanonicalPayload},
         {"missing boot identity fails closed", rejectsMissingBootIdentity},
         {"noncanonical boot identity fails closed", rejectsNoncanonicalBootIdentity},

@@ -629,6 +629,68 @@ TestCase {
         }
     }
 
+    function test_stoppedVpnShowsCleanupAndEnablesConnectWhenItFinishes() {
+        startingProfileFixture.connectionState = "StoppedWithCleanupPending"
+        startingProfileFixture.homeActionError = "Stopped, finishing cleanup"
+        startingProfileFixture.startUnavailableReason = "The VPN service is finishing cleanup."
+        try {
+            const page = createTemporaryObject(startingProfileHomeComponent, testCase)
+            verify(page !== null)
+            const status = findChild(page, "homeStatusTitle")
+            const power = findChild(page, "connectionButton")
+            compare(status.text, "Stopped, finishing cleanup")
+            compare(power.busy, false)
+            compare(power.enabled, false)
+            verify(visibleTextContains(power, "CLEANUP"))
+            compare(findChild(page, "homeStatusDetail").text, "The VPN service is finishing cleanup.")
+            compare(countVisibleNamed(page, "lifecycleFailure"), 0)
+
+            startingProfileFixture.connectionState = "Disconnected"
+            startingProfileFixture.homeActionError = ""
+            startingProfileFixture.clientServiceStarting = false
+            startingProfileFixture.clientProfileReady = true
+            startingProfileFixture.canStart = true
+            tryCompare(status, "text", "Ready")
+            compare(power.enabled, true)
+        } finally {
+            startingProfileFixture.connectionState = "Disconnected"
+            startingProfileFixture.homeActionError = ""
+            startingProfileFixture.clientServiceStarting = true
+            startingProfileFixture.clientProfileReady = false
+            startingProfileFixture.canStart = false
+            startingProfileFixture.startUnavailableReason = "Waiting for profile staging"
+        }
+    }
+
+    function test_homeAndTrayExposeReleaseInRecoveryAndSafeMode() {
+        for (const safeMode of [false, true]) {
+            if (safeMode) {
+                tryCompare(testDriver.controller, "canStart", true)
+                testDriver.controller.start()
+                tryCompare(testDriver.controller, "connectionState", "Online")
+            }
+            testDriver.setProtectionRecoveryFixture(safeMode)
+            const control = testDriver.controller.protectionController
+            tryCompare(control, "phase", safeMode ? "safe_mode_protected" : "recovery_protected")
+            verify(testDriver.controller.offlineProtected)
+            verify(testDriver.controller.canDisconnect)
+            const exit = findChild(homePage, "stopProtectionButton")
+            verify(exit.visible)
+            verify(exit.enabled)
+            mouseClick(exit)
+            tryCompare(control, "phase", "idle_open")
+            tryCompare(testDriver.controller, "offlineProtected", false)
+        }
+    }
+
+    function test_releaseTravelsWhileSerialConnectIsInFlight() {
+        testDriver.setProtectionRecoveryFixture()
+        const control = testDriver.controller.protectionController
+        tryCompare(control, "phase", "recovery_protected")
+        verify(testDriver.releaseDuringSimulatedSlowConnect())
+        tryCompare(control, "phase", "idle_open")
+    }
+
     function test_mainServiceRecoveryResumesAfterIdleAndOnline() {
         testDriver.setProtectionRecoveryFixture()
         tryCompare(testDriver.controller, "canStart", false)
@@ -1466,6 +1528,67 @@ TestCase {
         compare(testDriver.controller.connectionState, "Disconnected")
     }
 
+    function test_serverDescriptionsFollowLanguageAtNarrowWidths() {
+        const entryText = "Entry description with a long secondary line"
+        const exitText = "Exit description with a long secondary line"
+        const previousMode = entryPage.draftMode
+        try {
+            testDriver.setDescriptionTestLanguage("en")
+            verify(testDriver.controller.setEntryPool(["ENX-01"]))
+            testDriver.controller.start()
+            tryCompare(testDriver.controller, "activeEntryCode", "ENX-01")
+            tryCompare(testDriver.controller, "connectionState", "Online")
+            tryCompare(findChild(homePage, "routeCardEntryDescription"), "text", entryText)
+            tryCompare(findChild(homePage, "routeCardExitDescription"), "text", exitText)
+            verify(findChild(homePage, "routeCardEntryDescription").visible)
+            verify(findChild(homePage, "routeCardExitDescription").visible)
+
+            for (const width of [360, 440]) {
+                resizeTestViewport(width, 800)
+                entryPage.visible = true
+                entryPage.draftMode = "server"
+                tryVerify(() => {
+                    const description = findChild(entryPage, "entryServerDescription")
+                    return description && description.visible && description.text === entryText
+                })
+                const entryName = findChild(entryPage, "entryServerName")
+                verify(entryName.visible && !entryName.truncated)
+                compare(findChild(entryPage, "entryServerDescription").elide, Text.ElideRight)
+                testDriver.setDescriptionTestLanguage("ru")
+                tryVerify(() => findChild(entryPage, "entryServerDescription")?.text === "Google via EU")
+                entryPage.visible = false
+
+                locationsPage.visible = true
+                const exit = findChild(locationsPage, "location_all")
+                verify(exit !== null)
+                const exitName = findChild(exit, "exitServerName")
+                verify(exitName.visible && !exitName.truncated)
+                const exitDescription = findChild(exit, "exitServerDescription")
+                verify(exitDescription.visible)
+                compare(exitDescription.text, "Exit via EU")
+                compare(exitDescription.elide, Text.ElideRight)
+                testDriver.setDescriptionTestLanguage("en")
+                tryVerify(() => findChild(findChild(locationsPage, "location_all"),
+                    "exitServerDescription")?.text === exitText)
+                locationsPage.visible = false
+            }
+
+            testDriver.setDescriptionTestLanguage("ru")
+            tryCompare(findChild(homePage, "routeCardEntryDescription"), "text", "Google via EU")
+            compare(findChild(homePage, "routeCardExitDescription").text, "Exit via EU")
+            testDriver.setDescriptionTestLanguage("fr")
+            tryCompare(findChild(homePage, "routeCardEntryDescription"), "text", entryText)
+            compare(findChild(homePage, "routeCardExitDescription").text, exitText)
+            testDriver.controller.stop()
+            tryCompare(testDriver.controller, "connectionState", "Disconnected")
+        } finally {
+            entryPage.draftMode = previousMode
+            entryPage.visible = false
+            locationsPage.visible = false
+            testDriver.setDescriptionTestLanguage("")
+        }
+    }
+
     function test_entryServersComeFromTheActivePlanOnly() {
         const servers = testDriver.controller.entryServers
         compare(servers.length, 3)
@@ -1544,7 +1667,7 @@ TestCase {
         compare(hint.text, "Temporarily: " + testDriver.controller.countryName("dk"))
         compare(testDriver.controller.exitRegion, "pl")
         const card = findChild(homePage, "advancedRouteButton")
-        verify(card.text.includes(testDriver.controller.countryName("pl")))
+        tryVerify(() => card.text.includes(testDriver.controller.countryName("pl")))
         verify(hint.width > 0 && hint.width < 440)
         verify(hint.mapToItem(homePage, 0, hint.height).y <= 800)
         for (const missingStatistics of [false, true]) {
@@ -1760,8 +1883,8 @@ TestCase {
 
     function test_peerRxStallWithoutReserveFailureKeepsTruthfulProtectionAndStop_data() {
         return [
-            {tag: "clean-release-keeps-internet", releaseFails: false},
-            {tag: "native-cleanup-failure-keeps-honest-protection", releaseFails: true}
+            {tag: "automatic-recovery-retains-protection", releaseFails: false},
+            {tag: "explicit-release-failure-retains-protection", releaseFails: true}
         ]
     }
 
@@ -1774,16 +1897,23 @@ TestCase {
         for (let step = 1; step <= 12; ++step)
             testDriver.peerCounterSample(5, 100, 100 + step * 256, 1)
         compare(testDriver.controller.online, false)
-        compare(testDriver.controller.connectionState, data.releaseFails ? "OfflineProtected" : "Disconnected")
-        compare(testDriver.controller.protectionState, data.releaseFails ? "DegradedProtected" : "Unprotected")
+        compare(testDriver.controller.connectionState, "OfflineProtected")
+        compare(testDriver.controller.protectionState, "DegradedProtected")
         compare(testDriver.controller.trafficProtected, false)
-        compare(testDriver.controller.prototypeProtectionEnabled, data.releaseFails)
+        compare(testDriver.controller.prototypeProtectionEnabled, true)
+        compare(testDriver.connectionRequested(), true)
         verify(testDriver.hasAgentEvent("disconnect:qml-primary"))
         verify(testDriver.hasAgentEvent("connect:qml-backup"))
         verify(testDriver.hasAgentEvent("connect:qml-xray"))
-        verify(testDriver.hasAgentEvent("connect:qml-awg"))
-        compare(testDriver.agentEventOccurrences("kill-switch:off"), 1)
+        verify(!testDriver.hasAgentEvent("connect:qml-awg"))
+        compare(testDriver.agentEventOccurrences("kill-switch:off"), 0)
         testDriver.controller.stop()
+        if (data.releaseFails) {
+            tryCompare(testDriver.controller, "connectionState", "OfflineProtected")
+            compare(testDriver.controller.prototypeProtectionEnabled, true)
+            compare(testDriver.connectionRequested(), false)
+            testDriver.controller.stop()
+        }
         tryCompare(testDriver.controller, "connectionState", "Disconnected")
         compare(testDriver.controller.prototypeProtectionEnabled, false)
         compare(testDriver.controller.trafficProtected, false)
@@ -1845,7 +1975,7 @@ TestCase {
         waitForExitCurrent("all")
     }
 
-    function test_exitChangeNoEligiblePreservesUserPoolAndDoesNotReconnect() {
+    function test_exitChangeNoEligiblePreservesWorkingPathAndUserPool() {
         testDriver.useMultiTunnelAgent()
         resetExitToAll()
         verify(testDriver.controller.setManagedProtocolPin("wireguard"))
@@ -1856,16 +1986,16 @@ TestCase {
 
         signedCatalogDrawer.selectExit("backup-only")
         waitForExitCurrent("backup-only")
-        tryCompare(testDriver.controller, "connectionState", "Disconnected")
+        tryCompare(testDriver.controller, "connectionState", "Online")
+        compare(testDriver.controller.activeCandidateId, "qml-primary")
         compare(testDriver.controller.managedProtocolPin, "wireguard")
-        compare(testDriver.controller.routePreferenceError, "no_eligible_candidate")
-        testDriver.controller.start()
-        tryCompare(testDriver.controller, "connectionState", "Disconnected")
         compare(testDriver.controller.routePreferenceError, "no_eligible_candidate")
         verify(!testDriver.hasAgentEvent("prepare:qml-backup"))
         verify(!testDriver.hasAgentEvent("activate:qml-backup"))
         verify(!testDriver.hasAgentEvent("prepare-standby:qml-backup"))
 
+        testDriver.controller.stop()
+        tryCompare(testDriver.controller, "connectionState", "Disconnected")
         verify(testDriver.controller.setEntryPool([]))
         verify(testDriver.controller.setManagedProtocolPin(""))
         testDriver.controller.selectExit("all")
@@ -1889,7 +2019,7 @@ TestCase {
         tryCompare(testDriver.controller, "connectionState", "Online")
         tryCompare(testDriver.controller, "standbyState", "Unavailable")
         compare(testDriver.controller.standbyUnavailableReason, "user_pool")
-        compare(findChild(homePage, "standbyStatus").text, "Reserve unavailable")
+        compare(findChild(homePage, "standbyStatus").text, "Reserve unavailable: only one selected entry")
     }
 
     function test_mixedStandbyShowsRealProtocolAndHonorsPoolWithPrimaryPin() {
@@ -1936,7 +2066,8 @@ TestCase {
         tryCompare(testDriver.controller, "standbyState", "Unavailable")
         compare(testDriver.controller.standbyUnavailableReason,
             "active_awg_standby_unsupported")
-        compare(findChild(homePage, "standbyStatus").text, "Reserve unavailable")
+        compare(findChild(homePage, "standbyStatus").text,
+            "Reserve unavailable: active AmneziaWG cannot hand over safely yet")
     }
 
     // The word "Protected" is a claim about traffic containment. It must come
@@ -1965,7 +2096,9 @@ TestCase {
         compare(testDriver.controller.tunnelPaths[0].state, "Active")
         compare(routeDetail.text, testDriver.controller.activeRouteSummary)
         verify(routeDetail.text.length > 0)
-        compare(findChild(homePage, "standbyStatus").text, "Reserve unavailable")
+        compare(findChild(homePage, "standbyStatus").text,
+            homePage.standbyUnavailableText(testDriver.controller.standbyUnavailableReason))
+        verify(findChild(homePage, "standbyStatus").text.startsWith("Reserve unavailable"))
         compare(findChild(homePage, "standbyStatus").visible, true)
 
         connectionButton.clicked()
@@ -2341,7 +2474,7 @@ TestCase {
         compare(testDriver.openedUrlCount, 0)
     }
 
-    function test_offlineProtectedRetryAndStop() {
+    function test_offlineProtectedRetriesAutomaticallyAndStopCancels() {
         testDriver.prepareOfflineThenRetry()
         const connectionButton = findChild(homePage, "connectionButton")
         const stopButton = findChild(homePage, "stopProtectionButton")
@@ -2353,14 +2486,11 @@ TestCase {
             "connectionState",
             "OfflineProtected")
         compare(homePage.offlineProtected, true)
-        compare(connectionButton.retryAvailable, true)
+        compare(homePage.reconnecting, true)
         compare(testDriver.controller.prototypeProtectionEnabled, true)
 
-        wait(1100)
-        connectionButton.clicked()
-
-        tryCompare(testDriver.controller, "connectionState", "Online")
-        compare(testDriver.controller.activeCandidateId, "qml-primary")
+        tryCompare(testDriver.controller, "connectionState", "Online", 15000)
+        verify(testDriver.controller.activeCandidateId.length > 0)
 
         testDriver.prepareOfflineThenRetry()
         connectionButton.clicked()

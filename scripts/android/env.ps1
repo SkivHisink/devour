@@ -1,3 +1,4 @@
+param([switch]$JournalTest)
 # Process-local, offline Android build environment. Toolchains are only read.
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
@@ -5,7 +6,7 @@ $toolchains = Join-Path $root 'out\toolchains'
 $offline = Join-Path $root 'out\android\offline'
 $evidence = Join-Path $root 'out\diag\m047b'
 $temporary = Join-Path $root 'out\diag\tmp'
-$buildRoot = Join-Path $root 'out\android\apk-arm64-release'
+$buildRoot = Join-Path $root $(if ($JournalTest) { 'out\android\apk-journal-a' } else { 'out\android\apk-arm64-release' })
 foreach ($override in @(
     @{ Name='DEVOUR_ANDROID_EVIDENCE_DIR'; Variable='evidence' },
     @{ Name='DEVOUR_ANDROID_BUILD_ROOT'; Variable='buildRoot' })) {

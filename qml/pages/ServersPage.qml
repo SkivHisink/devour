@@ -68,7 +68,7 @@ Page {
         renameDialog.open()
     }
 
-    // Entries of the active signed profile ({code, displayName, city}). Empty
+    // Entries of the active signed profile. Empty
     // until a key has been activated; nothing here names a server on its own.
     readonly property var servers: routeSettings.entryServers
 
@@ -190,6 +190,7 @@ Page {
                     ? server.displayName
                     : server.code.toUpperCase(),
                 "detail": details.join("  -  "),
+                "description": server.description || "",
                 "selectable": true,
                 "selected": initiallySelected(server.code)
             })
@@ -594,6 +595,7 @@ Page {
                 required property string code
                 required property string displayName
                 required property string detail
+                required property string description
                 required property bool selectable
                 required property bool selected
 
@@ -623,6 +625,7 @@ Page {
                 Accessible.name: poolMode
                     ? qsTr("Include %1 in pool").arg(displayName)
                     : qsTr("Fix entry to %1").arg(displayName)
+                Accessible.description: description
 
                 onClicked: {
                     if (poolMode) {
@@ -690,12 +693,13 @@ Page {
                         spacing: 2
 
                         Label {
+                            objectName: "entryServerName"
                             Layout.fillWidth: true
                             text: serverRow.displayName
                             color: Theme.textPrimary
                             font.pixelSize: Theme.fontLabel
                             font.bold: serverRow.marked
-                            wrapMode: Text.WordWrap
+                            wrapMode: Text.Wrap
                         }
 
                         Label {
@@ -705,6 +709,18 @@ Page {
                             color: Theme.textSecondary
                             font.pixelSize: Theme.fontCaption
                             wrapMode: Text.WordWrap
+                        }
+
+                        Label {
+                            objectName: "entryServerDescription"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            visible: text.length > 0
+                            text: serverRow.description
+                            textFormat: Text.PlainText
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontCaption
+                            elide: Text.ElideRight
                         }
                     }
                 }

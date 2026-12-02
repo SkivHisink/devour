@@ -3,11 +3,10 @@
 #include <QByteArray>
 #include <QDBusArgument>
 #include <QDBusConnection>
-#include <QDBusConnectionInterface>
 #include <QDBusError>
-#include <QDBusInterface>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QDBusPendingCall>
 #include <QDBusReply>
 #include <QDBusVariant>
 #include <QDebug>
@@ -16,12 +15,24 @@
 #include <QStringList>
 #include <QVariant>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <QProcess>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
 
 #ifndef DEVOUR_LINUX_AGENT_EXECUTABLE
 #define DEVOUR_LINUX_AGENT_EXECUTABLE ""
@@ -30,8 +41,92 @@
 namespace devour::agent {
 namespace {
 
+[[nodiscard]] QDBusMessage callDbus(const QDBusConnection& bus,
+    const QDBusMessage& request, const std::chrono::milliseconds timeout)
+{
+    using namespace std::chrono_literals;
+    const auto until = (std::min)(LinuxAgentClock::now() + timeout, linuxOwnerReleaseDeadline);
+    const auto interrupted = [] {
+        return QDBusError(QDBusError::Timeout, QStringLiteral("Linux agent call deadline or owner shutdown"));
+    };
+    const auto pending = [&] {
+        const std::lock_guard lock(linuxAgentDispatchMutex);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - LinuxAgentClock::now());
+        if (remaining <= 0ms || linuxAgentCallCancelled())
+            return QDBusPendingCall::fromError(interrupted());
+        return bus.asyncCall(request, static_cast<int>(remaining.count()));
+    }();
+    while (!pending.isFinished() && !linuxAgentCallCancelled() && LinuxAgentClock::now() < until)
+        std::this_thread::sleep_for(2ms);
+    if (linuxAgentCallCancelled() || !pending.isFinished())
+        return QDBusMessage::createError(interrupted());
+    return pending.reply();
+}
+
+[[nodiscard]] QDBusMessage callAgent(const QDBusConnection& bus,
+    const QDBusMessage& request, const std::chrono::milliseconds timeout)
+{
+    const auto deadline = (std::min)(LinuxAgentClock::now() + timeout, linuxOwnerReleaseDeadline);
+    auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - LinuxAgentClock::now());
+    auto reply = callDbus(bus, request, remaining);
+    // Busy is sent before admission. Only this reply permits retransmitting
+    // the same frame without risking a duplicate mutation or acknowledgement.
+    while (reply.errorName() == QLatin1StringView(LinuxAgentBusyError) && !linuxAgentCallCancelled()) {
+        std::this_thread::sleep_until((std::min)(deadline, LinuxAgentClock::now() + LinuxOwnerLossPoll));
+        remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - LinuxAgentClock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) break;
+        reply = callDbus(bus, request, remaining);
+    }
+    return reply;
+}
+
 #if defined(__linux__) && !defined(__ANDROID__)
-constexpr int IdentityCallTimeoutMilliseconds = 5000;
+// pkttyagent registers for its parent process by default. Its fallback mode
+// lets a desktop agent keep handling the same session when one is present.
+class TerminalPolkitAgent final {
+public:
+    explicit TerminalPolkitAgent(const bool restore)
+    {
+        if (!restore) return;
+        const int terminal = open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY);
+        if (terminal < 0) return;
+        close(terminal);
+
+        int notification[2];
+        if (pipe2(notification, O_CLOEXEC) != 0) return;
+        const int notifyFd = notification[1];
+        const auto parent = getpid();
+        process_.setChildProcessModifier([notifyFd, parent] {
+            if (fcntl(notifyFd, F_SETFD, 0) < 0 || prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent)
+                _exit(127);
+        });
+        process_.setProcessChannelMode(QProcess::ForwardedChannels);
+        process_.start(QStringLiteral("/usr/bin/pkttyagent"),
+            {QStringLiteral("--fallback"), QStringLiteral("--notify-fd"), QString::number(notifyFd)});
+        const bool started = process_.waitForStarted(2000);
+        close(notifyFd);
+        pollfd registered{notification[0], POLLHUP, 0};
+        const bool ready = started && poll(&registered, 1U, 2000) == 1 && (registered.revents & POLLHUP);
+        close(notification[0]);
+        if (!ready) stop();
+    }
+
+    ~TerminalPolkitAgent() { stop(); }
+
+private:
+    void stop()
+    {
+        if (process_.state() == QProcess::NotRunning) return;
+        process_.terminate();
+        if (process_.waitForFinished(1000)) return;
+        process_.kill();
+        process_.waitForFinished(1000);
+    }
+
+    QProcess process_;
+};
+
+constexpr std::chrono::milliseconds IdentityCallTimeout{5000};
 constexpr auto SystemdService = "org.freedesktop.systemd1";
 constexpr auto SystemdManagerPath = "/org/freedesktop/systemd1";
 constexpr auto SystemdManagerInterface = "org.freedesktop.systemd1.Manager";
@@ -55,7 +150,19 @@ constexpr auto SystemdServiceInterface = "org.freedesktop.systemd1.Service";
     request.setArguments(arguments);
     request.setAutoStartService(false);
     request.setInteractiveAuthorizationAllowed(false);
-    return bus.call(request, QDBus::Block, IdentityCallTimeoutMilliseconds);
+    return callDbus(bus, request, IdentityCallTimeout);
+}
+
+[[nodiscard]] QDBusMessage busDaemonCall(const QDBusConnection& bus,
+    const QString& method, const QString& name)
+{
+    // org.freedesktop.DBus is assigned by the bus itself and identifies its
+    // credential authority. It does not accept a replacement service owner.
+    auto request = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"), method);
+    request.setArguments({name});
+    request.setAutoStartService(false);
+    return callDbus(bus, request, IdentityCallTimeout);
 }
 
 [[nodiscard]] std::optional<QVariant> unitProperty(
@@ -119,11 +226,11 @@ public:
 
     [[nodiscard]] LinuxAgentOwnerResult owner(const std::string& serviceName) override
     {
-        auto* const busInterface = bus_.interface();
-        if (!bus_.isConnected() || busInterface == nullptr) {
+        if (!bus_.isConnected()) {
             return {.failure = LinuxAgentIdentityFailure::BusUnavailable};
         }
-        const auto name = busInterface->serviceOwner(QString::fromStdString(serviceName));
+        const QDBusReply<QString> name(busDaemonCall(bus_, QStringLiteral("GetNameOwner"),
+            QString::fromStdString(serviceName)));
         if (!name.isValid()) {
             // An unavailable credential or policy query is never service absence.
             return {.failure = name.error().name() ==
@@ -135,8 +242,8 @@ public:
         if (name.value().isEmpty()) {
             return {.failure = LinuxAgentIdentityFailure::OwnerUnavailable};
         }
-        const auto uid = busInterface->serviceUid(name.value());
-        const auto pid = busInterface->servicePid(name.value());
+        const QDBusReply<uint> uid(busDaemonCall(bus_, QStringLiteral("GetConnectionUnixUser"), name.value()));
+        const QDBusReply<uint> pid(busDaemonCall(bus_, QStringLiteral("GetConnectionUnixProcessID"), name.value()));
         if (!uid.isValid() || !pid.isValid()) {
             return {.failure = LinuxAgentIdentityFailure::OwnerUnavailable};
         }
@@ -146,15 +253,12 @@ public:
 
     [[nodiscard]] LinuxAgentSystemdUnitResult unitByPid(const std::uint32_t pid) override
     {
-        auto* const busInterface = bus_.interface();
-        if (busInterface == nullptr) {
-            return {.failure = LinuxAgentIdentityFailure::SystemdUnavailable};
-        }
-        const auto managerOwner = busInterface->serviceOwner(QString::fromLatin1(SystemdService));
+        const auto manager = QString::fromLatin1(SystemdService);
+        const QDBusReply<QString> managerOwner(busDaemonCall(bus_, QStringLiteral("GetNameOwner"), manager));
         if (!managerOwner.isValid() || managerOwner.value().isEmpty()) {
             return {.failure = LinuxAgentIdentityFailure::SystemdUnavailable};
         }
-        const auto uid = busInterface->serviceUid(managerOwner.value());
+        const QDBusReply<uint> uid(busDaemonCall(bus_, QStringLiteral("GetConnectionUnixUser"), managerOwner.value()));
         if (!uid.isValid() || uid.value() != 0U) {
             return {.failure = LinuxAgentIdentityFailure::SystemdUnavailable};
         }
@@ -179,12 +283,12 @@ public:
             return {.failure = LinuxAgentIdentityFailure::UnitPropertiesUnavailable};
         }
         auto executablePaths = execStartPaths(*commands);
-        const auto managerAfter = busInterface->serviceOwner(QString::fromLatin1(SystemdService));
+        const QDBusReply<QString> managerAfter(busDaemonCall(bus_, QStringLiteral("GetNameOwner"), manager));
         if (!executablePaths || !managerAfter.isValid() ||
             managerAfter.value() != managerOwner.value()) {
             return {.failure = LinuxAgentIdentityFailure::UnitPropertiesUnavailable};
         }
-        const auto managerUidAfter = busInterface->serviceUid(managerAfter.value());
+        const QDBusReply<uint> managerUidAfter(busDaemonCall(bus_, QStringLiteral("GetConnectionUnixUser"), managerAfter.value()));
         if (!managerUidAfter.isValid() || managerUidAfter.value() != 0U) {
             return {.failure = LinuxAgentIdentityFailure::UnitPropertiesUnavailable};
         }
@@ -212,6 +316,18 @@ public:
     [[nodiscard]] bool connected() const noexcept override
     {
         return QDBusConnection::systemBus().isConnected();
+    }
+
+    [[nodiscard]] bool activateNetworkRestore(const std::chrono::milliseconds timeout) override
+    {
+        auto request = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+            QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"),
+            QStringLiteral("StartServiceByName"));
+        request.setArguments({QString::fromLatin1(LinuxNetworkRestoreService), QVariant::fromValue(0U)});
+        request.setAutoStartService(false);
+        request.setInteractiveAuthorizationAllowed(false);
+        const QDBusReply<uint> reply(callDbus(QDBusConnection::systemBus(), request, timeout));
+        return reply.isValid() && (reply.value() == 1U || reply.value() == 2U);
     }
 
     [[nodiscard]] LinuxAgentIdentityResult resolvePeer(const std::string& serviceName) override
@@ -252,23 +368,23 @@ public:
                 (std::numeric_limits<int>::max)()) {
             return std::nullopt;
         }
-        QDBusInterface endpoint(
+        auto request = QDBusMessage::createMethodCall(
             QString::fromStdString(peer.uniqueOwner),
             QString::fromStdString(objectPath),
             QString::fromStdString(interfaceName),
-            QDBusConnection::systemBus());
-        if (!endpoint.isValid()) {
-            return std::nullopt;
-        }
-        endpoint.setInteractiveAuthorizationAllowed(false);
-        endpoint.setTimeout(static_cast<int>(timeout.count()));
+            QString::fromStdString(method));
+        request.setAutoStartService(false);
+        const bool restore = interfaceName == LinuxNetworkRestoreService && method == LinuxNetworkRestoreMethod;
+        request.setInteractiveAuthorizationAllowed(restore);
+#if defined(__linux__) && !defined(__ANDROID__)
+        const TerminalPolkitAgent terminalAgent(restore);
+#endif
         QByteArray payload(
             reinterpret_cast<const char*>(frame.data()),
             static_cast<qsizetype>(frame.size()));
-        const QDBusMessage message = endpoint.call(
-            QDBus::Block,
-            QString::fromStdString(method),
-            payload);
+        request.setArguments({payload});
+        const auto message = callAgent(QDBusConnection::systemBus(), request, timeout);
+        request.setArguments({});
         payload.fill('\0');
         const QDBusReply<QByteArray> reply(message);
         if (!reply.isValid() || reply.value().isEmpty() ||

@@ -27,6 +27,7 @@
 #include <QTranslator>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTest>
 #include <QTimer>
 #include <QtQuickTest>
 
@@ -45,6 +46,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -69,6 +71,7 @@ using devour::failover::TunnelPromotionResult;
 
 [[nodiscard]] std::vector<Candidate> testCandidates();
 [[nodiscard]] FailoverPolicy testPolicy();
+void verifyAutomaticDisconnectRecoveryKeepsPolling();
 
 struct QuickDiagnosticsState {
     devour::diagnostics::ConnectionDiagnosticModel model;
@@ -550,6 +553,8 @@ public:
                     {
                         .displayName = "ENX-01",
                         .city = "Novosibirsk",
+                        .description = {{"en", "Entry description with a long secondary line"},
+                            {"ru", "Google via EU"}, {"zz", "Future language"}},
                     },
                 },
                 {
@@ -583,16 +588,16 @@ public:
         return exits;
     }
 
-    [[nodiscard]] std::optional<devour::client::DeviceExits> selectExit(
+    [[nodiscard]] devour::client::ClientApiResult<devour::client::DeviceExits> selectExit(
         const std::string& code) override
     {
         const auto option = std::ranges::find(
             exits_.options, code, &devour::client::ExitOption::code);
         if (option == exits_.options.end() || option->locked) {
-            return std::nullopt;
+            return {.error = devour::client::ClientApiError::InvalidRequest};
         }
         exits_.current = code;
-        return exits_;
+        return {.value = exits_};
     }
 
 private:
@@ -679,6 +684,7 @@ private:
                 .label = qEnvironmentVariableIsEmpty("DEVOUR_HOME_SCREENSHOT_DIR")
                     ? "All entries" : "\xD0\x92\xD1\x81\xD0\xB5 \xD0\xB2\xD1\x85\xD0\xBE\xD0\xB4\xD1\x8B",
                 .entries = {},
+                .description = {{"en", "Exit description with a long secondary line"}, {"ru", "Exit via EU"}},
             },
             {
                 .code = "backup-only",
@@ -853,9 +859,15 @@ public:
         const std::uint64_t rxBytes,
         const std::uint64_t txBytes) noexcept
     {
-        reserveHealth_ = HealthSnapshot::online();
-        reserveHealth_.rxBytes = rxBytes;
-        reserveHealth_.txBytes = txBytes;
+        auto health = HealthSnapshot::online();
+        health.rxBytes = rxBytes;
+        health.txBytes = txBytes;
+        setReserveHealth(std::move(health));
+    }
+
+    void setReserveHealth(HealthSnapshot health) noexcept
+    {
+        reserveHealth_ = std::move(health);
         for (auto& [handle, instance] : instances_) {
             if (instance.state == PathState::Ready) {
                 instance.health = reserveHealth_;
@@ -1163,6 +1175,8 @@ class ApplicationControllerTestDriver final : public QObject {
     Q_PROPERTY(QString homeScreenshotDirectory READ homeScreenshotDirectory CONSTANT)
 
 public:
+    Q_INVOKABLE void verifyAutomaticDisconnectRecovery() { verifyAutomaticDisconnectRecoveryKeepsPolling(); }
+
     class FakeWindowsUsersRuntime final:public devour::app::IWindowsUsersRuntime {
     public:
         bool admin{true};int applied{0};
@@ -1284,6 +1298,13 @@ public:
         return !image.isNull() && image.save(QDir(directory).filePath(name), "PNG");
     }
 
+    Q_INVOKABLE void setDescriptionTestLanguage(const QString& language)
+    {
+        static const QLocale initialLocale;
+        QLocale::setDefault(language.isEmpty() ? initialLocale : QLocale(language));
+        controller_->retranslate();
+    }
+
     Q_INVOKABLE void reset()
     {
         {
@@ -1398,7 +1419,7 @@ public:
         }
         controller_->refreshProtectionStatus();
     }
-    Q_INVOKABLE void setProtectionRecoveryFixture()
+    Q_INVOKABLE void setProtectionRecoveryFixture(const bool safeMode = false)
     {
         using namespace devour::agent;
         using namespace devour::agent::protection;
@@ -1406,7 +1427,7 @@ public:
             const std::lock_guard lock(policy_->mutex);
             auto& value = policy_->protection;
             value = {.available = true, .mode = ProtectionMode::Strict,
-                .phase = ProtectionPhase::RecoveryProtected,
+                .phase = safeMode ? ProtectionPhase::SafeModeProtected : ProtectionPhase::RecoveryProtected,
                 .capabilities = {.status = true, .mode = true, .ownerReattach = true},
                 .observed = ProtectionObservation::Protected, .error = ProtectionError::RecoveryRequired};
             value.generation.machineSessionId.fill(7U);
@@ -1453,6 +1474,31 @@ public:
                     const std::lock_guard lock(policy_->mutex);
                     if (policy_->protectionMutations > before &&
                         policy_->protection.mode == devour::agent::protection::ProtectionMode::NoBlocking) {
+                        receivedDuringConnect = true;
+                        return;
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        });
+        return requested && receivedDuringConnect;
+    }
+    Q_INVOKABLE bool releaseDuringSimulatedSlowConnect()
+    {
+        int before{};
+        { const std::lock_guard lock(policy_->mutex); before = policy_->protectionMutations; }
+        bool requested = false;
+        bool receivedDuringConnect = false;
+        QTimer::singleShot(0, this, [&] {
+            if (devour::app::agentCallInFlight()) requested = controller_->releaseOwnedProtection();
+        });
+        devour::app::runAgentCall([&] {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                {
+                    const std::lock_guard lock(policy_->mutex);
+                    if (policy_->protectionMutations > before &&
+                        policy_->protection.phase == devour::agent::protection::ProtectionPhase::IdleOpen) {
                         receivedDuringConnect = true;
                         return;
                     }
@@ -2149,6 +2195,10 @@ struct StartupDiscoveryState {
     std::uint64_t protectionGeneration{7U};
     std::optional<devour::agent::protection::Generation> lastOwnerStop;
     bool cleanupRequired{false};
+    bool failAutomaticDisconnect{false};
+    bool allowAutomaticCleanup{true};
+    bool failFirstPrepare{false};
+    std::atomic<int> prepareCalls{0};
     std::atomic<int> lanStatusCalls{0};
     bool holdLanStatus{false};
     bool lanStatusReleased{false};
@@ -2181,6 +2231,7 @@ public:
         lock.unlock();
         return delegate_.bootstrap();
     }
+    devour::agent::ProtectionSnapshot protectionStatus() override;
 private:
     std::shared_ptr<StartupDiscoveryState> state_;
     QuickTestLifecycleRuntime delegate_;
@@ -2290,16 +2341,24 @@ private:
         using namespace devour::agent;
         return {.available = true,
             .mode = protection::ProtectionMode::NoBlocking,
-            .phase = state_->serviceConnected ? protection::ProtectionPhase::OnlineProtected
-                : protection::ProtectionPhase::IdleOpen,
+            .phase = state_->failAutomaticDisconnect && state_->cleanupRequired
+                ? protection::ProtectionPhase::RecoveryProtected
+                : state_->serviceConnected ? protection::ProtectionPhase::OnlineProtected : protection::ProtectionPhase::IdleOpen,
             .generation = {.machineSessionId = {1U}, .value = state_->protectionGeneration},
             .observed = ProtectionObservation::Open,
-            .error = protection::ProtectionError::None,
+            .error = state_->failAutomaticDisconnect && state_->cleanupRequired
+                ? protection::ProtectionError::CleanupRequired : protection::ProtectionError::None,
             .lastOwnerStop = state_->lastOwnerStop};
     }
     std::shared_ptr<StartupDiscoveryState> state_;
     bool ownerReleaseRefused_{false};
 };
+
+devour::agent::ProtectionSnapshot StartupDiscoveryRuntime::protectionStatus()
+{
+    return state_->failAutomaticDisconnect ? StartupDiscoveryClient(state_).protectionStatus()
+        : devour::agent::ProtectionSnapshot{};
+}
 
 class StartupManagedAgent final : public devour::failover::IVpnAgent,
     public devour::failover::IMultiTunnelAgent, public devour::agent::ILocalAgentSessionControl {
@@ -2307,7 +2366,32 @@ public:
     explicit StartupManagedAgent(std::shared_ptr<StartupDiscoveryState> state) : state_(std::move(state)) {}
     TunnelAgentCapabilities capabilities() const override { return {}; }
     TunnelPrepareResult prepare(const Candidate& candidate) override
-    { ++state_->newConnections; candidate_ = candidate.id; return TunnelPrepareResult::success(1U); }
+    {
+        const std::lock_guard lock(state_->mutex);
+        ++state_->prepareCalls;
+        if (std::exchange(state_->failFirstPrepare, false)) {
+            state_->cleanupRequired = true;
+            ++state_->protectionGeneration;
+            return TunnelPrepareResult::failure("engine_start_failure");
+        }
+        if (state_->failAutomaticDisconnect && state_->cleanupRequired)
+            return TunnelPrepareResult::failure("stop_cleanup_pending");
+        ++state_->newConnections;
+        candidate_ = candidate.id;
+        return TunnelPrepareResult::success(1U);
+    }
+    TunnelPrepareResult prepareForRecovery(const Candidate& candidate) override
+    {
+        if (state_->failAutomaticDisconnect) {
+            const std::lock_guard lock(state_->mutex);
+            if (state_->allowAutomaticCleanup) {
+                state_->cleanupRequired = false;
+                state_->serviceConnected = true;
+                ++state_->protectionGeneration;
+            }
+        }
+        return prepare(candidate);
+    }
     bool activate(TunnelHandle) override { active_ = true; return true; }
     void drain(TunnelHandle) override {}
     void destroy(TunnelHandle) override { disconnect(); }
@@ -2321,7 +2405,18 @@ public:
     bool isKillSwitchEnabled() const override { return protected_; }
     AgentConnectResult connect(const Candidate& candidate) override
     { (void)prepare(candidate); active_ = true; return AgentConnectResult::success(); }
-    void disconnect() override { ++state_->disconnects; active_ = false; candidate_.clear(); }
+    void disconnect() override
+    {
+        ++state_->disconnects;
+        active_ = false;
+        candidate_.clear();
+        if (state_->failAutomaticDisconnect) {
+            const std::lock_guard lock(state_->mutex);
+            state_->cleanupRequired = true;
+            state_->serviceConnected = false;
+            ++state_->protectionGeneration;
+        }
+    }
     HealthSnapshot health() override
     {
         if (!state_->serviceHealthUnavailable) return HealthSnapshot::online();
@@ -2501,6 +2596,67 @@ void verifyStartupDiscoveryPrecedesAnyNewConnect()
     qInfo("STARTUP_ADOPTION connected_disconnected_unavailable_lostprefix=passed connects_before_discovery=0");
 }
 
+void verifyAutomaticDisconnectRecoveryKeepsPolling()
+{
+    auto state = std::make_shared<StartupDiscoveryState>();
+    state->released = true;
+    state->serviceConnected = true;
+    state->failAutomaticDisconnect = true;
+    state->allowAutomaticCleanup = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    state->protectionPrefix = false;
+#endif
+    ApplicationController controller(testCandidates(), testPolicy(), [state] {
+        return std::make_unique<StartupDiscoveryRuntime>(state);
+    }, [state](const devour::agent::LocalAgentVpnProfileBinding&) {
+        return std::make_unique<StartupManagedAgent>(state);
+    }, [] {
+        auto runtime = std::make_unique<devour::app::FailoverPersistenceRuntime>();
+        runtime->controllerLease = std::make_unique<StartupLease>();
+        runtime->networkScopeProvider = std::make_unique<StartupNetworkScope>();
+        runtime->networkChangeMonitor = std::make_unique<StartupNetworkMonitor>();
+        runtime->stateStore = std::make_unique<StartupFailoverState>();
+        runtime->sessionTimeSource = std::make_unique<StartupSessionTime>();
+        return runtime;
+    });
+    controller.setSessionControlClientFactory([state] { return std::make_unique<StartupDiscoveryClient>(state); });
+    const auto waitFor = [](const auto& complete) {
+        QEventLoop loop;
+        QTimer poll;
+        poll.setInterval(20);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] { if (complete()) loop.quit(); });
+        QTimer::singleShot(6000, &loop, &QEventLoop::quit);
+        if (!complete()) { poll.start(); loop.exec(); }
+        return complete();
+    };
+    controller.startClientLifecycle();
+    if (!waitFor([&] { return controller.online(); })) qFatal("automatic recovery fixture did not adopt the active session");
+    controller.submitHealthSampleForTesting(HealthSnapshot::hardFailureSample());
+    if (state->disconnects != 1 || controller.automaticReconnectSeconds() != 3 ||
+        !controller.connectionRequestedForTesting()) qFatal("cold stop failed to arm protected recovery");
+    controller.refreshProtectionStatus();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (controller.protectionController()->property("available").toBool() ||
+        controller.localPollingScheduleForTesting().value(QStringLiteral("health")).toInt() <= 0 ||
+        controller.automaticReconnectSeconds() < 0)
+        qFatal("Linux automatic cleanup debt stopped the established request's bounded retry");
+#else
+    if (!waitFor([&] { return controller.protectionController()->property("phase").toString() == QStringLiteral("recovery_protected"); }) ||
+        controller.localPollingScheduleForTesting().value(QStringLiteral("health")).toInt() <= 0 ||
+        controller.automaticReconnectSeconds() < 0)
+        qFatal("RecoveryProtected stopped the established request's bounded retry");
+#endif
+    {
+        const std::lock_guard lock(state->mutex);
+        state->allowAutomaticCleanup = true;
+    }
+    if (!waitFor([&] { return controller.online(); }) || state->newConnections != 1 ||
+        state->controlProtectionReleases != 0 || state->protectionReleases != 0 ||
+        controller.automaticReconnectSeconds() != -1)
+        qFatal("Qt timer failed to recover the automatic disconnect without a release");
+    controller.shutdownForTesting();
+}
+
 void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
 {
     // Keep all original legacy cases and additionally exercise the real
@@ -2619,6 +2775,17 @@ void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
                     state->controlDisconnects.load(), state->controlProtectionReleases.load(),
                     state->controlConnects.load(), controller.canStart());
         } else if (scenario == 2U) {
+#ifdef _WIN32
+            state->serviceHealthUnavailable = false;
+            if (!waitFor([&] { return controller.connectionRequestedForTesting() && !controller.busy() &&
+                !controller.serviceConnectionRecoveryPending() && !controller.homeActionError().isEmpty(); }))
+                qFatal("failed service restore did not retain its request and report the failure");
+            state->serviceRestoreFailed = false;
+            if (!waitFor([&] { return controller.online(); }) || state->newConnections != 1 ||
+                state->adoptions.load() != adoptedBeforeRestart || state->controlDisconnects != 0 ||
+                state->controlProtectionReleases != 0 || state->protectionReleases != 0)
+                qFatal("failed startup restore did not automatically reconnect under the original request");
+#else
             if (!waitFor([&] { return controller.canStart(); }) || controller.busy() || controller.online() ||
                 controller.stopRetryAvailable() || controller.connectionRequestedForTesting() ||
                 controller.homeActionError().isEmpty() || state->adoptions.load() != adoptedBeforeRestart ||
@@ -2626,6 +2793,7 @@ void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
                 state->disconnects.load() != 0 || state->controlDisconnects.load() != 0 ||
                 state->protectionReleases.load() != 0 || state->controlProtectionReleases.load() != 0)
                 qFatal("failed service restore synthesized Stop or a new Connect instead of a terminal visible result");
+#endif
         } else {
             if (!waitFor([&] { return state->adoptions.load() == adoptedBeforeRestart + 1; }) ||
                 controller.connectionState() != QStringLiteral("Connecting"))
@@ -2640,9 +2808,132 @@ void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
                 qFatal("restored service session was not reattached with fresh readiness and no native mutation");
         }
     }
-    qInfo("AGENT_CRASH_GUI scenarios=%u passed=%u legacy_and_typed_stop=1 outage_native_mutations=0 restored_connecting=1 restored_reattach=1 explicit_stop_wins=1 restore_failure_terminal=1 clean_disconnect_terminal=%u",
+    qInfo("AGENT_CRASH_GUI scenarios=%u passed=%u legacy_and_typed_stop=1 outage_native_mutations=0 restored_connecting=1 restored_reattach=1 explicit_stop_wins=1 restore_failure_checked=1 clean_disconnect_terminal=%u",
         rows, rows, rows > 6U ? 1U : 0U);
 }
+
+#ifdef _WIN32
+void verifyDesktopIntentAcrossGuiRestarts(const QString& settingsPath)
+{
+    auto state = std::make_shared<StartupDiscoveryState>();
+    state->released = true;
+    state->serviceConnected = true;
+    const auto make = [&] {
+        auto controller = std::make_unique<ApplicationController>(testCandidates(), testPolicy(), [state] {
+            return std::make_unique<StartupDiscoveryRuntime>(state);
+        }, [state](const devour::agent::LocalAgentVpnProfileBinding&) {
+            return std::make_unique<StartupManagedAgent>(state);
+        }, [] {
+            auto runtime = std::make_unique<devour::app::FailoverPersistenceRuntime>();
+            runtime->controllerLease = std::make_unique<StartupLease>();
+            runtime->networkScopeProvider = std::make_unique<StartupNetworkScope>();
+            runtime->networkChangeMonitor = std::make_unique<StartupNetworkMonitor>();
+            runtime->stateStore = std::make_unique<StartupFailoverState>();
+            runtime->sessionTimeSource = std::make_unique<StartupSessionTime>();
+            return runtime;
+        });
+        controller->setSessionControlClientFactory([state] { return std::make_unique<StartupDiscoveryClient>(state); });
+        controller->enableDesktopConnectionIntent(settingsPath);
+        controller->startClientLifecycle();
+        return controller;
+    };
+    {
+        auto controller = make();
+        if (!QTest::qWaitFor([&] { return controller->online(); }, 3000))
+            qFatal("offline restart fixture did not adopt the live service session");
+        state->failAutomaticDisconnect = true;
+        controller->submitHealthSampleForTesting(HealthSnapshot::hardFailureSample());
+        if (!controller->connectionRequestedForTesting() || controller->online() || state->disconnects != 1)
+            qFatal("offline restart fixture did not enter recovery before the GUI restart");
+    }
+    state->failAutomaticDisconnect = false;
+    state->cleanupRequired = false;
+    {
+        auto controller = make();
+        if (!QTest::qWaitFor([&] { return controller->online(); }, 5500) ||
+            state->newConnections != 1 || !controller->connectionRequestedForTesting())
+            qFatal("restarted GUI failed to issue a native attempt from saved offline intent");
+        controller->quitDevour();
+        if (!QTest::qWaitFor([&] { return !controller->stopping(); }, 7500) ||
+            controller->connectionRequestedForTesting() || state->typedProtectionReleases != 1)
+            qFatal("explicit Quit did not stop the restored request");
+    }
+    {
+        auto controller = make();
+        if (!QTest::qWaitFor([&] { return controller->canStart(); }, 3000) ||
+            state->newConnections != 1 || controller->connectionRequestedForTesting())
+            qFatal("a later GUI instance restored an explicitly quit request");
+    }
+    {
+        // The installer can restart the agent before the new GUI's first
+        // discovery. Its own Start must take over the saved request once
+        // discovery opens admission, even if that read could not restore it.
+        QSettings settings(settingsPath, QSettings::IniFormat);
+        QByteArray machine(16, '\0');
+        machine[0] = 1;
+        settings.setValue(QStringLiteral("runtime/desktopConnectionIntent"), QVariantMap{
+            {QStringLiteral("profile"), QStringLiteral("11111111-1111-4111-8111-111111111111")},
+            {QStringLiteral("device"), QStringLiteral("22222222-2222-4222-8222-222222222222")},
+            {QStringLiteral("generation"), QVariant::fromValue<qulonglong>(state->protectionGeneration)},
+            {QStringLiteral("machine"), machine},
+            {QStringLiteral("poolKey"), QString{}},
+        });
+        settings.sync();
+        state->failDiscovery = true;
+        std::optional<int> firstOnlineCountdown;
+        auto controller = make();
+        if (!QTest::qWaitFor([&] { return controller->canStart(); }, 3000))
+            qFatal("startup restore fixture did not admit Start after unavailable discovery");
+        state->failDiscovery = false;
+        QObject::connect(controller.get(), &ApplicationController::connectionChanged, controller.get(), [&] {
+            if (controller->online() && !firstOnlineCountdown)
+                firstOnlineCountdown = controller->automaticReconnectSeconds();
+        });
+        // App.qml's connect-on-start one-shot calls this same entry point.
+        controller->start();
+        if (!QTest::qWaitFor([&] { return controller->online(); }, 3000) ||
+            state->newConnections != 2 || !controller->connectionRequestedForTesting())
+            qFatal("startup restore fixture did not come online through a fresh Start");
+        QTest::qWait(2200);
+        if (firstOnlineCountdown != -1 || controller->automaticReconnectSeconds() != -1)
+            qFatal("startup restore kept the reconnect timer armed after a fresh Start went online");
+    }
+}
+
+void verifyPreOnlineRecoveryProtectedDoesNotStarveRetry()
+{
+    auto state = std::make_shared<StartupDiscoveryState>();
+    state->released = true;
+    state->failFirstPrepare = true;
+    state->failAutomaticDisconnect = true;
+    ApplicationController controller(testCandidates(), testPolicy(), [state] {
+        return std::make_unique<StartupDiscoveryRuntime>(state);
+    }, [state](const devour::agent::LocalAgentVpnProfileBinding&) {
+        return std::make_unique<StartupManagedAgent>(state);
+    }, [] {
+        auto runtime = std::make_unique<devour::app::FailoverPersistenceRuntime>();
+        runtime->controllerLease = std::make_unique<StartupLease>();
+        runtime->networkScopeProvider = std::make_unique<StartupNetworkScope>();
+        runtime->networkChangeMonitor = std::make_unique<StartupNetworkMonitor>();
+        runtime->stateStore = std::make_unique<StartupFailoverState>();
+        runtime->sessionTimeSource = std::make_unique<StartupSessionTime>();
+        return runtime;
+    });
+    controller.setSessionControlClientFactory([state] { return std::make_unique<StartupDiscoveryClient>(state); });
+    controller.startClientLifecycle();
+    if (!QTest::qWaitFor([&] { return controller.canStart(); }, 3000))
+        qFatal("pre-Online recovery fixture did not finish discovery");
+    controller.start();
+    controller.refreshProtectionStatus();
+    if (!QTest::qWaitFor([&] {
+            return controller.protectionController()->property("phase").toString() == QStringLiteral("recovery_protected");
+        }, 2000) || !controller.connectionRequestedForTesting())
+        qFatal("pre-Online RecoveryProtected lost the user's requested connection");
+    if (!QTest::qWaitFor([&] { return controller.online(); }, 5500) ||
+        state->prepareCalls < 2 || state->newConnections != 1 || state->typedProtectionReleases != 0)
+        qFatal("pre-Online RecoveryProtected suppressed the native retry");
+}
+#endif
 
 void verifyDormantLocalPollingBudgetAndImmediateWake()
 {
@@ -2763,6 +3054,18 @@ void verifyDormantLocalPollingBudgetAndImmediateWake()
         connecting.value(QStringLiteral("health")).toInt() != 1000 ||
         connecting.value(QStringLiteral("networkChanges")).toInt() != 250)
         qFatal("hidden Connect and a connected VPN must keep existing fast health/recovery polling");
+#ifdef _WIN32
+    if (connecting.value(QStringLiteral("serviceDiscovery")).toInt() != 10000 ||
+        connecting.value(QStringLiteral("protectionStatus")).toInt() != 5000 ||
+        connecting.value(QStringLiteral("lanStatus")).toInt() < 5000)
+        qFatal("hidden connected desktop did not back off optional status and discovery");
+    controller.setWindowVisible(true);
+    const auto visible = controller.localPollingScheduleForTesting();
+    if (visible.value(QStringLiteral("serviceDiscovery")).toInt() != 2500 ||
+        visible.value(QStringLiteral("protectionStatus")).toInt() != 1000)
+        qFatal("showing an online window did not restore its interactive status cadence");
+    controller.setWindowVisible(false);
+#endif
     qInfo("DORMANT_LOCAL_POLLING simulated_seconds=60 active_wakeups_per_minute=%d dormant_timers=%d dormant_wakeups_per_minute=%d minimum_interval_ms=60000 health_wakeups=0 show_connect_wake=passed",
         activeWakesPerMinute, activeTimers, wakesPerMinute);
     controller.setMobileApplicationActive(false);
@@ -3050,6 +3353,60 @@ void verifyProtectedPublicationPrecedesDeferredStandby()
     qInfo("PRIMARY_READY_BEFORE_STANDBY scenarios=6 passed=6 blocked_failure_preserves_active=1 stop_before_queue=1 stop_at_notification=1 stop_during_discovery=1 request_generation_fence=1 core_epoch_fence=1");
 }
 
+void verifyDeferredPromotionKeepsTheCommittedPath()
+{
+    QuickTestMultiTunnelAgent agent;
+    QuickPeerCounterClock clock;
+    auto policy = testPolicy();
+    policy.candidateCooldown = 30s;
+    policy.minimumDwell = 30min + 1s;
+    policy.preemptToPrimary = true;
+    ApplicationController controller(testCandidates(), policy);
+    controller.setPrototypeClockForTesting(&clock);
+    controller.setPrototypeMultiTunnelAgentForTesting(agent);
+    controller.start();
+    // Fail the primary before the first standby task runs, forcing a cold
+    // recovery. The old generation's queued standby task is now stale.
+    controller.submitHealthSampleForTesting(HealthSnapshot::hardFailureSample());
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (!controller.online() || controller.activeCandidateId() != QStringLiteral("qml-backup"))
+        qFatal("preferred-return fixture did not recover through the backup");
+
+    clock.current += 30min - 1s;
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (controller.activeCandidateId() != QStringLiteral("qml-backup") ||
+        std::ranges::find(agent.events(), "prepare-standby:qml-primary") != agent.events().end())
+        qFatal("failed primary was prepared or promoted during cooldown");
+
+    clock.current += 1s;
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (controller.activeCandidateId() != QStringLiteral("qml-backup") ||
+        controller.standbyState() != QStringLiteral("Ready"))
+        qFatal("preferred return ignored dwell or failed to prepare its reserve");
+
+    clock.current += 1s;
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (controller.activeCandidateId() != QStringLiteral("qml-backup"))
+        qFatal("native reserve readiness authorized elective promotion without proof");
+
+    auto proof = HealthSnapshot::online();
+    proof.probeFresh = true;
+    proof.probeAgeMilliseconds = 0U;
+    agent.setReserveHealth(std::move(proof));
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (!controller.online() || controller.activeCandidateId() != QStringLiteral("qml-primary") ||
+        !controller.connectionRequestedForTesting() || !agent.isKillSwitchEnabled() ||
+        std::ranges::find(agent.events(), "promote:qml-backup->qml-primary") == agent.events().end() ||
+        std::ranges::find(agent.events(), "kill-switch:off") != agent.events().end())
+        qFatal("deferred promotion cancelled or released its own committed generation");
+    controller.shutdownForTesting();
+}
+
 class QuickTestSetup final : public QObject {
     Q_OBJECT
 
@@ -3076,8 +3433,13 @@ public slots:
             verifyServiceDiscoveryWaitsForBootstrapCompletion();
             verifyStartupDiscoveryPrecedesAnyNewConnect();
             verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins();
+#ifdef _WIN32
+            verifyDesktopIntentAcrossGuiRestarts(settingsDirectory_->filePath(QStringLiteral("desktop-intent.ini")));
+            verifyPreOnlineRecoveryProtectedDoesNotStarveRetry();
+#endif
             verifyDormantLocalPollingBudgetAndImmediateWake();
             verifyProtectedPublicationPrecedesDeferredStandby();
+            verifyDeferredPromotionKeepsTheCommittedPath();
             verifyRouteValidationContextIgnoresCandidateOrder();
         }
 #if defined(_WIN32)

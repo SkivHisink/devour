@@ -27,6 +27,7 @@ Drawer {
         && applicationController.openVpnLanParentReady
         && !busy && !applicationController.openVpnLanConnected
         && !applicationController.openVpnLanCleanupRequired
+        && applicationController.openVpnLanProfileInspecting !== true
         && selectedFile.toString().length > 0
         && routeInput.text.trim().length > 0 && routeInput.length <= 4096
     readonly property string statusText: {
@@ -99,6 +100,9 @@ Drawer {
     closePolicy: Popup.CloseOnEscape
     // Android owns its single primary tunnel through VpnService.
     onVisibleChanged: { if (visible && !platformSupported) visible = false }
+    onSelectedFileChanged: {
+        if (platformSupported) applicationController.inspectOpenVpnLanFile(selectedFile)
+    }
     onPlatformSupportedChanged: {
         if (!platformSupported) { profileFile.close(); close() }
     }
@@ -121,7 +125,13 @@ Drawer {
         title: qsTr("Choose a self-contained OpenVPN profile")
         fileMode: FileDialog.OpenFile
         nameFilters: [qsTr("OpenVPN profiles (*.ovpn)"), qsTr("All files (*)")]
-        onAccepted: { if (dialog.platformSupported) dialog.selectedFile = profileFile.selectedFile }
+        onAccepted: {
+            if (!dialog.platformSupported) return
+            if (dialog.selectedFile.toString() === profileFile.selectedFile.toString())
+                dialog.applicationController.inspectOpenVpnLanFile(profileFile.selectedFile)
+            else
+                dialog.selectedFile = profileFile.selectedFile
+        }
     }
 
     background: Rectangle {
@@ -352,6 +362,16 @@ Drawer {
                     text: qsTr("A local profile is selected. Its contents are not displayed or saved by this app.")
                     wrapMode: Text.WordWrap
                     color: Theme.textSecondary
+                }
+                Label {
+                    objectName: "openVpnLanServerIdentityWarning"
+                    Layout.fillWidth: true
+                    visible: dialog.selectedFile.toString().length > 0
+                        && dialog.applicationController.openVpnLanProfileCaAndServerEkuOnly
+                        && serverNameInput.text.length === 0
+                    text: qsTr("This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.")
+                    wrapMode: Text.WordWrap
+                    color: Theme.warning
                 }
                 Label {
                     text: qsTr("PRIVATE IPv4 NETWORKS (CIDR)")

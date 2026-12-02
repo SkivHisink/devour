@@ -48,6 +48,8 @@ try {
     & $go test -parallel $Jobs -mod=mod -buildvcs=false -count=1 -v ./tunmux
    }
    if($LASTEXITCODE -ne 0){throw 'Shared TUN, probe, and real localhost WireGuard tests failed'}
+   & $go test -parallel $Jobs -mod=mod -buildvcs=false -count=1 -v ./packetjournal
+   if($LASTEXITCODE -ne 0){throw 'Packet journal tests failed'}
    # Parser-only tests preserve existing negative binary handoff fixtures.
    foreach($package in @('wgapi','awgapi')){
     $parser=if($package -eq 'wgapi'){'rbmh'}else{'rbma'}

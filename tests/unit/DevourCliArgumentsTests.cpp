@@ -6,6 +6,14 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "../../app/cli-launcher/LinuxHeldConnectionStop.h"
+
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
+#endif
+
 namespace {
 
 using devour::cli_launcher::CliPlan;
@@ -33,6 +41,78 @@ void expectError(const Args& input, const std::string& name)
     const auto plan = planCommand(input);
     check(plan.kind == CliPlan::Kind::Error && plan.applicationArguments.empty() && !plan.error.empty(), name);
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+using devour::cli_launcher::LinuxHeldConnectionStop;
+using devour::cli_launcher::LinuxHeldInputEnvironment;
+
+int waitForProcess(const pid_t child)
+{
+    int status{};
+    pid_t result;
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result == child ? status : -1;
+}
+
+template<class Function>
+bool isolated(const Function& test)
+{
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0) _exit(test() ? 0 : 1);
+    const int status = waitForProcess(child);
+    return status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void checkLinuxHeldConnectionStop()
+{
+    for (const int signal : devour::cli_launcher::LinuxHeldStopSignals) {
+        check(isolated([signal] {
+            unsetenv(LinuxHeldInputEnvironment);
+            sigset_t blocked;
+            sigemptyset(&blocked);
+            sigaddset(&blocked, signal);
+            if (sigprocmask(SIG_BLOCK, &blocked, nullptr) != 0 || raise(signal) != 0) return false;
+            LinuxHeldConnectionStop stop;
+            return stop.arm() && stop.requested() && raise(signal) == 0 && stop.requested();
+        }), "stop signal queued before exec and repeated during cleanup: " + std::to_string(signal));
+    }
+    check(isolated([] {
+        int channel[2];
+        if (pipe2(channel, O_CLOEXEC) != 0 || dup2(channel[0], STDIN_FILENO) < 0 ||
+            setenv(LinuxHeldInputEnvironment, "1", 1) != 0) return false;
+        if (channel[0] != STDIN_FILENO) close(channel[0]);
+        const pid_t writer = fork();
+        if (writer < 0) return false;
+        if (writer == 0) {
+            for (;;) pause();
+        }
+        const bool wrote = write(channel[1], "x", 1) == 1;
+        close(channel[1]);
+        LinuxHeldConnectionStop stop;
+        const bool held = stop.arm() && !stop.requested();
+        if (kill(writer, SIGKILL) != 0) return false;
+        const int status = waitForProcess(writer);
+        return wrote && held && status >= 0 && WIFSIGNALED(status) && stop.requested();
+    }), "launcher death closes its lifetime writer even when unread pipe data remains");
+    check(isolated([] {
+        int channel[2];
+        if (pipe2(channel, O_CLOEXEC) != 0 || dup2(channel[0], STDIN_FILENO) < 0) return false;
+        if (channel[0] != STDIN_FILENO) close(channel[0]);
+        close(channel[1]);
+        unsetenv(LinuxHeldInputEnvironment);
+        LinuxHeldConnectionStop stop;
+        if (!stop.arm() || stop.requested()) return false;
+        if (pipe2(channel, O_CLOEXEC) != 0) return false;
+        close(channel[0]);
+        const bool ignored = write(channel[1], "x", 1) < 0 && errno == EPIPE;
+        close(channel[1]);
+        return ignored && !stop.requested();
+    }), "direct Devour ignores unrelated stdin EOF and survives a closed output pipe");
+}
+#endif
 
 } // namespace
 
@@ -91,6 +171,10 @@ int main()
     check(passConnect.keepsStdinOpen, "pass-through --until-stopped keeps stdin open");
     const auto passActivate = planCommand({"--activate", "-"});
     check(passActivate.readsAccessKey, "pass-through --activate - reads the key");
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    checkLinuxHeldConnectionStop();
+#endif
 
     if (failures != 0) {
         return EXIT_FAILURE;

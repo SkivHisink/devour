@@ -101,6 +101,7 @@ try {
   function Get-ItemProperty {param($LiteralPath,$ErrorAction);Check-Cl1 ($LiteralPath -ceq $RegistryPath) 'Registry configuration escaped fixture';return [pscustomobject]@{EnableOpenVpn=0;WireGuardAdapterGuid=[byte[]](1..16)}}
   function Get-DevourUninstallDeletionPlan {param($Configuration);Check-Cl1 ($Configuration.EnableOpenVpn -eq 0) 'Uninstall fixture unexpectedly enabled OpenVPN';return @()}
   function Get-Service {param($Name,$ErrorAction);Check-Cl1 ($Name -in @($ServiceName,$AmneziaWireGuardServiceName,$AmneziaWireGuardReserveServiceName)) 'SCM read escaped fixture';if($Name -ceq $ServiceName -and $script:serviceExists){return [pscustomobject]@{Name=$ServiceName;Status='Stopped'}};return $null}
+  function Get-DevourUninstallServiceRegistration {param($Name);if($Name -ceq $ServiceName -and $script:serviceExists){return 0};return 1060}
   function Stop-DevourServicesAndWait {param($Root);Check-Cl1 ($Root -ceq $InstallRoot) 'Stop boundary escaped fixture';Wait-DevourPendingNativeCommands;$script:uninstallTrace.Add('stopped')}
   function Invoke-InstalledStandbyCleanup {param($Root,[switch]$ForUninstall);Check-Cl1 ($ForUninstall -and $script:uninstallTrace.Contains('stopped')) 'Protection cleanup preceded stop';$null=Invoke-DevourBoundedCommand $tiny @('ok') 30;$script:uninstallTrace.Add('standby')}
   function Invoke-OwnedWfpCleanup {param([switch]$RecoverableProbe,[switch]$LegacyNamespace);$null=Invoke-DevourBoundedCommand $tiny @('ok') 30;$script:uninstallTrace.Add('wfp')}

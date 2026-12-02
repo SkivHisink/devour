@@ -28,8 +28,6 @@ private slots:
     void invalidPlanNeverEntersShell();
     void absentBundleDoesNotRunRemoteCommands();
     void failedAuthenticationCannotRunCommands();
-    void preparedWireGuardUsesReadOnlyPreflightAndPublicStdinBundle();
-    void preparedWireGuardMissingPrerequisiteAndMetadataMutationFailClosed();
 };
 
 #ifndef Q_MOC_RUN
@@ -91,7 +89,6 @@ public:
     bool authenticationSucceeds{true};
     bool passwordMatched{false};
     std::vector<QByteArray> commands;
-    std::vector<QByteArray> inputs;
     std::deque<SelfHostedSshCommandReply> replies;
 
     SelfHostedInstallHost connect(std::string_view, std::uint16_t,
@@ -121,9 +118,6 @@ public:
         replies.pop_front();
         return result;
     }
-    SelfHostedSshCommandReply executeWithInput(const QByteArray& command, const QByteArray& input,
-        std::stop_token stop, std::chrono::seconds budget) override
-    { inputs.push_back(input); return execute(command, stop, budget); }
     void close() noexcept override { ++closes; }
 };
 
@@ -169,12 +163,6 @@ void Libssh2SelfHostedInstallRemoteTests::defaultResourceIsEmbedded()
         QVERIFY(bytes.contains("XRAY_VERSION = \"26.10.21\""));
         QVERIFY(bytes.contains("0eec3ed4163c273d8c8bf821f7d219e257921cf584aa3fb970715e458e631978"));
         QVERIFY(bytes.contains("d1304946c486d98e6b886e9b931eaaaebb23835b30e217638037b7f2721d4e9c"));
-        QFile prepared(QStringLiteral(":/devour/self-hosted/enable-wireguard-lan.py"));
-        QVERIFY(prepared.open(QIODevice::ReadOnly));
-        QVERIFY(prepared.size() > 0 && prepared.size() <= 80 * 1024);
-        QFile bundle(QStringLiteral(":/devour/self-hosted/local-network-bundle.json.gz"));
-        QVERIFY(bundle.open(QIODevice::ReadOnly));
-        QVERIFY(bundle.size() > 0 && bundle.size() <= 2 * 1024 * 1024);
     }
 
 void Libssh2SelfHostedInstallRemoteTests::scriptGeneratedArtifacts()
@@ -364,72 +352,5 @@ void Libssh2SelfHostedInstallRemoteTests::failedAuthenticationCannotRunCommands(
         QVERIFY(fixture.fake->commands.empty());
     }
 
-void Libssh2SelfHostedInstallRemoteTests::preparedWireGuardUsesReadOnlyPreflightAndPublicStdinBundle()
-{
-    auto selected = plan();
-    selected.mode = SelfHostedInstallMode::PreparedWireGuardLan;
-    selected.selections.clear();
-    const QJsonObject server{{"deploymentId", QString::fromStdString(selected.serverId)},
-        {"entryCode", "own"}, {"controlIpv4", "10.22.0.1"}, {"controlPort", 8462},
-        {"serverPublicKey", QString::fromLatin1(QByteArray(32, 'A').toBase64())},
-        {"endpointIpv4", QString::fromStdString(selected.ipv4)}, {"endpointPort", 51820},
-        {"isolationEnabled", false}};
-    auto session = std::make_unique<FakeSession>();
-    auto* fake = session.get();
-    Libssh2SelfHostedInstallRemote remote(std::move(session), {}, QByteArray("# prepared fixture"),
-        QByteArray("public-bundle-fixture"));
-    QVERIFY(remote.connect(selected.ipv4, selected.sshPort, {}, Budget).connected);
-    QVERIFY(remote.authenticate(selected.login, password(), {}, Budget));
-    auto checks = QJsonDocument::fromJson(preflightReply()).object();
-    checks.insert("preparedWireGuardReady", true);
-    checks.insert("server", server);
-    fake->replies.push_back({true, 0, QJsonDocument(checks).toJson(QJsonDocument::Compact)});
-    QVERIFY(remote.preflight(selected, {}, Budget).preparedWireGuardReady);
-    QCOMPARE(fake->inputs.size(), std::size_t(1));
-    QCOMPARE(fake->inputs.front(), QByteArray("public-bundle-fixture"));
-    fake->replies.push_back({true, 0, QJsonDocument(QJsonObject{{"schema", 1}, {"completed", true},
-        {"server", server}}).toJson(QJsonDocument::Compact)});
-    const auto reply = remote.install(selected, {}, Budget);
-    QVERIFY(reply.completed && reply.preparedServer.has_value() && reply.keys.empty());
-    QCOMPARE(fake->inputs.size(), std::size_t(2));
-    QCOMPARE(fake->inputs.front(), QByteArray("public-bundle-fixture"));
-    QCOMPARE(fake->inputs.back(), QByteArray("public-bundle-fixture"));
-    QCOMPARE(fake->commands.size(), std::size_t(2));
-    QVERIFY(fake->commands.front().contains(" preflight "));
-    QVERIFY(fake->commands.back().contains(" install "));
-    const auto boundPlan = commandPlan(fake->commands.back()).object();
-    QCOMPARE(boundPlan.value("mode").toString(), QStringLiteral("prepared_wireguard_lan"));
-    QCOMPARE(boundPlan.value("deploymentId").toString(), QString::fromStdString(selected.serverId));
-    QCOMPARE(boundPlan.value("expectedServer").toObject(), server);
-    for (const auto& command : fake->commands) {
-        QVERIFY(!command.contains("apt-get"));
-        QVERIFY(!command.contains("pip "));
-        QVERIFY(!command.contains("curl"));
-        QVERIFY(!command.contains("public-bundle-fixture"));
-        QVERIFY(!command.contains(QByteArray(Password.data(), static_cast<qsizetype>(Password.size()))));
-    }
-    QVERIFY(!remote.install(selected, {}, Budget).completed);
-}
-
-void Libssh2SelfHostedInstallRemoteTests::preparedWireGuardMissingPrerequisiteAndMetadataMutationFailClosed()
-{
-    auto selected = plan();
-    selected.mode = SelfHostedInstallMode::PreparedWireGuardLan;
-    selected.selections.clear();
-    auto session = std::make_unique<FakeSession>();
-    auto* fake = session.get();
-    Libssh2SelfHostedInstallRemote remote(std::move(session), {}, QByteArray("# fixture"), QByteArray("bundle"));
-    QVERIFY(remote.connect(selected.ipv4, selected.sshPort, {}, Budget).connected);
-    QVERIFY(remote.authenticate(selected.login, password(), {}, Budget));
-    fake->replies.push_back({true, 0, QByteArray(R"({"schema":1,"prerequisite":"cryptography"})")});
-    const auto failure = remote.preflight(selected, {}, Budget);
-    QCOMPARE(failure.prerequisite, std::string("cryptography"));
-    QVERIFY(!failure.preparedWireGuardReady);
-    QVERIFY(!remote.install(selected, {}, Budget).completed);
-    QCOMPARE(fake->inputs.size(), std::size_t(1));
-    fake->replies.push_back({true, 0, QByteArray(R"({"schema":1,"prerequisite":"raw remote text"})")});
-    QVERIFY(remote.preflight(selected, {}, Budget).prerequisite.empty());
-    QCOMPARE(fake->commands.size(), std::size_t(2));
-}
 QTEST_GUILESS_MAIN(Libssh2SelfHostedInstallRemoteTests)
 #include "Libssh2SelfHostedInstallRemoteTests.moc"

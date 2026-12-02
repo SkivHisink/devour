@@ -205,6 +205,8 @@ void importsMinimalHostnameProfile()
     expect(profile.configuration.serverName == "vpn.example.test" && profile.configuration.mtu == 1500U &&
         profile.configuration.transport == OpenVpnTransport::Udp, "strict default policy incorrect");
     expect(profile.routes.size() == 3U && isValidOpenVpnLanRoutes(profile.routes), "explicit private routes rejected");
+    expect(!openVpnLanProfileUsesCaAndServerEkuOnly(bytes(fixture().profile())),
+        "import preview ignored the exact name inferred from the endpoint hostname");
 }
 
 void importsLiteralEndpointAndExplicitIdentity()
@@ -214,9 +216,14 @@ void importsLiteralEndpointAndExplicitIdentity()
     expect(result.parsed() && !result.profile->configuration.endpoint.hostname &&
         result.profile->configuration.transport == OpenVpnTransport::TcpTls &&
         result.profile->configuration.serverName == "override.example.test", "literal endpoint/override rejected");
-    const auto caOnly = parse(fixture().profile("remote 203.0.113.8 1194\n"));
+    const auto caOnlyInput = fixture().profile("remote 203.0.113.8 1194\n");
+    const auto caOnly = parse(caOnlyInput);
     expect(caOnly.parsed() && caOnly.profile->configuration.localImportPolicy->caAndServerEkuOnly &&
         caOnly.profile->configuration.serverName.empty(), "local CA/EKU-only identity policy rejected");
+    expect(!openVpnLanProfileUsesCaAndServerEkuOnly(bytes(input)) &&
+        openVpnLanProfileUsesCaAndServerEkuOnly(bytes(caOnlyInput)) &&
+        !openVpnLanProfileUsesCaAndServerEkuOnly(bytes("invalid profile")),
+        "import preview did not distinguish an exact name, CA/EKU-only verification, and invalid input");
 }
 
 void preservesExportedCertificateCommonName()

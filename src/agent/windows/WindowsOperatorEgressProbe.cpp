@@ -140,7 +140,11 @@ public:
                 for (auto* address = adapter->FirstUnicastAddress; address; address = address->Next) {
                     if (address->DadState != IpDadStatePreferred || !usableLocal(address->Address.lpSockaddr)) continue;
                     const auto text = addressText(address->Address.lpSockaddr);
-                    if (!text.empty() && result.preferredLocalAddresses.size() < 8U) result.preferredLocalAddresses.push_back(text);
+                    if (text.empty() || result.preferredLocalAddresses.size() >= 8U) continue;
+                    result.preferredLocalAddresses.push_back(text);
+                    const auto maxPrefix = address->Address.lpSockaddr->sa_family == AF_INET6 ? 128U : 32U;
+                    if (address->OnLinkPrefixLength <= maxPrefix)
+                        result.tunnelPrefixes.push_back(text + "/" + std::to_string(address->OnLinkPrefixLength));
                 }
                 if (!suppliedDns.empty()) {
                     for (const auto& server : suppliedDns) {

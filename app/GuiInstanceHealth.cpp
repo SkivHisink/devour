@@ -1,6 +1,8 @@
 #include "app/GuiInstanceHealth.h"
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QLocalSocket>
+#include <QThread>
 #include <QTimer>
 #include <algorithm>
 #include <memory>
@@ -81,6 +83,29 @@ GuiInstanceHandoff requestGuiInstanceHealth(const QString& serverName,GuiInstanc
     if(!complete)loop.exec();
     peer.abort();return result;
 }
+
+GuiInstanceHandoff awaitGuiInstanceHandoff(const QString& serverName, GuiInstanceHandoff handoff)
+{
+    const auto exiting = [](GuiInstanceHandoff value) {
+#ifdef _WIN32
+        if (value == GuiInstanceHandoff::Unresponsive) return true;
+#endif
+        return value == GuiInstanceHandoff::Closing;
+    };
+    if (!exiting(handoff)) return handoff;
+    QElapsedTimer deadline;
+    deadline.start();
+    while (exiting(handoff)) {
+        constexpr qint64 RetryBudgetMilliseconds = 3000;
+        const auto remaining = RetryBudgetMilliseconds - deadline.elapsed();
+        if (remaining <= 50) break;
+        QThread::msleep(50);
+        handoff = requestGuiInstanceHealth(serverName, GuiInstanceRequest::Show,
+            static_cast<int>((std::min)(remaining - 50, qint64{100})));
+    }
+    return handoff;
+}
+
 void serveGuiInstanceHealth(QLocalSocket* peer,std::function<GuiInstanceHealth(GuiInstanceRequest)> handler,int budgetMilliseconds)
 {
     if(!peer)return;

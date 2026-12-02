@@ -13,6 +13,9 @@
 #include "client_runtime/OperationAdmission.h"
 #include "client_runtime/RuntimeIntentTunnelAgent.h"
 #include "agent/OpenVpnLanContract.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "agent/linux/LinuxAgentIpcContract.h"
+#endif
 #include "agent/UnavailableVpnAgent.h"
 #include "failover/Clock.h"
 #include "failover/FailoverController.h"
@@ -71,6 +74,13 @@ class ClientOrchestrator : public QObject {
     Q_OBJECT
 
 public:
+    enum class NameRulesDnsState : std::uint8_t {
+        Unavailable = static_cast<std::uint8_t>(agent::LocalAgentNameRulesDnsState::Unavailable),
+        Active = static_cast<std::uint8_t>(agent::LocalAgentNameRulesDnsState::Active),
+        PausedDnsUnavailable = static_cast<std::uint8_t>(agent::LocalAgentNameRulesDnsState::PausedDnsUnavailable),
+        ProtectedDnsUnavailable = static_cast<std::uint8_t>(agent::LocalAgentNameRulesDnsState::ProtectedDnsUnavailable),
+    };
+    Q_ENUM(NameRulesDnsState)
 
     [[nodiscard]] quint32 translationRevision() const noexcept { return translationRevision_; }
     // Refresh display bindings without publishing lifecycle/connection events:
@@ -85,6 +95,7 @@ public:
     [[nodiscard]] bool poolConnectionPending() const noexcept { return !pendingPoolKeyId_.isEmpty(); }
     [[nodiscard]] QString selectedPoolKeyId() const { return selectedPoolKeyId_; }
     [[nodiscard]] QString selectedPoolProtocol() const;
+    [[nodiscard]] QString applicationRoutingProtocol() const;
 
     [[nodiscard]] bool applicationResetBusy() const noexcept { return applicationResetBusy_; }
     [[nodiscard]] QString applicationResetError() const { return applicationResetError_; }
@@ -141,6 +152,7 @@ public:
         QObject* parent = nullptr);
 
     [[nodiscard]] QString connectionState() const;
+    [[nodiscard]] bool serviceStopCleanupPending() const noexcept { return desktopOwnerStopCleanupPending_; }
     [[nodiscard]] QString activeCandidateId() const;
     [[nodiscard]] QString activeEntryCode() const;
     [[nodiscard]] QString activeProtocol() const;
@@ -148,7 +160,12 @@ public:
 
 
     [[nodiscard]] QString standbyState() const;
+    [[nodiscard]] double standbyProofAgeMilliseconds() const noexcept;
+    [[nodiscard]] QString standbyProofState() const;
+    [[nodiscard]] QString standbyProofKind() const;
+    [[nodiscard]] quint32 standbyLastProofError() const noexcept;
     [[nodiscard]] QString standbyUnavailableReason() const;
+    [[nodiscard]] QString standbyErrorCode() const;
 
     [[nodiscard]] int standbyEligibleCandidateCount() const noexcept;
 
@@ -164,11 +181,16 @@ public:
     Q_INVOKABLE void setWindowVisible(bool visible);
     // Cached-profile Ready may precede discovery/adoption of a service tunnel.
     [[nodiscard]] bool serviceSessionDiscoveryPending() const noexcept;
+#if defined(__linux__) && !defined(__ANDROID__)
+    void requireNewLinuxCliSession() noexcept { requireNewLinuxCliSession_ = true; }
+    [[nodiscard]] bool linuxCliObservedActiveSession() const noexcept { return serviceConnectionActive_; }
+#endif
     // IPC loss keeps the existing requested connection while the service
     // reconciles its journal and publishes fresh native readiness.
     [[nodiscard]] bool serviceConnectionRecoveryPending() const noexcept
     { return serviceRecoveryPending() && connectionRequested_; }
     [[nodiscard]] bool egressCheckFailing() const noexcept;
+    [[nodiscard]] NameRulesDnsState nameRulesDnsState() const noexcept;
     [[nodiscard]] double sessionReceivedBytes() const noexcept;
     [[nodiscard]] double sessionSentBytes() const noexcept;
     [[nodiscard]] bool trafficCountersAvailable() const noexcept;
@@ -179,6 +201,9 @@ public:
     // Automatic Stop confirmation gave up: the main button offers Stop
     // (cleanup retry) again instead of a dead "Unavailable".
     [[nodiscard]] bool stopRetryAvailable() const noexcept;
+    [[nodiscard]] int automaticReconnectSeconds() const noexcept;
+    [[nodiscard]] bool hasConnectionIntent() const noexcept
+    { return connectionRequested_ || poolConnectRequested_ || desktopConnectionIntentToRestore_.has_value(); }
     [[nodiscard]] bool offlineProtected() const noexcept;
     [[nodiscard]] bool prototypeProtectionEnabled() const;
     [[nodiscard]] QString protectionState() const;
@@ -214,12 +239,17 @@ public:
     [[nodiscard]] QString openVpnLanState() const;
     [[nodiscard]] QString openVpnLanError() const;
     [[nodiscard]] QStringList openVpnLanRoutes() const;
+    [[nodiscard]] bool openVpnLanProfileCaAndServerEkuOnly() const noexcept
+    { return openVpnLanProfileCaAndServerEkuOnly_; }
+    [[nodiscard]] bool openVpnLanProfileInspecting() const noexcept
+    { return openVpnLanProfileInspecting_; }
     [[nodiscard]] const RuntimeAuxiliaryObservation& runtimeAuxiliaryObservation() const noexcept
     { return runtimeAuxiliaryObservation_; }
     // Installed once by the platform composition. The factory and every LAN
     // command run on a separate serialized worker, never on the primary agent.
     void setOpenVpnLanClientFactory(OpenVpnLanClientFactory factory);
     Q_INVOKABLE void refreshOpenVpnLanStatus();
+    Q_INVOKABLE void inspectOpenVpnLanFile(const QUrl& file);
     [[nodiscard]] QString openVpnComponentState() const;
     [[nodiscard]] QString openVpnLegacyVersion() const;
     [[nodiscard]] QString openVpnUnavailableReason() const;
@@ -234,9 +264,15 @@ public:
     Q_INVOKABLE void releaseOpenVpnLanProtection();
     [[nodiscard]] bool clientLifecycleConfigured() const noexcept;
     [[nodiscard]] bool clientLifecycleBusy() const noexcept;
+    [[nodiscard]] int exitSwitchElapsedSeconds() const noexcept;
     [[nodiscard]] bool clientServiceStarting() const noexcept;
     [[nodiscard]] QString clientLifecycleState() const;
     [[nodiscard]] QString clientLifecycleError() const;
+#if defined(__linux__) && !defined(__ANDROID__)
+    [[nodiscard]] QString linuxStartupRecoveryStatus();
+    [[nodiscard]] static QString linuxStartupRecoveryFailureMessage();
+    [[nodiscard]] QString linuxNetworkRestoreStatusCode() const;
+#endif
     [[nodiscard]] bool canResetLocalKeys() const noexcept;
     Q_INVOKABLE void resetLocalKeys();
 
@@ -308,12 +344,16 @@ public:
     // made it is stopped and started again through the chosen entries.
     Q_INVOKABLE bool reconnectWithEntryPool(const QStringList& entryCodes);
     Q_INVOKABLE void stop();
+    void quitDevour();
+    void enableDesktopConnectionIntent(const QString& settingsFile = {});
     // Explicit process-independent Stop. A newly opened client has no local
     // tunnel handles, so Disconnected in its core is not service evidence.
     // The platform factory must use the primary authenticated agent endpoint;
     // this command does not bootstrap enrollment or contact an API.
     void setSessionControlClientFactory(SessionControlClientFactory factory);
-    [[nodiscard]] bool disconnectServiceAndConfirm();
+    void cancelExitSwitch();
+    void setOwnerStopDeadline(std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool disconnectServiceAndConfirm(bool explicitStop = true);
 
     // Abandons a connection attempt in progress: what stop() does, offered
     // while the attempt is still running. Never ignored - a call that arrives
@@ -460,6 +500,7 @@ signals:
     void devicePairingChanged();
     void connectionChanged();
     void clientLifecycleChanged();
+    void exitSwitchProgressChanged();
     void clientProfileReadyChanged();
     void applicationResetChanged();
     void homeActionErrorChanged();
@@ -467,6 +508,7 @@ signals:
     void routeValidationContextChanged();
     void diagnosticsChanged();
     void openVpnLanChanged();
+    void openVpnLanProfileInspectionChanged();
     void diagnosticReportRequested(const QString& resource);
     void subscriptionDataChanged();
     void subscriptionReminderMessage(const QString& title, const QString& body);
@@ -482,7 +524,11 @@ protected:
         None, Unverified, ConfirmationDenied, Running, StillRunning,
         Restored, ServiceRunning, Failed, Unavailable
     };
-    enum class DisconnectError { None, Unavailable, Busy, Unconfirmed, RetriesExhausted };
+    enum class DisconnectError { None, Unavailable, Busy, Unconfirmed, RetriesExhausted
+#if defined(__linux__) && !defined(__ANDROID__)
+        , LinuxStartupRecoveryFailed, LinuxRestore
+#endif
+    };
     class OpenVpnLanWorker;
     enum class OpenVpnLanOperation { Status, Connect, Disconnect, ReleaseProtection };
     void requestOpenVpnLanOperation(OpenVpnLanOperation operation,
@@ -529,6 +575,14 @@ protected:
     // flight (its nested event loop delivers user input and timers), or the
     // controller is publishing a state change from inside such a sequence.
     [[nodiscard]] bool reentryBlocked() const noexcept;
+    [[nodiscard]] bool protectionBlocksConnectionWork() const;
+    void updateConnectionIntentRetry();
+    void retryConnectionIntent();
+    void rememberDesktopConnectionIntent(const QString& pendingPoolKey = {});
+    void clearDesktopConnectionIntent();
+    void setDesktopOwnerStopPending(bool pending, bool cleanupAccepted = false, bool acknowledged = false);
+    void refreshPendingDesktopOwnerStop();
+    void acceptPendingDesktopOwnerStop();
     // User connection commands. One that arrives while the controller cannot
     // be re-entered is queued (the latest wins) and applied as soon as it
     // can; a queued stop is also honoured inside the running sequence.
@@ -541,15 +595,25 @@ protected:
     void performStart(bool explicitStart = true);
     void performStop();
     [[nodiscard]] bool confirmServiceStop();
+    void finishServiceStop();
     struct ServiceStopOutcome {
         unsigned stage{0U};
         agent::LocalAgentSessionResult session{.error = agent::LocalAgentError::Unavailable};
         bool confirmed{false};
+        bool cleanupAccepted{false};
         std::optional<agent::ProtectionSnapshot> releasedProtection;
         agent::protection::ProtectionError protectionError{agent::protection::ProtectionError::None};
+#if defined(__linux__) && !defined(__ANDROID__)
+        std::optional<agent::LinuxNetworkRestoreResult> linuxRestore;
+#endif
     };
-    [[nodiscard]] ServiceStopOutcome requestServiceOwnerStop();
-    [[nodiscard]] ServiceStopOutcome runRuntimeOwnerStop(const std::function<ServiceStopOutcome()>&);
+    [[nodiscard]] std::function<ServiceStopOutcome()> serviceOwnerStopWork(bool explicitRecoveryRetry,
+        std::optional<std::chrono::steady_clock::time_point> waitDeadline);
+    void rememberServiceOwnerStopOutcome(const ServiceStopOutcome&, quint64 context);
+    [[nodiscard]] bool completeServiceStopConfirmation(ServiceStopOutcome);
+    [[nodiscard]] ServiceStopOutcome requestServiceOwnerStop(bool explicitRecoveryRetry = false);
+    [[nodiscard]] ServiceStopOutcome runRuntimeOwnerStop(std::function<ServiceStopOutcome()> work,
+        std::optional<std::chrono::steady_clock::time_point> deadline = {});
     [[nodiscard]] bool adoptServiceReleaseSnapshot(const agent::ProtectionSnapshot&);
     [[nodiscard]] bool reconcileObservedServiceRelease(const agent::ProtectionSnapshot&, bool fromCore = false);
     [[nodiscard]] bool reconcileServiceReleaseBeforeRecovery(bool fromCore = false);
@@ -635,7 +699,7 @@ protected:
     {return poolSourceActive_ && (ownLocalNetworkRoutesRejected_ || ownLocalNetworkStagePending_ || !ownLocalNetworkRestageKey_.isEmpty());}
     [[nodiscard]] bool canChangeConnectionSource() const noexcept;
     void updateConfiguredProfile();
-    void retireConfiguredProfile();
+    void retireConfiguredProfile(bool releaseProtection = false);
     [[nodiscard]] bool activatePersistentCore(
         const std::string& networkScopeId);
     void pollNetworkChanges();
@@ -680,6 +744,7 @@ protected:
     QString selectedPoolServerId_;
     QString pendingPoolKeyId_;
     bool poolConnectRequested_{false};
+    QString requestedPoolKey_;
     bool applicationResetBusy_{false};
     bool applicationResetSignoutStarted_{false};
     bool applicationResetLocalDataCleared_{false};
@@ -703,6 +768,23 @@ protected:
     bool awaitingConfiguredAgent_{false};
     bool configuredPersistentCore_{false};
     bool connectionRequested_{false};
+    struct DesktopConnectionIntent {
+        QString profileId;
+        QString deviceId;
+        QString poolKey;
+        std::optional<agent::protection::Generation> authority;
+    };
+    bool desktopConnectionIntentEnabled_{false};
+    bool desktopIntentNeedsAuthority_{false};
+    bool desktopOwnerStopPending_{false};
+    bool desktopOwnerStopCleanupPending_{false};
+    agent::OwnerStopCleanup desktopOwnerStopCleanup_{agent::OwnerStopCleanup::None};
+    bool desktopOwnerStopAcknowledged_{false};
+    bool desktopOwnerStopNeedsDispatch_{false};
+    bool desktopOwnerStopStatusInFlight_{false};
+    QString desktopConnectionIntentSettingsFile_;
+    std::optional<DesktopConnectionIntent> desktopConnectionIntentToRestore_;
+    QTimer connectionIntentRetryTimer_;
     std::optional<agent::LocalAgentVpnProfileBinding> connectionValidityRenewalProfile_;
     std::uint64_t connectionValidityRenewalGeneration_{0U};
     bool mobileServiceAdoptionAllowed_{true};
@@ -716,7 +798,11 @@ protected:
     bool serviceSessionPresent_{false};
     bool serviceConnectionActive_{false};
     bool serviceSessionUnadopted_{false};
+#if defined(__linux__) && !defined(__ANDROID__)
+    bool requireNewLinuxCliSession_{false};
+#endif
     std::optional<std::uint64_t> serviceRecoveryRequest_;
+    std::chrono::steady_clock::time_point serviceRecoveryStartedAt_{};
     const failover::IVpnAgent* serviceRecoveryAgent_{nullptr};
     std::uint64_t serviceRecoveryAcceptedConnect_{0U};
     void beginServiceRecovery() noexcept;
@@ -725,6 +811,7 @@ protected:
     quint32 translationRevision_{0U};
     bool cancellationInFlight_{false};
     bool ownerReleaseInFlight_{false};
+    std::optional<std::chrono::steady_clock::time_point> ownerStopDeadline_;
     bool reconnectStatusInFlight_{false};
     std::shared_ptr<ReleaseObservationState> releaseObservation_;
     std::vector<std::shared_ptr<ReleaseObservationState>> retiredReleaseObservations_;
@@ -737,6 +824,7 @@ protected:
     // An ambiguous reply still has one immutable mutation identity. Its
     // candidate epoch is accepted only by the service's exact-epoch lane.
     std::optional<ProtectedReconnectRequest> pendingProtectedReconnectRequest_;
+    std::function<void()> pendingReconnectRouteChange_;
     std::optional<agent::protection::Generation> initialProtectionRequestBaseline_;
     // Immutable across automatic replacement and service rediscovery. Only an
     // explicit Start/Retry or initial saved-session adoption acquires this.
@@ -744,9 +832,14 @@ protected:
     bool releaseReconciliationInProgress_{false};
     std::optional<ServiceStopOutcome> pendingServiceStop_;
     std::optional<agent::ProtectionSnapshot> pendingNormalReconnectRelease_;
-    bool normalReconnectFreshStartRelease_{false};
     QTimer cancellationRetryTimer_;
     DisconnectError serviceDisconnectError_{DisconnectError::None};
+#if defined(__linux__) && !defined(__ANDROID__)
+    bool linuxExplicitStopPending_{false};
+    bool linuxAgentRecoveryAvailable_{false};
+    std::optional<agent::LinuxNetworkRestoreResult> linuxNetworkRestoreResult_;
+    [[nodiscard]] QString linuxNetworkRestoreFailureMessage() const;
+#endif
     unsigned serviceStopConfirmationAttempts_{0U};
     bool serviceStopConfirmationExhausted_{false};
     bool serviceStopProtectionRetained_{false};
@@ -794,6 +887,8 @@ protected:
     // usable scope; empty once the network went away, so its return counts as
     // a move. Notifications that leave it unchanged never reach the server.
     std::optional<std::string> catalogNetworkScope_;
+    bool networkMonitorOutageReported_{false};
+    std::optional<std::chrono::steady_clock::time_point> networkMonitorHealthySince_;
     QTimer diagnosticsTimer_;
     int activeDiagnosticsIntervalMs_{2000};
     QString lastDiagnosticsState_;
@@ -842,6 +937,9 @@ protected:
     // Deliberately outside primary-profile retirement/rebind/reset ownership.
     QThread openVpnLanThread_;
     OpenVpnLanWorker* openVpnLanWorker_{nullptr};
+    std::uint64_t openVpnLanInspectionGeneration_{0};
+    bool openVpnLanProfileCaAndServerEkuOnly_{false};
+    bool openVpnLanProfileInspecting_{false};
     QTimer openVpnLanTimer_;
     int activeOpenVpnLanIntervalMs_{2000};
     agent::OpenVpnLanStatus openVpnLanStatus_;

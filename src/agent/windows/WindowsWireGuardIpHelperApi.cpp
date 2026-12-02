@@ -1,5 +1,7 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
+#include "agent/windows/WindowsDirectLanPolicy.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
+#include "agent/windows/WindowsManagedAwgNetworkObserver.h"
 #include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include "agent/windows/WindowsRouteDiagnostics.h"
 #include "agent/OpenVpnLanProfile.h"
@@ -14,7 +16,9 @@
 #include <cstring>
 #include <cwctype>
 #include <limits>
+#include <map>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -51,6 +55,8 @@ constexpr std::uint32_t MinimumIpv6Mtu = 1280U;
 // A process can die between a native creation and its durable receipt. Such
 // an unpublished bypass must expire by itself rather than outlive the owner.
 constexpr ULONG BypassUnpublishedLifetimeSeconds = 30U;
+// Bound the time between creating a provisional route and journaling it.
+constexpr std::size_t RoutingRulesBypassChunkSize = 512U;
 constexpr std::uint32_t MaximumIpMtu = 65535U;
 constexpr std::uint32_t WireGuardRouteMetric = 0U;
 
@@ -351,6 +357,46 @@ void copyAddress(
         route.nextHop.family == WireGuardAddressFamily::Ipv4 &&
         std::all_of(route.nextHop.bytes.begin() + 4, route.nextHop.bytes.end(),
             [](const std::uint8_t value) { return value == 0U; });
+}
+
+struct BypassRouteLess {
+    bool operator()(const WindowsBypassRoute& left, const WindowsBypassRoute& right) const noexcept
+    {
+        return windowsBypassRouteIdentity(left) < windowsBypassRouteIdentity(right);
+    }
+};
+
+[[nodiscard]] bool validRoutingRulesBypassRoute(const WindowsBypassRoute& route) noexcept
+{
+    if (!validBypassRoute(route) || route.prefix.prefixLength < 2U ||
+        route.interfaceLuid >= WindowsOpenVpnLanBootstrapLuid) return false;
+    const auto& bytes = route.prefix.address.bytes;
+    if (std::ranges::any_of(bytes.begin() + 4, bytes.end(), [](auto byte) { return byte != 0U; })) return false;
+    for (std::size_t bit = route.prefix.prefixLength; bit < 32U; ++bit) {
+        if ((bytes[bit / 8U] & (0x80U >> (bit % 8U))) != 0U) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::optional<MIB_IF_ROW2> activeBypassInterface(
+    IWindowsIpHelperNativeApi& api, const std::uint64_t luid) noexcept
+{
+    MIB_IF_ROW2 identity{};
+    identity.InterfaceLuid.Value = luid;
+    const GUID empty{};
+    if (api.getIfEntry(&identity) != NO_ERROR || identity.InterfaceLuid.Value != luid ||
+        identity.OperStatus != IfOperStatusUp ||
+        std::memcmp(&identity.InterfaceGuid, &empty, sizeof(GUID)) == 0) return std::nullopt;
+    return identity;
+}
+
+[[nodiscard]] bool bypassRowMatches(const MIB_IPFORWARD_ROW2& row, const WindowsBypassRoute& route) noexcept
+{
+    return row.InterfaceLuid.Value == route.interfaceLuid &&
+        row.DestinationPrefix.PrefixLength == route.prefix.prefixLength &&
+        addressMatches(row.DestinationPrefix.Prefix, route.prefix.address) &&
+        addressMatches(row.NextHop, route.nextHop) && row.Metric == route.metric &&
+        row.Protocol == MIB_IPPROTO_NETMGMT;
 }
 
 [[nodiscard]] bool physicalLanUnderlay(const MIB_IF_ROW2& row,
@@ -781,6 +827,26 @@ WindowsSystemIpHelperNativeApi::routeSnapshot() noexcept
     } catch (...) { return std::nullopt; }
 }
 
+std::optional<std::vector<MIB_UNICASTIPADDRESS_ROW>>
+WindowsSystemIpHelperNativeApi::unicastSnapshot(const std::uint64_t interfaceLuid) noexcept
+{
+    try {
+        PMIB_UNICASTIPADDRESS_TABLE raw = nullptr;
+        const auto status = GetUnicastIpAddressTable(AF_UNSPEC, &raw);
+        if (status != NO_ERROR || !raw) return std::nullopt;
+        const std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
+        if (table->NumEntries > 65536U) return std::nullopt;
+        std::vector<MIB_UNICASTIPADDRESS_ROW> result;
+        for (ULONG index = 0; index < table->NumEntries; ++index) {
+            const auto& row = table->Table[index];
+            if (row.InterfaceLuid.Value != interfaceLuid) continue;
+            if (result.size() == 256U) return std::nullopt;
+            result.push_back(row);
+        }
+        return result;
+    } catch (...) { return std::nullopt; }
+}
+
 std::optional<std::vector<WireGuardIpAddress>>
 parseWindowsDnsServerList(
     const std::wstring_view value) noexcept
@@ -1054,14 +1120,20 @@ bool WindowsWireGuardIpHelperApi::installLeakGuard(
     const std::uint64_t interfaceLuid,
     const WireGuardEndpoint& endpoint)
 {
+    return installLeakGuard(interfaceLuid, endpoint, false);
+}
+
+bool WindowsWireGuardIpHelperApi::installLeakGuard(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const bool endpointTcp)
+{
     if (interfaceLuid == 0U) return false;
     const std::scoped_lock lock(managedEndpointMutex_);
     const auto managed = managedEndpoints_.find(interfaceLuid);
     if (managed != managedEndpoints_.end()) {
-        return managed->second == endpoint &&
+        return !endpointTcp && managed->second == endpoint &&
             leakGuard_->installAgentManagedTunnel(interfaceLuid, endpoint);
     }
-    return leakGuard_->install(interfaceLuid, endpoint);
+    return leakGuard_->install(interfaceLuid, endpoint, endpointTcp);
 }
 
 bool WindowsWireGuardIpHelperApi::installUserspaceLeakGuard(
@@ -1079,6 +1151,23 @@ bool WindowsWireGuardIpHelperApi::installUserspaceLeakGuard(
         : leakGuard_->installAgentManagedTunnel(interfaceLuid, endpoint);
     if (installed) userspaceEndpoints_.insert_or_assign(interfaceLuid, endpoint);
     return installed;
+}
+
+bool WindowsWireGuardIpHelperApi::configureSessionIpv6Protection(const std::uint64_t interfaceLuid,
+    const WindowsWireGuardNetworkPlan& plan) noexcept
+{
+    try {
+        if (plan.endpointOnly || plan.role != WindowsWireGuardNetworkPlanRole::Active) return true;
+        // WG uses ::/0. Userspace payloads may split the default into /1s.
+        // A covering route for 2000::/3 carries all public IPv6 in either form.
+        const bool carriesPublicIpv6 = std::ranges::any_of(plan.baseRoutes(), [](const auto& route) {
+            if (route.address.family != WireGuardAddressFamily::Ipv6 || route.prefixLength > 3U) return false;
+            const auto mask = static_cast<std::uint8_t>(0xffU << (8U - route.prefixLength));
+            return (route.address.bytes[0] & mask) == (0x20U & mask);
+        });
+        return leakGuard_->setSessionIpv6Protection(interfaceLuid,
+            !carriesPublicIpv6 || ipv6Absent(interfaceLuid));
+    } catch (...) { return false; }
 }
 
 bool WindowsWireGuardIpHelperApi::observeUserspaceLeakGuard(
@@ -1404,6 +1493,29 @@ bool WindowsWireGuardIpHelperApi::observeEndpointOnlyLeakGuard(
     return leakGuard_->observeEndpointOnly(interfaceLuid, endpoint, endpointTcp);
 }
 
+bool WindowsWireGuardIpHelperApi::installStandbyTransportGuard(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const std::uint64_t underlayLuid)
+{
+    const std::scoped_lock lock(managedEndpointMutex_);
+    const auto managed = managedEndpoints_.find(interfaceLuid);
+    if (managed != managedEndpoints_.end())
+        return managed->second == endpoint && leakGuard_->installAgentManagedEndpointOnly(interfaceLuid, endpoint);
+    return leakGuard_->installWireGuardStandbyTransport(interfaceLuid, endpoint, underlayLuid);
+}
+
+bool WindowsWireGuardIpHelperApi::installStandbyProbeGuard(const std::uint64_t interfaceLuid,
+    const WireGuardEndpoint& endpoint, const std::uint64_t underlayLuid,
+    const std::span<const WireGuardIpAddress> dnsServers)
+{
+    return installStandbyTransportGuard(interfaceLuid, endpoint, underlayLuid) &&
+        leakGuard_->installStandbyProbeGuard(interfaceLuid, dnsServers);
+}
+
+bool WindowsWireGuardIpHelperApi::removeStandbyProbeGuard(const std::uint64_t interfaceLuid) noexcept
+{
+    return leakGuard_->removeStandbyProbeGuard(interfaceLuid);
+}
+
 std::optional<WindowsLanUnderlayRoute> WindowsWireGuardIpHelperApi::selectLanUnderlay(
     const WireGuardEndpoint& endpoint,
     const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids)
@@ -1457,7 +1569,7 @@ WindowsLanUnderlayCreateResult WindowsWireGuardIpHelperApi::addBypassRoute(const
     const std::scoped_lock lock(bypassMutex_);
     if (!validBypassRoute(route) || !bypassJournal_ || !bypassRecoveryReady_) return WindowsLanUnderlayCreateResult::Failure;
     const auto before = bypassJournal_->load();
-    if (!before || before->size() >= MaximumWindowsBypassRoutes) return WindowsLanUnderlayCreateResult::Failure;
+    if (!before || before->size() >= MaximumWindowsLegacyBypassRoutes) return WindowsLanUnderlayCreateResult::Failure;
     MIB_IF_ROW2 identity{}; identity.InterfaceLuid.Value = route.interfaceLuid;
     if (nativeApi_->getIfEntry(&identity) != NO_ERROR || identity.InterfaceLuid.Value != route.interfaceLuid)
         return WindowsLanUnderlayCreateResult::Failure;
@@ -1531,6 +1643,145 @@ bool WindowsWireGuardIpHelperApi::removeBypassRoute(const WindowsBypassRoute& ro
     } catch (...) { return false; }
 }
 
+bool WindowsWireGuardIpHelperApi::addRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes)
+{
+    try {
+        const std::scoped_lock lock(bypassMutex_);
+        if (routes.empty()) return true;
+        if (routes.size() > MaximumWindowsBypassRoutes || !bypassJournal_ || !bypassRecoveryReady_) return false;
+        auto current = bypassJournal_->load();
+        if (!current || current->size() > MaximumWindowsBypassRoutes - routes.size()) return false;
+
+        const auto& selected = routes.front();
+        const auto identity = activeBypassInterface(*nativeApi_, selected.interfaceLuid);
+        if (!identity || (std::ranges::all_of(selected.nextHop.bytes, [](auto byte) { return byte == 0U; })
+                ? identity->Type != IF_TYPE_PPP : !isValidWireGuardEndpointAddress(selected.nextHop))) return false;
+        WindowsRouteInterfaceGuid guid{};
+        std::memcpy(guid.data(), &identity->InterfaceGuid, guid.size());
+        std::set<WindowsBypassRoute, BypassRouteLess> unique;
+        for (const auto& receipt : *current) unique.insert(receipt.route);
+        for (const auto& route : routes) {
+            if (!validRoutingRulesBypassRoute(route) || route.interfaceLuid != selected.interfaceLuid ||
+                route.nextHop != selected.nextHop || !unique.insert(route).second) return false;
+        }
+
+        // Allocate both receipt buffers before the first native mutation. A
+        // failed CAS may leave a published receipt, so cleanup checks both
+        // the just-created rows and the journal rather than assuming either.
+        const auto capacity = current->size() + routes.size();
+        current->reserve(capacity);
+        std::vector<WindowsBypassRouteReceipt> next;
+        next.reserve(capacity);
+        std::size_t created = 0U, persisted = 0U;
+        try {
+            const auto publish = [&] {
+                while (created < routes.size()) {
+                    next.assign(current->begin(), current->end());
+                    const auto end = std::min(created + RoutingRulesBypassChunkSize, routes.size());
+                    while (created < end) {
+                        const auto& route = routes[created];
+                        auto row = bypassRow(route);
+                        row.Immortal = FALSE;
+                        row.ValidLifetime = row.PreferredLifetime = BypassUnpublishedLifetimeSeconds;
+                        if (nativeApi_->createRoute(&row) != NO_ERROR) return false;
+                        next.push_back({route, guid});
+                        ++created;
+                    }
+                    if (!bypassJournal_->replace(*current, next)) return false;
+                    const auto start = persisted;
+                    persisted = created;
+                    current->swap(next);
+                    const auto live = activeBypassInterface(*nativeApi_, selected.interfaceLuid);
+                    if (!live || std::memcmp(&live->InterfaceGuid, guid.data(), guid.size()) != 0) return false;
+                    for (std::size_t i = start; i < persisted; ++i) {
+                        const auto& route = routes[i];
+                        auto row = bypassRow(route);
+                        if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) ||
+                            !row.ValidLifetime || !receiptedRouteLifetime(row)) return false;
+                        row.Immortal = TRUE;
+                        row.ValidLifetime = row.PreferredLifetime = 0xffffffffU;
+                        if (nativeApi_->setRoute(&row) != NO_ERROR) return false;
+                    }
+                }
+                return true;
+            };
+            if (publish()) return true;
+        } catch (...) {
+            // The backend may throw after a journal write. Only Created rows
+            // are candidates for rollback, and any debt remains in the journal.
+        }
+        for (std::size_t i = persisted; i < created; ++i) (void)removeOwnedBypassRoute({routes[i], guid});
+        if (created != 0U) (void)retireBypassRoutesLocked(std::span{routes}.first(created));
+        return false;
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardIpHelperApi::observeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes)
+{
+    try {
+        const std::scoped_lock lock(bypassMutex_);
+        if (routes.empty()) return true;
+        if (routes.size() > MaximumWindowsBypassRoutes || !bypassJournal_ || !bypassRecoveryReady_) return false;
+        const auto receipts = bypassJournal_->load();
+        if (!receipts) return false;
+        std::map<WindowsBypassRoute, WindowsRouteInterfaceGuid, BypassRouteLess> owned;
+        for (const auto& receipt : *receipts) owned.emplace(receipt.route, receipt.interfaceGuid);
+        std::map<std::uint64_t, MIB_IF_ROW2> interfaces;
+        for (const auto& route : routes) {
+            if (!validRoutingRulesBypassRoute(route)) return false;
+            const auto receipt = owned.find(route);
+            if (receipt == owned.end()) return false;
+            auto identity = interfaces.find(route.interfaceLuid);
+            if (identity == interfaces.end()) {
+                const auto observed = activeBypassInterface(*nativeApi_, route.interfaceLuid);
+                if (!observed) return false;
+                identity = interfaces.emplace(route.interfaceLuid, *observed).first;
+            }
+            if (std::memcmp(&identity->second.InterfaceGuid, receipt->second.data(), receipt->second.size()) != 0) return false;
+            auto row = bypassRow(route);
+            if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) || !permanentRoute(row)) return false;
+        }
+        for (const auto& [luid, before] : interfaces) {
+            const auto after = activeBypassInterface(*nativeApi_, luid);
+            if (!after || std::memcmp(&before.InterfaceGuid, &after->InterfaceGuid, sizeof(GUID)) != 0) return false;
+        }
+        return true;
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardIpHelperApi::removeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes)
+{
+    try {
+        const std::scoped_lock lock(bypassMutex_);
+        return routes.empty() || retireBypassRoutesLocked(routes);
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardIpHelperApi::retireBypassRoutesLocked(const std::span<const WindowsBypassRoute> routes, const bool all)
+{
+    if (routes.size() > MaximumWindowsBypassRoutes || !bypassJournal_) return false;
+    std::set<WindowsBypassRoute, BypassRouteLess> target;
+    for (const auto& route : routes) {
+        if (!validRoutingRulesBypassRoute(route)) return false;
+        target.insert(route);
+    }
+    const auto before = bypassJournal_->load();
+    if (!before) return false;
+    std::vector<WindowsBypassRouteReceipt> remaining;
+    remaining.reserve(before->size());
+    bool clean = true;
+    for (const auto& receipt : *before) {
+        const bool selected = all || target.contains(receipt.route);
+        if (selected && removeOwnedBypassRoute(receipt)) continue;
+        if (selected) clean = false;
+        remaining.push_back(receipt);
+    }
+    // Missing rows are an idempotent removal on restart. Preserve all
+    // failed receipts, and publish completed removals in a single write.
+    if (remaining.size() != before->size() && !bypassJournal_->replace(*before, remaining)) return false;
+    return clean;
+}
+
 bool WindowsWireGuardIpHelperApi::removeOwnedBypassRoute(const WindowsBypassRouteReceipt& receipt) noexcept
 {
     const auto& route = receipt.route;
@@ -1545,11 +1796,7 @@ bool WindowsWireGuardIpHelperApi::removeOwnedBypassRoute(const WindowsBypassRout
     const auto read = nativeApi_->getRoute(&row);
     if (read == ERROR_NOT_FOUND || read == ERROR_FILE_NOT_FOUND) return true;
     // Only the exact row we created: same interface, prefix, gateway and marker.
-    if (read != NO_ERROR || row.InterfaceLuid.Value != route.interfaceLuid ||
-        row.DestinationPrefix.PrefixLength != route.prefix.prefixLength ||
-        !addressMatches(row.DestinationPrefix.Prefix, route.prefix.address) ||
-        !addressMatches(row.NextHop, route.nextHop) || row.Metric != route.metric ||
-        row.Protocol != MIB_IPPROTO_NETMGMT ||
+    if (read != NO_ERROR || !bypassRowMatches(row, route) ||
         !receiptedRouteLifetime(row)) return false;
     return deletionSucceeded(deleteRouteWithDiagnostics(*nativeApi_, row, 2U));
 }
@@ -1560,19 +1807,7 @@ bool WindowsWireGuardIpHelperApi::recoverJournaledBypassRoutes() noexcept
         const std::scoped_lock lock(bypassMutex_);
         bypassRecoveryReady_ = false;
         if (!bypassJournal_) return true;
-        auto pending = bypassJournal_->load();
-        if (!pending) return false;
-        bool clean = true;
-        // Persist after each exact removal. A crash merely repeats an
-        // idempotent missing-row cleanup; it cannot lose other obligations.
-        for (std::size_t index = pending->size(); index > 0U; --index) {
-            if (!removeOwnedBypassRoute((*pending)[index - 1U])) { clean = false; continue; }
-            auto remaining = *pending;
-            remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(index - 1U));
-            if (!bypassJournal_->replace(*pending, remaining)) return false;
-            pending = std::move(remaining);
-        }
-        bypassRecoveryReady_ = clean && pending->empty();
+        bypassRecoveryReady_ = retireBypassRoutesLocked({}, true);
         return bypassRecoveryReady_;
     } catch (...) { return false; }
 }
@@ -1588,6 +1823,59 @@ bool WindowsWireGuardIpHelperApi::setBypassPermits(const std::uint64_t interface
     if (prefixes.empty()) bypassPrefixes_.erase(interfaceLuid);
     else bypassPrefixes_.insert_or_assign(interfaceLuid, prefixes);
     return true;
+}
+
+bool WindowsWireGuardIpHelperApi::setRoutingRules(const std::uint64_t interfaceLuid,
+    const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+    const std::vector<WindowsRoutingRuleBlock>& block, const std::uint64_t underlayLuid, const bool active,
+    const bool lanAccess)
+{
+    if (!interfaceLuid || direct.size() > MaximumWindowsBypassRoutes) return false;
+    const std::scoped_lock lock(managedEndpointMutex_);
+    if (!bypassPrefixes_.contains(interfaceLuid) && !direct.empty() &&
+        bypassPrefixes_.size() >= MaximumWindowsWireGuardNetworkLegs) return false;
+    if (direct.empty()) {
+        if (!leakGuard_->setRoutingRules(interfaceLuid, direct, proxy, block, underlayLuid, active, lanAccess)) return false;
+        bypassPrefixes_.erase(interfaceLuid);
+        return true;
+    }
+    auto observedDirect = direct;
+    const auto [entry, inserted] = bypassPrefixes_.try_emplace(interfaceLuid);
+    if (!leakGuard_->setRoutingRules(interfaceLuid, direct, proxy, block, underlayLuid, active, lanAccess)) {
+        if (inserted) bypassPrefixes_.erase(entry);
+        return false;
+    }
+    entry->second.swap(observedDirect);
+    return true;
+}
+
+bool WindowsWireGuardIpHelperApi::routingRulesPublicationStopped() const noexcept
+{
+    return leakGuard_->routingRulesPublicationStopped();
+}
+
+bool WindowsWireGuardIpHelperApi::updateRoutingRules(const std::uint64_t luid,
+    const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+    const std::vector<WindowsRoutingRuleBlock>& block, const std::uint64_t underlay, const bool lan)
+{
+    if (!luid || direct.size() > MaximumWindowsBypassRoutes) return false;
+    const std::scoped_lock lock(managedEndpointMutex_);
+    if (!bypassPrefixes_.contains(luid) && !direct.empty() &&
+        bypassPrefixes_.size() >= MaximumWindowsWireGuardNetworkLegs) return false;
+    auto next = direct;
+    const auto [entry, inserted] = bypassPrefixes_.try_emplace(luid);
+    if (!leakGuard_->updateRoutingRules(luid, direct, proxy, block, underlay, lan)) {
+        if (inserted) bypassPrefixes_.erase(entry);
+        return false;
+    }
+    if (next.empty()) bypassPrefixes_.erase(entry);
+    else entry->second.swap(next);
+    return true;
+}
+
+bool WindowsWireGuardIpHelperApi::retireRoutingRulesForStop(const std::uint64_t interfaceLuid) noexcept
+{
+    return leakGuard_->retireRoutingRulesForStop(interfaceLuid);
 }
 
 bool WindowsWireGuardIpHelperApi::setInversePolicy(const bool enabled,
@@ -1657,7 +1945,7 @@ bool WindowsWireGuardIpHelperApi::removeLeakGuard(
     try {
         if (interfaceLuid == 0U) return false;
         const std::scoped_lock lock(managedEndpointMutex_);
-        if (!leakGuard_->remove(interfaceLuid)) return false;
+        if (!leakGuard_->remove(interfaceLuid) || !removeStandbyProbeGuard(interfaceLuid)) return false;
         managedEndpoints_.erase(interfaceLuid);
         userspaceEndpoints_.erase(interfaceLuid);
         bypassPrefixes_.erase(interfaceLuid);
@@ -2277,8 +2565,64 @@ bool WindowsWireGuardIpHelperApi::observePromotingStandbyProbe(const std::uint64
     return after && *after;
 }
 
+bool WindowsWireGuardIpHelperApi::observeStagedRoutingPayload(const std::uint64_t luid,
+    const WindowsWireGuardNetworkPlan& expected)
+{
+    // New physical bypass routes do not enter the permitted route-safety
+    // exceptions until the WFP transaction commits. Verify exact local rows
+    // now, and verify the full resulting route preference after publication.
+    return observeInternal(luid, expected, false);
+}
+
+bool WindowsWireGuardIpHelperApi::observeRoutingRoutePreference(const std::uint64_t luid,
+    const std::span<const WireGuardIpPrefix> routes)
+{
+    if (routes.empty()) return true;
+    const auto table = nativeApi_->routeSnapshot();
+    const auto interfaces = nativeApi_->ipInterfaceSnapshot();
+    if (!table || !interfaces) return false;
+    const auto findFamily = [&](const std::uint64_t owner, const ADDRESS_FAMILY family) {
+        return std::ranges::find_if(*interfaces, [=](const auto& ip) {
+            return ip.InterfaceLuid.Value == owner && ip.Family == family;
+        });
+    };
+    for (const auto& prefix : routes) {
+        const auto family = nativeFamily(prefix.address.family);
+        const auto active = findFamily(luid, family);
+        if (active == interfaces->end() && family == AF_INET6 && ipv6Absent(luid, true)) continue;
+        if (active == interfaces->end() || !active->Connected ||
+            (prefix.prefixLength == 0U && active->DisableDefaultRoutes)) return false;
+        const auto activeMetric = static_cast<std::uint64_t>(active->Metric) + WireGuardRouteMetric;
+        for (const auto& row : *table) {
+            if (row.InterfaceLuid.Value == luid || !row.ValidLifetime || row.Loopback ||
+                row.DestinationPrefix.Prefix.si_family != family) continue;
+            const auto length = row.DestinationPrefix.PrefixLength;
+            const bool samePrefix = length == prefix.prefixLength &&
+                addressMatches(row.DestinationPrefix.Prefix, prefix.address);
+            const bool competingHalf = prefix.prefixLength == 0U && length == 1U &&
+                std::ranges::none_of(routes, [&](const auto& own) {
+                    return own.prefixLength == 1U && addressMatches(row.DestinationPrefix.Prefix, own.address);
+                });
+            if (!samePrefix && !competingHalf) continue;
+            const auto other = findFamily(row.InterfaceLuid.Value, family);
+            if (other == interfaces->end()) return false;
+            if (!other->Connected || (length == 0U && other->DisableDefaultRoutes)) continue;
+            if (competingHalf || activeMetric >= static_cast<std::uint64_t>(other->Metric) + row.Metric) {
+                diagnostics::record(diagnostics::Event::RuntimeFailure, {
+                    {diagnostics::Field::Operation, 117U}, {diagnostics::Field::ProbeStage, 13U},
+                    {diagnostics::Field::InterfaceLuid, luid}, {diagnostics::Field::Error, activeMetric},
+                    {diagnostics::Field::Count, static_cast<std::uint64_t>(other->Metric) + row.Metric},
+                });
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool WindowsWireGuardIpHelperApi::ownedUserspaceLocalRoute(
-    const MIB_IPFORWARD_ROW2& route, const WireGuardIpPrefix& prefix)
+    const MIB_IPFORWARD_ROW2& route, const WireGuardIpPrefix& prefix,
+    const std::optional<std::uint64_t> exactLease)
 {
     // Starting a second managed child publishes its connected /30 and /126
     // rows before its payload role is prepared. Those local rows are not an
@@ -2294,7 +2638,15 @@ bool WindowsWireGuardIpHelperApi::ownedUserspaceLocalRoute(
             const auto& identity = windowsUserspaceSlotIdentity(engine, slot);
             const auto& address = prefix.address.family == WireGuardAddressFamily::Ipv4
                 ? identity.ipv4Address : identity.ipv6Address;
-            if (!userspaceEndpoints_.contains(identity.endpointLeaseKey) || !prefixContains(address, prefix)) continue;
+            if (!userspaceEndpoints_.contains(identity.endpointLeaseKey)) continue;
+            if (exactLease) {
+                if (*exactLease != identity.endpointLeaseKey ||
+                    !windowsManagedAwgNativeRouteAllowed({.interfaceAddresses = {address}}, prefix,
+                        WireGuardIpAddress{.family = prefix.address.family}, route.Metric, route.Protocol, route.Origin))
+                    continue;
+            } else if (!prefixContains(address, prefix)) {
+                continue;
+            }
             MIB_IF_ROW2 before{};
             before.InterfaceLuid = route.InterfaceLuid;
             if (nativeApi_->getIfEntry(&before) != NO_ERROR || before.InterfaceLuid.Value != route.InterfaceLuid.Value ||
@@ -2386,12 +2738,45 @@ bool WindowsWireGuardIpHelperApi::userspacePayloadRoutesPreferred(
         if (const auto bypass = bypassPrefixes_.find(luid); bypass != bypassPrefixes_.end())
             exceptions.insert(exceptions.end(), bypass->second.begin(), bypass->second.end());
     }
+    const auto& xrayPrimary = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Primary);
+    const auto& xrayReserve = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Reserve);
+    const auto& hy2Primary = windowsUserspaceSlotIdentity(ProtocolEngineKind::Hysteria2, WindowsUserspaceSlot::Primary);
+    const auto& hy2Reserve = windowsUserspaceSlotIdentity(ProtocolEngineKind::Hysteria2, WindowsUserspaceSlot::Reserve);
+    const bool xrayCapture = expected.userspaceEndpointLease == xrayPrimary.endpointLeaseKey ||
+        expected.userspaceEndpointLease == xrayReserve.endpointLeaseKey;
+    const bool lanComplement = xrayCapture && std::ranges::all_of(wireGuardLanAllowedNetworks(),
+        [&](const auto& prefix) { return std::ranges::find(expected.routes, prefix) != expected.routes.end(); });
+    std::optional<WindowsDirectLanPolicy> onLinkLan;
+    if (xrayCapture && (lanComplement || !leakGuard_->blockingProtectionRequested())) {
+        const std::vector excluded{xrayPrimary.adapterGuid, xrayReserve.adapterGuid,
+            hy2Primary.adapterGuid, hy2Reserve.adapterGuid};
+        const auto underlay = nativeApi_->selectPhysicalEndpointUnderlay(expected.endpoint, excluded);
+        if (underlay && underlay->interfaceLuid != luid &&
+            underlay->destination == expected.endpoint.address && isValidWindowsPhysicalEndpointRoute(*underlay)) {
+            MIB_IF_ROW2 physical{};
+            physical.InterfaceLuid.Value = underlay->interfaceLuid;
+            if (nativeApi_->getIfEntry(&physical) == NO_ERROR &&
+                physical.InterfaceLuid.Value == underlay->interfaceLuid) {
+                const auto addresses = nativeApi_->unicastSnapshot(physical.InterfaceLuid.Value);
+                if (addresses) {
+                    onLinkLan = makeWindowsDirectLanPolicy(std::span(&physical, 1U), *addresses, *routes,
+                        physical.InterfaceLuid.Value, excluded, WindowsRasConnectionKind::Unknown, true);
+                }
+            }
+        }
+    }
     for (const auto& row : *routes) {
         if (row.InterfaceLuid.Value == luid || !row.ValidLifetime || row.Loopback) continue;
         const auto route = nativePrefix(row.DestinationPrefix);
         if (!route) return failed(8U);
         const auto index = route->address.family == WireGuardAddressFamily::Ipv4 ? 0U : 1U;
         if (prefixCovered(*route, exceptions)) continue;
+        if (onLinkLan && row.InterfaceLuid.Value == onLinkLan->underlayLuid &&
+            std::ranges::find(onLinkLan->prefixes, *route) != onLinkLan->prefixes.end()) {
+            const auto hop = direct_lan_detail::address(row.NextHop);
+            if (hop && hop->family == route->address.family &&
+                std::ranges::all_of(hop->bytes, [](auto byte) { return byte == 0U; })) continue;
+        }
         // Ignore only routes outside this plan's payload space. Include mode
         // therefore validates selected destinations without claiming the rest.
         const bool intersects = std::ranges::any_of(expected.routes, [&](const auto& own) {
@@ -2463,30 +2848,95 @@ bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceL
     {
         const std::scoped_lock lock(managedEndpointMutex_);
         const auto managed = managedEndpoints_.find(interfaceLuid);
+        const bool transportOnly = expected.endpointOnly || probeStandby;
         const bool guarded = expected.userspaceEndpointLease
             ? managed == managedEndpoints_.end() && !expected.lanOnly &&
-                (expected.endpointOnly
+                (transportOnly
                     ? leakGuard_->observeAgentManagedEndpointOnly(interfaceLuid, expected.endpoint)
                     : leakGuard_->observeAgentManagedTunnel(interfaceLuid, expected.endpoint))
             : managed != managedEndpoints_.end()
             ? !expected.lanOnly && !expected.endpointTcp &&
                 managed->second == expected.endpoint &&
-                (expected.endpointOnly
+                (transportOnly
                     ? leakGuard_->observeAgentManagedEndpointOnly(interfaceLuid, expected.endpoint)
                     : leakGuard_->observeAgentManagedTunnel(interfaceLuid, expected.endpoint))
             : expected.lanOnly
                 ? leakGuard_->observeLan(interfaceLuid, expected.endpoint, expected.routes,
                     expected.endpointTcp, expected.endpointOnly, expected.viaPrimary)
-                : expected.endpointOnly
+                : transportOnly
                     ? leakGuard_->observeEndpointOnly(interfaceLuid, expected.endpoint, expected.endpointTcp)
                     : leakGuard_->observe(interfaceLuid, expected.endpoint);
-        if (!guarded) return failed(1U);
+        if (!guarded || (!transportOnly && !leakGuard_->observeSessionIpv6Protection()) ||
+            (probeStandby && !leakGuard_->observeStandbyProbeGuard(interfaceLuid))) return failed(1U);
     }
     if (expected.physicalHostRoute &&
         !observePhysicalEndpointRoute(*expected.physicalHostRoute)) {
         return failed(2U);
     }
     if (expected.endpointOnly) {
+        const bool xrayUdpStandby = !expected.endpointTcp && expected.userspaceEndpointLease &&
+            (*expected.userspaceEndpointLease == windowsUserspaceSlotIdentity(
+                ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Primary).endpointLeaseKey ||
+             *expected.userspaceEndpointLease == windowsUserspaceSlotIdentity(
+                ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Reserve).endpointLeaseKey);
+        if (expected.role == WindowsWireGuardNetworkPlanRole::Standby &&
+            (expected.physicalHostRoute || xrayUdpStandby)) {
+            const auto snapshot = capture(interfaceLuid);
+            const auto routes = nativeApi_->routeSnapshot();
+            if (!snapshot) return failed(10U, NO_ERROR, 1U);
+            if (!snapshot->dnsServers.empty() || !snapshot->profileDnsServers.empty())
+                return failed(10U, NO_ERROR, 2U);
+            if (!routes) return failed(10U, NO_ERROR, 3U);
+            WindowsWireGuardNetworkPlan localPlan;
+            const WindowsWireGuardNetworkPlan baseline;
+            std::optional<NET_IFINDEX> automaticAddressIndex;
+            for (const auto& row : *routes) {
+                if (row.InterfaceLuid.Value != interfaceLuid) continue;
+                const auto family = row.DestinationPrefix.Prefix.si_family;
+                if (family != AF_INET && family != AF_INET6) return failed(11U, NO_ERROR, 1U);
+                const auto addressFamily = family == AF_INET ? WireGuardAddressFamily::Ipv4 : WireGuardAddressFamily::Ipv6;
+                const WireGuardIpPrefix prefix{fromNativeAddress(row.DestinationPrefix.Prefix, addressFamily),
+                    row.DestinationPrefix.PrefixLength};
+                const SOCKADDR_INET zero{};
+                if (row.NextHop.si_family != family && std::memcmp(&row.NextHop, &zero, sizeof(zero)) != 0)
+                    return failed(11U, NO_ERROR, 2U);
+                const auto nextHop = fromNativeAddress(row.NextHop, addressFamily);
+                if (!addressMatches(row.NextHop, WireGuardIpAddress{.family = addressFamily}) &&
+                    row.NextHop.si_family != AF_UNSPEC) return failed(11U, NO_ERROR, 3U);
+                if (windowsManagedAwgNativeRouteAllowed(baseline, prefix, nextHop,
+                        row.Metric, row.Protocol, row.Origin)) continue;
+                if (xrayUdpStandby && ownedUserspaceLocalRoute(row, prefix, expected.userspaceEndpointLease))
+                    continue;
+
+                // An unconfigured adapter can acquire Windows link-local
+                // addresses after it is up. Admit only their exact local
+                // host/subnet/broadcast routes, from this same interface.
+                if (!automaticAddressIndex) {
+                    automaticAddressIndex = row.InterfaceIndex;
+                    const auto addresses = nativeApi_->unicastSnapshot(interfaceLuid);
+                    if (!addresses) return failed(11U, NO_ERROR, 4U);
+                    for (const auto& address : *addresses) {
+                        if (address.InterfaceLuid.Value != interfaceLuid || address.InterfaceIndex != row.InterfaceIndex ||
+                            !address.InterfaceIndex || !address.ValidLifetime ||
+                            (address.Address.si_family != AF_INET && address.Address.si_family != AF_INET6)) continue;
+                        const auto addressType = address.Address.si_family == AF_INET
+                            ? WireGuardAddressFamily::Ipv4 : WireGuardAddressFamily::Ipv6;
+                        const WireGuardIpPrefix local{fromNativeAddress(address.Address, addressType),
+                            address.OnLinkPrefixLength};
+                        if (windowsAutomaticLinkLocalAddress(local, address.PrefixOrigin))
+                            localPlan.interfaceAddresses.push_back(local);
+                    }
+                }
+                if (row.InterfaceIndex != *automaticAddressIndex ||
+                    !windowsManagedAwgNativeRouteAllowed(localPlan, prefix, nextHop,
+                        row.Metric, row.Protocol, row.Origin)) {
+                    const auto kind = windowsManagedAwgRoutePrefixKind(localPlan, prefix);
+                    return failed(11U, NO_ERROR, 5U | (static_cast<std::uint64_t>(kind) << 8U) |
+                        (static_cast<std::uint64_t>(row.Protocol) << 16U) |
+                        (static_cast<std::uint64_t>(row.Origin) << 24U));
+                }
+            }
+        }
         // The policy separately observes the referenced lease's exact
         // transport guard and physical row; this LUID owns no endpoint row.
         if (expected.userspaceEndpointLease) return true;
@@ -2532,7 +2982,9 @@ bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceL
             missingObject(result) && ipv6IsAbsent(true)) {
             continue;
         }
-        if (result != NO_ERROR || row.NlMtu != expected.mtu || (probeStandby && !row.Connected)) {
+        const bool probeUsesFamily = probeStandby && std::ranges::any_of(expected.interfaceAddresses,
+            [family](const auto& address) { return address.address.family == family; });
+        if (result != NO_ERROR || row.NlMtu != expected.mtu || (probeUsesFamily && !row.Connected)) {
             return failed(4U, result);
         }
     }
@@ -2541,7 +2993,7 @@ bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceL
         if (expected.lanGateway) copyAddress(*expected.lanGateway, row.NextHop);
         const auto result = nativeApi_->getRoute(&row);
         const auto routePresence = [&](const bool present, const std::uint64_t reason) {
-            if (route.prefixLength > 1U || expected.endpointOnly) return;
+            if (route.prefixLength > 1U || expected.endpointOnly || (probeStandby && present)) return;
             const auto context = windowsRouteDiagnosticContext;
             diagnostics::record(diagnostics::Event::RoutePresence, {
                 {diagnostics::Field::Operation, 1U},
@@ -2585,7 +3037,11 @@ bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceL
         routePresence(true, 0U);
         if (probeStandby && requireRouteSafety && !standbyProbeRouteSafe(interfaceLuid, route.address.family)) return failed(8U);
     }
-    if (probeStandby) return !expected.endpointOnly && !expected.userspaceEndpointLease;
+    if (probeStandby) {
+        const auto dns = nativeApi_->readDnsForPlan(interfaceLuid, ipv6IsAbsent());
+        return !expected.endpointOnly && !expected.userspaceEndpointLease && dns &&
+            dns->dnsServers.empty() && dns->profileDnsServers.empty();
+    }
     std::uint64_t routePreferenceFailure = 0U;
     if (expected.userspaceEndpointLease && !expected.lanOnly &&
         !userspacePayloadRoutesPreferred(interfaceLuid, expected, ipv6IsAbsent(), routePreferenceFailure))

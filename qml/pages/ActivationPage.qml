@@ -385,9 +385,9 @@ Page {
                         }
                     }
 
-                    ContextMenu.menu: Menu {
+                    ContextMenu.menu: AppMenu {
                         objectName: "accessKeyContextMenu"
-                        MenuItem {
+                        AppMenuItem {
                             text: qsTr("Cut")
                             enabled: keyInput.selectedText.length > 0
                             onTriggered: {
@@ -395,23 +395,23 @@ Page {
                                 keyInput.synchronizeEditedText()
                             }
                         }
-                        MenuItem {
+                        AppMenuItem {
                             text: qsTr("Copy")
                             enabled: keyInput.selectedText.length > 0
                             onTriggered: keyInput.copy()
                         }
-                        MenuItem {
+                        AppMenuItem {
                             objectName: "pasteAccessKeyMenuItem"
                             text: qsTr("Paste")
                             enabled: keyInput.canPaste
                             onTriggered: keyInput.pasteAccessKey()
                         }
-                        MenuItem {
+                        AppMenuItem {
                             text: qsTr("Select all")
                             enabled: keyInput.length > 0
                             onTriggered: keyInput.selectAll()
                         }
-                        MenuItem {
+                        AppMenuItem {
                             objectName: "clearAccessKeyMenuItem"
                             text: qsTr("Clear")
                             onTriggered: page.enterAnotherKey(true)

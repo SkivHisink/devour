@@ -2668,6 +2668,10 @@
     <context>
         <name>Diagnostics</name>
         <message>
+            <source>The app could not verify the VPN service endpoint. Run the installer to repair Devour.</source>
+            <translation>The app could not verify the VPN service endpoint. Run the installer to repair Devour.</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -3546,7 +3550,23 @@
             <source>Reported by server for this device: %1 GB</source>
             <translation>Reported by server for this device: %1 GB</translation>
         </message>
-</context>
+        <message>
+            <source>Reconnecting…</source>
+            <translation>Reconnecting…</translation>
+        </message>
+        <message>
+            <source>Next attempt in %1 s</source>
+            <translation>Next attempt in %1 s</translation>
+        </message>
+        <message>
+            <source>Another VPN is active</source>
+            <translation>Another VPN is active</translation>
+        </message>
+        <message>
+            <source>CLEANUP</source>
+            <translation>CLEANUP</translation>
+        </message>
+    </context>
     <context>
         <name>LabeledField</name>
         <message>
@@ -3663,6 +3683,10 @@
         <message>
             <source>CONNECTION</source>
             <translation>CONNECTION</translation>
+        </message>
+        <message>
+            <source>The connection comes back by itself when the switch finishes.</source>
+            <translation>The connection comes back by itself when the switch finishes.</translation>
         </message>
     </context>
     <context>
@@ -4043,6 +4067,10 @@
             <translation>Certificate name is optional. Leave it empty to use the profile's verification policy. CA trust and server certificate-role checks are always applied; an exact name is additionally checked when supplied by the profile or here.</translation>
         </message>
         <message>
+            <source>This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.</source>
+            <translation>This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.</translation>
+        </message>
+        <message>
             <source>A strict self-contained profile is required: inline certificates/key or supported inline PKCS#12, optional inline TLS-auth/authentication, and up to four remote endpoints. Profiles are not stored: select the original file again for a new connection. Reconnect to the same LAN routes without releasing retained protection. Closing this dialog alone does not stop LAN, but the primary VPN must remain healthy.</source>
             <translation>A strict self-contained profile is required: inline certificates/key or supported inline PKCS#12, optional inline TLS-auth/authentication, and up to four remote endpoints. Profiles are not stored: select the original file again for a new connection. Reconnect to the same LAN routes without releasing retained protection. Closing this dialog alone does not stop LAN, but the primary VPN must remain healthy.</translation>
         </message>
@@ -4291,6 +4319,14 @@
         <message>
             <source>The saved server is also your exit point.</source>
             <translation>The saved server is also your exit point.</translation>
+        </message>
+        <message>
+            <source>Switching the exit point... %1 s</source>
+            <translation>Switching the exit point... %1 s</translation>
+        </message>
+        <message>
+            <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
+            <translation>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</translation>
         </message>
     </context>
     <context>
@@ -5652,6 +5688,34 @@
             <source>Could not update the exceptions. Connect again.</source>
             <translation>Could not update the exceptions. Connect again.</translation>
         </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.</source>
+            <translation>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.</translation>
+        </message>
+        <message>
+            <source>This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.</source>
+            <translation>This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.</source>
+            <translation>Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.</translation>
+        </message>
+        <message>
+            <source>Stopped, finishing cleanup</source>
+            <translation>Stopped, finishing cleanup</translation>
+        </message>
+        <message>
+            <source>The VPN service is finishing cleanup.</source>
+            <translation>The VPN service is finishing cleanup.</translation>
+        </message>
+        <message>
+            <source>Emergency network cleanup finished. The VPN service is completing the Stop.</source>
+            <translation>Emergency network cleanup finished. The VPN service is completing the Stop.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not finish emergency cleanup.</source>
+            <translation>The VPN service could not finish emergency cleanup.</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6229,8 +6293,8 @@
             <translation>Exact executable paths are matched by Xray. In VPN-only mode a site OR an application match uses the VPN.</translation>
         </message>
         <message>
-            <source>Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.</source>
-            <translation>Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.</translation>
+            <source>Per-application routing is unavailable with WireGuard, AmneziaWG and Hysteria 2 on Windows. Choose VLESS, VMess, Trojan or Shadowsocks to route by application. With WireGuard or AmneziaWG, use Routing rules to route by site or address for all applications.</source>
+            <translation>Per-application routing is unavailable with WireGuard, AmneziaWG and Hysteria 2 on Windows. Choose VLESS, VMess, Trojan or Shadowsocks to route by application. With WireGuard or AmneziaWG, use Routing rules to route by site or address for all applications.</translation>
         </message>
         <message>
             <source>Application lists are available on Windows only.</source>
@@ -6312,7 +6376,23 @@
             <source>Add %1</source>
             <translation>Add %1</translation>
         </message>
-</context>
+        <message>
+            <source>Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.</source>
+            <translation>Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.</source>
+            <translation>Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.</translation>
+        </message>
+        <message>
+            <source>Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.</source>
+            <translation>Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.</translation>
+        </message>
+        <message>
+            <source>Executable unavailable. This application is skipped.</source>
+            <translation>Executable unavailable. This application is skipped.</translation>
+        </message>
+    </context>
     <context>
         <name>InverseSplitDraftPanel</name>
         <message>
@@ -7637,8 +7717,20 @@
             <translation>Rules are checked from top to bottom; the first match decides. They replace the other split tunneling modes.</translation>
         </message>
         <message>
-            <source>Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in "Protocol and routing" or turn the rules off.</source>
-            <translation>Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in "Protocol and routing" or turn the rules off.</translation>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG. Hysteria 2 is unsupported.</source>
+            <translation>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG. Hysteria 2 is unsupported.</translation>
+        </message>
+        <message>
+            <source>Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.</source>
+            <translation>Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. Per-application routing is unavailable.</source>
+            <translation>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. Per-application routing is unavailable.</translation>
+        </message>
+        <message>
+            <source>Choose a supported protocol in "Protocol and routing" or turn the rules off.</source>
+            <translation>Choose a supported protocol in "Protocol and routing" or turn the rules off.</translation>
         </message>
         <message>
             <source>Saved. Reconnect the VPN to apply the new rules.</source>
@@ -7732,9 +7824,309 @@
             <source>See where each connection went</source>
             <translation>See where each connection went</translation>
         </message>
+        <message>
+            <source>Could not read or write the file.</source>
+            <translation>Could not read or write the file.</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.</source>
+            <translation>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.</translation>
+        </message>
+        <message>
+            <source>TCP only</source>
+            <translation>TCP only</translation>
+        </message>
+        <message>
+            <source>UDP only</source>
+            <translation>UDP only</translation>
+        </message>
+        <message>
+            <source>TCP and UDP</source>
+            <translation>TCP and UDP</translation>
+        </message>
+        <message>
+            <source>Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).</source>
+            <translation>Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).</translation>
+        </message>
+        <message>
+            <source>Less</source>
+            <translation>Less</translation>
+        </message>
+        <message>
+            <source>More about WireGuard rules</source>
+            <translation>More about WireGuard rules</translation>
+        </message>
+        <message>
+            <source>Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.</source>
+            <translation>Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.</translation>
+        </message>
+        <message>
+            <source>Search rules: site, list or address</source>
+            <translation>Search rules: site, list or address</translation>
+        </message>
+        <message>
+            <source>Any action</source>
+            <translation>Any action</translation>
+        </message>
+        <message>
+            <source>Any type</source>
+            <translation>Any type</translation>
+        </message>
+        <message>
+            <source>Sites</source>
+            <translation>Sites</translation>
+        </message>
+        <message>
+            <source>Keywords and patterns</source>
+            <translation>Keywords and patterns</translation>
+        </message>
+        <message>
+            <source>Site lists (geosite)</source>
+            <translation>Site lists (geosite)</translation>
+        </message>
+        <message>
+            <source>Addresses and networks</source>
+            <translation>Addresses and networks</translation>
+        </message>
+        <message>
+            <source>Countries (geoip)</source>
+            <translation>Countries (geoip)</translation>
+        </message>
+        <message>
+            <source>On and off</source>
+            <translation>On and off</translation>
+        </message>
+        <message>
+            <source>Only on</source>
+            <translation>Only on</translation>
+        </message>
+        <message>
+            <source>Only off</source>
+            <translation>Only off</translation>
+        </message>
+        <message>
+            <source>Shown: %1 of %2. The numbers are the order in which the rules are checked.</source>
+            <translation>Shown: %1 of %2. The numbers are the order in which the rules are checked.</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ⋯ to change it.</source>
+            <translation>Rules: %1. They are checked from number 1 down. Right-click a rule or press ⋯ to change it.</translation>
+        </message>
+        <message>
+            <source>Turn this rule off</source>
+            <translation>Turn this rule off</translation>
+        </message>
+        <message>
+            <source>Turn this rule on</source>
+            <translation>Turn this rule on</translation>
+        </message>
+        <message>
+            <source>On: the rule is used</source>
+            <translation>On: the rule is used</translation>
+        </message>
+        <message>
+            <source>Off: the rule is kept but not used</source>
+            <translation>Off: the rule is kept but not used</translation>
+        </message>
+        <message>
+            <source>Rule actions</source>
+            <translation>Rule actions</translation>
+        </message>
+        <message>
+            <source>Edit, move, turn off or delete</source>
+            <translation>Edit, move, turn off or delete</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else" below. Add a rule or import a list.</source>
+            <translation>No rules yet: everything follows "Everything else" below. Add a rule or import a list.</translation>
+        </message>
+        <message>
+            <source>No rules match the search and filters.</source>
+            <translation>No rules match the search and filters.</translation>
+        </message>
+        <message>
+            <source>Rule %1: %2</source>
+            <translation>Rule %1: %2</translation>
+        </message>
+        <message>
+            <source>Turn off (keep the rule)</source>
+            <translation>Turn off (keep the rule)</translation>
+        </message>
+        <message>
+            <source>Turn on</source>
+            <translation>Turn on</translation>
+        </message>
+        <message>
+            <source>Move to the top (checked first)</source>
+            <translation>Move to the top (checked first)</translation>
+        </message>
+        <message>
+            <source>Move down</source>
+            <translation>Move down</translation>
+        </message>
+        <message>
+            <source>Move to the bottom (checked last)</source>
+            <translation>Move to the bottom (checked last)</translation>
+        </message>
+        <message>
+            <source>From a file…</source>
+            <translation>From a file…</translation>
+        </message>
+        <message>
+            <source>Paste Xray JSON…</source>
+            <translation>Paste Xray JSON…</translation>
+        </message>
+        <message>
+            <source>To a file…</source>
+            <translation>To a file…</translation>
+        </message>
+        <message>
+            <source>Import routing rules</source>
+            <translation>Import routing rules</translation>
+        </message>
+        <message>
+            <source>Rules files (*.json)</source>
+            <translation>Rules files (*.json)</translation>
+        </message>
+        <message>
+            <source>All files (*)</source>
+            <translation>All files (*)</translation>
+        </message>
+        <message>
+            <source>Export routing rules</source>
+            <translation>Export routing rules</translation>
+        </message>
+        <message>
+            <source>Rules saved to the file.</source>
+            <translation>Rules saved to the file.</translation>
+        </message>
+        <message>
+            <source>Edit rule %1</source>
+            <translation>Edit rule %1</translation>
+        </message>
+        <message>
+            <source>New rule</source>
+            <translation>New rule</translation>
+        </message>
+        <message>
+            <source>Action</source>
+            <translation>Action</translation>
+        </message>
+        <message>
+            <source>Traffic</source>
+            <translation>Traffic</translation>
+        </message>
+        <message>
+            <source>Sites, lists and networks</source>
+            <translation>Sites, lists and networks</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP only, on every port and for every app.</source>
+            <translation>The rule covers TCP only, on every port and for every app.</translation>
+        </message>
+        <message>
+            <source>The rule covers UDP only (including QUIC), on every port and for every app.</source>
+            <translation>The rule covers UDP only (including QUIC), on every port and for every app.</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP and UDP, every port and every app.</source>
+            <translation>The rule covers TCP and UDP, every port and every app.</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.</source>
+            <translation>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.</translation>
+        </message>
+        <message>
+            <source>Rule %1 saved.</source>
+            <translation>Rule %1 saved.</translation>
+        </message>
+        <message>
+            <source>Rule added at the end of the list. Move it up if it should be checked earlier.</source>
+            <translation>Rule added at the end of the list. Move it up if it should be checked earlier.</translation>
+        </message>
+        <message>
+            <source>Import rules from Xray JSON</source>
+            <translation>Import rules from Xray JSON</translation>
+        </message>
+        <message>
+            <source>Paste a whole Xray config, its "routing" block or a "rules" array. The imported rules replace the current list.</source>
+            <translation>Paste a whole Xray config, its "routing" block or a "rules" array. The imported rules replace the current list.</translation>
+        </message>
+        <message>
+            <source>Copy to the clipboard</source>
+            <translation>Copy to the clipboard</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.</source>
+            <translation>Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else". Add a rule or import a list.</source>
+            <translation>No rules yet: everything follows "Everything else". Add a rule or import a list.</translation>
+        </message>
+        <message>
+            <source>Filters</source>
+            <translation>Filters</translation>
+        </message>
+        <message>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</translation>
+        </message>
+        <message>
+            <source>Could not apply the routing rules. The previous rules are still active.</source>
+            <translation>Could not apply the routing rules. The previous rules are still active.</translation>
+        </message>
+        <message>
+            <source>Could not verify the previous routing policy. VPN policy recovery is required.</source>
+            <translation>Could not verify the previous routing policy. VPN policy recovery is required.</translation>
+        </message>
+        <message>
+            <source>Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.</source>
+            <translation>Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.</translation>
+        </message>
+        <message>
+            <source>Applying routing rules…</source>
+            <translation>Applying routing rules…</translation>
+        </message>
+        <message>
+            <source>Applied.</source>
+            <translation>Applied.</translation>
+        </message>
+        <message>
+            <source>Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.</source>
+            <translation>Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.</translation>
+        </message>
+        <message>
+            <source>Name rules unavailable: DNS blocked by kill switch.</source>
+            <translation>Name rules unavailable: DNS blocked by kill switch.</translation>
+        </message>
+        <message>
+            <source>Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.</source>
+            <translation>Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</translation>
+        </message>
+        <message>
+            <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
+            <translation>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
+        <message>
+            <source>Tunnel ingress</source>
+            <translation>Tunnel ingress</translation>
+        </message>
+        <message>
+            <source>Engine decision unavailable</source>
+            <translation>Engine decision unavailable</translation>
+        </message>
         <message>
             <source>Direct</source>
             <translation>Direct</translation>
@@ -7776,12 +8168,8 @@
             <translation>Record the journal</translation>
         </message>
         <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works while connected with routing rules (VLESS, VMess, Trojan, Shadowsocks).</source>
-            <translation>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works while connected with routing rules (VLESS, VMess, Trojan, Shadowsocks).</translation>
-        </message>
-        <message>
-            <source>No data yet: connect the VPN with routing rules turned on.</source>
-            <translation>No data yet: connect the VPN with routing rules turned on.</translation>
+            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
+            <translation>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</translation>
         </message>
         <message>
             <source>All</source>
@@ -7792,8 +8180,12 @@
             <translation>Search: site or address</translation>
         </message>
         <message>
-            <source>Rule added at the top. Reconnect the VPN to apply it.</source>
-            <translation>Rule added at the top. Reconnect the VPN to apply it.</translation>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG after you reconnect. Hysteria 2 is unsupported.</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</translation>
         </message>
         <message>
             <source>Could not add the rule.</source>
@@ -7812,12 +8204,95 @@
             <translation>Block</translation>
         </message>
         <message>
-            <source>No connections yet</source>
-            <translation>No connections yet</translation>
+            <source>Rule for this address: any port, every app</source>
+            <translation>Rule for this address: any port, every app</translation>
+        </message>
+        <message>
+            <source>Rule for this site and its subdomains, every app</source>
+            <translation>Rule for this site and its subdomains, every app</translation>
+        </message>
+        <message>
+            <source>Show new connections: %1</source>
+            <translation>Show new connections: %1</translation>
         </message>
         <message>
             <source>Clear the list</source>
             <translation>Clear the list</translation>
+        </message>
+        <message>
+            <source>all traffic via VPN</source>
+            <translation>all traffic via VPN</translation>
+        </message>
+        <message>
+            <source>split tunneling</source>
+            <translation>split tunneling</translation>
+        </message>
+        <message>
+            <source>kill switch</source>
+            <translation>kill switch</translation>
+        </message>
+        <message>
+            <source>no rule</source>
+            <translation>no rule</translation>
+        </message>
+        <message>
+            <source>Turn the journal on to see where new connections go.</source>
+            <translation>Turn the journal on to see where new connections go.</translation>
+        </message>
+        <message>
+            <source>Connect the VPN: the journal records connections while it is on.</source>
+            <translation>Connect the VPN: the journal records connections while it is on.</translation>
+        </message>
+        <message>
+            <source>The journal could not start on this device.</source>
+            <translation>The journal could not start on this device.</translation>
+        </message>
+        <message>
+            <source>Nothing matches the filter</source>
+            <translation>Nothing matches the filter</translation>
+        </message>
+        <message>
+            <source>Recording. New connections appear here within a few seconds.</source>
+            <translation>Recording. New connections appear here within a few seconds.</translation>
+        </message>
+        <message>
+            <source>Reason: %1</source>
+            <translation>Reason: %1</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2 after you reconnect.</source>
+            <translation>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2 after you reconnect.</translation>
+        </message>
+        <message>
+            <source>Group repeated connections</source>
+            <translation>Group repeated connections</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</translation>
+        </message>
+    </context>
+    <context>
+        <name>devour::app::ClientOrchestrator</name>
+        <message>
+            <source>The VPN service is checking for leftover tunnel state.</source>
+            <translation>The VPN service is checking for leftover tunnel state.</translation>
+        </message>
+        <message>
+            <source>VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.</source>
+            <translation>VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.</translation>
+        </message>
+        <message>
+            <source>Permission to restore internet access was denied.</source>
+            <translation>Permission to restore internet access was denied.</translation>
+        </message>
+        <message>
+            <source>The VPN network restoration service could not be reached.</source>
+            <translation>The VPN network restoration service could not be reached.</translation>
+        </message>
+        <message>
+            <source>Devour could not remove or verify these network objects: %1</source>
+            <translation>Devour could not remove or verify these network objects: %1</translation>
         </message>
     </context>
 </TS>

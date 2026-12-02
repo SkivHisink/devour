@@ -30,6 +30,10 @@ using devour::agent::LocalAgentPromotionResult;
 using devour::agent::LocalAgentTunnelIdentity;
 using devour::agent::LocalAgentVpnAgent;
 using devour::agent::LocalAgentVpnProfileBinding;
+using devour::agent::ProtectionMutation;
+using devour::agent::ProtectionObservation;
+using devour::agent::ProtectionOperation;
+using devour::agent::ProtectionSnapshot;
 using devour::failover::Candidate;
 using devour::failover::PathState;
 
@@ -84,10 +88,12 @@ public:
     {
         ++capabilitiesCalls;
         return {.inverseSplitTunnelAvailable = inverseSplitAvailable,
-            .applicationSplitTunnelAvailable = applicationSplitAvailable};
+            .applicationSplitTunnelAvailable = applicationSplitAvailable,
+            .applicationSplitTunnelProtocols = applicationSplitProtocols};
     }
     bool inverseSplitAvailable{false};
     bool applicationSplitAvailable{false};
+    std::optional<std::vector<std::string>> applicationSplitProtocols;
 
     [[nodiscard]] devour::agent::LocalAgentResult
     stageProfile(
@@ -183,6 +189,26 @@ public:
         return sessionHealth(); // This fixture explicitly implements command 30.
     }
 
+    [[nodiscard]] ProtectionSnapshot protectionStatus() override
+    {
+        return protection;
+    }
+
+    [[nodiscard]] ProtectionSnapshot mutateProtection(const ProtectionOperation operation,
+        const ProtectionMutation mutation, std::string key) override
+    {
+        expect(operation == ProtectionOperation::DisconnectProtected, "unexpected protection operation");
+        protectedDisconnects.emplace_back(mutation.expected, std::move(key));
+        if (protectedDisconnectScript.empty()) return {};
+        auto result = std::move(protectedDisconnectScript.front());
+        protectedDisconnectScript.pop_front();
+        if (result.available && result.error == devour::agent::protection::ProtectionError::None) {
+            current = {};
+            standbyStatus = {.state = LocalAgentStandbyState::Empty};
+        }
+        return result;
+    }
+
     [[nodiscard]] LocalAgentStandbyCapabilities
     extensionCapabilities() override
     {
@@ -207,6 +233,13 @@ public:
             standbyStatus = result.status;
             return result;
         }
+        if (rejectPrepareWhenStandbyOccupied && standbyStatus.reserve) {
+            if (standbyStatus.detailCode == devour::agent::StandbyProfileSuperseded) {
+                return {.sessionError = LocalAgentSessionError::ProfileNotApplied, .status = standbyStatus};
+            }
+            return {.sessionError = LocalAgentSessionError::AdapterFailure,
+                .adapterErrorCode = "already_active", .status = standbyStatus};
+        }
         standbyStatus = {
             .state = LocalAgentStandbyState::Preparing,
             .active = activeIdentity(),
@@ -228,7 +261,7 @@ public:
             standbyStatus = result.status;
             return result;
         }
-        return {.status = standbyStatus};
+        return {.status = standbyStatus, .reserveHealth = standbyHealthSnapshot};
     }
 
     [[nodiscard]] LocalAgentPromotionResult promoteStandby(
@@ -281,11 +314,16 @@ public:
     unsigned extensionCalls{0U};
     std::deque<LocalAgentStandbyCapabilities> extensionScript;
     LocalAgentStandbyStatus standbyStatus;
+    std::optional<LocalAgentHealthSnapshot> standbyHealthSnapshot;
+    bool rejectPrepareWhenStandbyOccupied{false};
     std::deque<LocalAgentSessionResult> connectScript;
     std::deque<LocalAgentSessionResult> disconnectScript;
     std::deque<LocalAgentSessionResult> releaseScript;
     std::deque<LocalAgentSessionResult> statusScript;
     std::deque<LocalAgentHealthResult> healthScript;
+    ProtectionSnapshot protection;
+    std::deque<ProtectionSnapshot> protectedDisconnectScript;
+    std::vector<std::pair<devour::agent::protection::Generation, std::string>> protectedDisconnects;
     std::deque<LocalAgentStandbyResult> prepareStandbyScript;
     std::deque<LocalAgentStandbyHealthResult> standbyHealthScript;
     std::deque<LocalAgentPromotionResult> promoteScript;
@@ -646,6 +684,34 @@ void applicationPolicyRequiresCapabilityAndRefusesEveryUnsupportedCandidate()
         auto supported = candidate(); supported.protocol = "xray_client";
         expect(bridge.connect(supported).connected && client.connectPolicies == std::vector<SplitTunnelPolicy>{policy},
             "Xray candidate did not receive exact application snapshot");
+
+        RecordingClient modern;
+        modern.applicationSplitAvailable = true;
+        modern.inverseSplitAvailable = true;
+        modern.applicationSplitProtocols = std::vector<std::string>{"wg_adaptive"};
+        LocalAgentVpnAgent wireGuard(profile(), modern, ids);
+        expect(wireGuard.setConnectionSplitTunnelPolicy(policy), "negotiated WG policy was refused");
+        wireGuard.enableKillSwitch();
+        auto awg = candidate(); awg.protocol = "amneziawg";
+        expect(wireGuard.connect(awg).errorCode == "application_split_amneziawg_unsupported" && modern.connectPolicies.empty(),
+            "AWG application policy lost its typed refusal or reached the wire");
+        expect(wireGuard.connect(candidate()).connected && modern.connectPolicies == std::vector<SplitTunnelPolicy>{policy},
+            "advertised WG candidate did not receive the exact application snapshot");
+        for (const auto* protocol : {"amneziawg", "hy2_xray"}) {
+            RecordingClient capture;
+            capture.applicationSplitAvailable = capture.inverseSplitAvailable = true;
+            capture.applicationSplitProtocols = std::vector<std::string>{"wg_adaptive", "amneziawg", "hy2_xray"};
+            LocalAgentVpnAgent tunnel(profile(), capture, ids);
+            auto selected = candidate();
+            selected.protocol = protocol;
+            expect(tunnel.setConnectionSplitTunnelPolicy(policy) &&
+                tunnel.candidatePreference(selected) == devour::failover::CandidatePreference::Normal &&
+                tunnel.candidatePreference(candidate()) == devour::failover::CandidatePreference::Normal,
+                "capture grants did not restore signed candidate preference");
+            tunnel.enableKillSwitch();
+            expect(tunnel.connect(selected).connected && capture.connectPolicies == std::vector<SplitTunnelPolicy>{policy},
+                "negotiated capture candidate did not receive the exact application snapshot");
+        }
     }
 }
 
@@ -695,6 +761,195 @@ void prepareStandbyUsesExtensionWithoutGlobalReconnect()
             bridge.pathState(reserve.handle) ==
                 devour::failover::PathState::Preparing,
         "standby prepare changed active assignment");
+}
+
+void restartedBridgeReusesHealthyStandbyWithoutNativePrepare()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    client.current = {.state = LocalAgentConnectionState::Connected,
+        .selection = activeIdentity().selection};
+    client.standbyStatus = readyStandbyStatus();
+    client.standbyHealthSnapshot = LocalAgentHealthSnapshot{
+        .selection = reserveSelection(), .engineHealthy = true,
+        .nativeAuthenticated = true, .rxObserved = true, .rxBytes = 77U,
+        .peerStatisticsAvailable = true, .handshakeAgeBucket = 2U};
+    client.rejectPrepareWhenStandbyOccupied = true;
+
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    expect(bridge.adoptServiceSession(client.current, {candidate(), reserveCandidate()}),
+        "restarted bridge did not adopt the existing primary");
+    const auto active = bridge.activeTunnel();
+    const auto reserve = bridge.prepareStandby(reserveCandidate());
+    expect(reserve.prepared() && client.prepareStandbyKeys.empty() && client.dropKeys.empty(),
+        "restarted bridge attempted a second native prepare instead of adopting its healthy reserve");
+    const auto health = bridge.health(reserve.handle);
+    expect(health.isOnline() && health.rxBytes == 77U && bridge.activeTunnel() == active &&
+            bridge.pathState(reserve.handle) == PathState::Ready &&
+            client.connectKeys.empty() && client.disconnectKeys.empty(),
+        "adopted standby did not retain its native proof beside the same primary");
+}
+
+void restartedBridgeDropsStaleStandbyBeforePreparingReplacement()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    client.current = {.state = LocalAgentConnectionState::Connected,
+        .selection = activeIdentity().selection};
+    client.standbyStatus = readyStandbyStatus();
+    auto stale = reserveIdentity();
+    stale.selection.candidateId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    client.standbyStatus.reserve = stale;
+    client.standbyHealthSnapshot = LocalAgentHealthSnapshot{
+        .selection = stale.selection, .engineHealthy = true,
+        .nativeAuthenticated = true, .rxObserved = true, .rxBytes = 77U,
+        .peerStatisticsAvailable = true, .handshakeAgeBucket = 2U};
+    client.rejectPrepareWhenStandbyOccupied = true;
+    client.dropScript.push_back({.status = {.state = LocalAgentStandbyState::Empty,
+        .active = activeIdentity()}});
+
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    expect(bridge.adoptServiceSession(client.current, {candidate(), reserveCandidate()}),
+        "restarted bridge did not adopt the primary beside the stale reserve");
+    const auto active = bridge.activeTunnel();
+    const auto replacement = bridge.prepareStandby(reserveCandidate());
+    expect(replacement.prepared() && client.dropReserve == std::vector{stale} &&
+            client.prepareStandbySelections == std::vector{reserveSelection()},
+        "restarted bridge did not drop the exact stale reserve before preparing its replacement");
+    expect(bridge.activeTunnel() == active && bridge.tunnels().size() == 2U &&
+            client.connectKeys.empty() && client.disconnectKeys.empty(),
+        "replacing the stale standby disturbed the primary or retained an extra reserve");
+}
+
+void restartedControllerOwnsOrRetiresServiceStandby()
+{
+    for (const bool eligible : {true, false}) {
+        class Clock final : public devour::failover::IClock {
+        public:
+            devour::failover::MonotonicTimePoint now() const override { return {}; }
+        } clock;
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        client.current = {.state = LocalAgentConnectionState::Connected,
+            .selection = activeIdentity().selection};
+        client.standbyStatus = readyStandbyStatus();
+        client.standbyHealthSnapshot = LocalAgentHealthSnapshot{
+            .selection = reserveSelection(), .engineHealthy = true, .nativeAuthenticated = true};
+        client.rejectPrepareWhenStandbyOccupied = true;
+        client.standbyHealthScript.push_back({.error = LocalAgentError::Unavailable,
+            .status = client.standbyStatus});
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids);
+        auto primary = candidate();
+        primary.faultDomain = "rack-a";
+        devour::failover::FailoverController controller({primary, reserveCandidate()}, {}, bridge, clock);
+        if (!eligible)
+            expect(controller.setStandbyEligibleCandidateIds({primary.id}), "cold scope was rejected");
+        expect(bridge.adoptServiceSession(client.current, {primary, reserveCandidate()}) &&
+                controller.adoptServiceOwnedSession(), "restarted controller did not adopt the primary");
+        controller.onHealthSample(devour::failover::HealthSnapshot::online());
+        expect(controller.state() == devour::failover::ConnectionState::Online &&
+                client.prepareStandbyKeys.empty() && client.dropKeys.empty(),
+            "uncertain standby discovery mutated the native slot");
+        controller.onHealthSample(devour::failover::HealthSnapshot::online());
+        if (eligible) {
+            expect(controller.standbyState() == devour::failover::StandbyState::Ready &&
+                    controller.standbyCandidate()->id == reserveCandidate().id && client.dropKeys.empty(),
+                "restarted failover controller did not own the healthy service reserve");
+        } else {
+            expect(!controller.standbyTunnelHandle() && client.dropReserve == std::vector{reserveIdentity()},
+                "cold failover scope retained the old native reserve");
+        }
+        expect(client.prepareStandbyKeys.empty() && client.disconnectKeys.empty(),
+            "standby discovery replayed Prepare or disturbed the primary");
+    }
+}
+
+void refreshedBridgeRetiresReserveFromSupersededManifest()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    DeterministicIds ids;
+    auto binding = profile();
+    LocalAgentVpnAgent bridge(binding, client, ids);
+    bridge.enableKillSwitch();
+    expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+    const auto active = bridge.activeTunnel();
+    client.prepareStandbyScript.push_back({.status = readyStandbyStatus()});
+    expect(bridge.prepareStandby(reserveCandidate()).prepared(), "initial reserve was not owned");
+
+    ++binding.manifestVersion;
+    expect(bridge.advanceProfile(binding), "signed manifest refresh did not advance the bridge");
+    client.standbyStatus.state = LocalAgentStandbyState::Dropping;
+    client.standbyStatus.detailCode = devour::agent::StandbyProfileSuperseded;
+    client.rejectPrepareWhenStandbyOccupied = true;
+    client.dropScript.push_back({.status = {.state = LocalAgentStandbyState::Empty,
+        .active = activeIdentity()}});
+
+    auto refreshedSelection = reserveSelection();
+    refreshedSelection.manifestVersion = binding.manifestVersion;
+    const auto replacement = bridge.prepareStandby(reserveCandidate());
+    expect(replacement.prepared() && client.dropReserve == std::vector{reserveIdentity()} &&
+            client.prepareStandbySelections == std::vector{reserveSelection(), refreshedSelection},
+        "superseded reserve identity blocked preparation on the refreshed manifest");
+    expect(bridge.activeTunnel() == active && bridge.tunnels().size() == 2U &&
+            client.connectKeys.size() == 1U && client.disconnectKeys.empty(),
+        "refreshing the reserve disturbed the primary or left a stale reserve");
+}
+
+void refreshedBridgeReadsLivePrimaryAndPromotesNewGeneration()
+{
+    for (const bool primaryRebound : {true, false}) {
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        auto binding = profile();
+        binding.manifestVersion = 24U;
+        LocalAgentVpnAgent bridge(binding, client, ids);
+        bridge.enableKillSwitch();
+        const auto active = bridge.prepare(candidate());
+        expect(active.prepared(), "generation 24 Connect was not prepared");
+        expect(client.current.selection && client.current.selection->manifestVersion == 24U, "old primary receipt missing");
+        LocalAgentTunnelIdentity activeIdentity{.selection = *client.current.selection,
+            .generation = 1U, .interfaceId = 1001U};
+        binding.manifestVersion = 25U;
+        if (primaryRebound) {
+            auto future = activeIdentity.selection;
+            future.manifestVersion = 25U;
+            client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{
+                .selection = future, .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true,
+            }});
+            const auto premature = bridge.health();
+            expect(!premature.hardFailure && !premature.telemetryAvailable && bridge.activeTunnel() == active.handle,
+                "service publication raced the client into failover");
+        }
+        expect(bridge.advanceProfile(binding), "bridge refused the current staged generation");
+        if (primaryRebound) activeIdentity.selection.manifestVersion = 25U;
+        client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{
+            .selection = activeIdentity.selection, .engineHealthy = true,
+            .nativeAuthenticated = true, .rxObserved = true,
+        }});
+        expect(bridge.health().isOnline() && bridge.activeTunnel() == active.handle,
+            "refresh made the retained primary look unhealthy");
+
+        auto reserveSelection = activeIdentity.selection;
+        reserveSelection.candidateId = reserveCandidate().id;
+        reserveSelection.manifestVersion = 25U;
+        const LocalAgentTunnelIdentity reserveIdentity{.selection = reserveSelection,
+            .generation = 2U, .interfaceId = 1002U};
+        const LocalAgentStandbyStatus ready{.state = LocalAgentStandbyState::Ready,
+            .active = activeIdentity, .reserve = reserveIdentity};
+        client.prepareStandbyScript.push_back({.status = ready});
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        expect(reserve.prepared() && client.prepareStandbySelections.back() == reserveSelection,
+            "bridge sent a Prepare bound to the old generation");
+        expect(bridge.promoteStandby(active.handle, reserve.handle).promoted &&
+            client.promoteActive.back() == activeIdentity && client.promoteReserve.back() == reserveIdentity &&
+            client.connectKeys.size() == 1U && client.disconnectKeys.empty(),
+            "bridge failed to promote using the distinct current role bindings");
+    }
 }
 
 void standbyHealthAndPromotionPreserveRelativeTraffic()
@@ -1763,6 +2018,107 @@ void stopRetainsReserveCleanupDebtUntilProvenClean()
         "later ordinary Stop did not retire proven cleanup debt");
 }
 
+void automaticRecoveryCanSettleFailedDisconnectWithReserveDebt()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    bridge.enableKillSwitch();
+    const auto active = bridge.prepare(candidate());
+    expect(active.prepared() && bridge.prepareStandby(reserveCandidate()).prepared(),
+        "could not prepare active and reserve");
+    const auto online = client.sessionStatus();
+    const LocalAgentSessionResult cleanup{
+        .sessionError = LocalAgentSessionError::CleanupFailure,
+        .state = LocalAgentConnectionState::CleanupRequired,
+        .selection = online.selection,
+    };
+    client.disconnectScript.push_back(cleanup);
+    bridge.destroy(active.handle);
+    expect(client.disconnectKeys.size() == 1U && client.connectKeys.size() == 1U,
+        "automatic teardown did not leave the failed cleanup receipt");
+
+    client.statusScript.push_back(online);
+    expect(!bridge.prepareForRecovery(reserveCandidate()).prepared() && client.disconnectKeys.size() == 1U,
+        "offline recovery disconnected an observed live session");
+
+    const auto restored = bridge.prepareForRecovery(reserveCandidate());
+    expect(restored.prepared() && client.connectKeys.size() == 2U && client.disconnectKeys.size() == 2U &&
+        client.releaseKeys.empty() && client.dropKeys.empty() && bridge.isKillSwitchEnabled() &&
+        bridge.tunnels().size() == 1U,
+        "scheduled recovery failed to clean all roles and Connect without releasing protection");
+}
+
+void staleConnectedJournalDoesNotDeadlockFailedColdCleanup()
+{
+    using namespace devour::agent::protection;
+    for (const bool ambiguousInitialReply : {false, true}) {
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids);
+        Generation requested{.value = 7U};
+        requested.machineSessionId[0] = 1U;
+        auto recovery = requested;
+        recovery.value = 10U;
+        bridge.setReconnectAuthority(requested);
+        bridge.enableKillSwitch();
+        const auto active = bridge.prepare(candidate());
+        expect(active.prepared() && bridge.prepareStandby(reserveCandidate()).prepared(),
+            "failed to prepare both roles before cold cleanup");
+        client.disconnectScript.push_back(ambiguousInitialReply
+            ? LocalAgentSessionResult{.error = LocalAgentError::Unavailable}
+            : LocalAgentSessionResult{.error = LocalAgentError::Rejected,
+                .sessionError = LocalAgentSessionError::CleanupFailure,
+                .adapterErrorCode = "protection_cleanup_required",
+                .state = LocalAgentConnectionState::CleanupRequired});
+        expect(bridge.destroyForRecovery(active.handle) && client.disconnectKeys.size() == 1U &&
+                client.current.state == LocalAgentConnectionState::Connected,
+            "the failed Disconnect did not reproduce stale Connected");
+        if (ambiguousInitialReply) {
+            auto refreshed = profile();
+            ++refreshed.manifestVersion;
+            expect(bridge.advanceProfile(refreshed), "failed to refresh the signed manifest during cleanup");
+            client.current.selection->manifestVersion = refreshed.manifestVersion;
+        }
+        const auto staleJournal = client.current;
+        client.protection = {.available = true, .mode = ProtectionMode::Strict,
+            .phase = ProtectionPhase::RecoveryProtected, .generation = recovery,
+            .observed = ProtectionObservation::Protected, .error = ProtectionError::CleanupRequired};
+        client.statusScript.push_back({.state = LocalAgentConnectionState::Connected,
+            .selection = reserveSelection()});
+        expect(!bridge.prepareForRecovery(reserveCandidate()).prepared() && client.protectedDisconnects.empty(),
+            "recovery tried to remove a different session selection");
+        client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{.selection = *staleJournal.selection,
+            .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true}});
+        expect(!bridge.prepareForRecovery(reserveCandidate()).prepared() && client.protectedDisconnects.empty(),
+            "recovery tried to remove a working exact session");
+        client.protection.lastOwnerStop = recovery;
+        expect(!bridge.prepareForRecovery(reserveCandidate()).prepared() && client.protectedDisconnects.empty(),
+            "a later owner Stop did not fence stale cleanup");
+        client.protection.lastOwnerStop.reset();
+
+        client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{
+            .selection = *staleJournal.selection, .hardFailure = true}});
+        client.protectedDisconnectScript.push_back({});
+        ++recovery.value;
+        client.protectedDisconnectScript.push_back({.available = true, .mode = ProtectionMode::Strict,
+            .phase = ProtectionPhase::DisconnectedProtected, .generation = recovery,
+            .observed = ProtectionObservation::Protected, .error = ProtectionError::None, .reconnectEpoch = recovery});
+        expect(!bridge.prepareForRecovery(reserveCandidate()).prepared() && client.protectedDisconnects.size() == 1U,
+            "lost exact cleanup reply was mistaken for confirmed teardown");
+        const auto restored = bridge.prepareForRecovery(reserveCandidate());
+        expect(restored.prepared() && client.connectKeys.size() == 2U && client.disconnectKeys.size() == 1U &&
+                client.protectedDisconnects.size() == 2U &&
+                client.protectedDisconnects[0] == client.protectedDisconnects[1] &&
+                client.protectedDisconnects[0].first == client.protection.generation &&
+                client.connectAuthorities.back() == requested && client.releaseKeys.empty() && client.dropKeys.empty() &&
+                bridge.isKillSwitchEnabled() && bridge.tunnels().size() == 1U,
+            "exact cleanup retry did not settle all roles and dispatch Connect with retained authority");
+    }
+}
+
 void stopNeverReplaysAmbiguousStandbyPrepare()
 {
     RecordingClient client;
@@ -2480,6 +2836,7 @@ void agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession()
     expect(!expired.hardFailure && !expired.telemetryAvailable && !expired.isOnline() &&
             expired.errorCode == "service_unavailable_timeout" && !bridge.health(reserve.handle).hardFailure,
         "SCM restart delay became a native tunnel failure or invented readiness");
+    client.current = {}; // A failed restore has no bound Connected selection.
     client.healthScript.push_back({.sessionError = LocalAgentSessionError::AdapterFailure,
         .adapterErrorCode = "engine_start_failure"});
     const auto failedRestore = bridge.health();
@@ -2769,7 +3126,7 @@ void nonpositiveHealthCannotRenewOrEscalateReadOnlyServiceRecovery()
 {
     using Clock = std::chrono::steady_clock;
     for (const bool throughHandle : {false, true}) {
-        for (unsigned mutation = 0U; mutation < 5U; ++mutation) {
+        for (unsigned mutation = 0U; mutation < 4U; ++mutation) {
             auto now = Clock::time_point{};
             RecordingClient client;
             DeterministicIds ids;
@@ -2787,8 +3144,10 @@ void nonpositiveHealthCannotRenewOrEscalateReadOnlyServiceRecovery()
             case 0U: unproven.engineHealthy = false; break;
             case 1U: unproven.nativeAuthenticated = false; break;
             case 2U: unproven.rxObserved = false; break;
-            case 3U: unproven.selection.candidateId = reserveCandidate().id; break;
-            case 4U: unproven.hardFailure = true; break;
+            case 3U:
+                unproven.selection.candidateId = reserveCandidate().id;
+                unproven.hardFailure = true;
+                break;
             }
             client.healthScript.push_back({.snapshot = unproven});
             const auto negative = readHealth();
@@ -2805,6 +3164,40 @@ void nonpositiveHealthCannotRenewOrEscalateReadOnlyServiceRecovery()
                     client.prepareStandbyKeys.empty() && client.promoteKeys.empty() && client.dropKeys.empty(),
                 "nonpositive recovery health mutated the service or discarded the stoppable handle");
         }
+    }
+}
+
+void lostHealthReplyDoesNotMaskAuthenticatedNativeFailure()
+{
+    using Clock = std::chrono::steady_clock;
+    for (const bool carriesSelection : {false, true}) {
+        auto now = Clock::time_point{};
+        RecordingClient client;
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids, [&] { return now; });
+        bridge.enableKillSwitch();
+        const auto active = bridge.prepare(candidate());
+        expect(active.prepared() && bridge.health(active.handle).errorCode == "service_unavailable",
+            "failed to reproduce the lost reply on a fresh Connect");
+        now += std::chrono::seconds{11};
+        expect(bridge.health(active.handle).errorCode == "service_unavailable_timeout",
+            "missing replies did not exhaust the original grace");
+        const auto serviceStatus = client.sessionStatus();
+        devour::agent::protection::Generation generation{.value = 12U};
+        generation.machineSessionId[0] = 1U;
+        expect(bridge.adoptServiceSession(serviceStatus, {candidate()}, generation),
+            "failed to observe the exact still-Connected journal");
+        client.healthScript.push_back(carriesSelection
+            ? LocalAgentHealthResult{.snapshot = LocalAgentHealthSnapshot{
+                  .selection = selectedCandidate(), .hardFailure = true}}
+            : LocalAgentHealthResult{.sessionError = LocalAgentSessionError::AdapterFailure,
+                  .adapterErrorCode = "engine_exited"});
+        const auto result = bridge.health(active.handle);
+        expect(result.hardFailure && result.telemetryAvailable &&
+                (carriesSelection || result.errorCode == "engine_exited"),
+            "one lost reply hid an authenticated hard failure of the exact active session");
+        expect(client.connectKeys.size() == 1U && client.disconnectKeys.empty() && client.releaseKeys.empty(),
+            "the health observation mutated the service");
     }
 }
 
@@ -2852,8 +3245,13 @@ void egressProbeFailurePassesThroughTheActualBridgeWithoutTelemetryGrace()
         "failed diagnostic discarded native evidence or counters");
     client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{.selection = selectedCandidate(),
         .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true,
-        .dnsHealthy = true, .egressProbeHealthy = true, .rxBytes = 48U, .probeFresh = true}});
-    expect(!bridge.health().egressCheckFailed, "fresh success retained the failed diagnostic");
+        .dnsHealthy = true, .egressProbeHealthy = true, .rxBytes = 48U, .probeFresh = true,
+        .nameRulesDnsState = devour::agent::LocalAgentNameRulesDnsState::PausedDnsUnavailable}});
+    const auto profileDns = bridge.health();
+    expect(!profileDns.egressCheckFailed && profileDns.isOnline() && profileDns.egressVerified(),
+        "fresh profile DNS success did not preserve active health independent of the resolver");
+    expect(profileDns.nameRulesDnsState == devour::agent::LocalAgentNameRulesDnsState::PausedDnsUnavailable,
+        "the active health bridge lost the DNS pause state");
     client.healthScript.push_back({.sessionError = LocalAgentSessionError::AdapterFailure,
         .adapterErrorCode = "engine_exited"});
     expect(bridge.health().hardFailure, "real native death lost authority after diagnostic retention");
@@ -3507,6 +3905,12 @@ int main()
             "standby prepare extension path",
             prepareStandbyUsesExtensionWithoutGlobalReconnect,
         },
+        {"GUI restart reuses the healthy service reserve", restartedBridgeReusesHealthyStandbyWithoutNativePrepare},
+        {"GUI restart replaces stale service reserve", restartedBridgeDropsStaleStandbyBeforePreparingReplacement},
+        {"GUI restart owns or retires the service reserve", restartedControllerOwnsOrRetiresServiceStandby},
+        {"manifest refresh replaces a superseded reserve", refreshedBridgeRetiresReserveFromSupersededManifest},
+        {"bridge promotes a refreshed reserve beside either live primary binding",
+            refreshedBridgeReadsLivePrimaryAndPromotesNewGeneration},
         {
             "standby promotion traffic mapping",
             standbyHealthAndPromotionPreserveRelativeTraffic,
@@ -3561,6 +3965,8 @@ int main()
         {"stop preparing reserve uses all-role disconnect", stopPreparingReserveUsesAllRoleDisconnect},
         {"stop bypasses failed standby drop replay", stopBypassesFailedStandbyDropReplay},
         {"stop retains reserve cleanup debt", stopRetainsReserveCleanupDebtUntilProvenClean},
+        {"automatic recovery settles failed disconnect with reserve debt", automaticRecoveryCanSettleFailedDisconnectWithReserveDebt},
+        {"stale Connected journal does not deadlock failed cold cleanup", staleConnectedJournalDoesNotDeadlockFailedColdCleanup},
         {"stop never replays ambiguous standby prepare", stopNeverReplaysAmbiguousStandbyPrepare},
         {"generic failover without Ready uses production bridge", genericFailoverWithoutReadyReserveUsesProductionBridge},
         {"independent standby proof reaches controller for every engine", independentStandbyProofReachesControllerForEveryEngine},
@@ -3601,6 +4007,8 @@ int main()
             aFreshExplicitConnectStartsANewHealthGraceForTheSameSelection},
         {"nonpositive health cannot renew or escalate read-only service recovery",
             nonpositiveHealthCannotRenewOrEscalateReadOnlyServiceRecovery},
+        {"lost health reply does not mask authenticated native failure",
+            lostHealthReplyDoesNotMaskAuthenticatedNativeFailure},
         {"fixed native engine exit category", engineExitCategorySurvivesGenericSessionFailure},
         {"egress diagnostics preserve native evidence", egressProbeFailurePassesThroughTheActualBridgeWithoutTelemetryGrace},
         {"reserve missing telemetry preserves owned instance only within grace", reserveTelemetryLossDoesNotEraseItsOwnedInstance},

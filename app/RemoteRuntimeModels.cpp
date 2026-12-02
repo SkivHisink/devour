@@ -219,18 +219,6 @@ bool RemoteInstallerModel::start(const QString& ip, int sshPort, const QString& 
     return requestAction(QStringLiteral("keyPool.installer.start"));
 }
 
-bool RemoteInstallerModel::startPreparedWireGuard(const QString& ip, int sshPort, const QString& login, QString password, bool enableDefaultIsolation)
-{
-    // Private input/file content requires a dedicated A5 protected-input contract.
-    // Only the action identifier reaches the adapter until that contract exists.
-    (void)ip;
-    (void)sshPort;
-    (void)login;
-    (void)password;
-    (void)enableDefaultIsolation;
-    return requestAction(QStringLiteral("keyPool.installer.startPreparedWireGuard"));
-}
-
 void RemoteInstallerModel::confirmHostKey(bool accepted)
 {
     (void)requestAction(QStringLiteral("keyPool.installer.confirmHostKey"), {{QStringLiteral("accepted"), accepted}});

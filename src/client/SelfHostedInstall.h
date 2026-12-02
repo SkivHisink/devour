@@ -20,22 +20,6 @@ inline constexpr std::chrono::seconds SelfHostedInstallReadBudget{30};
 inline constexpr std::chrono::seconds SelfHostedInstallWriteBudget{600};
 using SelfHostedSshFingerprint = std::array<std::uint8_t, 32U>;
 
-enum class SelfHostedInstallMode : std::uint8_t { FreshXray, PreparedWireGuardLan };
-
-// Public information only. Individual WG configurations and private keys are
-// prepared independently by the administrator and never returned by SSH.
-struct SelfHostedPreparedServer {
-    std::string deploymentId;
-    std::string entryCode;
-    std::string controlIpv4;
-    std::uint16_t controlPort{8462U};
-    std::array<std::uint8_t, 32U> serverPublicKey{};
-    std::string endpointIpv4;
-    std::uint16_t endpointPort{0U};
-    bool isolationEnabled{false};
-    bool operator==(const SelfHostedPreparedServer&) const = default;
-};
-
 enum class SelfHostedInstallProtocol : std::uint8_t {
     Vmess = 1U, Trojan = 2U, VlessReality = 3U, Shadowsocks2022 = 4U,
 };
@@ -54,9 +38,6 @@ struct SelfHostedInstallPlan {
     std::vector<SelfHostedInstallSelection> selections;
     // Optional DNS name for certificate issuance; mandatory for VMess/Trojan.
     std::string domain;
-    SelfHostedInstallMode mode{SelfHostedInstallMode::FreshXray};
-    std::string entryCode{"own"};
-    bool enableDefaultIsolation{false};
 };
 
 // Caller must bind this independently trusted fingerprint to this IP/SSH port.
@@ -78,10 +59,6 @@ struct SelfHostedInstallPreflight {
     bool cleanTarget{false};
     bool portsAvailable{false};
     bool approvedBundleAvailable{false};
-    bool preparedWireGuardReady{false};
-    std::optional<SelfHostedPreparedServer> preparedServer;
-    // Fixed local codes only; never remote diagnostic text.
-    std::string prerequisite;
 };
 
 struct SelfHostedInstalledKey {
@@ -92,7 +69,6 @@ struct SelfHostedInstalledKey {
 struct SelfHostedInstallReply {
     bool completed{false};
     std::vector<SelfHostedInstalledKey> keys;
-    std::optional<SelfHostedPreparedServer> preparedServer;
 };
 
 // Internal adapter contract. One exclusive connection from connect through
@@ -135,14 +111,12 @@ struct SelfHostedInstallResult {
     SelfHostedInstallStage stage{SelfHostedInstallStage::Validation};
     bool remoteMayHaveChanged{false};
     std::size_t importedKeys{0U};
-    std::optional<SelfHostedPreparedServer> preparedServer;
-    std::string prerequisite;
 
     [[nodiscard]] bool succeeded() const noexcept
     {
         return error == SelfHostedInstallError::None &&
             stage == SelfHostedInstallStage::Complete &&
-            (importedKeys != 0U || preparedServer.has_value());
+            importedKeys != 0U;
     }
 };
 
@@ -151,9 +125,6 @@ struct SelfHostedInstallResult {
 
 // Checks the public plan only; no password or host trust is inspected.
 [[nodiscard]] bool validSelfHostedInstallPlan(
-    const SelfHostedInstallPlan& plan) noexcept;
-
-[[nodiscard]] bool validSelfHostedPreparedServer(const SelfHostedPreparedServer& server,
     const SelfHostedInstallPlan& plan) noexcept;
 
 // Synchronous, exclusively owned catalog/remote. GUI callers must use a worker.

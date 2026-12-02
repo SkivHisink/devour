@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile/SecretBytes.h"
+#include "profile/ServerDescription.h"
 
 #include <chrono>
 #include <compare>
@@ -60,6 +61,7 @@ struct ProfileCandidate {
     // only; empty when the issuer did not provide them.
     std::string displayName;
     std::string city;
+    ServerDescription description;
 };
 
 struct ExitPolicy {

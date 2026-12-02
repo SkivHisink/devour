@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:robbot:locations:1",
+  "title": "Signed device-scoped locations-v1 presentation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "schema", "audience", "version", "source_revision", "source_publication_version", "issued_at", "expires_at", "as_of", "ui_policy_revision", "current", "choose_entry", "choose_exit", "recommended", "locations", "signature"],
+  "properties": {
+    "kind": {"const": "robbot-locations"},
+    "schema": {"const": 1, "type": "integer"},
+    "audience": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "source_revision": {"const": 0, "type": "integer"},
+    "source_publication_version": {"const": 0, "type": "integer"},
+    "issued_at": {"$ref": "#/$defs/time"},
+    "expires_at": {"$ref": "#/$defs/time"},
+    "as_of": {"$ref": "#/$defs/time"},
+    "ui_policy_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "current": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "choose_entry": {"type": "boolean"}, "choose_exit": {"type": "boolean"},
+    "recommended": {"type": "array", "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "locations": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/location"}},
+    "signature": {
+      "type": "object", "additionalProperties": false,
+      "required": ["alg", "canonicalization", "key_id", "value"],
+      "properties": {
+        "alg": {"const": "ed25519"}, "canonicalization": {"const": "robbot-json-v1"},
+        "key_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "value": {"type": "string", "minLength": 88, "maxLength": 88, "pattern": "^[A-Za-z0-9+/]{86}==$"}
+      }
+    }
+  },
+  "$defs": {
+    "time": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "id": {"enum": ["ams", "dk", "mia", "pol", "ru", "ru_msc", "ru_nsk"]},
+    "serverDescription": {
+      "description": "Optional operator-written text for display. Use the UI language and fall back to English.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 8,
+      "required": ["en"],
+      "propertyNames": {"minLength": 2, "maxLength": 2, "pattern": "^[a-z]{2}$"},
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 48,
+        "not": {
+          "pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]|^[\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]|[\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]$"
+        }
+      }
+    },
+    "location": {
+      "type": "object", "additionalProperties": false,
+      "required": ["location_id", "country_iso2", "city_key", "label_en", "locked", "lock_reason", "upgrade_url", "health_hint", "load_hint", "latency_hint"],
+      "properties": {
+        "location_id": {"$ref": "#/$defs/id"},
+        "country_iso2": {"enum": ["nl", "dk", "us", "pl", "ru"]},
+        "city_key": {"enum": ["city_ams", "city_mia", "city_msc", "city_nsk", null]},
+        "label_en": {"enum": ["Amsterdam", "Denmark", "Miami", "Poland", "Russia", "Moscow", "Novosibirsk"]},
+        "description": {
+          "$ref": "#/$defs/serverDescription",
+          "description": "Exit description for a request proving client version 0.5.26 or newer."
+        },
+        "locked": {"type": "boolean"},
+        "lock_reason": {"enum": ["premium_required", "managed_by_plan", "temporarily_unavailable", null]},
+        "upgrade_url": {"type": ["string", "null"], "maxLength": 128},
+        "health_hint": {"const": "UNKNOWN"}, "load_hint": {"const": "UNKNOWN"},
+        "latency_hint": {"type": "null"}
+      }
+    }
+  }
+}

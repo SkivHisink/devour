@@ -63,6 +63,37 @@ only the encrypted request remains in process memory. The explicit WireGuard
 session later reopens only the selected durable envelope and moves its
 plaintext directly into the privileged adapter activation scope.
 
+## Sender trust
+
+HPKE Base mode gives confidentiality to the agent recipient and binds each
+ciphertext to its AAD. Anyone with the agent's public key can seal a new
+envelope with matching AAD. The envelope supplies no control-plane or caller
+identity of its own.
+[RFC 9180, section 5.1](https://www.rfc-editor.org/rfc/rfc9180.html#section-5.1)
+
+The client verifies the issuer's Ed25519 signature on provisioned manifests
+before staging. The Windows staging RPC carries derived manifest fields and
+the sealed envelopes. The agent authorizes the caller, checks the envelopes
+against the staging metadata, and enforces the validity window and the
+machine-scope rollback floor. Issuer authentication at this boundary depends
+on the admitted client performing its signature check.
+
+On Windows the agent checks the caller's account SID, verified image identity,
+process lifetime and integrity of at least Medium. The GUI sets its process
+DACL and mitigation policies before starting Qt. SYSTEM and enabled local
+administrators retain full access. The GUI's account retains limited queries,
+wait, termination and DACL reads. Legacy injection extension points and remote
+or low-integrity image loads are disabled. Qt's dynamic code and standard
+out-of-process UI Automation remain available. Legacy accessibility tools that
+rely on in-process hooks can be affected.
+
+These controls reduce the available same-user process access. Windows leaves
+permissions on previously granted handles intact, including a process creator's
+handle. Same-user UI automation and control over the user's environment also
+remain in the trust model. A compromised admitted process can act as the local
+caller. An OS failure applying a GUI protection is recorded in numeric client
+diagnostics when enabled, and the GUI stays available for Stop and Quit.
+
 ## Rejected alternatives
 
 ### Ad hoc X25519 + HKDF + AEAD

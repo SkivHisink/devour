@@ -118,6 +118,13 @@ bool ProtectionController::protectedObserved() const noexcept
     return hasSnapshot_ && snapshot_.observed == devour::agent::ProtectionObservation::Protected;
 }
 
+bool ProtectionController::offlineBlockingObserved() const noexcept
+{
+    // The last Online snapshot can outlive a locally completed disconnect.
+    // Only an observation outside that phase establishes offline blocking.
+    return protectedObserved() && snapshot_.phase != Phase::OnlineProtected;
+}
+
 int ProtectionController::remainingPauseSeconds() const noexcept
 {
     if (!fresh() || snapshot_.phase != Phase::PausedOpen) return 0;
@@ -155,7 +162,15 @@ bool ProtectionController::reattachAllowed() const noexcept
 { return available() && !busy() && snapshot_.capabilities.ownerReattach; }
 
 bool ProtectionController::safeMode() const noexcept
-{ return hasSnapshot_ && snapshot_.phase == Phase::SafeModeProtected; }
+{ return externalRecoveryRequired_ || (hasSnapshot_ && snapshot_.phase == Phase::SafeModeProtected); }
+
+void ProtectionController::setExternalRecoveryRequired(const bool required)
+{
+    if (externalRecoveryRequired_ == required) return;
+    externalRecoveryRequired_ = required;
+    ++consentRevision_;
+    emit changed();
+}
 
 bool ProtectionController::lanRestoreRequired() const noexcept
 { return hasSnapshot_ && snapshot_.lanRestoreRequired; }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "agent/linux/LinuxTrafficJournal.h"
+
 #include "agent/VpnAdapter.h"
 #include "agent/TypedProtocolConfigurations.h"
 #include "agent/WireGuardConfiguration.h"
@@ -33,6 +35,7 @@ struct LinuxUserspaceTunnelPlan {
     // with this socket mark (setting it needs CAP_NET_ADMIN). Nonzero adds an
     // output permit for it, like the WireGuard guard's mark rule; 0 = none.
     std::uint32_t directMark{0U};
+    bool excludeLan{false};
 
     [[nodiscard]] bool operator==(
         const LinuxUserspaceTunnelPlan&) const noexcept = default;
@@ -45,6 +48,8 @@ struct LinuxUserspaceTunnelPlan {
 [[nodiscard]] bool isValidLinuxUserspaceTunnelPlan(
     const LinuxUserspaceTunnelPlan& plan) noexcept;
 
+enum class LinuxUserspaceReadyLogFormat : std::uint8_t { Marker, OpenVpnMachineReadable };
+
 struct LinuxUserspaceProcessConfiguration {
     std::filesystem::path executablePath;
     std::string expectedSha256;
@@ -54,6 +59,7 @@ struct LinuxUserspaceProcessConfiguration {
     // this suffix; the configuration bytes remain in the sealed memfd.
     std::string configurationFileExtension;
     std::vector<std::string> readyLogMarkers;
+    LinuxUserspaceReadyLogFormat readyLogFormat{LinuxUserspaceReadyLogFormat::Marker};
     std::chrono::milliseconds startupTimeout{20000};
     bool readyImpliesAuthenticated{false};
     // Optional fixed engine log message that reports an owned response
@@ -61,6 +67,8 @@ struct LinuxUserspaceProcessConfiguration {
     // carries it (see isLinuxUserspaceAuthenticationLogLine), this process
     // counts as authenticated. Empty = no such evidence.
     std::string authenticatedLogMessage;
+    // The native launcher exclusively creates and marks this TUN before exec.
+    std::string ownedTunnelInterface{};
 };
 
 [[nodiscard]] bool isValidLinuxUserspaceProcessConfiguration(
@@ -108,6 +116,7 @@ public:
     [[nodiscard]] virtual bool quiesceAll() noexcept { return false; }
     [[nodiscard]] virtual LinuxUserspaceProcessHealth health(
         std::uint64_t token) noexcept = 0;
+    [[nodiscard]] virtual std::uint32_t trafficJournalProcess() noexcept { return 0U; }
     virtual ~ILinuxUserspaceProcessApi() = default;
 };
 
@@ -118,6 +127,8 @@ class ILinuxUserspaceLeakGuardApi {
 public:
     [[nodiscard]] virtual bool install(
         const LinuxUserspaceTunnelPlan& plan) = 0;
+    // Repair only this engine's guard without invoking admission handover.
+    [[nodiscard]] virtual bool repair(const LinuxUserspaceTunnelPlan& plan) { return install(plan); }
     [[nodiscard]] virtual bool observe(
         const LinuxUserspaceTunnelPlan& plan) = 0;
     [[nodiscard]] virtual bool remove(
@@ -231,7 +242,8 @@ public:
         LinuxUserspaceEndpointTransport transport,
         std::uint16_t mtu,
         profile::SecretBytes secretConfiguration,
-        std::uint32_t directMark = 0U);
+        std::uint32_t directMark = 0U,
+        bool excludeLan = false);
     [[nodiscard]] VpnAdapterResult stop(
         VpnInstanceHandle handle) noexcept;
     [[nodiscard]] VpnAdapterResult stopAll() noexcept;
@@ -241,6 +253,8 @@ public:
     [[nodiscard]] std::optional<std::string> candidateId(
         VpnInstanceHandle handle) const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> interfaceIndex(
+        VpnInstanceHandle handle) const noexcept;
+    [[nodiscard]] std::optional<LinuxJournalUnderlay> trafficJournalUnderlay(
         VpnInstanceHandle handle) const noexcept;
     [[nodiscard]] VpnAdapterHealth health(
         VpnInstanceHandle handle) noexcept;
@@ -265,6 +279,7 @@ private:
         const std::string& candidateId) noexcept;
     [[nodiscard]] VpnAdapterResult stopLocked() noexcept;
     [[nodiscard]] bool recoverLocked() noexcept;
+    void loadJournalLocked() noexcept;
 
     LinuxUserspaceTunnelPlan planTemplate_;
     LinuxUserspaceProcessConfiguration processConfiguration_;
@@ -279,6 +294,7 @@ private:
     std::vector<LinuxUserspaceRuntimeJournalRecord> retainedGuards_;
     VpnInstanceHandle nextHandle_{1U};
     bool journalHealthy_{false};
+    bool journalWritePending_{false};
 };
 
 } // namespace devour::agent

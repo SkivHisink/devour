@@ -89,6 +89,9 @@ struct VpnAdapterHealth {
     bool dnsHealthy{false};
     bool egressProbeHealthy{false};
     bool probeFresh{false};
+    std::optional<std::uint32_t> probeAgeMilliseconds;
+    std::uint32_t lastProofError{0U};
+    EgressProofKind proofKind{EgressProofKind::None};
     std::string actualExitRegion;
     // Separate diagnostic result after completed checks on this exact engine.
     // It never invalidates native authentication or entry liveness.
@@ -96,6 +99,10 @@ struct VpnAdapterHealth {
     // Positive entry evidence: native signals, or successful exact-owned Xray
     // private-proxy traffic. Unknown cannot authenticate a new path.
     EntryLiveness entryLiveness{EntryLiveness::Unknown};
+    // Repeated unanswered requests through the exact owned engine proxy.
+    // Kept separate from lifecycle failure so the session can hand over
+    // while the existing route and engine still belong to it.
+    bool entryProbeUnanswered{false};
 };
 
 // Ready to carry traffic, as the engine itself judges it.
@@ -147,6 +154,7 @@ struct VpnStandbyProbeContext {
     std::string expectedExitRegion;
     AgentHealthProbePolicy policy{AgentHealthProbePolicy::TunnelNativeHttps204};
     std::optional<OperatorEgressProbe> operatorEgressProbe;
+    bool refreshStandbyProof{false};
     [[nodiscard]] bool operator==(const VpnStandbyProbeContext&) const noexcept = default;
 };
 

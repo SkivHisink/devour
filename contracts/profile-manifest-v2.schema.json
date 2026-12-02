@@ -103,6 +103,7 @@
       "$ref": "./profile-manifest.schema.json#/$defs/failoverPolicy"
     },
     "candidates": {
+      "description": "Candidates share the schema-1 fields, including optional entry descriptions for requests proving client version 0.5.26 or newer.",
       "type": "array",
       "minItems": 2,
       "maxItems": 40,

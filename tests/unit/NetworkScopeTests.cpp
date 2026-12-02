@@ -844,6 +844,7 @@ void windowsEndpointScopeIgnoresOwnedPinAndTracksPreferredUplink()
     expect(selectWindowsUnderlayRoute(routes, &endpoint, excluded) == 0U,
         "authenticated owned GUID exclusion was ignored during route-table selection");
     auto foreign = candidate(30U, 1U);
+    foreign.adapter.InterfaceAndOperStatusFlags.HardwareInterface = FALSE;
     const std::wstring description = L"WireGuard Tunnel";
     std::copy(description.begin(), description.end(), foreign.adapter.Description);
     foreign.route.DestinationPrefix.PrefixLength = 1U;

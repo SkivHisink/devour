@@ -1,0 +1,293 @@
+#!/bin/sh
+set -e
+export LC_ALL=C
+
+unit='devour-vpn-agent.service'
+fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+signature=$(printf '[Unit]\n%s\n# Devour preinst dpkg pid=' "$condition")
+expected="$signature$PPID"
+guide='docs/linux-upgrade-recovery.md'
+stop_old='Use Stop in the old Devour UI or run the old `devour-cli disconnect` as the desktop user. Confirm normal connectivity and preservation of foreign settings, close all Devour clients and launchers, run `sudo systemctl stop devour-vpn-agent`, then retry the original package command.'
+
+report() {
+    code=$1
+    reason=$2
+    shift 2
+    printf 'Devour upgrade refused [%s]. %s\n' "$reason" "$*" >&2
+    printf 'See %s in the Devour source for recovery instructions.\n' "$guide" >&2
+    exit "$code"
+}
+
+inventory_failure() {
+    report 48 inventory-unavailable 'Could not read the process, systemd, routing or nftables inventory. Verify procfs and service access, and make iproute2 and nftables available before retrying.'
+}
+
+process_ids() {
+    if command -v pidof >/dev/null; then
+        timeout 2s pidof "$1" || { [ "$?" -eq 1 ] || return 1; }
+        return
+    fi
+    # pidof is not Essential. On a minimal install, inspect the same process
+    # names through procfs, including the kernel's truncated agent comm.
+    [ -r /proc/self/comm ] || return 1
+    for task in /proc/[0-9]*/comm; do
+        [ -r "$task" ] || continue
+        IFS= read -r comm < "$task" 2>/dev/null || continue
+        case "$1:$comm" in
+            devour-vpn-agent:devour-vpn-agen|devour-vpn-agent:devour-vpn-agent|hysteria:hysteria)
+                task=${task%/comm}
+                printf '%s\n' "${task##*/}" ;;
+        esac
+    done
+}
+
+read_agent_inventory() {
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' devour 2>/dev/null) || installed=
+    version=${installed#* }
+    legacy=no
+    agent_image=
+    case "$installed" in
+        installed\ *|unpacked\ *|half-configured\ *|half-installed\ *)
+            if dpkg --compare-versions "${version#*:}" lt 0.5.8; then legacy=yes; fi
+            agent_image=$(dpkg-query -L devour | awk '/\/devour-vpn-agent$/ && /^\// {print}')
+            ;;
+    esac
+    active=inactive
+    load=not-found
+    main_pid=0
+    control_pid=0
+    if [ -d /run/systemd/system ]; then
+        state=$(timeout 3s systemctl --system show "$unit" --all \
+            --property=ActiveState,MainPID,ControlPID,LoadState) || inventory_failure
+        active=$(printf '%s\n' "$state" | sed -n 's/^ActiveState=//p')
+        load=$(printf '%s\n' "$state" | sed -n 's/^LoadState=//p')
+        main_pid=$(printf '%s\n' "$state" | sed -n 's/^MainPID=//p')
+        control_pid=$(printf '%s\n' "$state" | sed -n 's/^ControlPID=//p')
+        [ -n "$active" ] && [ -n "$load" ] || inventory_failure
+        # systemd omits service-specific PID properties for a missing unit.
+        if [ "$load" = not-found ] || [ "$load" = masked ]; then
+            main_pid=${main_pid:-0}
+            control_pid=${control_pid:-0}
+        fi
+        case "$main_pid:$control_pid" in :*|*:|*[!0-9:]*) inventory_failure ;; esac
+    fi
+    pids=$(process_ids devour-vpn-agent) || inventory_failure
+    orphan=no
+    for pid in $pids; do
+        if [ "$pid" != "$main_pid" ]; then orphan=yes; fi
+    done
+}
+
+read_network_inventory() {
+    links= rules4= rules6= tables=
+    if command -v ip >/dev/null; then
+        links=$(timeout 3s ip -d -o link show) &&
+            rules4=$(timeout 3s ip -N -o -4 rule show) &&
+            rules6=$(timeout 3s ip -N -o -6 rule show) || inventory_failure
+    else
+        fresh_without_legacy_evidence || inventory_failure
+        # sysfs can still expose a previous tunnel on a minimal host.
+        [ -r /sys/class/net ] && [ -x /sys/class/net ] || inventory_failure
+        for link in /sys/class/net/rbwg[0-9] /sys/class/net/rbwg[1-9][0-9] \
+            /sys/class/net/rbaw0 /sys/class/net/rbxr0 /sys/class/net/rbov0 /sys/class/net/DevourHy2; do
+            [ ! -e "$link" ] || inventory_failure
+        done
+    fi
+    if command -v nft >/dev/null; then
+        tables=$(timeout 3s nft list tables) || inventory_failure
+    else
+        fresh_without_legacy_evidence || inventory_failure
+    fi
+
+    # The old engine could erase adjacent rules. A legacy Hysteria link or
+    # a recognizable dynamic rule is a supervision stop even with a live unit.
+    # A priority alone does not identify a previous Devour installation.
+    hysteria=no
+    legacy_shape=no
+    foreign=no
+    link_rows=$(printf '%s\n' "$links" |
+        awk '$2 ~ /^(rbwg(0|[1-9][0-9]?)|rbaw0|rbxr0|rbov0|DevourHy2)(@[^:]+)?:$/')
+    if [ -n "$link_rows" ]; then
+        link_kinds=$(printf '%s\n' "$link_rows" | awk '
+            $0 !~ /(^|[[:space:]])alias[[:space:]]/ {
+                if ($2 ~ /^rbwg/ && $0 ~ /[[:space:]]wireguard([[:space:]]|$)/ ||
+                    $2 !~ /^rbwg/ && $0 ~ /[[:space:]]tun[[:space:]]+type[[:space:]]+tun([[:space:]]|$)/) {
+                    print ($2 ~ /^DevourHy2/ ? "hysteria" : "legacy")
+                    next
+                }
+            }
+            { print "foreign" }')
+        if printf '%s\n' "$link_kinds" | grep -qx hysteria; then hysteria=yes; fi
+        if printf '%s\n' "$link_kinds" | grep -qx legacy; then legacy_shape=yes; fi
+        if printf '%s\n' "$link_kinds" | grep -qx foreign; then foreign=yes; fi
+    fi
+
+    # WireGuard-style selectors also occur in foreign configurations. A bare
+    # table, mark or priority is never sufficient to identify legacy debt.
+    for family in 4 6; do
+        if [ "$family" = 4 ]; then rules=$rules4; offset=0; else rules=$rules6; offset=40; fi
+        kinds=$(printf '%s\n' "$rules" | awk -v family="$family" -v offset="$offset" '
+            $1 ~ /^[0-9]+:$/ {
+                priority = $1 + 0
+                if (priority >= 9000 && priority <= 9010) {
+                    if (($0 ~ /from all ipproto (1|58|icmp|ipv6-icmp) goto 9010([[:space:]]|$)/ ||
+                         $0 ~ /not from all .*dport 53 .*suppress_prefixlength 0([[:space:]]|$)/) &&
+                        priority < 9010)
+                        print "hysteria"
+                    else print "foreign"
+                }
+                if ($0 ~ /[[:space:]](lookup|table)[[:space:]]+(5180[1-3]|51820)([[:space:]]|$)/ ||
+                    $0 ~ /[[:space:]]fwmark[[:space:]]+0x(525801|ca5[9ab]|ca6c)(\/0xffffffff)?([[:space:]]|$)/) {
+                    if (priority >= 10000 && priority <= 20272 &&
+                        (priority - 10000) % 100 >= offset && (priority - 10000) % 100 <= offset + 32 &&
+                        ($0 ~ /from all to .*lookup (5180[1-3]|51820)([[:space:]]|$)/ ||
+                         (priority - 10000) % 100 > offset &&
+                             $0 ~ /from all lookup (5180[1-3]|51820)[[:space:]]*$/ ||
+                         $0 ~ /from all fwmark 0x(525801|ca5[9ab]|ca6c)(\/0xffffffff)? lookup (main|254)([[:space:]]|$)/))
+                        print "legacy"
+                    else print "foreign"
+                }
+            }')
+        if printf '%s\n' "$kinds" | grep -qx hysteria; then hysteria=yes; fi
+        if printf '%s\n' "$kinds" | grep -qx legacy; then legacy_shape=yes; fi
+        if printf '%s\n' "$kinds" | grep -qx foreign; then foreign=yes; fi
+    done
+
+    reserved_tables=$(printf '%s\n' "$tables" |
+        awk '$1 == "table" && $2 == "inet" &&
+            $3 ~ /^devour_(rbwg(0|[1-9][0-9]?)|rbaw0|rbxr0|rbov0|u_hy2|u_xray|u_openvpn|journal)$/ {print $3}')
+    for table in $reserved_tables; do
+        content=$(timeout 3s nft list table inet "$table") || inventory_failure
+        if [ "$table" = devour_u_hy2 ] &&
+            printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:u1:fail-closed"'; then
+            hysteria=yes
+        elif printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:(v1|u1):fail-closed"'; then
+            legacy_shape=yes
+        else
+            # The unmarked historical journal and an identically named
+            # foreign table cannot be distinguished by name.
+            foreign=yes
+        fi
+    done
+}
+
+fresh_without_legacy_evidence() {
+    [ "$fresh_invocation" = yes ] &&
+        { [ -z "$installed" ] || [ "$installed" = 'not-installed ' ]; } &&
+        [ "$load" = not-found ] && [ "$active" = inactive ] &&
+        [ "$main_pid:$control_pid:$orphan" = '0:0:no' ] &&
+        [ ! -e /var/lib/devour-vpn ] && [ ! -L /var/lib/devour-vpn ] &&
+        [ ! -e /run/devour-network-ownership ] && [ ! -e /run/devour-network-restore ]
+}
+
+read_inventory() {
+    read_agent_inventory
+    read_network_inventory
+    engine_pids=$(process_ids hysteria) || inventory_failure
+    for pid in $engine_pids; do
+        if ! image=$(readlink "/proc/$pid/exe"); then
+            [ ! -d "/proc/$pid" ] || inventory_failure
+            continue
+        fi
+        case "$image" in
+            */devour/engines/hysteria2/hysteria|*/devour/engines/hysteria2/hysteria\ \(deleted\))
+                hysteria=yes ;;
+        esac
+    done
+}
+
+recoverable() {
+    if [ "$hysteria" = yes ]; then
+        report 45 hysteria-supervision 'Possible orphaned or mixed legacy Hysteria state. Dynamic RPDB ownership cannot be verified safely. Use supervised console or snapshot recovery.'
+    fi
+    if [ "$orphan" = yes ]; then
+        report 46 orphan-agent 'A devour-vpn-agent process is outside the identified service invocation. Use supervised console or snapshot recovery.'
+    fi
+    if [ "$foreign" = yes ]; then
+        report 47 foreign-or-unverified-state 'Foreign or unverified network state intersects Devour reserved selectors. Have the network administrator identify the conflicting objects before retrying.'
+    fi
+    if [ "$legacy" = yes ] && { [ "$legacy_shape" = yes ] ||
+        { [ "$active" != inactive ] && [ "$active" != failed ]; }; }; then
+        if [ -z "$agent_image" ] || [ ! -x "$agent_image" ]; then
+            report 44 old-binary-unavailable 'The installed previous-version agent executable is unavailable. Recover the matching authenticated payload or restore a known-good snapshot with the supervisor.'
+        fi
+    elif [ "$legacy_shape" = yes ]; then
+        report 44 old-binary-unavailable 'Previous-version network shapes remain without an installed matching old agent. Use supervised console or snapshot recovery.'
+    fi
+}
+
+preflight() {
+    read_inventory
+    recoverable
+    if [ "$active" != inactive ] && [ "$active" != failed ] ||
+        [ "$main_pid" != 0 ] || [ "$control_pid" != 0 ]; then
+        if [ "$legacy" != yes ] && [ -z "$agent_image" ]; then
+            report 46 orphan-agent 'The managed invocation has no identifiable installed agent package. Use supervised console or snapshot recovery.'
+        fi
+        if [ "$legacy" = yes ]; then
+            report 40 old-agent-running 'Confirm ownership with the supervisor before using the previous version.' "$stop_old"
+        fi
+        report 51 agent-running 'The managed agent is active. Stop the session in the installed client, verify baseline connectivity, close all clients, then run `sudo systemctl stop devour-vpn-agent` before retrying.'
+    fi
+    if [ "$legacy_shape" = yes ]; then
+        if [ "$load" = masked ]; then
+            report 42 old-unit-masked 'After ownership review and approval to lift the mask, run `sudo systemctl unmask devour-vpn-agent`, `sudo systemctl reset-failed devour-vpn-agent` if Failed, then `sudo systemctl start devour-vpn-agent`.' "$stop_old"
+        fi
+        if [ "$active" = failed ]; then
+            report 43 old-unit-failed 'After ownership review, run `sudo systemctl reset-failed devour-vpn-agent` then `sudo systemctl start devour-vpn-agent`.' "$stop_old"
+        fi
+        report 41 old-unit-stopped 'After ownership review, run `sudo systemctl start devour-vpn-agent`.' "$stop_old"
+    fi
+}
+
+case "${1:-}" in
+    upgrade|install) ;;
+    *) exit 0 ;;
+esac
+fresh_invocation=no
+if [ "$1" = install ] && [ "$#" -eq 1 ]; then fresh_invocation=yes; fi
+
+# Inspect every install form, including the first install after a purge.
+preflight
+[ -d /run/systemd/system ] || exit 0
+
+temporary=
+created=no
+matches_fence() {
+    [ -f "$1" ] && [ ! -L "$1" ] && printf '%s\n' "$expected" | cmp -s - "$1"
+}
+clear_fence() {
+    if [ -n "$temporary" ]; then rm -f -- "$temporary"; fi
+    if [ "$created" = yes ] && matches_fence "$fence"; then
+        rm -- "$fence" && timeout 5s systemctl --system daemon-reload || true
+    fi
+}
+fence_failed() {
+    report 49 fence-unavailable 'Could not publish, verify or reload the Devour activation fence.'
+}
+trap 'status=$?; if [ "$status" -ne 0 ]; then clear_fence; fi' EXIT
+trap 'exit 49' HUP INT TERM
+
+mkdir -p -- "${fence%/*}" || fence_failed
+if [ -e "$fence" ] || [ -L "$fence" ]; then
+    [ -f "$fence" ] && [ ! -L "$fence" ] || fence_failed
+    content=$(cat -- "$fence") || fence_failed
+    pid=${content#"$signature"}
+    [ "$pid" != "$content" ] || fence_failed
+    case "$pid" in ''|0|*[!0-9]*) fence_failed ;; esac
+    printf '%s%s\n' "$signature" "$pid" | cmp -s - "$fence" || fence_failed
+    # A dpkg process can die after publishing an owned fence. Replace only
+    # that exact stale file after the clean preflight.
+    if [ "$pid" != "$PPID" ] && kill -0 "$pid" 2>/dev/null; then fence_failed; fi
+fi
+temporary=$(mktemp -- "${fence%/*}/.devour-preinst.XXXXXXXX") || fence_failed
+printf '%s\n' "$expected" > "$temporary" || fence_failed
+matches_fence "$temporary" || fence_failed
+chmod 0644 -- "$temporary" || fence_failed
+created=yes
+mv -T -- "$temporary" "$fence" || fence_failed
+temporary=
+matches_fence "$fence" || fence_failed
+timeout 5s systemctl --system daemon-reload || fence_failed
+preflight

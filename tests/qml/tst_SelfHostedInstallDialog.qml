@@ -11,8 +11,6 @@ TestCase {
     width: 440
     height: 800
     visible: true
-    readonly property var languageDriver: typeof languageTestDriver !== "undefined"
-        ? languageTestDriver : null
 
     QtObject {
         id: fakeInstaller
@@ -25,8 +23,6 @@ TestCase {
         property bool remoteMayHaveChanged: false
         property bool succeeded: false
         property int importedKeys: 0
-        property string publicServerMetadata: ""
-        property string prerequisite: ""
         property int starts: 0
         property int confirmations: 0
         property bool accepted: false
@@ -36,14 +32,6 @@ TestCase {
             starts += 1
             request = { ip: ip, port: port, login: login, passwordLength: password.length,
                 domain: domain, vless: vless, shadowsocks: shadowsocks, vmess: vmess, trojan: trojan }
-            busy = true
-            stage = "connection"
-            awaitingHostKey = true
-        }
-        function startPreparedWireGuard(ip, port, login, password, isolation) {
-            starts += 1
-            request = { ip: ip, port: port, login: login, passwordLength: password.length,
-                mode: "prepared_wireguard_lan", isolation: isolation }
             busy = true
             stage = "connection"
             awaitingHostKey = true
@@ -69,8 +57,6 @@ TestCase {
             remoteMayHaveChanged = false
             succeeded = false
             importedKeys = 0
-            publicServerMetadata = ""
-            prerequisite = ""
         }
     }
     SelfHostedInstallDialog {
@@ -84,10 +70,6 @@ TestCase {
     }
     function init() {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
-        if (languageDriver !== null) {
-            languageDriver.resetFixture()
-            languageDriver.preferences.language = "en"
-        }
         fakeInstaller.reset()
         fakeInstaller.starts = 0
         fakeInstaller.confirmations = 0
@@ -132,43 +114,6 @@ TestCase {
         compare(fakeInstaller.confirmations, 0)
         dialog.startInstall()
         compare(fakeInstaller.starts, 1)
-    }
-    function test_preparedModeIsSeparateAndIsolationIsExplicit() {
-        field("installerMode").currentIndex = 1
-        compare(dialog.preparedWireGuard, true)
-        compare(field("installerDefaultIsolation").checked, false)
-        compare(field("installerDomain").visible, false)
-        compare(field("installerVless").visible, false)
-        fillForm()
-        verify(dialog.formValid)
-        dialog.startInstall()
-        compare(fakeInstaller.request.mode, "prepared_wireguard_lan")
-        compare(fakeInstaller.request.isolation, false)
-        compare(field("installerPassword").text, "")
-        compare(fakeInstaller.confirmations, 0)
-        fakeInstaller.busy = false
-        fakeInstaller.awaitingHostKey = false
-        fakeInstaller.succeeded = true
-        fakeInstaller.publicServerMetadata = '{"version":1,"deploymentId":"synthetic-public-id"}'
-        tryCompare(field("installerPublicServerMetadata"), "visible", true)
-        compare(field("installerPublicServerMetadata").text, fakeInstaller.publicServerMetadata)
-        verify(field("copyInstallerPublicServerMetadata").visible)
-        compare(fakeInstaller.importedKeys, 0)
-    }
-    function test_preparedPreflightExplainsGuardAndDoesNotExposeRemoteText() {
-        field("installerMode").currentIndex = 1
-        field("installerDefaultIsolation").checked = true
-        fillForm()
-        dialog.startInstall()
-        compare(fakeInstaller.request.isolation, true)
-        fakeInstaller.busy = false
-        fakeInstaller.awaitingHostKey = false
-        fakeInstaller.error = "preflight_rejected"
-        fakeInstaller.prerequisite = "isolation_guard"
-        verify(dialog.failureText.length > 0)
-        compare(fakeInstaller.remoteMayHaveChanged, false)
-        fakeInstaller.prerequisite = "raw private remote text"
-        verify(dialog.failureText.indexOf("raw private remote text") < 0)
     }
     function test_tlsRequiresDomainAndRemovingItClearsSelections() {
         fillForm()
@@ -324,37 +269,5 @@ TestCase {
         fakeInstaller.importedKeys = 2
         wait(350)
         verify(testDriver.saveHomeScreenshot(dialog.contentItem.Window.window, "installer-success.png"))
-    }
-    function test_preparedLayoutAllLanguages_data() {
-        return ["ru", "en", "de", "fr", "hi", "zh", "es"].map(function(language) {
-            return {tag: language, language: language}
-        })
-    }
-    function test_preparedLayoutAllLanguages(data) {
-        if (languageDriver === null) skip("The isolated language test driver is required")
-        languageDriver.preferences.language = data.language
-        field("installerMode").currentIndex = 1
-        fillForm()
-        waitForRendering(dialog.contentItem)
-        const scroll = field("selfHostedInstallScroll")
-        compare(dialog.width, 440)
-        verify(dialog.height <= 800)
-        compare(scroll.contentWidth, scroll.availableWidth)
-        for (const name of ["installerMode", "installerIp", "installerPassword",
-                            "installerDefaultIsolation", "startSelfHostedInstall"]) {
-            const child = field(name)
-            const position = child.mapToItem(dialog.contentItem, 0, 0)
-            verify(position.x >= 0, name + " must keep the left edge in " + data.language)
-            verify(position.x + child.width <= dialog.width,
-                name + " must keep the right edge in " + data.language)
-        }
-        if (languageDriver.screenshotsEnabled()) {
-            verify(languageDriver.saveScreenshot(dialog.contentItem,
-                "installer-own-prepared-top-" + data.language + ".png"))
-            scroll.contentItem.contentY = Math.max(0, scroll.contentHeight - scroll.availableHeight)
-            waitForRendering(dialog.contentItem)
-            verify(languageDriver.saveScreenshot(dialog.contentItem,
-                "installer-own-prepared-bottom-" + data.language + ".png"))
-        }
     }
 }

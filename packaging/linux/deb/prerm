@@ -3,10 +3,16 @@ set -e
 
 unit='devour-vpn-agent.service'
 
-# Keep the running daemon available while an upgrade replaces its files; the
-# new postinst reloads systemd and restarts it. A real removal is fail-closed:
-# the privileged process is stopped before its executable disappears.
+if [ "${1:-}" = 'upgrade' ] && [ -d /run/systemd/system ] &&
+    [ ! -e /run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf ] &&
+    timeout 3s systemctl --system is-active --quiet "$unit"; then
+    # dpkg runs this script from the installed package before unpacking.
+    timeout --kill-after=1s 12s /usr/bin/devour-cli disconnect || true
+fi
+
+# On removal the privileged process stops before its executable disappears.
 if [ "${1:-}" = 'remove' ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop devour-network-restore.service >/dev/null || true
     deb-systemd-invoke stop "$unit" >/dev/null || true
 fi
 

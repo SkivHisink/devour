@@ -2,8 +2,8 @@
 # grant as 50-app.devour.client.agent.rules. Administrators may control the
 # tunnel from any session, including a console or SSH login.
 [Devour tunnel control for administrators]
-Identity=unix-group:sudo;unix-group:wheel;unix-group:admin
-Action=app.devour.client.agent.*
+Identity=unix-user:root;unix-group:sudo;unix-group:wheel;unix-group:admin
+Action=app.devour.client.agent.stage-profile;app.devour.client.agent.connect;app.devour.client.agent.disconnect;app.devour.client.agent.manage-other-owner
 ResultAny=yes
 ResultInactive=yes
 ResultActive=yes

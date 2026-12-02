@@ -15,6 +15,16 @@ namespace devour::agent {
 
 inline constexpr std::size_t MaximumWindowsInverseDnsAddresses = 128U;
 using WindowsInverseDnsTime = std::chrono::steady_clock::time_point;
+inline constexpr std::uint32_t MaximumWindowsRoutingDnsTtl = 3600U;
+
+struct WindowsRoutingDnsAddress {
+    WireGuardIpPrefix prefix;
+    std::uint32_t ttl;
+    // Glue and LAN records can expose shared addresses without granting
+    // the question's domain permission to take them outside the tunnel.
+    bool allowDirect{true};
+    bool allowProxy{true};
+};
 
 // Numeric, privacy-preserving query outcomes. Zero is an answered query.
 enum class WindowsInverseDnsReason : std::uint32_t {
@@ -64,6 +74,12 @@ struct WindowsInverseDnsNetwork {
     bool operator==(const WindowsInverseDnsNetwork&) const noexcept = default;
 };
 
+struct WindowsInverseDnsLanNamespace {
+    WindowsInverseDnsNetwork network;
+    std::vector<std::string> suffixes;
+    bool operator==(const WindowsInverseDnsLanNamespace&) const noexcept = default;
+};
+
 // Pure identity fence shared by native readback and injected tests.
 [[nodiscard]] bool windowsInverseDnsBindingMatches(const WindowsInverseDnsNetwork&,
     std::uint64_t observedLuid, std::uint32_t observedIndex, const WireGuardIpAddress& source) noexcept;
@@ -73,6 +89,7 @@ struct WindowsInverseDnsNetwork {
 class IWindowsInverseDnsBackend {
 public:
     virtual ~IWindowsInverseDnsBackend() = default;
+    virtual void beginQuery() noexcept {}
     [[nodiscard]] virtual std::vector<std::uint8_t> exchange(
         const WindowsInverseDnsNetwork&, std::span<const std::uint8_t>, bool tcp) = 0;
     [[nodiscard]] virtual WindowsInverseDnsExchangeStatus lastExchangeStatus() const noexcept { return {}; }
@@ -83,19 +100,27 @@ class WindowsInverseDnsController final {
 public:
     using Protect = std::function<bool(const std::vector<WireGuardIpPrefix>&)>;
     using Diagnostic = std::function<void(const WindowsInverseDnsDiagnostic&)>;
-    WindowsInverseDnsController(std::shared_ptr<IWindowsInverseDnsBackend>, Protect, Diagnostic = {});
+    using PublishRoutingAnswers = std::function<bool(std::string_view,
+        std::span<const WindowsRoutingDnsAddress>, WindowsInverseDnsTime, std::uint64_t tunnelLuid)>;
+    using BlockRoutingName = std::function<bool(std::string_view)>;
+    WindowsInverseDnsController(std::shared_ptr<IWindowsInverseDnsBackend>, Protect, Diagnostic = {},
+        PublishRoutingAnswers = {}, BlockRoutingName = {});
     // Include retains learned protection across edits because applications can
     // cache IPs beyond TTL. IPv4 Exclude clears direct permissions on suffix or
     // direction replacement; it never turns removed names into new bypasses.
     [[nodiscard]] bool setDomains(const std::vector<std::string>&, bool ipv4Only = false);
+    // Route every original DNS name through a single synchronous publisher.
+    [[nodiscard]] bool setRoutingRules();
     void setNetwork(std::optional<WindowsInverseDnsNetwork>);
+    void setLanNamespace(std::optional<WindowsInverseDnsLanNamespace>);
     // Schedule both address families for configured apexes. Actual observed
     // subdomains are enrolled by answer(); no wildcard enumeration is needed.
     void primeDomains(WindowsInverseDnsTime);
-    [[nodiscard]] std::vector<std::uint8_t> answer(std::span<const std::uint8_t>, WindowsInverseDnsTime);
+    [[nodiscard]] std::vector<std::uint8_t> answer(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool tcp = false);
     void refresh(WindowsInverseDnsTime);
     [[nodiscard]] const std::vector<WireGuardIpPrefix>& learnedPrefixes() const noexcept { return learned_; }
     [[nodiscard]] const std::vector<std::string>& domains() const noexcept { return domains_; }
+    [[nodiscard]] bool networkAvailable() const noexcept { return network_.has_value(); }
     void resetAfterDisarm();
     [[nodiscard]] const WindowsInverseDnsDiagnostic& lastDiagnostic() const noexcept { return lastDiagnostic_; }
 private:
@@ -106,20 +131,58 @@ private:
     std::shared_ptr<IWindowsInverseDnsBackend> backend_;
     Protect protect_;
     Diagnostic diagnostic_;
+    PublishRoutingAnswers publishRoutingAnswers_;
+    BlockRoutingName blockRoutingName_;
     WindowsInverseDnsDiagnostic lastDiagnostic_;
     WindowsInverseDnsTime diagnosticWindow_{};
+    WindowsInverseDnsTime nextRoutingExpirySweep_{};
     std::uint32_t diagnosticCount_{0U}, suppressedDiagnostics_{0U};
     std::optional<WindowsInverseDnsNetwork> network_;
+    std::optional<WindowsInverseDnsLanNamespace> lan_;
     std::vector<std::string> domains_;
     bool ipv4Only_{false};
+    bool routingRules_{false};
     std::vector<WireGuardIpPrefix> learned_;
     std::vector<Observation> observations_;
-    [[nodiscard]] std::vector<std::uint8_t> resolve(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool);
+    [[nodiscard]] std::vector<std::uint8_t> resolve(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool, bool tcp = false);
 };
 
 [[nodiscard]] bool windowsInverseDnsMatches(std::string_view name, std::span<const std::string> domains) noexcept;
+[[nodiscard]] std::vector<std::uint8_t> windowsInverseDnsHealthQuery(std::uint16_t id, std::string_view name = "example.com");
+[[nodiscard]] bool windowsInverseDnsHealthAnswer(std::span<const std::uint8_t> query,
+    std::span<const std::uint8_t> answer, bool expectLocalBlock = false);
 
 #ifdef _WIN32
+enum class WindowsInverseDnsStartStage : std::uint32_t {
+    None, Interrupted, Configure, Winsock, Socket, Exclusive, Bind, Nonblocking, Listen, Worker, ProtectionStopped, UdpReset,
+    ProfileNotReady, Retiring,
+};
+struct WindowsInverseDnsStartResult {
+    WindowsInverseDnsStartStage stage{WindowsInverseDnsStartStage::None};
+    std::uint32_t error{};
+    std::uint32_t protocol{};
+    explicit operator bool() const noexcept { return stage == WindowsInverseDnsStartStage::None; }
+};
+struct WindowsInverseDnsProbeResult {
+    std::uint32_t stage{}, error{}, protocol{};
+    explicit operator bool() const noexcept { return stage == 0U; }
+};
+// The same transition code drives the native supervisor and offline fixtures.
+class WindowsRoutingDnsWatchdog final {
+public:
+    struct Operations {
+        std::function<bool()> restoreProfile, start, probe, publishLoopback;
+        std::function<void()> retire;
+    };
+    [[nodiscard]] bool restore(const Operations&);
+    void poll(WindowsInverseDnsTime now, const Operations&);
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] bool needsRestore() const noexcept { return restorePending_; }
+private:
+    WindowsInverseDnsTime nextProbe_{WindowsInverseDnsTime::min()};
+    bool active_{false};
+    bool restorePending_{false};
+};
 // Native wrapper is opt-in: construction does not bind sockets or edit NRPT.
 // start() binds loopback before installing durable owned NRPT rules. Rules are
 // reconciled by marker at service startup and removed on session shutdown.
@@ -128,16 +191,28 @@ public:
     struct Operations {
         std::function<bool(const std::vector<std::string>&)> updateRules;
     };
-    explicit WindowsInverseDnsService(WindowsInverseDnsController::Protect);
+    explicit WindowsInverseDnsService(WindowsInverseDnsController::Protect,
+        WindowsInverseDnsController::PublishRoutingAnswers = {});
+    explicit WindowsInverseDnsService(WindowsInverseDnsController::PublishRoutingAnswers,
+        WindowsInverseDnsController::BlockRoutingName);
     // Injected boundary executes the production lifecycle without binding
     // sockets, editing registry state, or launching a worker.
     WindowsInverseDnsService(std::shared_ptr<IWindowsInverseDnsBackend>,
-        WindowsInverseDnsController::Protect, Operations);
+        WindowsInverseDnsController::Protect, Operations, WindowsInverseDnsController::PublishRoutingAnswers = {});
     ~WindowsInverseDnsService();
     WindowsInverseDnsService(const WindowsInverseDnsService&) = delete;
     WindowsInverseDnsService& operator=(const WindowsInverseDnsService&) = delete;
     [[nodiscard]] bool start(const std::vector<std::string>&, bool ipv4Only = false);
+    // Owns only the sockets. The supervisor publishes catch-all NRPT after
+    // a real probe succeeds and withdraws it before stopping the listener.
+    [[nodiscard]] WindowsInverseDnsStartResult startRoutingRules();
+    [[nodiscard]] WindowsInverseDnsProbeResult probeRoutingRules(std::string_view name, bool expectLocalBlock = false) const;
+    // Disarm without joining a worker that may still be unwinding I/O or a
+    // native route transaction. Call again until the listener is retired.
+    [[nodiscard]] bool stopRoutingRules(bool waitForWorker = false);
+    void interruptRoutingProbe() noexcept;
     void setNetwork(std::optional<WindowsInverseDnsNetwork>);
+    void setLanNamespace(std::optional<WindowsInverseDnsLanNamespace>);
     // Only a freshly admitted connection may revoke a prior interruption.
     // Network observations and start() never grant this authority themselves.
     [[nodiscard]] std::uint64_t authorizationEpoch() const noexcept;
@@ -148,6 +223,8 @@ public:
     [[nodiscard]] static bool cleanupOwnedRules(const Operations&);
     [[nodiscard]] static std::optional<std::vector<std::string>> recoverDomains();
 private:
+    [[nodiscard]] WindowsInverseDnsStartResult startImpl(const std::vector<std::string>&, bool ipv4Only, bool routingRules);
+    [[nodiscard]] bool stopImpl(bool withdrawLegacy);
     struct State;
     std::unique_ptr<State> state_;
 };

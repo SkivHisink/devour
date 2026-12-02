@@ -76,11 +76,12 @@ inline WindowsPipeIoRetention<WindowsUserspaceConfigPipeOperation, 4U>
     const HANDLE pipe, const std::span<const std::uint8_t> bytes,
     const bool connect,
     const std::chrono::steady_clock::time_point deadline,
-    const std::atomic<bool>* const cancellation = nullptr) noexcept
+    const std::atomic<bool>* const cancellation = nullptr,
+    const std::size_t maximumBytes = MaximumUserspaceConfigPipeBytes) noexcept
 {
     WindowsUserspacePipeLastError outcome;
     try {
-        if ((!connect && bytes.empty()) || bytes.size() > MaximumUserspaceConfigPipeBytes)
+        if ((!connect && bytes.empty()) || bytes.size() > maximumBytes)
             return outcome.fail(ERROR_INVALID_DATA);
         if (cancellation && cancellation->load()) return outcome.fail(ERROR_CANCELLED);
         if (userspaceConfigRemaining(deadline) == 0U) return outcome.fail(ERROR_TIMEOUT);

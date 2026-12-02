@@ -340,6 +340,8 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
     try {
         if (inner_->connectCancelled()) return {.error = VpnAdapterError::AdapterCreationFailure};
         if (active_ != InvalidVpnInstanceHandle) return {.error = VpnAdapterError::AlreadyActive};
+        if (config_.networkPolicy && !config_.networkPolicy->nativePayloadPolicySupported())
+            return {.error = VpnAdapterError::BackendUnavailable};
         if (!config_.library.requireAgentManagedFirewall ||
             !isCanonicalSha256(config_.helperExecutableSha256) || !verifyCapability(true) ||
             wireGuard.peer.endpointHostname) return {.error = VpnAdapterError::BackendUnavailable};
@@ -415,8 +417,12 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
             return failStartLocked(VpnAdapterError::NetworkGuardFailure);
         }
         {
-            const bool armed = endpoint_->arm(config_.helperExecutablePath, config_.helperExecutableSha256,
-                wireGuard.peer.endpoint, request.generation, request.operationId);
+            const bool routingRules = config_.routingRulesSelected && config_.routingRulesSelected();
+            const bool armed = routingRules
+                ? endpoint_->armForRoutingRules(config_.helperExecutablePath, config_.helperExecutableSha256,
+                    wireGuard.peer.endpoint, request.generation, request.operationId)
+                : endpoint_->arm(config_.helperExecutablePath, config_.helperExecutableSha256,
+                    wireGuard.peer.endpoint, request.generation, request.operationId);
             const std::uint64_t endpointFailure = !armed ? 1U
                 : endpoint_->applicationIdDigest() != appId ? 2U
                 : !endpoint_->observe() ? 4U
@@ -456,6 +462,11 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
             recordManagedAwgStartFailure(11U, identityMissing, record.phase);
             return failStartLocked(VpnAdapterError::ObservationFailure);
         }
+        if (!capabilityVerification_) {
+            journalProcess_.attach(startup->helperPid, startup->helperCreationTime);
+            journalProcess_.bindEndpoint(wireGuard.peer.endpoint);
+            journalProcess_.bindInterface(startup->interfaceLuid);
+        }
         const auto network = network_->observe(*guid, startup->interfaceLuid, plan(request, !request.agentOwnsPayload));
         if (!network.exact) {
             recordManagedAwgStartFailure(12U, 0U, record.phase);
@@ -481,7 +492,7 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
             }
             windowsManagedAwgDiagnosticReset();
             if (standby) {
-                permitsReady = config_.networkPolicy->prepareProbeStandby(startup->interfaceLuid, payload, config_.excludedAdapterGuids);
+                permitsReady = config_.networkPolicy->prepareOwnedStandby(startup->interfaceLuid, payload, config_.excludedAdapterGuids);
                 if (!permitsReady) windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadStandbyPrepare);
             } else {
                 permitsReady = config_.networkPolicy->prepare(startup->interfaceLuid, payload);
@@ -496,35 +507,46 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
                 // IP Helper and DNS publication may trail the completed route
                 // writes briefly. Retry the complete exact proof, never accept
                 // a partial one and never recreate an adapter to wait for it.
-                permitsReady = false;
-                for (unsigned attempt = 0U; attempt < 4U; ++attempt) {
-                    if (attempt != 0U) std::this_thread::sleep_for(std::chrono::milliseconds{250});
+                bool retryable = true;
+                const auto observePreparedPayload = [&] {
                     // A prior failed read may recover. Preserve the decisive
                     // attempt only; rollback/cleanup cannot replace its error.
                     windowsManagedAwgDiagnosticReset();
                     if (!startup->heldHelper || !startup->heldHelper->alive()) {
                         windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadHelperAlive);
-                        break;
+                        retryable = false;
+                        return false;
                     }
                     if (!endpoint_->observe()) {
                         windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadEndpointObserve);
-                        break;
+                        retryable = false;
+                        return false;
                     }
                     const auto payloadPlan = committedObservationPlan(*config_.networkPolicy, startup->interfaceLuid);
                     if (!payloadPlan) {
                         windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadPlan);
-                        break;
+                        retryable = false;
+                        return false;
                     }
                     const auto payloadProof = network_->observe(*guid, startup->interfaceLuid, *payloadPlan);
                     if (!payloadProof.exact) windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadNetworkProof);
-                    permitsReady = payloadProof.exact && config_.networkPolicy->observeCurrent(startup->interfaceLuid);
-                    if (payloadProof.exact && !permitsReady) windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadPolicyObserve);
-                    if (permitsReady) {
-                        windowsManagedAwgDiagnosticReset();
-                        observed = observation(request, *startup, payloadProof, native, !standby, &*payloadPlan);
-                        break;
+                    if (!payloadProof.exact) return false;
+                    if (!config_.networkPolicy->observeCurrent(startup->interfaceLuid)) {
+                        windowsManagedAwgDiagnosticFailure(WindowsManagedAwgDiagnosticStep::PayloadPolicyObserve);
+                        return false;
                     }
+                    windowsManagedAwgDiagnosticReset();
+                    observed = observation(request, *startup, payloadProof, native, !standby, &*payloadPlan);
+                    return true;
+                };
+                permitsReady = false;
+                for (unsigned attempt = 0U; attempt < 4U && !permitsReady && retryable; ++attempt) {
+                    if (attempt != 0U) std::this_thread::sleep_for(std::chrono::milliseconds{250});
+                    permitsReady = observePreparedPayload();
                 }
+                if (!permitsReady && retryable && standby && config_.networkPolicy->retireStandbyProbePayload(
+                        startup->interfaceLuid, payload, config_.excludedAdapterGuids))
+                    permitsReady = observePreparedPayload();
             }
         } else {
             permitsReady = guard_->installAgentManagedTunnel(startup->interfaceLuid, wireGuard.peer.endpoint);
@@ -557,6 +579,7 @@ VpnAdapterResult WindowsAgentManagedAwgRuntime::cleanupLocked() noexcept
         if (state.error == WindowsManagedAwgStoreError::NotFound) {
             if (inner_->cleanupDebtPresent() && !guard_->armAndObserveGlobalGuard()) return {.error = VpnAdapterError::NetworkGuardFailure};
             if (!inner_->recover().succeeded()) return {.error = VpnAdapterError::CleanupFailure};
+            journalProcess_.reset();
             const auto guid = windowsAmneziaWireGuardAdapterGuid(inner_->serviceName());
             if (!guid) return {.error = VpnAdapterError::CleanupFailure};
             const ManagedAwgCleanupBudget budget;
@@ -576,6 +599,7 @@ VpnAdapterResult WindowsAgentManagedAwgRuntime::cleanupLocked() noexcept
             const auto stopped = inner_->recover();
             const auto luid = state.record->observation ? state.record->observation->network.interfaceLuid : 0U;
             if (!stopped.succeeded()) return {.error = VpnAdapterError::CleanupFailure};
+            journalProcess_.reset();
             const ManagedAwgCleanupBudget budget;
             if (!budget.run(2U, state.record->phase, [&] {
                 return managedAwgAdapterAbsent(*network_, state.record->request.expectedAdapterGuidNative);
@@ -640,6 +664,7 @@ VpnAdapterResult WindowsAgentManagedAwgRuntime::cleanupLocked() noexcept
                 (!record.observation || network_->helperProcessExited(record.observation->helperPid,
                     record.observation->helperProcessCreationTime));
         })) return {.error = VpnAdapterError::CleanupFailure};
+        journalProcess_.reset();
         if (record.phase == AgentManagedAwgJournalPhase::StopRequested) {
             auto observed = record.observation;
             if (!preservedRoute.empty() && observed) {
@@ -775,6 +800,8 @@ VpnAdapterResult WindowsAgentManagedAwgRuntime::changePayload(const VpnInstanceH
     std::scoped_lock lock(mutex_);
     try {
         if (!config_.networkPolicy || handle == InvalidVpnInstanceHandle || handle != active_) return {.error = VpnAdapterError::BackendUnavailable};
+        if (!suspend && !config_.networkPolicy->nativePayloadPolicySupported())
+            return {.error = VpnAdapterError::BackendUnavailable};
         if ((promote && payloadRole_ != WindowsWireGuardNetworkPlanRole::Standby) ||
             (suspend && payloadRole_ != WindowsWireGuardNetworkPlanRole::Active) ||
             (!promote && !suspend && payloadRole_ != WindowsWireGuardNetworkPlanRole::SuspendedActive && !payloadTransitionDebt_))

@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -46,10 +47,18 @@ void expect(const bool condition, const std::string& message)
 class FakeAuthorizer final : public ILinuxAgentAuthorizer {
 public:
     std::deque<LinuxAgentAuthorizationResult> results;
+    std::map<std::string, std::optional<std::uint32_t>> senderUids;
     std::vector<std::tuple<
         std::string,
         LinuxAgentAuthorizationAction,
         bool>> calls;
+
+    [[nodiscard]] std::optional<std::uint32_t> senderUid(const std::string& sender) override
+    {
+        const auto found = senderUids.find(sender);
+        if (found != senderUids.end()) return found->second;
+        return sender == ":1.101" ? 1001U : 1000U;
+    }
 
     [[nodiscard]] LinuxAgentAuthorizationResult authorize(
         const std::string& uniqueSender,
@@ -59,6 +68,10 @@ public:
         calls.emplace_back(
             uniqueSender, action, allowUserInteraction);
         if (results.empty()) {
+            if ((uniqueSender == ":1.101" || uniqueSender == ":1.103") &&
+                devour::agent::linuxAgentPolkitActionId(action).ends_with(".manage-other-owner")) {
+                return LinuxAgentAuthorizationResult::Denied;
+            }
             return LinuxAgentAuthorizationResult::Authorized;
         }
         const auto result = results.front();
@@ -74,6 +87,26 @@ public:
     std::vector<std::pair<std::string, std::string>> abandoned;
     bool acknowledgeResult{true};
     bool routeAvailable{true};
+    devour::agent::TrafficJournal journal;
+    unsigned journalToggles{0U};
+    unsigned releaseReads{0U};
+    std::optional<std::string> activeSender;
+
+    [[nodiscard]] LocalAgentWireResponse connect(
+        const std::string& sender, LocalAgentWireRequest request, const AdmitConnect& admit) override
+    {
+        if (!admit()) return {.requestId = request.context.requestId, .error = LocalAgentError::Rejected};
+        activeSender = sender;
+        return handle(sender, std::move(request));
+    }
+
+    [[nodiscard]] devour::agent::LocalAgentSessionResult releaseOwnerResources(const bool begin) override
+    {
+        ++releaseReads;
+        if (begin) activeSender.reset();
+        return {.state = activeSender ? devour::agent::LocalAgentConnectionState::Connected
+                                      : devour::agent::LocalAgentConnectionState::Disconnected};
+    }
 
     [[nodiscard]] LocalAgentWireResponse handle(
         const std::string& uniqueSender,
@@ -95,6 +128,11 @@ public:
                 .sessionCommandsAvailable = true,
                 .healthCommandAvailable = true,
             };
+        } else if (request.command == LocalAgentCommand::DisconnectSession) {
+            activeSender.reset();
+            response.session = devour::agent::LocalAgentSessionResult{};
+        } else if (request.command == LocalAgentCommand::ReleaseProtection) {
+            response.session = devour::agent::LocalAgentSessionResult{};
         } else if (request.command == LocalAgentCommand::GetTunnelRoute) {
             if (routeAvailable) {
                 response.tunnelRoute = devour::agent::LocalAgentTunnelRoute{
@@ -105,6 +143,18 @@ public:
             } else {
                 response.error = LocalAgentError::Unavailable;
             }
+        } else if (request.command == LocalAgentCommand::TrafficJournal && request.trafficJournalQuery) {
+            const auto now = devour::agent::trafficJournalNowMilliseconds();
+            if (const auto enabled = request.trafficJournalQuery->setEnabled) {
+                ++journalToggles;
+                journal.setEnabled(*enabled);
+                if (*enabled) {
+                    journal.setState(devour::agent::TrafficJournalState::Recording);
+                    journal.record({.unixMilliseconds = now, .network = "udp", .destination = "203.0.113.2:443",
+                        .rule = "tunnel", .outbound = "proxy", .engine = "wireguard"});
+                }
+            }
+            response.trafficJournal = journal.snapshot(request.trafficJournalQuery->since, now);
         } else if (request.command == LocalAgentCommand::ConnectOpenVpnLan ||
                    request.command == LocalAgentCommand::DisconnectOpenVpnLan ||
                    request.command == LocalAgentCommand::OpenVpnLanStatus ||
@@ -217,7 +267,7 @@ struct Fixture {
     return devour::agent::encodeResponseAcknowledgement(requestId);
 }
 
-void capabilitiesCompleteTwoPhaseWithoutAuthorization()
+void capabilitiesAreStatelessWithoutAuthorization()
 {
     Fixture fixture;
     const std::string requestId =
@@ -234,15 +284,16 @@ void capabilitiesCompleteTwoPhaseWithoutAuthorization()
     expect(
         fixture.authorizer->calls.empty() &&
             fixture.backend->handleCount == 1U &&
-            fixture.service->pendingCallerCount() == 1U,
+            fixture.service->pendingCallerCount() == 0U,
         "capabilities crossed an unexpected boundary");
     const auto receipt = fixture.service->acknowledge(
         ":1.42", acknowledgement(requestId));
-    expect(receipt.succeeded(), "capabilities acknowledgement failed");
+    expect(receipt.error == LinuxPrivilegedAgentServiceError::AcknowledgementRejected,
+        "public read was given a stateful acknowledgement");
     expect(
-        fixture.backend->acknowledgeCount == 1U &&
+        fixture.backend->acknowledgeCount == 0U &&
             fixture.service->pendingCallerCount() == 0U,
-        "capabilities response did not commit exactly once");
+        "public read reached commit");
 }
 
 void mutationAuthorizesSenderBeforeHandleAndCommit()
@@ -296,9 +347,8 @@ void authorizationChallengeReturnsNormalFailClosedResponse()
             fixture.backend->handleCount == 0U,
         "challenge reached privileged backend");
     expect(
-        fixture.service->acknowledge(
-            ":1.88", acknowledgement(requestId)).succeeded() &&
-            fixture.backend->acknowledgeCount == 0U,
+        fixture.service->acknowledge(":1.88", acknowledgement(requestId)).error ==
+            LinuxPrivilegedAgentServiceError::AcknowledgementRejected && fixture.backend->acknowledgeCount == 0U,
         "challenge response acknowledgement mutated backend");
 }
 
@@ -318,6 +368,9 @@ void invalidSenderFrameAndDeadlineStopBeforeAuthorization()
             ":1.90", LocalAgentWireBytes{1U, 2U, 3U}).error ==
             LinuxPrivilegedAgentServiceError::InvalidFrame,
         "malformed frame was accepted");
+    fixture.authorizer->senderUids[":1.100"] = std::nullopt;
+    expect(fixture.service->exchange(":1.100", LocalAgentWireBytes{1U, 2U, 3U}).error ==
+        LinuxPrivilegedAgentServiceError::InvalidSender, "departed sender reached frame decoding");
     expect(
         fixture.service->exchange(
             ":1.90",
@@ -343,7 +396,7 @@ void exactReplayIsStableAndConflictingRequestIsRejected()
     const std::string requestId =
         "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     const auto request =
-        capabilitiesFrame(requestId, fixture.now + 10000);
+        stageFrame(requestId, fixture.now + 10000);
     const auto first = fixture.service->exchange(":1.91", request);
     const auto replay = fixture.service->exchange(":1.91", request);
     expect(
@@ -353,13 +406,46 @@ void exactReplayIsStableAndConflictingRequestIsRejected()
         "exact replay re-executed or changed response");
     const auto conflict = fixture.service->exchange(
         ":1.91",
-        capabilitiesFrame(
+        stageFrame(
             "ffffffff-ffff-4fff-8fff-ffffffffffff",
             fixture.now + 10000));
     expect(
         conflict.error == LinuxPrivilegedAgentServiceError::Conflict &&
             fixture.backend->handleCount == 1U,
         "conflicting in-flight request reached backend");
+}
+
+void authorizedDisconnectFencesUnacknowledgedConnectAndLostStop()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    const std::string sender = ":1.91";
+    const std::string connectId = "11111111-1111-4111-8111-111111111111";
+    const std::string stopId = "22222222-2222-4222-8222-222222222222";
+    const std::string retryId = "33333333-3333-4333-8333-333333333333";
+    const auto expires = fixture.now + 10000;
+    const LocalAgentSessionSelection selection{
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555", 7U,
+        "66666666-6666-4666-8666-666666666666"};
+    expect(fixture.service->exchange(sender, encodeConnectSessionRequest(
+        context(connectId, expires, "connect-session:" + connectId), selection)).succeeded(),
+        "Connect fixture failed to produce a pending reply");
+    const auto stop = encodeDisconnectSessionRequest(context(stopId, expires, "disconnect-session:" + stopId));
+    fixture.authorizer->results.push_back(LinuxAgentAuthorizationResult::Denied);
+    expect(fixture.service->exchange(sender, stop).error == LinuxPrivilegedAgentServiceError::AuthorizationFailure &&
+        fixture.backend->abandoned.empty(), "unauthorized Stop fenced the outstanding Connect");
+    expect(fixture.service->exchange(sender, stop).succeeded() &&
+        fixture.backend->abandoned == decltype(fixture.backend->abandoned){{sender, connectId}},
+        "authorized Stop did not abandon the lost Connect response");
+    expect(fixture.service->acknowledge(sender, acknowledgement(connectId)).error ==
+        LinuxPrivilegedAgentServiceError::AcknowledgementRejected, "late Connect acknowledgement survived the Stop fence");
+    expect(fixture.service->exchange(sender, encodeDisconnectSessionRequest(
+        context(retryId, expires, "disconnect-session:" + stopId))).succeeded() &&
+        fixture.backend->abandoned.back() == std::pair{sender, stopId},
+        "retry after a lost Stop response did not reach the service");
+    expect(fixture.service->acknowledge(sender, acknowledgement(retryId)).succeeded(),
+        "Stop retry did not produce a receipt");
 }
 
 void revokedCommitStaysPendingThenExpiresToRecovery()
@@ -406,12 +492,12 @@ void capacityAndAcknowledgementMismatchFailClosed()
     expect(
         fixture.service->exchange(
             ":1.94",
-            capabilitiesFrame(requestId, fixture.now + 10000)).succeeded(),
+            stageFrame(requestId, fixture.now + 10000)).succeeded(),
         "first bounded caller failed");
     expect(
         fixture.service->exchange(
             ":1.95",
-            capabilitiesFrame(
+            stageFrame(
                 "15151515-1515-4515-8515-151515151515",
                 fixture.now + 10000)).error ==
             LinuxPrivilegedAgentServiceError::CapacityExceeded,
@@ -430,6 +516,45 @@ void capacityAndAcknowledgementMismatchFailClosed()
         "wrong request acknowledgement was accepted");
 }
 
+void disconnectedSenderReleasesPendingOperations()
+{
+    Fixture fixture;
+    const std::string id = "15151515-1515-4515-8515-151515151515";
+    const auto request = stageFrame(id, fixture.now + 10000);
+    for (unsigned sender = 1U; sender <= 4U; ++sender)
+        expect(fixture.service->exchange(":1." + std::to_string(sender), request).succeeded(), "UID slot denied");
+    expect(fixture.service->exchange(":1.5", request).error == LinuxPrivilegedAgentServiceError::CapacityExceeded,
+        "an account reserved more than its UID quota");
+    expect(!fixture.service->markSenderDisconnected(":1.37") && fixture.service->markSenderDisconnected(":1.1") &&
+        !fixture.service->markSenderDisconnected(":1.1"), "unknown or duplicate departure scheduled cleanup");
+    fixture.service->pruneDisconnectedSenders();
+    expect(fixture.service->pendingCallerCount() == 3U && fixture.backend->abandoned ==
+        decltype(fixture.backend->abandoned){{":1.1", id}}, "departure retained prepared work");
+    expect(fixture.service->acknowledge(":1.1", acknowledgement(id)).error ==
+        LinuxPrivilegedAgentServiceError::AcknowledgementRejected && fixture.service->exchange(":1.5", request).succeeded(),
+        "departure permitted commit or withheld the freed slot");
+}
+
+void refusedAndPublicRequestsCannotReserveSlots()
+{
+    Fixture fixture(1U);
+    const std::string id = "15151515-1515-4515-8515-151515151515";
+    const auto request = stageFrame(id, fixture.now + 10000);
+    for (unsigned sender = 1U; sender <= 64U; ++sender) {
+        fixture.authorizer->results.push_back(LinuxAgentAuthorizationResult::Denied);
+        const auto result = fixture.service->exchange(":1." + std::to_string(sender), request);
+        expect(result.succeeded() && fixture.service->pendingCallerCount() == 0U,
+            "authorization refusal reserved a pending slot");
+    }
+    expect(fixture.service->exchange(":1.99", capabilitiesFrame(id, fixture.now + 10000)).succeeded() &&
+        fixture.service->pendingCallerCount() == 0U, "public capabilities reserved a pending slot");
+    expect(fixture.service->exchange(":1.100", request).succeeded() && fixture.service->pendingCallerCount() == 1U,
+        "unauthorized senders blocked an authorized request");
+    expect(fixture.service->exchange(":1.100", stageFrame("16161616-1616-4616-8616-161616161616",
+        fixture.now + 10000)).error == LinuxPrivilegedAgentServiceError::Conflict,
+        "a sender reserved a second pending slot");
+}
+
 void explicitProtectionReleaseUsesDisconnectAuthorization()
 {
     Fixture fixture;
@@ -443,8 +568,8 @@ void explicitProtectionReleaseUsesDisconnectAuthorization()
                std::get<1>(fixture.authorizer->calls.front()) ==
                    LinuxAgentAuthorizationAction::Disconnect,
            "protection release bypassed disconnect authorization");
-    expect(fixture.service->acknowledge(":1.98", acknowledgement(requestId)).succeeded(),
-           "denied release response acknowledgement failed");
+    expect(fixture.service->acknowledge(":1.98", acknowledgement(requestId)).error ==
+        LinuxPrivilegedAgentServiceError::AcknowledgementRejected, "denied release response was stateful");
     const auto allowed = fixture.service->exchange(":1.98", frame);
     expect(allowed.succeeded() && fixture.backend->handleCount == 1U &&
                fixture.service->acknowledge(":1.98", acknowledgement(requestId)).succeeded() &&
@@ -491,16 +616,18 @@ void unsupportedLanCommandsPreserveAuthorizationAndFreshness()
                "unsupported LAN command bypassed its sender authorization action");
         const auto deniedResponse = devour::agent::decodeLocalAgentResponse(*denied.frame);
         expect(deniedResponse.decoded() && deniedResponse.value->error == LocalAgentError::Rejected &&
-                   fixture.service->acknowledge(":1.100", acknowledgement(requestId)).succeeded(),
-               "denied LAN command did not retain its fail-closed response receipt");
+                   fixture.service->acknowledge(":1.100", acknowledgement(requestId)).error ==
+                       LinuxPrivilegedAgentServiceError::AcknowledgementRejected,
+               "denied LAN command retained a stateful receipt");
         const auto allowed = fixture.service->exchange(":1.100", frame(fixture.now + 10000));
         expect(allowed.succeeded(), "authorized unsupported LAN exchange failed");
         const auto response = devour::agent::decodeLocalAgentResponse(*allowed.frame);
         expect(response.decoded() && response.value->error == LocalAgentError::CapabilityUnavailable &&
                    !response.value->openVpnLanStatus && !response.value->session &&
                    fixture.backend->handleCount == 1U &&
-                   fixture.service->acknowledge(":1.100", acknowledgement(requestId)).succeeded() &&
-                   fixture.authorizer->calls.size() == 3U &&
+                   fixture.service->acknowledge(":1.100", acknowledgement(requestId)).error ==
+                       LinuxPrivilegedAgentServiceError::AcknowledgementRejected &&
+                   fixture.authorizer->calls.size() == 2U &&
                    std::get<1>(fixture.authorizer->calls.back()) == expectedAction,
                "unsupported LAN refusal lost wire shape or acknowledgement reauthorization");
     }
@@ -515,7 +642,8 @@ void tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence()
     const auto denied = fixture.service->exchange(":1.99", frame);
     expect(denied.succeeded() && fixture.backend->handleCount == 0U &&
                std::get<1>(fixture.authorizer->calls.front()) == LinuxAgentAuthorizationAction::Connect &&
-               fixture.service->acknowledge(":1.99", acknowledgement(requestId)).succeeded(),
+               fixture.service->acknowledge(":1.99", acknowledgement(requestId)).error ==
+                   LinuxPrivilegedAgentServiceError::AcknowledgementRejected,
            "tunnel route bypassed sender connection authorization");
     const auto allowed = fixture.service->exchange(":1.99", frame);
     expect(allowed.succeeded(), "authorized exact tunnel route exchange failed");
@@ -529,8 +657,284 @@ void tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence()
     expect(replay.succeeded() && decoded.decoded() && decoded.value->error == LocalAgentError::Unavailable &&
                !decoded.value->tunnelRoute && fixture.backend->handleCount == 2U &&
                fixture.authorizer->calls.size() == 3U &&
-               fixture.service->acknowledge(":1.99", acknowledgement(requestId)).succeeded(),
+               fixture.service->acknowledge(":1.99", acknowledgement(requestId)).error ==
+                   LinuxPrivilegedAgentServiceError::AcknowledgementRejected,
            "readonly replay returned stale tunnel evidence or skipped current authorization");
+}
+
+void journalReplayCannotRestoreDisabledRows()
+{
+    Fixture fixture;
+    const std::string enableId = "29292929-2929-4929-8929-292929292929";
+    const std::string disableId = "30303030-3030-4030-8030-303030303030";
+    const auto enable = devour::agent::encodeTrafficJournalRequest(
+        context(enableId, fixture.now + 10000), {.setEnabled = true});
+    const auto disable = devour::agent::encodeTrafficJournalRequest(
+        context(disableId, fixture.now + 10000), {.setEnabled = false});
+    const auto before = fixture.service->exchange(":1.99", enable);
+    expect(before.succeeded(), "journal enable exchange");
+    const auto rows = devour::agent::decodeLocalAgentResponse(*before.frame);
+    expect(rows.decoded() && rows.value->trafficJournal && rows.value->trafficJournal->entries.size() == 1U,
+        "journal row did not survive v2 serialization");
+    expect(fixture.service->exchange(":1.98", disable).succeeded() &&
+        fixture.service->acknowledge(":1.98", acknowledgement(disableId)).succeeded(), "other caller disabled journal");
+    const auto again = fixture.service->exchange(":1.99", enable);
+    expect(again.succeeded(), "fresh journal retry failed");
+    const auto empty = devour::agent::decodeLocalAgentResponse(*again.frame);
+    expect(empty.decoded() && empty.value->trafficJournal && !empty.value->trafficJournal->enabled &&
+        empty.value->trafficJournal->entries.empty() && fixture.backend->journalToggles == 2U &&
+        fixture.service->acknowledge(":1.99", acknowledgement(enableId)).succeeded(),
+        "journal replay re-enabled capture or returned stale rows");
+}
+
+[[nodiscard]] std::string admitForOwnerRelease(Fixture& fixture, const std::string& sender,
+    const std::string& connectId)
+{
+    using namespace devour::agent;
+    const auto frame = encodeConnectSessionRequest(context(connectId, fixture.now + 10000, "connect-session:" + connectId),
+        {"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", 9U,
+            "33333333-3333-4333-8333-333333333333"});
+    expect(fixture.service->exchange(sender, frame).succeeded(), "fixture could not admit the requested sender");
+    const auto nonce = fixture.service->connectAdmission(sender, connectId);
+    expect(nonce.size() == LinuxAdmissionNonceBytes &&
+        fixture.service->acknowledge(sender, acknowledgement(connectId)).succeeded() &&
+        fixture.backend->activeSender == sender, "admission nonce was unavailable before Connect ACK");
+    return nonce;
+}
+
+void otherSenderCannotReadOrToggleOwnerJournal()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    const std::string owner = ":1.100";
+    const std::string outsider = ":1.101";
+    const std::string connectId = "16161616-1616-4616-8616-161616161616";
+    const std::string queryId = "17171717-1717-4717-8717-171717171717";
+    static_cast<void>(admitForOwnerRelease(fixture, owner, connectId));
+    const auto enable = encodeTrafficJournalRequest(context(queryId, fixture.now + 10000), {.setEnabled = true});
+    const auto enabled = fixture.service->exchange(owner, enable);
+    expect(enabled.succeeded() && fixture.backend->journalToggles == 1U, "owner journal enable failed");
+    const auto query = encodeTrafficJournalRequest(context(queryId, fixture.now + 10000), {.setEnabled = false});
+    const auto foreign = fixture.service->exchange(outsider, query);
+    const auto decoded = foreign.frame ? decodeLocalAgentResponse(*foreign.frame) : LocalAgentDecodeResult<LocalAgentWireResponse>{};
+    expect(decoded.decoded() && decoded.value->error == LocalAgentError::Rejected &&
+        !decoded.value->trafficJournal && fixture.backend->journalToggles == 1U,
+        "foreign sender disclosed or changed the owner's traffic journal");
+}
+
+void anotherSenderNeedsAdminToStopOrRelease()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    const std::string owner = ":1.100";
+    const std::string outsider = ":1.101";
+    const std::string admin = ":1.102";
+    const std::string connectId = "16161616-1616-4616-8616-161616161616";
+    const std::string stopId = "17171717-1717-4717-8717-171717171717";
+    static_cast<void>(admitForOwnerRelease(fixture, owner, connectId));
+    const auto stop = encodeDisconnectSessionRequest(context(stopId, fixture.now + 10000, "disconnect-session:" + stopId));
+    const auto release = encodeReleaseProtectionRequest(context(stopId, fixture.now + 10000, "release-protection:" + stopId));
+    const auto before = fixture.backend->handleCount;
+    for (const auto* frame : {&release, &stop}) {
+        const auto denied = fixture.service->exchange(outsider, *frame);
+        const auto response = denied.frame ? decodeLocalAgentResponse(*denied.frame) : LocalAgentDecodeResult<LocalAgentWireResponse>{};
+        expect(response.decoded() && response.value->error == LocalAgentError::Rejected &&
+            fixture.backend->handleCount == before && fixture.backend->activeSender == owner,
+            "another sender reached owner teardown without admin authorization");
+    }
+    expect(fixture.service->exchange(admin, stop).succeeded() && !fixture.backend->activeSender,
+        "administrator was unable to disconnect another sender's tunnel");
+    expect(fixture.service->acknowledge(admin, acknowledgement(stopId)).succeeded(), "administrator Stop receipt");
+    const auto deniedRelease = fixture.service->exchange(outsider, release);
+    expect(deniedRelease.succeeded() && decodeLocalAgentResponse(*deniedRelease.frame).value->error == LocalAgentError::Rejected,
+        "ordinary Disconnect exposed the retained guard to a foreign sender");
+    expect(fixture.service->exchange(owner, release).succeeded() &&
+        fixture.service->acknowledge(owner, acknowledgement(stopId)).succeeded(), "owner could not release its retained guard");
+}
+
+void sameUidCanAdoptOnlyAfterOwnerSenderDeparts()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    const std::string owner = ":1.100";
+    const std::string foreign = ":1.101";
+    const std::string replacement = ":1.103";
+    const std::string connectId = "16161616-1616-4616-8616-161616161616";
+    const std::string stopId = "17171717-1717-4717-8717-171717171717";
+    const auto stop = encodeDisconnectSessionRequest(context(stopId, fixture.now + 10000, "disconnect-session:" + stopId));
+    static_cast<void>(admitForOwnerRelease(fixture, owner, connectId));
+    const auto errorFor = [&](const std::string& sender) {
+        const auto result = fixture.service->exchange(sender, stop);
+        expect(result.succeeded(), "Stop reply missing");
+        return decodeLocalAgentResponse(*result.frame).value->error;
+    };
+    expect(errorFor(replacement) == LocalAgentError::Rejected, "living sender lost ownership to a different connection");
+    expect(fixture.service->markSenderDisconnected(owner), "admitted owner departure was not recognized");
+    fixture.service->pruneDisconnectedSenders();
+    expect(fixture.backend->activeSender == owner && errorFor(foreign) == LocalAgentError::Rejected,
+        "owner departure destroyed the tunnel or transferred it to another UID");
+    expect(errorFor(replacement) == LocalAgentError::None && !fixture.backend->activeSender &&
+        fixture.service->acknowledge(replacement, acknowledgement(stopId)).succeeded(),
+        "same UID replacement could not stop the adopted connection");
+}
+
+void ownerStopWorksAtCapacity()
+{
+    using namespace devour::agent;
+    Fixture fixture(1U);
+    const std::string owner = ":1.100";
+    const std::string observer = ":1.101";
+    const std::string connectId = "16161616-1616-4616-8616-161616161616";
+    const std::string stopId = "17171717-1717-4717-8717-171717171717";
+    const std::string stageId = "18181818-1818-4818-8818-181818181818";
+    static_cast<void>(admitForOwnerRelease(fixture, owner, connectId));
+    expect(fixture.service->exchange(observer, stageFrame(stageId, fixture.now + 10000)).succeeded() &&
+        fixture.service->pendingCallerCount() == 1U, "foreign authorized request did not occupy the last slot");
+    const auto stop = encodeDisconnectSessionRequest(context(stopId, fixture.now + 10000, "disconnect-session:" + stopId));
+    expect(fixture.service->exchange(owner, stop).succeeded() && !fixture.backend->activeSender &&
+        fixture.backend->abandoned == decltype(fixture.backend->abandoned){{observer, stageId}} &&
+        fixture.service->acknowledge(owner, acknowledgement(stopId)).succeeded(),
+        "pending work prevented owner Stop");
+}
+
+[[nodiscard]] LocalAgentWireBytes ownerReleaseFrame(const Fixture& fixture, const std::string& operationId,
+    const std::string& admission = {})
+{
+    using namespace devour::agent;
+    auto key = std::string(LinuxOwnerDisconnectKeyPrefix) + operationId;
+    if (!admission.empty()) key += ":" + admission;
+    return encodeDisconnectSessionRequest(context(operationId, fixture.now + 10000, std::move(key)));
+}
+
+void completedOwnerReleaseSurvivesCompetingAdmission()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    constexpr auto owner = ":1.101";
+    constexpr auto competitor = ":1.102";
+    constexpr auto third = ":1.103";
+    const std::string connectId = "44444444-4444-4444-8444-444444444444";
+    const std::string firstNonce = "55555555-5555-4555-8555-555555555555";
+    const std::string secondNonce = "66666666-6666-4666-8666-666666666666";
+    const std::string idleNonce = "77777777-7777-4777-8777-777777777777";
+    const auto firstAdmission = admitForOwnerRelease(fixture, owner, connectId);
+    const auto firstRelease = [&] { return ownerReleaseFrame(fixture, firstNonce, firstAdmission); };
+    expect(fixture.service->exchange(owner, firstRelease()).succeeded(), "owner release exchange failed");
+    const auto lost = fixture.service->acknowledge(owner, acknowledgement(firstNonce));
+    expect(lost.succeeded() && !fixture.backend->activeSender, "owner release ACK did not complete");
+    expect(fixture.service->exchange(third, ownerReleaseFrame(fixture, idleNonce)).succeeded() &&
+        fixture.service->acknowledge(third, acknowledgement(idleNonce)).succeeded(),
+        "clean release did not clear ownership for another sender's authorized idle release");
+
+    const auto competingAdmission = admitForOwnerRelease(fixture, competitor, connectId);
+    fixture.now += 2000;
+    const auto readsBeforeReplay = fixture.backend->releaseReads;
+    expect(fixture.service->exchange(owner, firstRelease()).frame == lost.frame &&
+        fixture.service->acknowledge(owner, acknowledgement(firstNonce)).frame == lost.frame,
+        "original sender could not replay its completed receipt after competing admission");
+    const auto fastExchange = fixture.service->replayOwnerRelease(owner, firstRelease(), false);
+    const auto fastAck = fixture.service->replayOwnerRelease(owner, acknowledgement(firstNonce), true);
+    expect(fastExchange && fastAck && fastExchange->frame == lost.frame && fastAck->frame == lost.frame,
+        "completed receipt needed the mutation worker");
+    expect(!fixture.service->replayOwnerRelease(third, firstRelease(), false) &&
+        !fixture.service->replayOwnerRelease(third, acknowledgement(firstNonce), true) &&
+        fixture.service->exchange(third, firstRelease()).error == LinuxPrivilegedAgentServiceError::AuthorizationFailure &&
+        fixture.backend->releaseReads == readsBeforeReplay && fixture.backend->activeSender == competitor,
+        "receipt replay exposed another sender's proof or queried or modified the live session");
+
+    expect(fixture.service->exchange(competitor, ownerReleaseFrame(fixture, secondNonce, competingAdmission)).succeeded(),
+        "second owner could not release");
+    const auto second = fixture.service->acknowledge(competitor, acknowledgement(secondNonce));
+    static_cast<void>(admitForOwnerRelease(fixture, owner, connectId));
+    LinuxPrivilegedAgentCall newerCall;
+    expect(second.succeeded() && !fixture.service->retireForOwnerRelease(owner, firstRelease(), newerCall) &&
+        newerCall.busy() && fixture.service->acknowledge(owner, acknowledgement(firstNonce)).frame == lost.frame &&
+        fixture.service->acknowledge(competitor, acknowledgement(secondNonce)).frame == second.frame &&
+        fixture.backend->activeSender == owner, "a later release displaced old proof or an old nonce retired newer work");
+}
+
+void disconnectRevokesAdmissionAndFreshStaleReleaseCannotFollowIt()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    constexpr auto owner = ":1.106";
+    constexpr auto foreign = ":1.107";
+    const std::string connectId = "88888888-8888-4888-8888-888888888888";
+    const std::string nextConnectId = "99999999-9999-4999-8999-999999999999";
+    const std::string disconnectId = "10101010-1010-4010-8010-101010101010";
+    const std::string releaseId = "11112222-1111-4111-8111-111111111111";
+    const auto oldAdmission = admitForOwnerRelease(fixture, owner, connectId);
+    const auto oldRelease = ownerReleaseFrame(fixture, releaseId, oldAdmission);
+    expect(fixture.service->connectAdmission(foreign, connectId).empty() &&
+        fixture.service->connectAdmission(owner, nextConnectId).empty(),
+        "nonce lookup ignored the exact Connect request or its sender");
+    const auto stop = encodeDisconnectSessionRequest(context(disconnectId, fixture.now + 10000,
+        std::string(LinuxDisconnectKeyPrefix) + disconnectId));
+    expect(fixture.service->exchange(foreign, stop).succeeded() &&
+        fixture.service->acknowledge(foreign, acknowledgement(disconnectId)).succeeded() &&
+        !fixture.backend->activeSender && fixture.service->connectAdmission(owner, connectId).empty(),
+        "ordinary authorized Disconnect left its former Connect admission live");
+    LinuxPrivilegedAgentCall foreignCall;
+    const auto authorizationCount = fixture.authorizer->calls.size();
+    expect(!fixture.service->retireForOwnerRelease(owner, oldRelease, foreignCall) &&
+        foreignCall.busy() && fixture.authorizer->calls.size() == authorizationCount,
+        "previous owner could retire a foreign call before its next Connect admission");
+
+    const auto newAdmission = admitForOwnerRelease(fixture, owner, nextConnectId);
+    expect(newAdmission != oldAdmission && fixture.service->connectAdmission(owner, connectId).empty(),
+        "a new Connect on the same sender reused the previous admission");
+    LinuxPrivilegedAgentCall newerCall;
+    const auto reads = fixture.backend->releaseReads;
+    expect(fixture.service->exchange(owner, oldRelease).error == LinuxPrivilegedAgentServiceError::AuthorizationFailure &&
+        !fixture.service->retireForOwnerRelease(owner, oldRelease, newerCall) && newerCall.busy() &&
+        fixture.backend->releaseReads == reads && fixture.backend->activeSender == owner,
+        "a still-fresh release with no completed receipt affected a newer admission on the same sender");
+    expect(fixture.service->exchange(owner, ownerReleaseFrame(fixture, releaseId, newAdmission)).succeeded() &&
+        fixture.service->acknowledge(owner, acknowledgement(releaseId)).succeeded() && !fixture.backend->activeSender,
+        "fresh release scoped to the current admission could not obtain a clean receipt");
+}
+
+void startupRecoveryRetryRequiresExplicitFreshDisconnectAuthorization()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    constexpr auto sender = ":1.108";
+    const std::string requestId = "11223344-1122-4122-8122-112233441122";
+    const auto makeRetry = [&](const std::string_view prefix, const std::int64_t deadline) {
+        return encodeDisconnectSessionRequest(context(requestId, deadline, std::string(prefix) + requestId));
+    };
+    const auto retry = makeRetry(LinuxExplicitRecoveryDisconnectKeyPrefix, fixture.now + 10000);
+    expect(!fixture.service->authorizeStartupRecoveryRetry(sender, makeRetry(LinuxDisconnectKeyPrefix, fixture.now + 10000)) &&
+        !fixture.service->authorizeStartupRecoveryRetry(sender, makeRetry(LinuxExplicitRecoveryDisconnectKeyPrefix, fixture.now)) &&
+        fixture.authorizer->calls.empty(), "ordinary or expired Stop triggered a startup retry");
+    fixture.authorizer->results.push_back(LinuxAgentAuthorizationResult::Denied);
+    expect(!fixture.service->authorizeStartupRecoveryRetry(sender, retry) &&
+        fixture.service->authorizeStartupRecoveryRetry(sender, retry) &&
+        fixture.authorizer->calls.size() == 2U &&
+        fixture.authorizer->calls.back() == std::tuple{std::string(sender), LinuxAgentAuthorizationAction::Disconnect, false} &&
+        fixture.backend->handleCount == 0U, "startup retry bypassed Disconnect authorization or reached blocked native work");
+}
+
+void replacementKeepsPreviousFailureVisibleWhileItsRecoveryIsPending()
+{
+    using namespace devour::agent;
+    Fixture fixture;
+    const std::string id = "11223344-1122-4122-8122-112233441122";
+    const auto status = context(id, fixture.now + 10000);
+    const auto observed = fixture.service->startupRecoveryStatus(":1.108", encodeSessionStatusRequest(status),
+        LinuxStartupRecoveryPhase::Pending, true);
+    expect(observed.succeeded(), "replacement lost the predecessor's notice before discovery");
+    const auto read = decodeLocalAgentResponse(*observed.frame);
+    expect(read.decoded() && read.value->health && read.value->health->adapterErrorCode == LinuxStartupRecoveryFailedCode,
+        "predecessor failure was superseded before the replacement settled");
+    auto explicitStop = status;
+    explicitStop.idempotencyKey = std::string(LinuxExplicitRecoveryDisconnectKeyPrefix) + id;
+    const auto pending = fixture.service->startupRecoveryStatus(":1.108", encodeDisconnectSessionRequest(explicitStop),
+        LinuxStartupRecoveryPhase::Pending, true);
+    expect(pending.succeeded(), "replacement did not return its own phase to explicit Stop");
+    const auto mutation = decodeLocalAgentResponse(*pending.frame);
+    expect(mutation.decoded() && mutation.value->health && mutation.value->health->adapterErrorCode == LinuxStartupRecoveryPendingCode &&
+        fixture.backend->handleCount == 0U, "historical notice granted the replacement retry or native authority");
 }
 
 } // namespace
@@ -538,20 +942,32 @@ void tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence()
 int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"capabilities two phase", capabilitiesCompleteTwoPhaseWithoutAuthorization},
+        {"capabilities are stateless", capabilitiesAreStatelessWithoutAuthorization},
         {"sender authorization before handle and commit",
          mutationAuthorizesSenderBeforeHandleAndCommit},
         {"authorization challenge", authorizationChallengeReturnsNormalFailClosedResponse},
         {"invalid sender frame deadline",
          invalidSenderFrameAndDeadlineStopBeforeAuthorization},
         {"stable replay and conflict", exactReplayIsStableAndConflictingRequestIsRejected},
+        {"authorized Disconnect fences a lost Connect or Stop reply", authorizedDisconnectFencesUnacknowledgedConnectAndLostStop},
         {"revoked commit recovery", revokedCommitStaysPendingThenExpiresToRecovery},
         {"capacity and acknowledgement mismatch",
          capacityAndAcknowledgementMismatchFailClosed},
+        {"refusals and public reads do not reserve slots", refusedAndPublicRequestsCannotReserveSlots},
+        {"departures retire pending work and free account slots", disconnectedSenderReleasesPendingOperations},
         {"explicit release disconnect authorization",
          explicitProtectionReleaseUsesDisconnectAuthorization},
         {"unsupported LAN authorization and freshness", unsupportedLanCommandsPreserveAuthorizationAndFreshness},
         {"tunnel route authorization and fresh replay", tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence},
+        {"journal replay after disable", journalReplayCannotRestoreDisabledRows},
+        {"traffic journal rejects non-owners", otherSenderCannotReadOrToggleOwnerJournal},
+        {"foreign teardown requires administrative authorization", anotherSenderNeedsAdminToStopOrRelease},
+        {"owner GUI restart adoption is sender and UID bound", sameUidCanAdoptOnlyAfterOwnerSenderDeparts},
+        {"owner Stop retires pending work at capacity", ownerStopWorksAtCapacity},
+        {"completed owner receipt replay after competing admission", completedOwnerReleaseSurvivesCompetingAdmission},
+        {"ordinary Disconnect revokes admission and rejects fresh stale release", disconnectRevokesAdmissionAndFreshStaleReleaseCannotFollowIt},
+        {"startup retry requires explicit fresh Disconnect authorization", startupRecoveryRetryRequiresExplicitFreshDisconnectAuthorization},
+        {"replacement preserves predecessor failure for read-only discovery", replacementKeepsPreviousFailureVisibleWhileItsRecoveryIsPending},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

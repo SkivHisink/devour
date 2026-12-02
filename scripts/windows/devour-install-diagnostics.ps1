@@ -61,7 +61,7 @@ function Get-DevourNativeIoFailureDetails {
         $nativeError=$exception.Data['DevourNativeIoWin32']
         if(($nativeError -is [int] -or $nativeError -is [long] -or $nativeError -is [uint32]) -and $nativeError -ge 0 -and $nativeError -le [uint32]::MaxValue){$details.native_error=[long]$nativeError}
         $nativeCommand=$exception.Data['DevourNativeCommand']
-        if($nativeCommand -is [string] -and $nativeCommand -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy')){$details.native_command=$nativeCommand}
+        if($nativeCommand -is [string] -and $nativeCommand -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy','--remove-owned-network-policy')){$details.native_command=$nativeCommand}
         $nativeExit=$exception.Data['DevourNativeCommandExit']
         if(($nativeExit -is [int] -or $nativeExit -is [long]) -and $nativeExit -ge [int]::MinValue -and $nativeExit -le [int]::MaxValue){$details.native_exit_code=[int]$nativeExit}
         $aclDetail=$exception.Data['DevourAclDetail']
@@ -216,7 +216,7 @@ function Initialize-DevourInstallFailureDetails {
     # on that first snapshot, without later modifying immutable first details.
     $nativeCommand=Get-Variable -Name DevourInstallNativeCommand -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if(-not$details.Contains('native_command') -and $nativeCommand -is [string] -and
-       $nativeCommand -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy')){$details.native_command=$nativeCommand}
+       $nativeCommand -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy','--remove-owned-network-policy')){$details.native_command=$nativeCommand}
     # SCM is observed after the failed start, before this immutable snapshot.
     # It supplements the original failure; it must not replace the first pair.
     $serviceOrigin=if($origin -is [Exception]){$origin}else{$exception}
@@ -283,22 +283,39 @@ function Initialize-DevourPrimaryFailure {
     param($Failure,[string]$DefaultCode='',[switch]$Primary)
     $exception=if($Failure -is [Exception]){$Failure}elseif($Failure){$Failure.Exception}else{$null}
     if(-not $exception){return $Failure}
+    # PowerShell wraps terminating .NET and script-method failures. Keep the
+    # ErrorRecord for its call site and the underlying exception for provenance.
+    $origin=Get-DevourPrimaryOrigin $exception
+    if([Object]::ReferenceEquals($origin,$exception) -and $exception -is [Management.Automation.MethodInvocationException]){
+        for($depth=0;$depth -lt 8 -and $origin.InnerException;$depth++){
+            if($origin -isnot [Management.Automation.MethodInvocationException] -and $origin.GetType() -ne [Management.Automation.RuntimeException]){break}
+            $origin=$origin.InnerException
+        }
+        $origin=Get-DevourPrimaryOrigin $origin
+        if(-not[Object]::ReferenceEquals($origin,$exception)){$exception.Data['DevourPrimaryOrigin']=$origin}
+    }
     Initialize-DevourInstallFailureDetails $Failure
     $messages=Get-DevourInstallFailureMessages
     $existing=$exception.Data['DevourPrimaryPairV1']
-    if($existing -is [Tuple[string,int]] -and $messages.Keys -ccontains $existing.Item1 -and $existing.Item2 -ge 0 -and $existing.Item2 -le 15){if($Primary){Save-DevourAttemptPrimary $Failure};return $Failure}
+    if($null -eq $existing){$existing=$origin.Data['DevourPrimaryPairV1']}
+    if($existing -is [Tuple[string,int]] -and $messages.Keys -ccontains $existing.Item1 -and $existing.Item2 -ge 0 -and $existing.Item2 -le 15){
+        $exception.Data['DevourPrimaryPairV1']=$existing
+        if($Primary){Save-DevourAttemptPrimary $Failure}
+        return $Failure
+    }
     if(-not $DefaultCode){
         $stage=Get-Variable -Name DevourPrimaryStageDefault -Scope Script -ValueOnly -ErrorAction SilentlyContinue
         $DefaultCode=if($stage){$stage}else{'RB_PROVISION_FAILED'}
     }
-    $messages=Get-DevourInstallFailureMessages
     if($messages.Keys -cnotcontains $DefaultCode){$DefaultCode='RB_INSTALL_FAILED'}
-    $code=$DefaultCode;$reason=0;$candidate=$exception.Data['DevourFailureCode']
+    $code=$DefaultCode;$reason=0;$candidate=$origin.Data['DevourFailureCode']
     if($candidate -is [string] -and $messages.Keys -ccontains $candidate -and
        ($candidate -cnotin @('RB_INSTALL_FAILED','RB_PROVISION_FAILED') -or $DefaultCode -cin @('RB_INSTALL_FAILED','RB_PROVISION_FAILED'))){$code=$candidate}
-    $candidate=$exception.Data['BootstrapReason']
+    $candidate=$origin.Data['BootstrapReason']
     if($candidate -is [int] -and $candidate -ge 1 -and $candidate -le 15){$reason=$candidate}
-    $exception.Data['DevourPrimaryPairV1']=[Tuple[string,int]]::new($code,$reason)
+    $pair=[Tuple[string,int]]::new($code,$reason)
+    $origin.Data['DevourPrimaryPairV1']=$pair
+    $exception.Data['DevourPrimaryPairV1']=$pair
     if($Primary){Save-DevourAttemptPrimary $Failure}
     return $Failure
 }

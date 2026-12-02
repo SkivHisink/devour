@@ -170,6 +170,85 @@ void uninstallMissingImageAndProtectionRegressions(){
  events.clear();bool refused=false;try{prepareUninstallProtection([&]{events.push_back("stop");},[&]{nativeFailure(L"RB_MSI_OWNED_CLEANUP_PENDING",L"exact-own-only",L"synthetic",24);},[&]{events.push_back("publish");});}catch(const NativeFailure&){refused=true;}
  expect(refused&&events==std::vector<std::string>{"stop"},"failed narrow release refuses preparation before MSI may remove its final trusted cleaner");
 }
+struct UninstallProcessFixture {
+ mutable ULONGLONG time{};
+ ULONGLONG imageAvailableAt{};
+ std::optional<std::wstring> imagePath;
+ std::optional<ULONGLONG> exitsAt;
+ mutable std::vector<DWORD> waits;
+
+ ULONGLONG now() const {return time;}
+ std::optional<std::wstring> image(HANDLE process) const {
+  expect(process==INVALID_HANDLE_VALUE,"query uses the retained test handle");
+  return time>=imageAvailableAt?imagePath:std::nullopt;
+ }
+ bool waitForExit(HANDLE process,DWORD timeout) const {
+  expect(process==INVALID_HANDLE_VALUE,"wait uses the retained test handle");
+  waits.push_back(timeout);
+  time+=timeout;
+  if(!exitsAt||*exitsAt>time)return false;
+  time=*exitsAt;
+  return true;
+ }
+};
+void uninstallProcessRetirementRegressions(){
+ const std::wstring expected=L"C:\\ProgramData\\DevourAgent\\DevourVpnAgent.exe";
+ const auto wait=[&](const UninstallProcessFixture& process,ULONGLONG deadline){
+  waitUninstallAgentProcess(INVALID_HANDLE_VALUE,expected,deadline,process);
+ };
+ UninstallProcessFixture exiting{.exitsAt=170};
+ wait(exiting,500);
+ expect(exiting.time==170&&exiting.waits==std::vector<DWORD>{100,100},"unverifiable retiring process exits within the verification window");
+ UninstallProcessFixture foreign{.imageAvailableAt=100,.imagePath=L"D:\\Other\\DevourVpnAgent.exe"};
+ wait(foreign,500);
+ expect(foreign.waits==std::vector<DWORD>{100},"once a foreign same-name process is verified no further wait is allowed");
+ foreign.imageAvailableAt=0;foreign.time=0;foreign.waits.clear();
+ wait(foreign,500);
+ expect(foreign.waits.empty(),"already verified foreign process is never waited on");
+ UninstallProcessFixture owned{.imageAvailableAt=100,.imagePath=expected,.exitsAt=350};
+ constexpr ULONGLONG sharedDeadline=500;
+ wait(owned,sharedDeadline);
+ expect(owned.time==350&&owned.waits==std::vector<DWORD>{100,400},"verification then owned process retirement spend one budget");
+ UninstallProcessFixture unknown{.time=owned.time};
+ bool unverifiedTimeout=false;
+ try{wait(unknown,sharedDeadline);}catch(const NativeFailure& failure){
+  unverifiedTimeout=failure.code==L"RB_MSI_PROCESS_TIMEOUT"&&failure.operation==L"VerifyUninstallAgentProcess"&&failure.error==ERROR_TIMEOUT;
+ }
+ expect(unverifiedTimeout&&unknown.time==sharedDeadline&&unknown.waits==std::vector<DWORD>{100,50,0},"unverified second process shares the deadline and reports only a timeout");
+ UninstallProcessFixture stuck{.imagePath=expected};
+ bool ownedTimeout=false;
+ try{wait(stuck,sharedDeadline);}catch(const NativeFailure& failure){
+  ownedTimeout=failure.code==L"RB_MSI_PROCESS_TIMEOUT"&&failure.operation==L"WaitUninstallAgentProcessExit"&&failure.error==ERROR_TIMEOUT;
+ }
+ expect(ownedTimeout&&stuck.waits==std::vector<DWORD>{500,0},"verified owned process that remains active reports a bounded exit timeout");
+}
+void uninstallCleanupDebtRegressions(){
+ const std::string attempt="00000000-0000-4000-8000-000000000001";
+ nlohmann::json debt{{"magic","RBUNINSTALLDEBT1"},{"attempt",attempt},{"state","COMPLETE"},
+  {"services_remaining",nlohmann::json::array()},{"registry_remaining",false},{"recovery_pending",false},{"files_pending",false}};
+ expect(matchesUninstallCleanupDebt(debt,attempt,true),"legacy seven-field cleanup debt is still accepted");
+ debt["sign_in_pending"]=false;
+ expect(!matchesUninstallCleanupDebt(debt,attempt,true),"partial sign-in cleanup schema is refused");
+ debt["sign_in_detail"]="";
+ expect(matchesUninstallCleanupDebt(debt,attempt,true),"current nine-field PowerShell completion is accepted");
+ debt["files_pending"]=true;
+ expect(!matchesUninstallCleanupDebt(debt,attempt,true),"file debt cannot certify complete cleanup");
+ debt["state"]="PENDING";
+ expect(matchesUninstallCleanupDebt(debt,attempt,false)&&!matchesUninstallCleanupDebt(debt,attempt,true),"pending file debt is recognized without claiming completion");
+ debt["files_pending"]=false;debt["state"]="COMPLETE";debt["sign_in_pending"]=true;
+ expect(!matchesUninstallCleanupDebt(debt,attempt,true),"pending sign-in cleanup cannot certify complete cleanup");
+ debt["sign_in_pending"]=false;debt["network_pending"]=false;
+ expect(!matchesUninstallCleanupDebt(debt,attempt,true),"partial network cleanup schema is refused");
+ debt["nrpt_pending"]=false;
+ expect(matchesUninstallCleanupDebt(debt,attempt,true),"explicitly clean network and NRPT can certify completion");
+ for(const auto* field:{"network_pending","nrpt_pending"}){
+  debt[field]=true;
+  expect(!matchesUninstallCleanupDebt(debt,attempt,true),"outstanding network or NRPT debt cannot certify completion");
+  debt["state"]="PENDING";
+  expect(matchesUninstallCleanupDebt(debt,attempt,false)&&!matchesUninstallCleanupDebt(debt,attempt,true),"retained network or NRPT debt preserves the irreversible boundary without claiming completion");
+  debt["state"]="COMPLETE";debt[field]=false;
+ }
+}
 void nativeConsoleTailRegressions(const std::wstring& executable){
  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
  for(const DWORD budget:{2000U,30U}){
@@ -202,6 +281,7 @@ int main(int argc,char** argv){try{
  }
 
  nativeOperationDebtRegressions();legacyNativeCensusRegressions();uninstallPolicyAndCandidateRegressions();uninstallMissingImageAndProtectionRegressions();
+ uninstallProcessRetirementRegressions();uninstallCleanupDebtRegressions();
 
  expect(decodeInstallFailureBytes("{\"magic\":\"RBINSTALLRESULT1\",\"code\":\"RB_NOT_A_REAL_REASON\",\"bootstrap_reason\":8}")==L"RB_INSTALL_SCRIPT_FAILED","unknown syntactically valid diagnostic code refused");
  expect(decodeInstallFailureBytes("{\"magic\":\"RBINSTALLRESULT1\",\"code\":\"RB_AGENT_START_FAILED\",\"bootstrap_reason\":8}")==L"RB_AGENT_START_FAILED/RB_BOOT_USER_SCOPES","actual native failure reporter carries service subreason");
@@ -217,7 +297,7 @@ int main(int argc,char** argv){try{
  expect(provisionerFailureDetails(terminal+"\n{\"magic\":1,\"failure_details\":{\"message\":\"ignored\"}}").empty(),"malformed auxiliary magic is ignored without replacing primary");
  expect(provisionerFailureDetails(terminal+"\n"+nlohmann::json{{"magic","RBINSTALLAUX1"},{"failure_details",{{"message","line1\nline2"}}}}.dump()).empty(),"control characters cannot inject MSI diagnostic lines");
  expect(provisionerFailureDetails(std::string(4097,'x')).empty(),"diagnostic read remains bounded");
- for(const auto* command:{"--remove-owned-wfp-policy","--remove-legacy-owned-wfp-policy"}){
+ for(const auto* command:{"--remove-owned-wfp-policy","--remove-legacy-owned-wfp-policy","--remove-owned-network-policy"}){
   for(const std::int64_t exit:{-2147483648LL,-1LL,0LL,24LL,2147483647LL}){
    const auto details=provisionerFailureDetails(terminal+"\n"+nlohmann::json{{"magic","RBINSTALLAUX1"},{"failure_cleanup_details",{{"native_command",command},{"native_exit_code",exit}}}}.dump());
    expect(details.size()==1,"fixed maintenance command and int32 exit survive stdout NUL");
@@ -231,7 +311,7 @@ int main(int argc,char** argv){try{
  }
  for(const auto* badCommand:{"--prepare-protection-uninstall","--remove-legacy-owned-wfp-policy --other","--REMOVE-OWNED-WFP-POLICY","powershell.exe","--remove-owned-wfp-policy\nspoof"}){
   const auto details=provisionerFailureDetails(terminal+"\n"+nlohmann::json{{"magic","RBINSTALLAUX1"},{"failure_details",{{"native_command",badCommand},{"native_exit_code",24}}}}.dump());
-  expect(details.size()==1&&!nlohmann::json::parse(details[0]).contains("native_command"),"only the two exact fixed owned-WFP maintenance verbs enter MSI");
+  expect(details.size()==1&&!nlohmann::json::parse(details[0]).contains("native_command"),"only exact fixed owned policy maintenance verbs enter MSI");
  }
  expect(decodeInstallFailureBytes(terminal)==L"RB_AGENT_ADMISSION/RB_BOOT_SCOPE_RECEIPT","typed terminal pair");
  expect(decodeInstallFailureBytes("{\"magic\":\"RBINSTALLRESULT1\",\"state\":\"TERMINAL\",\"code\":\"RB_CLIENT_REBOOT_REQUIRED\",\"bootstrap_reason\":0}")==L"RB_CLIENT_REBOOT_REQUIRED","pending GUI replacement preserves reboot advice code");

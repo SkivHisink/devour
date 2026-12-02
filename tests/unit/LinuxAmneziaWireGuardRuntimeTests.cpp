@@ -205,6 +205,11 @@ class FakeJournal final : public ILinuxWireGuardRuntimeJournal {
 public:
     LinuxWireGuardRuntimeJournalLoad load() override
     {
+        ++loadCount;
+        if (loadFailuresRemaining > 0U) {
+            --loadFailuresRemaining;
+            return {.error = LinuxWireGuardRuntimeJournalError::StorageFailure};
+        }
         return {.records = records};
     }
     LinuxWireGuardRuntimeJournalError save(
@@ -228,6 +233,8 @@ public:
     }
     bool failSave{false};
     bool failClear{false};
+    unsigned loadFailuresRemaining{0U};
+    unsigned loadCount{0U};
     std::size_t clearCalls{0U};
     std::vector<LinuxWireGuardRuntimePhase> phases;
     std::vector<LinuxWireGuardRuntimeJournalRecord> records;
@@ -403,6 +410,33 @@ void recoveredJournalMustBeExplicitlyCleaned()
            "recovered AmneziaWG state did not fail closed and clean up");
 }
 
+void replacementRetriesJournalReadsBeforeNativeAndGuardCleanup()
+{
+    Fixture fixture;
+    const auto name = std::string(LinuxAmneziaWireGuardInterfaceName);
+    auto predecessor = fixture.runtime();
+    expect(predecessor->prepare("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", configuration(), name,
+        LinuxAmneziaWireGuardFirewallMark, LinuxAmneziaWireGuardRoutingTable) && predecessor->commit(name),
+        "transient AmneziaWG journal fixture setup failed");
+    predecessor.reset();
+    fixture.journal->loadFailuresRemaining = 2U;
+    fixture.device->calls.clear();
+    auto replacement = fixture.runtime();
+    expect(!replacement->journalHealthy() && !replacement->reloadRecoveryJournal() &&
+        fixture.journal->loadCount == 3U && fixture.device->calls.empty() && fixture.device->created,
+        "failed AmneziaWG journal reads allowed native recovery or skipped the reread");
+    expect(replacement->reloadRecoveryJournal() && fixture.journal->loadCount == 4U &&
+        replacement->pendingInterfaces() == std::vector<std::string>{name} &&
+        replacement->disconnect(name) && !fixture.device->created && fixture.guard->plan,
+        "readable AmneziaWG journal did not enable native recovery");
+    fixture.journal->loadFailuresRemaining = 1U;
+    expect(!replacement->releaseProtection() && fixture.guard->plan,
+        "failed AmneziaWG guard journal reread removed protection");
+    expect(replacement->releaseProtection() && fixture.journal->loadCount == 6U &&
+        fixture.journal->records.empty() && !fixture.guard->plan,
+        "AmneziaWG guard recovery did not retry its journal read");
+}
+
 void guardRepairFailureRevokesKeysAndRetainsInterface()
 {
     Fixture fixture;
@@ -569,6 +603,7 @@ int main()
         {"UUIDv5 exact committed journal recovery", uuidV5IdentitySurvivesCommittedJournalRecovery},
         {"malformed semantic identities before mutation", malformedSemanticIdentitiesStillRefuseBeforeMutation},
         {"recovery", recoveredJournalMustBeExplicitlyCleaned},
+        {"transient recovery journal reads", replacementRetriesJournalReadsBeforeNativeAndGuardCleanup},
         {"guard failure revokes keys", guardRepairFailureRevokesKeysAndRetainsInterface},
         {"dynamic listen port exact generation binding", dynamicListenPortIsBoundToOneLiveGeneration},
         {"dynamic listen port invalid observation", dynamicListenPortRefusesInvalidFirstObservation},

@@ -124,7 +124,7 @@ bool WindowsProtectionRuntime::waitForOwnedRetirementAndProveClean(const Generat
         // same transition. It shares this deadline instead of waiting twice.
         if (!retirementDeadline_ || retirementDeadline_->first != expected)
             retirementDeadline_ = std::pair{expected, now() + LocalAgentUserspaceRetirementWaitBudget};
-        const auto deadline = retirementDeadline_->second;
+        const auto deadline = (std::min)(retirementDeadline_->second, localAgentResponseDeadline);
         const auto current = now();
         if (current >= deadline) {
             recordOwnerCleanupFailure(107U, 1U);

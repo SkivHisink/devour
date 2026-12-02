@@ -224,6 +224,9 @@ struct WindowsLanUnderlayRoute {
 
 class IWindowsWireGuardNetworkPolicy {
 public:
+    // Native payload adapters cannot apply an executable-based routing policy.
+    [[nodiscard]] virtual bool nativePayloadPolicySupported() const noexcept { return false; }
+
     [[nodiscard]] virtual bool registerAgentManagedRecoveryEndpoint(
         std::uint64_t luid, const WireGuardConfiguration& configuration, bool, const std::array<std::uint8_t, 16U>&)
     { return registerAgentManagedEndpoint(luid, configuration.peer.endpoint); }
@@ -271,6 +274,13 @@ public:
         return false;
     }
 
+    [[nodiscard]] virtual bool prepareOwnedStandby(
+        std::uint64_t interfaceLuid, const WireGuardConfiguration& configuration,
+        const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids)
+    { return prepareStandby(interfaceLuid, configuration, excludedAdapterGuids); }
+    [[nodiscard]] virtual bool retireStandbyProbePayload(std::uint64_t,
+        const WireGuardConfiguration&, const std::vector<std::array<std::uint8_t, 16U>>&) { return false; }
+
     // The fixed synthetic lease owns only a physical endpoint host route and
     // exact UDP/TCP endpoint permit for the entire child-process lifetime.
     [[nodiscard]] virtual bool prepareUserspaceEndpointLease(
@@ -292,6 +302,12 @@ public:
     [[nodiscard]] virtual std::vector<std::uint64_t>
     userspaceEndpointLeaseInterfaceLuids(std::uint64_t leaseLuid) const noexcept
     { (void)leaseLuid; return {}; }
+
+    // The Xray dispatcher can require exact LAN destinations to enter the
+    // unchanged TUN even when a more specific physical route exists.
+    [[nodiscard]] virtual VpnAdapterResult updateUserspaceCaptureRoutes(std::uint64_t,
+        const std::vector<WireGuardIpPrefix>& routes) noexcept
+    { return {.error = routes.empty() ? VpnAdapterError::None : VpnAdapterError::BackendUnavailable}; }
 
     // The observed physical interface held by the endpoint lifetime lease.
     // Callers must not infer it from a default route after a VPN has started.
@@ -357,6 +373,9 @@ public:
         (void)configuration;
         return false;
     }
+    [[nodiscard]] virtual bool prepareAdoptingAddresses(std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration, bool endpointTcp)
+    { return !endpointTcp && prepareAdoptingAddresses(interfaceLuid, configuration); }
 
     [[nodiscard]] virtual bool prepareLanAdoptingAddresses(
         std::uint64_t interfaceLuid, const WireGuardConfiguration& configuration, bool endpointTcp,
@@ -386,6 +405,9 @@ public:
     [[nodiscard]] virtual bool commit(
         std::uint64_t interfaceLuid,
         const WireGuardConfiguration& configuration) = 0;
+    [[nodiscard]] virtual bool commit(std::uint64_t interfaceLuid,
+        const WireGuardConfiguration& configuration, bool endpointTcp)
+    { return !endpointTcp && commit(interfaceLuid, configuration); }
 
     [[nodiscard]] virtual bool observe(
         std::uint64_t interfaceLuid,

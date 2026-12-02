@@ -1,0 +1,47 @@
+{
+  "input": {
+    "ui_policy_revision": 1,
+    "current": "ams",
+    "choose_entry": true,
+    "choose_exit": true,
+    "recommended": [],
+    "locations": [
+      {
+        "location_id": "ams",
+        "country_iso2": "nl",
+        "city_key": "city_ams",
+        "label_en": "Amsterdam",
+        "locked": false,
+        "lock_reason": null,
+        "upgrade_url": null,
+        "health_hint": "UNKNOWN",
+        "load_hint": "UNKNOWN",
+        "latency_hint": null,
+        "description": {
+          "ru": "Google через ЕС",
+          "ja": "日本🌏",
+          "en": "Google via \"EU\" \\ test"
+        }
+      }
+    ],
+    "kind": "robbot-locations",
+    "schema": 1,
+    "audience": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "version": 42,
+    "source_revision": 0,
+    "source_publication_version": 0,
+    "issued_at": "2026-10-08T12:00:30Z",
+    "expires_at": "2026-10-08T12:01:30Z",
+    "as_of": "2026-10-08T12:00:30Z",
+    "signature": {
+      "alg": "ed25519",
+      "canonicalization": "robbot-json-v1",
+      "key_id": "rfc8032-w1-client-config-test",
+      "value": "AlzeF1fd4BGLLzHf/Nw5ReFbjcKdnza3WC8EcxMAPGeebPx9OlDNs7cvwb7kfEU0C5NYN10IGahijrUT7k0SCg=="
+    }
+  },
+  "unsigned_bytes": "{\"as_of\":\"2026-10-08T12:00:30Z\",\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"choose_entry\":true,\"choose_exit\":true,\"current\":\"ams\",\"expires_at\":\"2026-10-08T12:01:30Z\",\"issued_at\":\"2026-10-08T12:00:30Z\",\"kind\":\"robbot-locations\",\"locations\":[{\"city_key\":\"city_ams\",\"country_iso2\":\"nl\",\"description\":{\"en\":\"Google via \\\"EU\\\" \\\\ test\",\"ja\":\"日本🌏\",\"ru\":\"Google через ЕС\"},\"health_hint\":\"UNKNOWN\",\"label_en\":\"Amsterdam\",\"latency_hint\":null,\"load_hint\":\"UNKNOWN\",\"location_id\":\"ams\",\"lock_reason\":null,\"locked\":false,\"upgrade_url\":null}],\"recommended\":[],\"schema\":1,\"source_publication_version\":0,\"source_revision\":0,\"ui_policy_revision\":1,\"version\":42}",
+  "unsigned_sha256": "d6f4b5ddcfe13fe95cf3aed794203e6fc5351ee8c619cda69fe71343ab6a6d68",
+  "signed_bytes": "{\"as_of\":\"2026-10-08T12:00:30Z\",\"audience\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"choose_entry\":true,\"choose_exit\":true,\"current\":\"ams\",\"expires_at\":\"2026-10-08T12:01:30Z\",\"issued_at\":\"2026-10-08T12:00:30Z\",\"kind\":\"robbot-locations\",\"locations\":[{\"city_key\":\"city_ams\",\"country_iso2\":\"nl\",\"description\":{\"en\":\"Google via \\\"EU\\\" \\\\ test\",\"ja\":\"日本🌏\",\"ru\":\"Google через ЕС\"},\"health_hint\":\"UNKNOWN\",\"label_en\":\"Amsterdam\",\"latency_hint\":null,\"load_hint\":\"UNKNOWN\",\"location_id\":\"ams\",\"lock_reason\":null,\"locked\":false,\"upgrade_url\":null}],\"recommended\":[],\"schema\":1,\"signature\":{\"alg\":\"ed25519\",\"canonicalization\":\"robbot-json-v1\",\"key_id\":\"rfc8032-w1-client-config-test\",\"value\":\"AlzeF1fd4BGLLzHf/Nw5ReFbjcKdnza3WC8EcxMAPGeebPx9OlDNs7cvwb7kfEU0C5NYN10IGahijrUT7k0SCg==\"},\"source_publication_version\":0,\"source_revision\":0,\"ui_policy_revision\":1,\"version\":42}",
+  "signed_sha256": "4f0f5b1e2a9a7ef25b10db96ef85b4b52c078442e8856fccfa54a4fb7bbfdda6"
+}

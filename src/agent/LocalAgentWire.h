@@ -65,12 +65,20 @@ enum class LocalAgentCommand {
     ReconnectProtectionStatus = 40,
     // Owner-only read of the RAM traffic journal (ROADMAP 18).
     TrafficJournal = 41,
+    LiveRoutingRulesCapabilities = 42,
 };
 
 struct LocalAgentRequestContext {
     std::string requestId;
     std::int64_t deadlineUnixMilliseconds{0};
     std::string idempotencyKey;
+};
+
+enum class LocalAgentStandbyProofDetails {
+    None,
+    Age,
+    Diagnostics,
+    Kind,
 };
 
 struct LocalAgentWireRequest {
@@ -83,6 +91,9 @@ struct LocalAgentWireRequest {
     std::optional<SplitTunnelPolicy> splitTunnelPolicy;
     // Explicit modern application-policy mutation, including owner Off.
     bool applicationPolicyUpdate{false};
+    bool includeApplicationSplitTunnelProtocols{false};
+    LocalAgentStandbyProofDetails standbyProofDetails{LocalAgentStandbyProofDetails::None};
+    bool includeNameRulesDnsState{false};
     std::optional<LocalAgentTunnelIdentity> activeIdentity;
     std::optional<LocalAgentTunnelIdentity> reserveIdentity;
     std::optional<OpaqueOperationId> diagnosticOperationId;
@@ -119,9 +130,13 @@ struct LocalAgentWireResponse {
     std::optional<bool> egressProofCapabilities;
     std::optional<bool> inverseSplitTunnelCapabilities;
     std::optional<bool> applicationSplitTunnelCapabilities;
+    std::optional<std::vector<std::string>> applicationSplitTunnelProtocols;
     std::optional<TrafficJournalSnapshot> trafficJournal;
+    std::optional<bool> liveRoutingRulesCapabilities;
     // Presentation/proof extensions are sent only for negotiated commands.
     bool includeEgressProof{false};
+    LocalAgentStandbyProofDetails standbyProofDetails{LocalAgentStandbyProofDetails::None};
+    bool includeNameRulesDnsState{false};
 };
 
 struct LocalAgentServerHello {
@@ -204,11 +219,21 @@ encodeDisconnectSessionRequest(
 
 [[nodiscard]] LocalAgentWireBytes encodeEgressProofRequest(
     const LocalAgentRequestContext& context, LocalAgentCommand command);
+[[nodiscard]] LocalAgentWireBytes encodeEgressHealthWithNameRulesDnsRequest(
+    const LocalAgentRequestContext& context);
+[[nodiscard]] LocalAgentWireBytes encodeStandbyProofRequest(
+    const LocalAgentRequestContext& context,
+    const LocalAgentTunnelIdentity* refreshIdentity = nullptr,
+    LocalAgentStandbyProofDetails details = LocalAgentStandbyProofDetails::Age);
 
 [[nodiscard]] LocalAgentWireBytes encodeSplitTunnelCapabilitiesRequest(
     const LocalAgentRequestContext& context);
+[[nodiscard]] LocalAgentWireBytes encodeLiveRoutingRulesCapabilitiesRequest(
+    const LocalAgentRequestContext& context);
 [[nodiscard]] LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(
     const LocalAgentRequestContext& context);
+[[nodiscard]] LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(
+    const LocalAgentRequestContext& context, bool includeProtocols);
 [[nodiscard]] LocalAgentWireBytes encodeTrafficJournalRequest(
     const LocalAgentRequestContext& context, const TrafficJournalQuery& query);
 

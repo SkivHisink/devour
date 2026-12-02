@@ -475,7 +475,9 @@ bool WindowsClientUserScopeRouter::exportLegacyScope(const std::filesystem::path
                 if(context.recipientKeyId!=binding->identity.keyId)return false;
                 if(system){
                     const auto opened=openCredentialEnvelope(*material.material,context,candidate.encryptedConfiguration);
-                    if(!opened.opened()||!validateProtocolConfiguration(candidate,*opened.plaintext).validated())return false;
+                    if (!opened.opened() || !validateProtocolConfiguration(candidate, *opened.plaintext,
+                            stage.record->request.localKeySource ? WireGuardReservedPolicy::Refuse :
+                                WireGuardReservedPolicy::Allow).validated()) return false;
                 }
             }
         }

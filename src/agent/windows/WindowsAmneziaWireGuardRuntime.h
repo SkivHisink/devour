@@ -140,6 +140,7 @@ struct WindowsAmneziaWireGuardNativeObservation {
     std::array<std::uint8_t, 16U> adapterGuid{};
     bool helperIdentityVerified{false};
     std::shared_ptr<const AuthenticatedDiagnosticActor> heldHelper;
+    std::uint8_t handshakeAgeBucket{0U};
 };
 
 class IWindowsAmneziaWireGuardRuntimeApi {

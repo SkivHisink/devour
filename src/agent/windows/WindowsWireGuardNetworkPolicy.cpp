@@ -1,7 +1,9 @@
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 #include "agent/windows/WindowsInverseDns.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
+#include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 #include "agent/windows/WindowsWireGuardNetworkJournal.h"
+#include "agent/windows/WindowsWireGuardRoutingRules.h"
 #include "agent/windows/WindowsAmneziaWireGuardRuntime.h"
 #include "agent/OpenVpnLanProfile.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -65,6 +68,7 @@ template <typename T>
 [[nodiscard]] bool planIsBounded(
     const WindowsWireGuardNetworkPlan& plan) noexcept
 {
+    if (!windowsWireGuardRoutingRuleRoutesValid(plan)) return false;
     if (plan.role == WindowsWireGuardNetworkPlanRole::UserspaceEndpoint) {
         return !plan.lanOnly && plan.endpointOnly && !plan.userspaceEndpointLease &&
             plan.interfaceAddresses.empty() && plan.dnsServers.empty() && plan.routes.empty() &&
@@ -98,7 +102,10 @@ template <typename T>
     const bool physicalHostRouteValid = !plan.physicalHostRoute ||
         (isValidWindowsPhysicalEndpointRoute(*plan.physicalHostRoute) &&
          plan.physicalHostRoute->destination == plan.endpoint.address);
-    if ((plan.endpointTcp && !plan.userspaceEndpointLease) ||
+    if ((plan.endpointTcp && !plan.userspaceEndpointLease &&
+            (plan.endpoint.address.family != WireGuardAddressFamily::Ipv6 ||
+                (plan.role != WindowsWireGuardNetworkPlanRole::Active &&
+                    plan.role != WindowsWireGuardNetworkPlanRole::SuspendedActive))) ||
         (plan.userspaceEndpointLease &&
          (!userspaceLeaseKey(*plan.userspaceEndpointLease) || plan.physicalHostRoute)) ||
         plan.underlayRoute || plan.lanGateway ||
@@ -108,8 +115,8 @@ template <typename T>
         plan.dnsServers.empty() ||
         plan.dnsServers.size() > MaximumWireGuardDnsServers ||
         plan.routes.empty() ||
-        plan.routes.size() > (plan.inverseMode ? MaximumWindowsInverseRoutes : plan.userspaceEndpointLease
-            ? MaximumWindowsUserspacePayloadRoutes : MaximumWireGuardAllowedNetworks) ||
+        plan.routes.size() > windowsWireGuardPayloadRouteLimit(
+            plan.inverseMode, plan.userspaceEndpointLease.has_value(), plan.routingBaseRouteCount) ||
         plan.mtu < 1280U || plan.mtu > 9000U || plan.endpoint.port == 0U ||
         !isValidWireGuardEndpointAddress(plan.endpoint.address)) {
         return false;
@@ -296,6 +303,23 @@ WindowsWireGuardNetworkPlan makeWindowsWireGuardProbeStandbyPlan(
     return plan;
 }
 
+void restrictWindowsWireGuardProbeFamilies(WindowsWireGuardNetworkPlan& plan,
+    const std::span<const WireGuardIpPrefix> admittedAddresses) noexcept
+{
+    const auto carries = [&](const WireGuardAddressFamily family) {
+        return std::ranges::any_of(admittedAddresses, [family](const auto& address) {
+            return address.address.family == family;
+        });
+    };
+    const bool ipv4 = carries(WireGuardAddressFamily::Ipv4);
+    const bool ipv6 = carries(WireGuardAddressFamily::Ipv6);
+    const auto excluded = [&](const auto& prefix) {
+        return prefix.address.family == WireGuardAddressFamily::Ipv4 ? !ipv4 : !ipv6;
+    };
+    std::erase_if(plan.interfaceAddresses, excluded);
+    std::erase_if(plan.routes, excluded);
+}
+
 namespace {
 void appendInversePrefix(std::vector<WireGuardIpPrefix>& prefixes, const WireGuardIpPrefix& prefix)
 {
@@ -339,6 +363,9 @@ std::vector<WireGuardIpPrefix> applicationCaptureRoutes(const std::vector<WireGu
 
 std::vector<WireGuardIpPrefix> retainedApplicationCaptureRoutes(const std::vector<WireGuardIpPrefix>& routes)
 {
+    const auto lan = wireGuardLanAllowedNetworks();
+    if (std::ranges::all_of(lan, [&routes](const auto& prefix) { return contains(routes, prefix); }))
+        return {lan.begin(), lan.end()};
     std::vector<WireGuardIpPrefix> capture;
     for (const auto& route : routes)
         if (route.prefixLength == 1U && (route.address.bytes[0] == 0U || route.address.bytes[0] == 128U) &&
@@ -355,6 +382,26 @@ bool inversePrefixContains(const WireGuardIpPrefix& prefix, const WireGuardIpAdd
             (0x80U >> (bit % 8U))) return false;
     return true;
 }
+
+// Keep the transport's exact destination out of Proxy routing. The existing
+// endpoint exception still restricts the outer protocol/port and interface.
+void removeRoutingHost(std::vector<WireGuardIpPrefix>& ranges, const WireGuardIpAddress& address)
+{
+    const auto hostLength = address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
+    for (std::size_t i = ranges.size(); i > 0U;) {
+        auto range = ranges[--i];
+        if (!inversePrefixContains(range, address)) continue;
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
+        while (range.prefixLength < hostLength) {
+            const auto bit = range.prefixLength++;
+            const auto mask = static_cast<std::uint8_t>(0x80U >> (bit % 8U));
+            auto sibling = range;
+            if (address.bytes[bit / 8U] & mask) range.address.bytes[bit / 8U] |= mask;
+            else sibling.address.bytes[bit / 8U] |= mask;
+            ranges.push_back(sibling);
+        }
+    }
+}
 }
 
 WindowsWireGuardNetworkPlan WindowsWireGuardNetworkPolicy::makePayloadPlan(
@@ -369,7 +416,8 @@ WindowsWireGuardNetworkPlan WindowsWireGuardNetworkPolicy::makePayloadPlan(
         // Capture both halves of every configured family. The engine makes
         // the per-flow site OR process decision; these are never user-selected
         // prefixes and must not become durable destination blocks.
-        plan.routes = applicationCaptureRoutes(plan.routes);
+        if (!wireGuardValidatedRoutesExcludeLan(plan.routes, plan.dnsServers))
+            plan.routes = applicationCaptureRoutes(plan.routes);
     } else plan.routes.clear();
     // Explicit selections also need their exact routes: a physical on-link
     // route can be more specific than capture halves. Keep the established
@@ -382,6 +430,15 @@ WindowsWireGuardNetworkPlan WindowsWireGuardNetworkPolicy::makePayloadPlan(
     }
     appendInverseDns(plan.routes, plan.dnsServers);
     return plan;
+}
+
+bool WindowsWireGuardNetworkPolicy::nativePayloadPolicySupported() const noexcept
+{
+    try {
+        return !splitTunnel_ || splitTunnel_->snapshot().applicationsMode == SplitTunnelMode::Off;
+    } catch (...) {
+        return false;
+    }
 }
 
 WindowsWireGuardNetworkPlan WindowsWireGuardNetworkPolicy::makeProbePayloadPlan(
@@ -484,7 +541,8 @@ WindowsWireGuardNetworkPolicy::activeInverseTunnel() const
     for (const auto& leg : legs_) {
         const bool excludedDomains = splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
             !splitTunnel_->snapshot().domains.empty();
-        if ((leg.record.plan.inverseMode || excludedDomains) && !leg.record.plan.lanOnly &&
+        if ((leg.record.plan.inverseMode || excludedDomains ||
+                (leg.routingRules && routingRules_ && routingRules_->needsDns())) && !leg.record.plan.lanOnly &&
             !leg.record.plan.endpointOnly && leg.record.committed &&
             !leg.recovered && !leg.cleanupRequired && !leg.replacementDebt && !leg.suspensionPending &&
             leg.record.plan.role == WindowsWireGuardNetworkPlanRole::Active)
@@ -493,6 +551,69 @@ WindowsWireGuardNetworkPolicy::activeInverseTunnel() const
         }
     }
     return std::nullopt;
+}
+
+std::optional<WindowsWireGuardNetworkPolicy::WindowsProfileDnsTunnelBinding>
+WindowsWireGuardNetworkPolicy::activeProfileDnsTunnel(const bool blockingEnabled, bool* const busy) const
+{
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (busy) {
+        *busy = !lock.try_lock();
+        if (*busy) return std::nullopt;
+    } else {
+        lock.lock();
+    }
+    if (!journalHealthy_ || anyRecoveredLocked()) return std::nullopt;
+    if (splitTunnel_) {
+        const auto policy = splitTunnel_->snapshot();
+        if (policy.mode != SplitTunnelMode::Off || policy.applicationsMode != SplitTunnelMode::Off)
+            return std::nullopt;
+    }
+    const Leg* active = nullptr;
+    for (const auto& leg : legs_) {
+        const auto& state = leg.record;
+        const auto& plan = state.plan;
+        if (plan.role != WindowsWireGuardNetworkPlanRole::Active || plan.endpointOnly ||
+            plan.lanOnly || plan.userspaceEndpointLease || plan.inverseMode || !state.committed ||
+            !state.dnsChanged || leg.cleanupRequired || leg.replacementDebt || leg.suspensionPending)
+            continue;
+        if (active) return std::nullopt;
+        active = &leg;
+    }
+    if (!active) return std::nullopt;
+    const ScopedPlanObservation familyObservation(*api_, active->record.interfaceLuid);
+    const auto tunnel = inverseBindingLocked(*active);
+    if (!tunnel) return std::nullopt;
+    const auto& plan = active->record.plan;
+    const auto base = active->routingRules && !active->routingBaseRoutes.empty()
+        ? std::span<const WireGuardIpPrefix>{active->routingBaseRoutes} : plan.baseRoutes();
+    WindowsProfileDnsTunnelBinding binding{
+        .interfaceLuid = tunnel->interfaceLuid,
+        .generation = active->diagnosticGeneration,
+        .dnsServers = tunnel->dnsServers,
+        .sourceAddresses = tunnel->sourceAddresses,
+        .lanAccess = !blockingEnabled || wireGuardValidatedRoutesExcludeLan(base, plan.dnsServers),
+        .lanTunnelRoutes = {base.begin(), base.end()},
+        .blockingEnabled = blockingEnabled,
+        .routingRulesActive = active->routingRules,
+        .routingRulesNeedDns = active->routingRules && routingRules_ && routingRules_->needsDns(),
+    };
+    if (active->routingRules) {
+        binding.lanDeniedRoutes = active->routingFilters.proxy;
+        for (const auto& rule : active->routingFilters.block)
+            if (!rule.fallback) binding.lanDeniedRoutes.push_back(rule.prefix);
+    }
+    for (const auto& leg : legs_) {
+        if (leg.record.plan.role == WindowsWireGuardNetworkPlanRole::UserspaceEndpoint ||
+            (leg.record.plan.lanOnly && leg.record.plan.endpointOnly)) continue;
+        const auto guid = leg.record.routeInterfaceGuid ? leg.record.routeInterfaceGuid
+                                                       : leg.inverseInterfaceGuid;
+        if (guid && !contains(binding.adapterGuids, *guid)) binding.adapterGuids.push_back(*guid);
+    }
+    const auto underlay = api_->selectPhysicalEndpointUnderlay(plan.endpoint, binding.adapterGuids);
+    if (underlay && underlay->interfaceLuid != binding.interfaceLuid)
+        binding.lanUnderlayLuid = underlay->interfaceLuid;
+    return binding;
 }
 
 std::optional<WindowsWireGuardNetworkPolicy::WindowsInverseTunnelBinding>
@@ -513,9 +634,11 @@ WindowsWireGuardNetworkPolicy::inverseBindingLocked(const Leg& leg) const
     if (!journalHealthy_ || anyRecoveredLocked() || !leg.inverseInterfaceGuid) return std::nullopt;
     const auto luid = leg.record.interfaceLuid;
     const auto& guid = *leg.inverseInterfaceGuid;
-    if (api_->ownedRouteInterfaceExists(luid, guid) != std::optional<bool>{true} ||
+    if ((leg.record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby &&
+            !standbyProbeActiveRoutesPreferredLocked(luid, leg.record.plan.routes)) ||
+        api_->ownedRouteInterfaceExists(luid, guid) != std::optional<bool>{true} ||
         (leg.record.plan.userspaceEndpointLease && !userspaceLeaseObservedLocked(leg)) ||
-        !api_->observe(luid, leg.record.plan) ||
+        !observePayloadLocked(leg) ||
         api_->ownedRouteInterfaceExists(luid, guid) != std::optional<bool>{true}) return std::nullopt;
     WindowsInverseTunnelBinding binding{luid, leg.record.plan.dnsServers};
     for (const auto& address : leg.record.plan.interfaceAddresses) binding.sourceAddresses.push_back(address.address);
@@ -568,13 +691,12 @@ bool WindowsWireGuardNetworkPolicy::synchronizeInversePolicyLocked(const std::ve
     for (const bool probePass : {false, true}) {
         for (auto& leg : legs_) {
             const bool probe = leg.record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby;
-            if ((policy.applicationsMode == SplitTunnelMode::Include && probe != probePass) ||
-                (policy.applicationsMode != SplitTunnelMode::Include && probePass) ||
-                !leg.record.plan.inverseMode || leg.recovered) continue;
+            if (probe != probePass || !leg.record.plan.inverseMode || leg.recovered) continue;
             auto routes = policy.applicationsMode == SplitTunnelMode::Include
                 ? retainedApplicationCaptureRoutes(leg.record.plan.routes) : std::vector<WireGuardIpPrefix>{};
             for (const auto& prefix : routeBase) appendInversePrefix(routes, prefix);
             appendInverseDns(routes, leg.record.plan.dnsServers);
+            for (const auto& prefix : leg.userspaceCaptureRoutes) appendInversePrefix(routes, prefix);
             if (leg.record.plan.endpointOnly) {
                 if (leg.cleanupRequired || leg.replacementDebt || routes.size() > MaximumWindowsInverseRoutes)
                     return false;
@@ -590,8 +712,16 @@ bool WindowsWireGuardNetworkPolicy::synchronizeInversePolicyLocked(const std::ve
             // Refresh active routes first, independently of leg insertion
             // order. Never let a DNS/probe ACK authorize a new exact standby
             // route unless that same prefix still prefers the active tunnel.
-            if (probe && policy.applicationsMode == SplitTunnelMode::Include &&
-                !applicationProbeActiveRoutesPreferredLocked(leg.record.interfaceLuid, routes)) return false;
+            if (probe) {
+                // Suspension ends the reserve's probe authority until commit.
+                // Retain only the isolated rows already present for rollback.
+                if (hasSuspendedActive(leg.record.interfaceLuid)) continue;
+                auto probePlan = leg.record.plan;
+                probePlan.routes = std::move(routes);
+                restrictWindowsWireGuardProbeFamilies(probePlan, leg.record.plan.interfaceAddresses);
+                routes = std::move(probePlan.routes);
+                if (!standbyProbeActiveRoutesPreferredLocked(leg.record.interfaceLuid, routes)) return false;
+            }
             if (!refreshInverseRoutesLocked(leg, routes)) return false;
         }
     }
@@ -602,13 +732,17 @@ bool WindowsWireGuardNetworkPolicy::synchronizeInversePolicyLocked(const std::ve
 }
 
 bool WindowsWireGuardNetworkPolicy::refreshInverseRoutesLocked(Leg& leg,
-    const std::vector<WireGuardIpPrefix>& desired)
+    const std::vector<WireGuardIpPrefix>& desired, const bool verify)
 {
     const WindowsRouteDiagnosticScope routeScope(WindowsRouteReason::InverseRefresh,
         leg.diagnosticGeneration, 0U, true);
-    if (leg.cleanupRequired || leg.replacementDebt || desired.size() > MaximumWindowsInverseRoutes) return false;
+    const auto baseRouteCount = leg.routingRules
+        ? static_cast<std::uint8_t>(leg.routingBaseRoutes.size()) : std::uint8_t{0U};
+    const auto routeLimit = windowsWireGuardPayloadRouteLimit(
+        leg.record.plan.inverseMode, leg.record.plan.userspaceEndpointLease.has_value(), baseRouteCount);
+    if (leg.cleanupRequired || leg.replacementDebt || desired.size() > routeLimit) return false;
     if (leg.record.plan.routes == desired && leg.record.routesAdded == desired) {
-        if (api_->observe(leg.record.interfaceLuid, leg.record.plan)) return true;
+        if (!verify || observePayloadLocked(leg)) return true;
         leg.cleanupRequired = true;
         return false;
     }
@@ -616,7 +750,8 @@ bool WindowsWireGuardNetworkPolicy::refreshInverseRoutesLocked(Leg& leg,
     next.committed = false;
     next.plan.routes = next.routesAdded;
     for (const auto& prefix : desired) appendInversePrefix(next.plan.routes, prefix);
-    if (next.plan.routes.size() > MaximumWindowsInverseRoutes || !persistNext(leg, std::move(next))) return false;
+    next.plan.routingBaseRouteCount = baseRouteCount;
+    if (next.plan.routes.size() > routeLimit || !persistNext(leg, std::move(next))) return false;
     for (const auto& prefix : desired)
         if (!contains(leg.record.routesAdded, prefix) && !addPayloadRouteLocked(leg, prefix)) return false;
     for (std::size_t i = leg.record.routesAdded.size(); i > 0U;) {
@@ -645,10 +780,29 @@ bool WindowsWireGuardNetworkPolicy::refreshInverseRoutesLocked(Leg& leg,
         next.routeCreationReceipts = std::move(reordered);
     }
     next.plan.routes = desired; next.routesAdded = desired; next.committed = true;
+    if (desired.size() == baseRouteCount) next.plan.routingBaseRouteCount = 0U;
     if (!persistNext(leg, std::move(next))) return false;
-    if (api_->observe(leg.record.interfaceLuid, leg.record.plan)) return true;
+    if (!verify || observePayloadLocked(leg)) return true;
     leg.cleanupRequired = true;
     return false;
+}
+
+bool windowsWireGuardRoutingRuleRoutesValid(const WindowsWireGuardNetworkPlan& plan) noexcept
+{
+    if (!plan.routingBaseRouteCount) return true;
+    if (plan.role != WindowsWireGuardNetworkPlanRole::Active || plan.endpointOnly ||
+        plan.lanOnly || plan.inverseMode || plan.userspaceEndpointLease ||
+        plan.routingBaseRouteCount > MaximumWireGuardAllowedNetworks ||
+        plan.routingBaseRouteCount > plan.routes.size() ||
+        plan.routes.size() > windowsWireGuardPayloadRouteLimit(false, false, plan.routingBaseRouteCount)) return false;
+    const auto base = plan.baseRoutes();
+    const auto learned = std::span(plan.routes).subspan(base.size());
+    return std::ranges::all_of(learned, [&](const auto& host) {
+        return host.prefixLength == (host.address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U) &&
+            std::ranges::any_of(base, [&](const auto& allowed) {
+                return windowsWireGuardRoutingPrefixContains(allowed, host.address);
+            });
+    });
 }
 
 bool isValidWindowsWireGuardNetworkJournalRecord(
@@ -896,6 +1050,19 @@ bool WindowsWireGuardNetworkPolicy::lanEndpointSelectedLocked(const WireGuardIpA
 bool WindowsWireGuardNetworkPolicy::installPayloadGuardLocked(Leg& leg)
 {
     const auto& plan = leg.record.plan;
+    // Preparing or retiring a native transport must leave the active traffic
+    // selectors alone. During suspension the old routing-rule block stays on
+    // its WFP leg until the replacement commits and the old leg is released.
+    if (plan.endpointOnly && !plan.userspaceEndpointLease)
+        return api_->installEndpointOnlyLeakGuard(leg.record.interfaceLuid, plan.endpoint, plan.endpointTcp);
+    const bool rules = !plan.lanOnly && !plan.userspaceEndpointLease && routingRules_;
+    if (rules) {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::erase_if(routingAnswers_, [now](const auto& answer) { return answer.expires <= now; }))
+            routingHosts_ = projectRoutingAnswersLocked(*routingRules_, routingAnswers_);
+    }
+    if (!rules && !plan.lanOnly && !plan.userspaceEndpointLease && splitTunnel_ &&
+        splitTunnel_->snapshot().routingRulesEnabled) return false;
     if (!plan.inverseMode && splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
         !splitTunnel_->snapshot().domains.empty()) {
         if (!leg.inverseInterfaceGuid) leg.inverseInterfaceGuid = api_->routeInterfaceGuid(leg.record.interfaceLuid);
@@ -930,15 +1097,41 @@ bool WindowsWireGuardNetworkPolicy::installPayloadGuardLocked(Leg& leg)
         if (inverseRoutingPublisher_ && !inverseRoutingPublisher_(routing)) return false;
         if (!api_->setInversePolicy(true, protectedRoutes)) return false;
     }
-    if (plan.role == WindowsWireGuardNetworkPlanRole::Active && !plan.lanOnly &&
-        !api_->setDirectLanChoice(wireGuardValidatedRoutesExcludeLan(plan.routes, plan.dnsServers)
-            ? std::optional<WireGuardEndpoint>{plan.endpoint} : std::nullopt)) return false;
-    if (plan.userspaceEndpointLease) {
-        return api_->installUserspaceLeakGuard(leg.record.interfaceLuid, plan.endpoint, plan.endpointOnly);
+    if (plan.role == WindowsWireGuardNetworkPlanRole::Active && !plan.lanOnly) {
+        if (!plan.userspaceEndpointLease && !leg.inverseInterfaceGuid)
+            leg.inverseInterfaceGuid = leg.record.routeInterfaceGuid ? leg.record.routeInterfaceGuid
+                : api_->routeInterfaceGuid(leg.record.interfaceLuid);
+        auto lanBaseline = plan.routes;
+        for (const auto& prefix : leg.userspaceCaptureRoutes) std::erase(lanBaseline, prefix);
+        if (!api_->setDirectLanChoice(wireGuardValidatedRoutesExcludeLan(lanBaseline, plan.dnsServers)
+                ? std::optional<WireGuardEndpoint>{plan.endpoint} : std::nullopt)) return false;
     }
-    return plan.endpointOnly
-        ? api_->installEndpointOnlyLeakGuard(leg.record.interfaceLuid, plan.endpoint, plan.endpointTcp)
-        : api_->installLeakGuard(leg.record.interfaceLuid, plan.endpoint);
+    if (plan.userspaceEndpointLease) {
+        return api_->installUserspaceLeakGuard(leg.record.interfaceLuid, plan.endpoint, plan.endpointOnly) &&
+            api_->configureSessionIpv6Protection(leg.record.interfaceLuid, plan);
+    }
+    const auto luid = leg.record.interfaceLuid;
+    const bool installed = plan.endpointOnly
+        ? api_->installEndpointOnlyLeakGuard(luid, plan.endpoint, plan.endpointTcp)
+        : api_->installLeakGuard(luid, plan.endpoint, plan.endpointTcp) &&
+            api_->configureSessionIpv6Protection(luid, plan);
+    if (!installed || !rules) return installed;
+    if (!leg.inverseInterfaceGuid) leg.inverseInterfaceGuid = api_->routeInterfaceGuid(luid);
+    if (!leg.inverseInterfaceGuid || api_->ownedRouteInterfaceExists(luid, *leg.inverseInterfaceGuid) !=
+            std::optional<bool>{true}) return false;
+    leg.routingRules = true;
+    leg.routingBaseRoutes = plan.routes;
+    RoutingFilters filters;
+    if (!routingFiltersLocked(leg, *routingRules_, routingHosts_, filters.proxy, filters.block) ||
+        !setRoutingFiltersLocked(leg, filters, true)) return false;
+    leg.routingFilters = std::move(filters);
+    return true;
+}
+
+bool WindowsWireGuardNetworkPolicy::observePayloadLocked(const Leg& leg, const bool staged) const
+{
+    return staged ? api_->observeStagedRoutingPayload(leg.record.interfaceLuid, leg.record.plan)
+                  : api_->observe(leg.record.interfaceLuid, leg.record.plan);
 }
 
 std::vector<std::uint64_t> WindowsWireGuardNetworkPolicy::userspaceEndpointLeaseInterfaceLuids(
@@ -1048,7 +1241,9 @@ bool WindowsWireGuardNetworkPolicy::prepareUserspaceStandby(
         if (!installPayloadGuardLocked(leg)) {
             leg.cleanupRequired = true; return refused(7U);
         }
-        if (!api_->observeUserspaceLeakGuard(interfaceLuid, leg.record.plan.endpoint, true)) {
+        if (!(applicationBoundXrayLease(endpointLeaseLuid, leg.record.plan.endpointTcp)
+                ? api_->observe(interfaceLuid, leg.record.plan)
+                : api_->observeUserspaceLeakGuard(interfaceLuid, leg.record.plan.endpoint, true))) {
             leg.cleanupRequired = true; return refused(8U);
         }
         if (!userspaceLeaseObservedLocked(leg)) {
@@ -1153,6 +1348,52 @@ bool WindowsWireGuardNetworkPolicy::prepareStandby(
     const WireGuardConfiguration& configuration,
     const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids)
 {
+    return prepareStandbyInternal(interfaceLuid, configuration, excludedAdapterGuids, false);
+}
+
+bool WindowsWireGuardNetworkPolicy::prepareOwnedStandby(const std::uint64_t interfaceLuid,
+    const WireGuardConfiguration& configuration,
+    const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids)
+{
+    if (api_->supportsStandbyProbeGuard()) {
+        bool managed = false;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (findLeg(interfaceLuid)) return false;
+            managed = contains(managedEndpointLuids_, interfaceLuid);
+        }
+        if (prepareProbeStandby(interfaceLuid, configuration, excludedAdapterGuids)) return true;
+        // Preserve authenticated transport-only standby if probe isolation or
+        // the losing route cannot be installed. Never mask cleanup debt.
+        if (!release(interfaceLuid) || (managed &&
+                !registerAgentManagedEndpoint(interfaceLuid, configuration.peer.endpoint))) return false;
+    }
+    return prepareStandbyInternal(interfaceLuid, configuration, excludedAdapterGuids, true);
+}
+
+bool WindowsWireGuardNetworkPolicy::retireStandbyProbePayload(const std::uint64_t interfaceLuid,
+    const WireGuardConfiguration& configuration,
+    const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids)
+{
+    try {
+        {
+            const std::scoped_lock lock(mutex_);
+            auto* leg = findLeg(interfaceLuid);
+            if (!journalHealthy_ || anyRecoveredLocked() || !leg ||
+                leg->record.plan.role != WindowsWireGuardNetworkPlanRole::ProbeStandby ||
+                leg->record.plan.endpoint != configuration.peer.endpoint) return false;
+            const bool managed = contains(managedEndpointLuids_, interfaceLuid);
+            if (!releaseLocked(*leg) || (managed &&
+                    !registerManagedEndpointLocked(interfaceLuid, configuration.peer.endpoint))) return false;
+        }
+        return prepareStandbyInternal(interfaceLuid, configuration, excludedAdapterGuids, true);
+    } catch (...) { return false; }
+}
+
+bool WindowsWireGuardNetworkPolicy::prepareStandbyInternal(const std::uint64_t interfaceLuid,
+    const WireGuardConfiguration& configuration,
+    const std::vector<std::array<std::uint8_t, 16U>>& excludedAdapterGuids, const bool exactOwnership)
+{
     try {
         auto plan = makePayloadPlan(configuration);
         plan.endpointOnly = true;
@@ -1175,7 +1416,7 @@ bool WindowsWireGuardNetworkPolicy::prepareStandby(
             .plan = std::move(plan), .snapshot = std::move(*snapshot)}});
         Leg& leg = legs_.back();
         leg.record.addressesAdded.reserve(leg.record.plan.interfaceAddresses.size());
-        if (contains(managedEndpointLuids_, interfaceLuid)) {
+        if (exactOwnership || contains(managedEndpointLuids_, interfaceLuid)) {
             leg.record.routeCreationReceipts.emplace();
             leg.record.routeInterfaceGuid = api_->routeInterfaceGuid(interfaceLuid);
             if (!leg.record.routeInterfaceGuid) { legs_.pop_back(); return managedAwgPolicyFailure(3010U); }
@@ -1184,7 +1425,11 @@ bool WindowsWireGuardNetworkPolicy::prepareStandby(
 
         leg.record.guardInstalled = true;
         if (!persistCurrent(leg)) { leg.record.guardInstalled = false; return managedAwgPolicyFailure(3012U); }
-        if (!installPayloadGuardLocked(leg)) {
+        const bool installed = exactOwnership
+            ? api_->installStandbyTransportGuard(interfaceLuid, leg.record.plan.endpoint,
+                leg.record.plan.physicalHostRoute->interfaceLuid)
+            : installPayloadGuardLocked(leg);
+        if (!installed) {
             leg.cleanupRequired = true; return managedAwgPolicyFailure(3013U);
         }
         if (!addPhysicalRouteLocked(leg)) return managedAwgPolicyFailure(3014U);
@@ -1198,7 +1443,7 @@ bool WindowsWireGuardNetworkPolicy::prepareStandby(
     } catch (...) { return managedAwgPolicyFailure(3016U); }
 }
 
-bool WindowsWireGuardNetworkPolicy::applicationProbeActiveRoutesPreferredLocked(
+bool WindowsWireGuardNetworkPolicy::standbyProbeActiveRoutesPreferredLocked(
     const std::uint64_t probeLuid, const std::vector<WireGuardIpPrefix>& routes) const
 {
     return std::ranges::any_of(legs_, [&](const auto& active) {
@@ -1208,7 +1453,7 @@ bool WindowsWireGuardNetworkPolicy::applicationProbeActiveRoutesPreferredLocked(
             !active.record.plan.endpointOnly && active.record.committed && prepared(active) &&
             std::ranges::all_of(routes, [&](const auto& route) {
                 return contains(active.record.plan.routes, route) && contains(active.record.routesAdded, route);
-            }) && api_->observe(active.record.interfaceLuid, active.record.plan) &&
+            }) && observePayloadLocked(active) &&
             api_->standbyProbeActiveRoutesPreferred(active.record.interfaceLuid, probeLuid, routes);
     });
 }
@@ -1224,12 +1469,21 @@ bool WindowsWireGuardNetworkPolicy::prepareProbeStandby(
         std::scoped_lock lock(mutex_);
         if (!journalHealthy_ || anyRecoveredLocked() || findLeg(interfaceLuid) ||
             legs_.size() >= MaximumWindowsWireGuardNetworkLegs) return managedAwgPolicyFailure(3018U);
-        if (plan.inverseMode && splitTunnel_ &&
-            splitTunnel_->snapshot().applicationsMode == SplitTunnelMode::Include) {
-            if (!applicationProbeActiveRoutesPreferredLocked(interfaceLuid, plan.routes)) return managedAwgPolicyFailure(3019U);
-        }
-        for (const auto& route : plan.routes)
-            if (!api_->standbyProbeRouteSafe(interfaceLuid, route.address.family)) return managedAwgPolicyFailure(3020U);
+        const auto safeFamily = [&](const WireGuardAddressFamily family) {
+            return std::ranges::any_of(plan.routes, [family](const auto& route) {
+                return route.address.family == family;
+            }) && api_->standbyProbeRouteSafe(interfaceLuid, family);
+        };
+        const bool ipv4 = safeFamily(WireGuardAddressFamily::Ipv4);
+        const bool ipv6 = safeFamily(WireGuardAddressFamily::Ipv6);
+        auto admittedAddresses = plan.interfaceAddresses;
+        std::erase_if(admittedAddresses, [&](const auto& address) {
+            return address.address.family == WireGuardAddressFamily::Ipv4 ? !ipv4 : !ipv6;
+        });
+        restrictWindowsWireGuardProbeFamilies(plan, admittedAddresses);
+        if (!planIsBounded(plan)) return managedAwgPolicyFailure(3020U);
+        if (plan.inverseMode && !standbyProbeActiveRoutesPreferredLocked(interfaceLuid, plan.routes))
+            return managedAwgPolicyFailure(3019U);
         auto snapshot = api_->capture(interfaceLuid);
         const auto guid = api_->routeInterfaceGuid(interfaceLuid);
         if (!snapshot || !guid) return managedAwgPolicyFailure(3021U);
@@ -1237,6 +1491,7 @@ bool WindowsWireGuardNetworkPolicy::prepareProbeStandby(
             .snapshot = std::move(*snapshot)}};
         fresh.record.routeCreationReceipts.emplace();
         fresh.record.routeInterfaceGuid = guid;
+        if (fresh.record.plan.inverseMode) fresh.inverseInterfaceGuid = guid;
         fresh.record.addressesAdded.reserve(fresh.record.plan.interfaceAddresses.size());
         legs_.reserve(MaximumWindowsWireGuardNetworkLegs);
         legs_.push_back(std::move(fresh));
@@ -1244,7 +1499,9 @@ bool WindowsWireGuardNetworkPolicy::prepareProbeStandby(
         if (!persistCurrent(leg)) { legs_.pop_back(); return managedAwgPolicyFailure(3022U); }
         leg.record.guardInstalled = true;
         if (!persistCurrent(leg)) { leg.record.guardInstalled = false; return managedAwgPolicyFailure(3023U); }
-        if (!installPayloadGuardLocked(leg) || !addPhysicalRouteLocked(leg) ||
+        if (!api_->installStandbyProbeGuard(interfaceLuid, leg.record.plan.endpoint,
+                leg.record.plan.physicalHostRoute->interfaceLuid, leg.record.plan.dnsServers) ||
+            !addPhysicalRouteLocked(leg) ||
             !applyInterfaceConfigurationLocked(leg, false)) {
             leg.cleanupRequired = true; return managedAwgPolicyFailure(3024U);
         }
@@ -1252,7 +1509,7 @@ bool WindowsWireGuardNetworkPolicy::prepareProbeStandby(
         for (const auto& route : probeRoutes)
             if (!addPayloadRouteLocked(leg, route)) return managedAwgPolicyFailure(3025U);
         // DNS is deliberately not published to the system resolver. The
-        // independent probe supplies these signed servers to DnsQueryEx.
+        // independent probe supplies these signed servers to its bound resolver.
         // The WG adapter is still Down here. Its stack-owned address state
         // can be Deprecated despite the requested Preferred state and
         // infinite lifetimes. Preparation must not claim readiness before
@@ -1261,6 +1518,7 @@ bool WindowsWireGuardNetworkPolicy::prepareProbeStandby(
         // and losing-default proofs on both sides of the guarded writes.
         if (api_->ownedRouteInterfaceExists(interfaceLuid, *guid) != std::optional<bool>{true} ||
             !api_->observePhysicalEndpointRoute(*leg.record.plan.physicalHostRoute) ||
+            (leg.record.plan.inverseMode && !standbyProbeActiveRoutesPreferredLocked(interfaceLuid, probeRoutes)) ||
             std::ranges::any_of(probeRoutes, [&](const auto& route) {
                 return !api_->standbyProbeRouteSafe(interfaceLuid, route.address.family);
             })) {
@@ -1301,19 +1559,13 @@ bool WindowsWireGuardNetworkPolicy::promoteStandbyInternal(
     try {
         auto activePlan = makePayloadPlan(configuration);
         std::scoped_lock lock(mutex_);
+        if (api_->routingRulesPublicationStopped()) return false;
         Leg* found = findLeg(interfaceLuid);
         if (!journalHealthy_ || anyRecoveredLocked() || found == nullptr ||
             found->cleanupRequired ||
             (found->record.plan.role != WindowsWireGuardNetworkPlanRole::Standby &&
              found->record.plan.role != WindowsWireGuardNetworkPlanRole::ProbeStandby) ||
             !prepared(*found) ||
-            found->record.plan.endpoint != activePlan.endpoint ||
-            found->record.plan.interfaceAddresses != (found->record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby
-                ? makeProbePayloadPlan(configuration).interfaceAddresses : activePlan.interfaceAddresses) ||
-            found->record.plan.dnsServers != activePlan.dnsServers ||
-            found->record.plan.routes != (found->record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby
-                ? makeProbePayloadPlan(configuration).routes : activePlan.routes) ||
-            found->record.plan.mtu != activePlan.mtu ||
             (adoptExistingAddresses && !found->record.plan.userspaceEndpointLease) ||
             (found->record.plan.userspaceEndpointLease
                 ? !userspaceLeaseObservedLocked(*found)
@@ -1321,15 +1573,24 @@ bool WindowsWireGuardNetworkPolicy::promoteStandbyInternal(
             return failed(0U);
         }
         Leg& leg = *found;
+        const auto& standbyPlan = leg.record.plan;
+        const bool diagnosticPayload = standbyPlan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby;
+        const bool suspendedActive = diagnosticPayload && hasSuspendedActive(interfaceLuid);
+        auto expected = diagnosticPayload ? makeProbePayloadPlan(configuration) : activePlan;
+        if (diagnosticPayload) restrictWindowsWireGuardProbeFamilies(expected, standbyPlan.interfaceAddresses);
+        // Learned inverse selectors can change after the old payload retires.
+        // The isolated rows remain frozen; the full new active plan is used at commit.
+        if (standbyPlan.endpoint != expected.endpoint || standbyPlan.interfaceAddresses != expected.interfaceAddresses ||
+            standbyPlan.dnsServers != expected.dnsServers || standbyPlan.mtu != expected.mtu ||
+            standbyPlan.inverseMode != expected.inverseMode ||
+            (!(suspendedActive && standbyPlan.inverseMode) && standbyPlan.routes != expected.routes)) return failed(0U);
         activePlan.physicalHostRoute = leg.record.plan.physicalHostRoute;
         activePlan.userspaceEndpointLease = leg.record.plan.userspaceEndpointLease;
         activePlan.endpointTcp = leg.record.plan.endpointTcp;
-        const bool diagnosticPayload = leg.record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby;
-        const bool activeSuspended = std::ranges::any_of(legs_, [&](const Leg& active) {
-            return active.record.interfaceLuid != interfaceLuid && !active.cleanupRequired && !active.replacementDebt &&
-                active.record.plan.role == WindowsWireGuardNetworkPlanRole::SuspendedActive && prepared(active);
-        });
-        if (diagnosticPayload && (!activeSuspended || !leg.record.routeInterfaceGuid ||
+        const bool stageBeforeGrant = leg.record.plan.userspaceEndpointLease
+            ? applicationBoundXrayLease(*leg.record.plan.userspaceEndpointLease, leg.record.plan.endpointTcp)
+            : leg.record.routeCreationReceipts.has_value();
+        if (diagnosticPayload && (!suspendedActive || !leg.record.routeInterfaceGuid ||
             !api_->observePromotingStandbyProbe(interfaceLuid, leg.record.plan, *leg.record.routeInterfaceGuid) ||
             !rollbackLocked(leg, WindowsRouteReason::PromoteProbe) || !removeInterfaceConfigurationLocked(leg, false))) {
             leg.cleanupRequired = true; return failed(11U);
@@ -1339,7 +1600,7 @@ bool WindowsWireGuardNetworkPolicy::promoteStandbyInternal(
         if (!persistNext(leg, std::move(next))) {
             return failed(1U);
         }
-        if (!installPayloadGuardLocked(leg)) {
+        if (!stageBeforeGrant && !installPayloadGuardLocked(leg)) {
             leg.cleanupRequired = true; return failed(2U);
         }
         if (diagnosticPayload && !addPhysicalRouteLocked(leg)) return failed(12U);
@@ -1349,6 +1610,14 @@ bool WindowsWireGuardNetworkPolicy::promoteStandbyInternal(
         const auto payloadRoutes = leg.record.plan.routes;
         for (const auto& route : payloadRoutes) {
             if (!addPayloadRouteLocked(leg, route)) return failed(5U);
+        }
+        // A reserve source address must never match an active WFP permit
+        // while its destinations can still select the underlay.
+        if (stageBeforeGrant && !installPayloadGuardLocked(leg)) {
+            leg.cleanupRequired = true; return failed(2U);
+        }
+        if (diagnosticPayload && !api_->removeStandbyProbeGuard(interfaceLuid)) {
+            leg.cleanupRequired = true; return failed(13U);
         }
         if (!leg.record.plan.inverseMode) {
             leg.record.dnsChanged = true;
@@ -1364,10 +1633,21 @@ bool WindowsWireGuardNetworkPolicy::promoteStandbyInternal(
         const bool bypassAcquired = applyBypassLocked(interfaceLuid);
         const bool domainBypassRequired = splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
             !splitTunnel_->snapshot().domains.empty();
-        if ((!bypassAcquired && domainBypassRequired) || (leg.record.plan.userspaceEndpointLease && (!bypassAcquired ||
-            !userspaceLeaseObservedLocked(leg) || !api_->observe(interfaceLuid, leg.record.plan)))) {
+        if ((!bypassAcquired && (domainBypassRequired || leg.routingRules)) || (leg.record.plan.userspaceEndpointLease && (!bypassAcquired ||
+            !userspaceLeaseObservedLocked(leg) || !observePayloadLocked(leg)))) {
             (void)releaseBypassLocked(interfaceLuid);
             leg.cleanupRequired = true; return failed(9U);
+        }
+        for (auto& prior : legs_) {
+            if (&prior == &leg || !prior.routingRules ||
+                prior.record.plan.role != WindowsWireGuardNetworkPlanRole::SuspendedActive) continue;
+            // Keep the old restrictive rules through the handover gap.
+            // Retire them once the new payload is verified, even if removal
+            // of the old endpoint-only adapter is deferred.
+            if (!setRoutingFiltersLocked(prior, {}, false)) return failed(14U);
+            prior.routingRules = false;
+            prior.routingBaseRoutes.clear();
+            prior.routingFilters = {};
         }
         return true;
     } catch (...) { return failed(10U); }
@@ -1386,12 +1666,21 @@ bool WindowsWireGuardNetworkPolicy::suspendActive(
             return false;
         }
         found->suspensionPending = true;
+        const auto& oldPlan = found->record.plan;
+        const bool endpointGuardInstalled = oldPlan.userspaceEndpointLease
+            ? api_->installUserspaceLeakGuard(interfaceLuid, oldPlan.endpoint, true)
+            : api_->installEndpointOnlyLeakGuard(interfaceLuid, oldPlan.endpoint, oldPlan.endpointTcp);
+        if (!endpointGuardInstalled) return false;
         if (!rollbackLocked(*found, WindowsRouteReason::SuspendActive) ||
             !removeInterfaceConfigurationLocked(
                 *found, interfaceVanishedLocked(interfaceLuid))) {
             return false;
         }
         auto next = found->record;
+        if (next.plan.routingBaseRouteCount) {
+            next.plan.routes.resize(next.plan.routingBaseRouteCount);
+            next.plan.routingBaseRouteCount = 0U;
+        }
         next.plan.endpointOnly = true;
         next.plan.role = WindowsWireGuardNetworkPlanRole::SuspendedActive;
         // The host route belongs to the immutable journal generation even
@@ -1400,8 +1689,7 @@ bool WindowsWireGuardNetworkPolicy::suspendActive(
         if (!persistNext(*found, std::move(next))) {
             return false;
         }
-        if (!installPayloadGuardLocked(*found) ||
-            !(found->record.plan.userspaceEndpointLease
+        if (!(found->record.plan.userspaceEndpointLease
                 ? userspaceLeaseObservedLocked(*found) &&
                     api_->observeUserspaceLeakGuard(interfaceLuid, found->record.plan.endpoint, true)
                 : api_->observeEndpointOnlyLeakGuard(interfaceLuid, found->record.plan.endpoint))) {
@@ -1420,6 +1708,9 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
         auto activePlan = makePayloadPlan(configuration);
         std::scoped_lock lock(mutex_);
         Leg* found = findLeg(interfaceLuid);
+        if (found && found->record.plan.userspaceEndpointLease) {
+            for (const auto& prefix : found->userspaceCaptureRoutes) appendInversePrefix(activePlan.routes, prefix);
+        }
         if (!journalHealthy_ || anyRecoveredLocked() || found == nullptr ||
             (!found->suspensionPending &&
              found->record.plan.role != WindowsWireGuardNetworkPlanRole::SuspendedActive) ||
@@ -1428,7 +1719,7 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
             found->record.plan.endpoint != activePlan.endpoint ||
             found->record.plan.interfaceAddresses != activePlan.interfaceAddresses ||
             found->record.plan.dnsServers != activePlan.dnsServers ||
-            found->record.plan.routes != activePlan.routes ||
+            !std::ranges::equal(found->record.plan.baseRoutes(), activePlan.routes) ||
             found->record.plan.mtu != activePlan.mtu ||
             (found->record.plan.userspaceEndpointLease && !userspaceLeaseObservedLocked(*found))) {
             return false;
@@ -1443,6 +1734,10 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
             return false;
         }
         auto suspended = found->record;
+        if (suspended.plan.routingBaseRouteCount) {
+            suspended.plan.routes.resize(suspended.plan.routingBaseRouteCount);
+            suspended.plan.routingBaseRouteCount = 0U;
+        }
         suspended.plan.endpointOnly = true;
         suspended.plan.role = WindowsWireGuardNetworkPlanRole::SuspendedActive;
         if (!persistNext(*found, std::move(suspended))) {
@@ -1457,7 +1752,9 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
         if (!persistNext(*found, std::move(next))) {
             return false;
         }
-        if (!installPayloadGuardLocked(*found)) {
+        const bool stageBeforeGrant = found->record.plan.userspaceEndpointLease &&
+            applicationBoundXrayLease(*found->record.plan.userspaceEndpointLease, found->record.plan.endpointTcp);
+        if (!stageBeforeGrant && !installPayloadGuardLocked(*found)) {
             found->cleanupRequired = true; return false;
         }
         if (found->record.plan.physicalHostRoute) {
@@ -1475,6 +1772,9 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
         for (const auto& route : payloadRoutes) {
             if (!addPayloadRouteLocked(*found, route)) return false;
         }
+        if (stageBeforeGrant && !installPayloadGuardLocked(*found)) {
+            found->cleanupRequired = true; return false;
+        }
         found->record.dnsChanged = !found->record.plan.inverseMode;
         if (!persistCurrent(*found)) { found->record.dnsChanged = false; return false; }
         if (!found->record.plan.inverseMode && !api_->setDns(interfaceLuid, found->record.plan.dnsServers)) {
@@ -1487,9 +1787,9 @@ bool WindowsWireGuardNetworkPolicy::resumeActive(
         const bool bypassAcquired = applyBypassLocked(interfaceLuid);
         const bool domainBypassRequired = splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
             !splitTunnel_->snapshot().domains.empty();
-        if ((!bypassAcquired && domainBypassRequired) || (found->record.plan.userspaceEndpointLease &&
+        if ((!bypassAcquired && (domainBypassRequired || found->routingRules)) || (found->record.plan.userspaceEndpointLease &&
                 (!bypassAcquired || !userspaceLeaseObservedLocked(*found))) ||
-            !api_->observe(interfaceLuid, found->record.plan)) {
+            !observePayloadLocked(*found)) {
             (void)releaseBypassLocked(interfaceLuid);
             found->cleanupRequired = true;
             return false;
@@ -1512,16 +1812,19 @@ bool WindowsWireGuardNetworkPolicy::observeStandby(
             leg ? leg->diagnosticGeneration : 0U, 0U, true);
         if (leg && leg->record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby) {
             auto expected = makeProbePayloadPlan(configuration);
+            const bool suspendedActive = hasSuspendedActive(interfaceLuid);
             expected.physicalHostRoute = leg->record.plan.physicalHostRoute;
+            restrictWindowsWireGuardProbeFamilies(expected, leg->record.plan.interfaceAddresses);
+            if (suspendedActive && expected.inverseMode) expected.routes = leg->record.plan.routes;
             if (!journalHealthy_ || anyRecoveredLocked() || leg->cleanupRequired ||
                 leg->record.plan != expected || !prepared(*leg)) return false;
-            if (expected.inverseMode && splitTunnel_ &&
-                splitTunnel_->snapshot().applicationsMode == SplitTunnelMode::Include &&
-                !applicationProbeActiveRoutesPreferredLocked(interfaceLuid, expected.routes)) return false;
+            if (suspendedActive) return leg->record.routeInterfaceGuid &&
+                api_->observePromotingStandbyProbe(interfaceLuid, expected, *leg->record.routeInterfaceGuid);
+            if (expected.inverseMode && !standbyProbeActiveRoutesPreferredLocked(interfaceLuid, expected.routes)) return false;
             return api_->observe(interfaceLuid, expected);
         }
         return journalHealthy_ && !anyRecoveredLocked() && leg != nullptr &&
-            !leg->cleanupRequired &&
+            !leg->cleanupRequired && prepared(*leg) &&
             leg->record.plan.role == WindowsWireGuardNetworkPlanRole::Standby &&
             leg->record.plan.endpointOnly &&
             leg->record.plan.endpoint == plan.endpoint &&
@@ -1533,9 +1836,9 @@ bool WindowsWireGuardNetworkPolicy::observeStandby(
             (leg->record.plan.userspaceEndpointLease
                 ? userspaceLeaseObservedLocked(*leg) &&
                     api_->observeUserspaceLeakGuard(interfaceLuid, leg->record.plan.endpoint, true)
-                : leg->record.physicalHostRouteAdded &&
-                    api_->observeEndpointOnlyLeakGuard(interfaceLuid, leg->record.plan.endpoint) &&
-                    api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute));
+                : api_->observeEndpointOnlyLeakGuard(interfaceLuid, leg->record.plan.endpoint) &&
+                    api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute) &&
+                    (!leg->record.routeCreationReceipts || api_->observe(interfaceLuid, leg->record.plan)));
     } catch (...) { return false; }
 }
 
@@ -1544,6 +1847,12 @@ bool WindowsWireGuardNetworkPolicy::prepareAdoptingAddresses(
     const WireGuardConfiguration& configuration)
 {
     return prepareInternal(interfaceLuid, configuration, true);
+}
+
+bool WindowsWireGuardNetworkPolicy::prepareAdoptingAddresses(const std::uint64_t interfaceLuid,
+    const WireGuardConfiguration& configuration, const bool endpointTcp)
+{
+    return prepareInternal(interfaceLuid, configuration, true, false, endpointTcp);
 }
 
 bool WindowsWireGuardNetworkPolicy::prepareLanAdoptingAddresses(
@@ -1697,7 +2006,8 @@ bool WindowsWireGuardNetworkPolicy::prepareInternal(
                 state.guardInstalled = false;
                 return managedAwgPolicyFailure(3036U);
             }
-            if (!(state.plan.lanOnly ? api_->installLanLeakGuard(interfaceLuid, state.plan)
+            if (!(state.plan.lanOnly ? api_->installLanLeakGuard(interfaceLuid, state.plan) &&
+                        api_->configureSessionIpv6Protection(interfaceLuid, state.plan)
                     : installPayloadGuardLocked(leg))) {
                 leg.cleanupRequired = true;
                 return managedAwgPolicyFailure(3037U);
@@ -1757,6 +2067,12 @@ bool WindowsWireGuardNetworkPolicy::commit(
     const WireGuardConfiguration& configuration)
 {
     return commitInternal(interfaceLuid, configuration, false, false);
+}
+
+bool WindowsWireGuardNetworkPolicy::commit(const std::uint64_t interfaceLuid,
+    const WireGuardConfiguration& configuration, const bool endpointTcp)
+{
+    return commitInternal(interfaceLuid, configuration, false, endpointTcp);
 }
 
 bool WindowsWireGuardNetworkPolicy::commitLan(const std::uint64_t interfaceLuid,
@@ -1829,8 +2145,8 @@ bool WindowsWireGuardNetworkPolicy::commitInternal(const std::uint64_t interface
         }
         if (!state.plan.lanOnly && !state.plan.endpointOnly) {
             const bool bypassAcquired = applyBypassLocked(interfaceLuid);
-            if (!bypassAcquired && splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
-                !splitTunnel_->snapshot().domains.empty()) {
+            if (!bypassAcquired && (leg.routingRules || (splitTunnel_ &&
+                splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude && !splitTunnel_->snapshot().domains.empty()))) {
                 (void)releaseBypassLocked(interfaceLuid);
                 leg.cleanupRequired = true;
                 return managedAwgPolicyFailure(3086U);
@@ -1845,6 +2161,8 @@ bool WindowsWireGuardNetworkPolicy::commitInternal(const std::uint64_t interface
 bool WindowsWireGuardNetworkPolicy::applyBypassLocked(const std::uint64_t interfaceLuid) noexcept
 {
     try {
+        if (auto* leg = findLeg(interfaceLuid); leg && leg->routingRules)
+            return applyRoutingRulesLocked(*leg, routingRules_.get(), routingHosts_) == LocalAgentError::None;
         if (splitTunnel_ && splitTunnel_->snapshot().mode == SplitTunnelMode::Exclude &&
             !splitTunnel_->snapshot().domains.empty()) return synchronizeBypassResolvedLocked(bypassLearnedPrefixes_, interfaceLuid);
         // A partial acquisition is cleanup debt, never a smaller permitted
@@ -1911,6 +2229,533 @@ bool WindowsWireGuardNetworkPolicy::applyBypassLocked(const std::uint64_t interf
     }
 }
 
+bool WindowsWireGuardNetworkPolicy::configureRoutingRules(const SplitTunnelPolicy& policy,
+    std::shared_ptr<const WindowsWireGuardRoutingRules> program)
+{
+    const std::lock_guard lock(mutex_);
+    const bool current = std::ranges::any_of(legs_, [](const Leg& leg) {
+        return leg.routingRules;
+    });
+    if (program && routingRules_ && policy == routingRulesSource_) return true;
+    if (current || !routingBypassRoutes_.empty()) return false;
+    routingRulesSource_ = program ? policy : SplitTunnelPolicy{};
+    routingRules_ = std::move(program);
+    routingHosts_.clear();
+    routingAnswers_.clear();
+    return true;
+}
+
+LocalAgentError WindowsWireGuardNetworkPolicy::replaceRoutingRules(const SplitTunnelPolicy& policy,
+    std::shared_ptr<const WindowsWireGuardRoutingRules> program)
+{
+    using Step = WindowsRoutingRulesStep;
+    try {
+        const std::lock_guard lock(mutex_);
+        if (policy.routingRulesEnabled != static_cast<bool>(program) || !isValidSplitTunnelPolicy(policy))
+            return LocalAgentError::InvalidRequest;
+        if (api_->routingRulesPublicationStopped()) return LocalAgentError::Rejected;
+        if (!journalHealthy_ || anyRecoveredLocked()) return recordWindowsRoutingRulesFailure(Step::RoleAdmission);
+        auto source = program ? policy : SplitTunnelPolicy{};
+        auto active = std::ranges::find_if(legs_, [](const Leg& leg) {
+            const auto& plan = leg.record.plan;
+            return !plan.lanOnly && !plan.userspaceEndpointLease && !plan.inverseMode &&
+                plan.role == WindowsWireGuardNetworkPlanRole::Active;
+        });
+        if (std::ranges::any_of(legs_, [&](const Leg& leg) {
+                return &leg != (active == legs_.end() ? nullptr : &*active) && leg.routingRules;
+            })) return recordWindowsRoutingRulesFailure(Step::RoleAdmission);
+        if (active != legs_.end() && (!active->record.committed || active->cleanupRequired ||
+                active->replacementDebt || active->suspensionPending))
+            return recordWindowsRoutingRulesFailure(Step::RoleAdmission);
+        if (source == routingRulesSource_) return LocalAgentError::None;
+        auto answers = routingAnswers_;
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(answers, [now](const auto& answer) { return answer.expires <= now; });
+        if (program) {
+            for (auto& answer : answers) {
+                const auto named = program->domainDecision(answer.name);
+                answer.named = named.blockTcp || named.blockUdp ? RoutingRuleAction::Block
+                    : named.action;
+            }
+        }
+        auto projected = program ? projectRoutingAnswersLocked(*program, answers) : std::vector<RoutingHost>{};
+        if (active != legs_.end()) {
+            const auto result = applyRoutingRulesLocked(*active, program.get(), projected);
+            if (result != LocalAgentError::None) return result;
+        }
+        // Endpoint-only reserves use this program when their payload guard
+        // is promoted. They never publish an independent DNS/route policy.
+        routingRules_ = std::move(program);
+        routingRulesSource_ = std::move(source);
+        routingAnswers_ = std::move(answers);
+        routingHosts_ = std::move(projected);
+        return LocalAgentError::None;
+    } catch (...) { return recordWindowsRoutingRulesFailure(Step::RoleAdmission); }
+}
+
+bool WindowsWireGuardNetworkPolicy::routingRulesSelected() const
+{
+    const std::lock_guard lock(mutex_);
+    return routingRules_ != nullptr;
+}
+
+bool WindowsWireGuardNetworkPolicy::routingDnsNameBlocked(const std::string_view name) const
+{
+    const std::lock_guard lock(mutex_);
+    if (!routingRules_) return false;
+    const auto named = routingRules_->domainDecision(name);
+    // DNS cannot distinguish the transport the caller will open next.
+    return named.action == RoutingRuleAction::Block || named.blockTcp || named.blockUdp;
+}
+
+bool WindowsWireGuardNetworkPolicy::routingRulesTunnelTarget(const std::string_view host,
+    const WireGuardIpAddress& address) const
+{
+    const std::lock_guard lock(mutex_);
+    if (!routingRules_) return true;
+    const auto named = routingRules_->domainDecision(host);
+    if (named.blockTcp || named.blockUdp || std::ranges::any_of(routingRules_->blocked(), [&](const auto& rule) {
+            return !rule.fallback && rule.network != RoutingRuleNetwork::Udp &&
+                inversePrefixContains(rule.prefix, address);
+        })) return false;
+    if (named.action == RoutingRuleAction::Direct && address.family == WireGuardAddressFamily::Ipv6) return true;
+    return named.action.value_or(routingRules_->addressAction(address, RoutingRuleNetwork::Tcp)) ==
+        RoutingRuleAction::Proxy;
+}
+
+bool WindowsWireGuardNetworkPolicy::suspendRoutingAnswers()
+{
+    routingAnswersSuspended_.store(true, std::memory_order_release);
+    try {
+        const std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        if (routingAnswers_.empty() && routingHosts_.empty()) return true;
+        if (!journalHealthy_ || anyRecoveredLocked()) return false;
+        const auto active = std::ranges::find_if(legs_, [](const Leg& leg) {
+            return leg.routingRules && leg.record.committed && !leg.cleanupRequired &&
+                !leg.replacementDebt && !leg.suspensionPending &&
+                leg.record.plan.role == WindowsWireGuardNetworkPlanRole::Active;
+        });
+        if (active != legs_.end()) {
+            // Stop's all-role cleanup owns the exact projected filters and
+            // routes. Rebuilding the active policy would cross its fence.
+            if (api_->routingRulesPublicationStopped()) return false;
+            if (!routingRules_ || applyRoutingRulesLocked(*active, routingRules_.get(), {}, true) != LocalAgentError::None)
+                return false;
+        } else if (std::ranges::any_of(legs_, [](const Leg& leg) { return leg.routingRules; })) {
+            // An in-flight handover still owns its retryable native projection.
+            return false;
+        }
+        routingAnswers_.clear();
+        routingHosts_.clear();
+        return true;
+    } catch (...) { return false; }
+}
+
+void WindowsWireGuardNetworkPolicy::resumeRoutingAnswers() noexcept
+{
+    routingAnswersSuspended_.store(false, std::memory_order_release);
+}
+
+bool WindowsWireGuardNetworkPolicy::routingFiltersLocked(const Leg& leg,
+    const WindowsWireGuardRoutingRules& program, const std::vector<RoutingHost>& hosts,
+    std::vector<WireGuardIpPrefix>& proxy,
+    std::vector<WindowsRoutingRuleBlock>& block) const
+{
+    proxy = program.proxy();
+    block = program.blocked();
+    std::vector<WireGuardIpPrefix> fallback;
+    for (const auto& selector : block) {
+        if (selector.fallback) fallback.push_back(selector.prefix);
+    }
+    std::erase_if(block, [](const auto& selector) { return selector.fallback; });
+    for (const auto& host : hosts) {
+        if (contains(leg.record.plan.dnsServers, host.prefix.address)) continue;
+        if (host.action == RoutingRuleAction::Direct) {
+            removeRoutingHost(fallback, host.prefix.address);
+            removeRoutingHost(proxy, host.prefix.address);
+        } else {
+            // The tunnel permit is above fallback Block and below explicit
+            // IP Block. Splitting a fallback IPv6 CIDR for each host is both
+            // unnecessary and unbounded in the number of derived selectors.
+            appendInversePrefix(proxy, host.prefix);
+        }
+    }
+    for (const auto& possibleTransport : legs_) {
+        if (possibleTransport.record.plan.lanOnly || possibleTransport.record.plan.userspaceEndpointLease ||
+                possibleTransport.record.plan.role == WindowsWireGuardNetworkPlanRole::Standby) continue;
+        removeRoutingHost(proxy, possibleTransport.record.plan.endpoint.address);
+    }
+    // Profile DNS is infrastructure, including when the final action is
+    // Block. Explicit static IP blocks still retain their original authority.
+    for (const auto& dns : leg.record.plan.dnsServers) removeRoutingHost(fallback, dns);
+    for (const auto& prefix : fallback) block.push_back({prefix, RoutingRuleNetwork::Any, true});
+    // An explicit block must not acquire an endpoint exception. Admission
+    // refuses a tunnel whose transport IP cannot coexist with that block.
+    return std::ranges::none_of(block, [&](const WindowsRoutingRuleBlock& selector) {
+        const auto transport = leg.record.plan.endpointTcp ? RoutingRuleNetwork::Tcp : RoutingRuleNetwork::Udp;
+        return !selector.fallback && (selector.network == RoutingRuleNetwork::Any || selector.network == transport) &&
+            inversePrefixContains(selector.prefix, leg.record.plan.endpoint.address);
+    });
+}
+
+bool WindowsWireGuardNetworkPolicy::withdrawRoutingRulesDirectLocked(Leg& leg)
+{
+    auto filters = leg.routingFilters;
+    filters.direct.clear();
+    filters.underlayLuid = 0U;
+    if (!setRoutingFiltersLocked(leg, filters, true)) return false;
+    leg.routingFilters = std::move(filters);
+    return true;
+}
+
+bool WindowsWireGuardNetworkPolicy::setRoutingFiltersLocked(const Leg& leg, const RoutingFilters& filters,
+    const bool active, const bool incremental)
+{
+    const auto& plan = leg.record.plan;
+    const auto base = active && !leg.routingBaseRoutes.empty()
+        ? std::span<const WireGuardIpPrefix>(leg.routingBaseRoutes) : plan.baseRoutes();
+    const bool lan = active && wireGuardValidatedRoutesExcludeLan(base, plan.dnsServers);
+    if (incremental) return api_->updateRoutingRules(leg.record.interfaceLuid, filters.direct,
+        filters.proxy, filters.block, filters.underlayLuid, lan);
+    return api_->setRoutingRules(leg.record.interfaceLuid, filters.direct, filters.proxy, filters.block,
+        filters.underlayLuid, active, lan);
+}
+
+LocalAgentError WindowsWireGuardNetworkPolicy::applyRoutingRulesLocked(Leg& leg,
+    const WindowsWireGuardRoutingRules* program, const std::vector<RoutingHost>& hosts, const bool incremental)
+{
+    using Error = LocalAgentError;
+    using Step = WindowsRoutingRulesStep;
+    if (api_->routingRulesPublicationStopped()) return Error::Rejected;
+    const auto luid = leg.record.interfaceLuid;
+    if (!leg.record.committed || leg.record.plan.endpointOnly || leg.cleanupRequired ||
+        leg.replacementDebt) return recordWindowsRoutingRulesFailure(Step::RoleAdmission);
+    if (!leg.inverseInterfaceGuid) leg.inverseInterfaceGuid = api_->routeInterfaceGuid(luid);
+    if (!leg.inverseInterfaceGuid ||
+        api_->ownedRouteInterfaceExists(luid, *leg.inverseInterfaceGuid) != std::optional<bool>{true})
+        return recordWindowsRoutingRulesFailure(Step::RoleAdmission);
+
+    const bool wasActive = leg.routingRules;
+    const auto baseline = wasActive ? leg.routingBaseRoutes : leg.record.plan.routes;
+    const auto previousRoutes = leg.record.plan.routes;
+    auto tunnelRoutes = baseline;
+    std::vector<WireGuardIpPrefix> preferredRoutes;
+    for (const auto& route : baseline)
+        if (route.prefixLength <= 1U) preferredRoutes.push_back(route);
+    RoutingFilters filters;
+    std::vector<WindowsBypassRoute> desired;
+    if (program) {
+        if (!routingFiltersLocked(leg, *program, hosts, filters.proxy, filters.block))
+            return recordWindowsRoutingRulesFailure(Step::ProjectDnsAnswers);
+        filters.direct = program->direct();
+        for (const auto& host : hosts) {
+            if (contains(leg.record.plan.dnsServers, host.prefix.address)) continue;
+            if (host.action == RoutingRuleAction::Direct) {
+                const auto byAddress = [](const auto& a, const auto& b) {
+                    return std::tie(a.address.bytes, a.prefixLength) < std::tie(b.address.bytes, b.prefixLength);
+                };
+                if (!std::ranges::binary_search(program->direct(), host.prefix, byAddress))
+                    filters.direct.push_back(host.prefix);
+            } else std::erase(filters.direct, host.prefix);
+            if (host.action == RoutingRuleAction::Proxy &&
+                std::ranges::any_of(baseline, [&](const auto& allowed) {
+                    return inversePrefixContains(allowed, host.prefix.address);
+                })) {
+                appendInversePrefix(tunnelRoutes, host.prefix);
+                appendInversePrefix(preferredRoutes, host.prefix);
+            }
+        }
+        for (const auto& dns : leg.record.plan.dnsServers) {
+            if (!std::ranges::any_of(filters.direct, [&](const auto& prefix) {
+                    return inversePrefixContains(prefix, dns);
+                })) continue;
+            // Keep the profile upstream on its authenticated tunnel path
+            // while nearby destinations move to the underlay.
+            if (!std::ranges::any_of(baseline, [&](const auto& prefix) {
+                    return inversePrefixContains(prefix, dns);
+                })) return recordWindowsRoutingRulesFailure(Step::RouteStaging);
+            removeRoutingHost(filters.direct, dns);
+            appendInversePrefix(tunnelRoutes, {dns,
+                dns.family == WireGuardAddressFamily::Ipv4 ? std::uint8_t{32U} : std::uint8_t{128U}});
+        }
+        for (const auto& transport : legs_) {
+            if (transport.record.plan.role != WindowsWireGuardNetworkPlanRole::Standby)
+                std::erase(filters.direct, WireGuardIpPrefix{transport.record.plan.endpoint.address, 32U});
+        }
+        if (filters.direct.size() > MaximumWindowsBypassRoutes)
+            return recordWindowsRoutingRulesFailure(Step::RouteStaging);
+        if (!filters.direct.empty()) {
+            const auto underlay = api_->selectBypassUnderlay();
+            if (!underlay) return recordWindowsRoutingRulesFailure(Step::RouteStaging);
+            filters.underlayLuid = underlay->interfaceLuid;
+            desired.reserve(filters.direct.size());
+            for (const auto& prefix : filters.direct) desired.push_back({.interfaceLuid = underlay->interfaceLuid,
+                .prefix = prefix, .nextHop = underlay->nextHop});
+        }
+    }
+    const auto byIdentity = [](const auto& a, const auto& b) {
+        return windowsBypassRouteIdentity(a) < windowsBypassRouteIdentity(b);
+    };
+    std::ranges::sort(desired, byIdentity);
+    std::vector<WindowsBypassRoute> removed, added, stagedBypass;
+    std::ranges::set_difference(routingBypassRoutes_, desired, std::back_inserter(removed), byIdentity);
+    std::ranges::set_difference(desired, routingBypassRoutes_, std::back_inserter(added), byIdentity);
+    std::ranges::set_union(routingBypassRoutes_, desired, std::back_inserter(stagedBypass), byIdentity);
+    auto stagedRoutes = previousRoutes;
+    for (const auto& prefix : tunnelRoutes) appendInversePrefix(stagedRoutes, prefix);
+    if (stagedRoutes.size() > baseline.size() + MaximumWindowsRoutingRuleStagedHosts ||
+        stagedBypass.size() > MaximumWindowsBypassRoutes)
+        return recordWindowsRoutingRulesFailure(Step::RouteStaging);
+
+    if (!wasActive && program) leg.routingBaseRoutes = baseline;
+    leg.routingRules = wasActive || program != nullptr;
+    bool filtersTouched = false, routesTouched = false, bypassAdded = false, bypassRetired = false;
+    auto step = Step::RouteStaging;
+    const auto publishFilters = [&](const RoutingFilters& projection, const bool enabled) {
+        if (api_->routingRulesPublicationStopped()) return false;
+        step = Step::WfpReplacement;
+        filtersTouched = true;
+        return setRoutingFiltersLocked(leg, projection, enabled, incremental);
+    };
+    const bool committed = [&] {
+        try {
+            // Stage a restricted projection before moving newly Direct
+            // prefixes to the underlay while the kill switch is active.
+            if (!wasActive && !added.empty()) {
+                RoutingFilters barrier;
+                for (const auto& route : added) barrier.proxy.push_back(route.prefix);
+                removeRoutingHost(barrier.proxy, leg.record.plan.endpoint.address);
+                if (!publishFilters(barrier, true)) return false;
+            }
+            step = Step::RouteStaging;
+            if (!added.empty()) {
+                bypassAdded = true;
+                if (!api_->addRoutingRulesBypassRoutes(added)) return false;
+            }
+            if (!api_->observeRoutingRulesBypassRoutes(incremental ? added : stagedBypass)) return false;
+            if (stagedRoutes != previousRoutes) {
+                routesTouched = true;
+                if (!refreshInverseRoutesLocked(leg, stagedRoutes, false) ||
+                    !observePayloadLocked(leg, true)) return false;
+            }
+            if (program && !publishFilters(filters, true)) return false;
+            // Keep the previous filters through route retirement on disable.
+            step = Step::RouteRetirement;
+            if (!removed.empty()) {
+                bypassRetired = true;
+                if (!api_->removeRoutingRulesBypassRoutes(removed)) return false;
+            }
+            if (leg.record.plan.routes != tunnelRoutes) {
+                routesTouched = true;
+                if (!refreshInverseRoutesLocked(leg, tunnelRoutes, false)) return false;
+            }
+            if (!program && !publishFilters(filters, false)) return false;
+            step = Step::NativeReadback;
+            if (incremental && !routesTouched) return true;
+            return api_->observeRoutingRulesBypassRoutes(incremental ? added : desired) && observePayloadLocked(leg) &&
+                api_->observeRoutingRoutePreference(luid, preferredRoutes);
+        } catch (...) { return false; }
+    }();
+    if (api_->routingRulesPublicationStopped()) {
+        // The owner Stop has already revoked the native projection. Keep
+        // the union of possible underlay rows for its exact retirement.
+        if (bypassAdded) routingBypassRoutes_ = std::move(stagedBypass);
+        return Error::Rejected;
+    }
+    if (committed) {
+        routingBypassRoutes_ = std::move(desired);
+        leg.routingFilters = std::move(filters);
+        leg.routingRules = program != nullptr;
+        if (!program) leg.routingBaseRoutes.clear();
+        return Error::None;
+    }
+
+    bool restored = false;
+    try {
+        bool routeRestored = true;
+        if (bypassAdded) routeRestored = api_->removeRoutingRulesBypassRoutes(added);
+        if (bypassRetired && !api_->observeRoutingRulesBypassRoutes(routingBypassRoutes_)) {
+            std::vector<WindowsBypassRoute> missing;
+            for (const auto& route : removed) {
+                if (!api_->observeRoutingRulesBypassRoutes({route})) missing.push_back(route);
+            }
+            routeRestored = api_->removeRoutingRulesBypassRoutes(missing) &&
+                api_->addRoutingRulesBypassRoutes(missing) && routeRestored;
+        }
+        if (routesTouched && !leg.replacementDebt) {
+            leg.cleanupRequired = false;
+            routeRestored = refreshInverseRoutesLocked(leg, previousRoutes, false) && routeRestored;
+        }
+        const bool filterRestored = !filtersTouched || (!api_->routingRulesPublicationStopped() &&
+            setRoutingFiltersLocked(leg, leg.routingFilters, wasActive, incremental));
+        restored = routeRestored && filterRestored &&
+            (incremental || (api_->observeRoutingRulesBypassRoutes(routingBypassRoutes_) && observePayloadLocked(leg)));
+    } catch (...) {}
+    if (api_->routingRulesPublicationStopped()) {
+        if (bypassAdded) routingBypassRoutes_ = std::move(stagedBypass);
+        return Error::Rejected;
+    }
+    const auto failure = recordWindowsRoutingRulesFailure(step);
+    if (restored) {
+        leg.routingRules = wasActive;
+        if (!wasActive) leg.routingBaseRoutes.clear();
+        return failure;
+    }
+
+    // Cleanup can retire only receipted routes. Keep the union as cleanup
+    // intent and withdraw physical permits if exact rollback could not prove
+    // the previous projection.
+    routingBypassRoutes_ = std::move(stagedBypass);
+    leg.routingRules = true;
+    leg.cleanupRequired = true;
+    try {
+        filters.direct.clear();
+        filters.underlayLuid = 0U;
+        for (const auto& previous : leg.routingFilters.block) {
+            const auto duplicate = std::ranges::find_if(filters.block, [&](const auto& candidate) {
+                return candidate.prefix == previous.prefix && candidate.network == previous.network;
+            });
+            if (duplicate == filters.block.end()) filters.block.push_back(previous);
+            else duplicate->fallback &= previous.fallback;
+        }
+        for (const auto& previous : leg.routingFilters.proxy) appendInversePrefix(filters.proxy, previous);
+        if (setRoutingFiltersLocked(leg, filters, true)) leg.routingFilters = std::move(filters);
+    } catch (...) {}
+    return recordWindowsRoutingRulesFailure(Step::Rollback, Error::RoutingRulesRollbackFailed);
+}
+
+std::vector<WindowsWireGuardNetworkPolicy::RoutingHost>
+WindowsWireGuardNetworkPolicy::projectRoutingAnswersLocked(const WindowsWireGuardRoutingRules& program,
+    std::vector<RoutingAnswer>& answers) const
+{
+    struct Group {
+        std::size_t latest{};
+        std::size_t count{};
+        bool direct{}, proxy{}, proxyObservation{}, blockedFallback{};
+    };
+    const auto byAddress = [](const WireGuardIpPrefix& a, const WireGuardIpPrefix& b) {
+        return std::tie(a.address.family, a.address.bytes) < std::tie(b.address.family, b.address.bytes);
+    };
+    std::map<WireGuardIpPrefix, Group, decltype(byAddress)> groups;
+    for (std::size_t index = 0U; index < answers.size(); ++index) {
+        const auto& answer = answers[index];
+        auto& group = groups[answer.prefix];
+        group.latest = index;
+        ++group.count;
+        if (answer.named == RoutingRuleAction::Block) {
+            // A live edit can block an already cached name. It cannot revoke
+            // the address for another name, but it can revoke a Direct permit.
+            group.proxyObservation = true;
+        } else if (answer.named == RoutingRuleAction::Proxy && answer.allowProxy) {
+            group.proxy = true;
+        } else if (!answer.allowDirect) {
+            group.proxyObservation = true;
+        } else if (answer.named) {
+            group.direct |= answer.named == RoutingRuleAction::Direct &&
+                answer.prefix.address.family == WireGuardAddressFamily::Ipv4;
+            group.proxy |= answer.prefix.address.family == WireGuardAddressFamily::Ipv6;
+        } else {
+            const auto action = program.addressAction(answer.prefix.address);
+            group.proxyObservation |= action == RoutingRuleAction::Proxy;
+            group.blockedFallback |= action == RoutingRuleAction::Block;
+        }
+    }
+    constexpr std::size_t MaximumRoutingAnswerBindings = 8U * MaximumWindowsRoutingRuleHosts;
+    if (answers.size() > MaximumRoutingAnswerBindings) {
+        std::vector<WireGuardIpPrefix> recency;
+        for (const auto& [prefix, group] : groups) {
+            (void)group;
+            recency.push_back(prefix);
+        }
+        std::ranges::sort(recency, {}, [&](const auto& prefix) { return groups.at(prefix).latest; });
+        auto remaining = answers.size();
+        for (const auto& prefix : recency) {
+            if (remaining <= MaximumRoutingAnswerBindings) break;
+            remaining -= groups.at(prefix).count;
+            groups.erase(prefix);
+        }
+        // Evict the whole IP so a discarded Proxy observation cannot
+        // resurrect another observation's cached Direct permit.
+        std::erase_if(answers, [&](const auto& answer) { return !groups.contains(answer.prefix); });
+    }
+    std::vector<RoutingHost> hosts;
+    for (const auto& [prefix, group] : groups) {
+        if ((!group.direct && !group.proxy) || program.addressExplicitlyBlocked(prefix.address)) continue;
+        if (group.proxy || (group.direct && group.proxyObservation))
+            hosts.push_back({prefix, RoutingRuleAction::Proxy});
+        else if (!group.blockedFallback)
+            hosts.push_back({prefix, RoutingRuleAction::Direct});
+    }
+    if (hosts.size() > MaximumWindowsRoutingRuleHosts) {
+        auto recency = hosts;
+        std::ranges::sort(recency, {}, [&](const auto& host) { return groups.at(host.prefix).latest; });
+        const auto evicted = std::span(recency).first(recency.size() - MaximumWindowsRoutingRuleHosts);
+        for (const auto& host : evicted) groups.erase(host.prefix);
+        std::erase_if(hosts, [&](const auto& host) { return !groups.contains(host.prefix); });
+        std::erase_if(answers, [&](const auto& answer) { return !groups.contains(answer.prefix); });
+    }
+    return hosts;
+}
+
+bool WindowsWireGuardNetworkPolicy::publishRoutingAnswers(const std::string_view name,
+    const std::span<const WindowsRoutingDnsAddress> addresses, const WindowsInverseDnsTime now,
+    const std::uint64_t tunnelLuid)
+{
+    try {
+        if (routingAnswersSuspended_.load(std::memory_order_acquire) ||
+            api_->routingRulesPublicationStopped()) return false;
+        const std::lock_guard lock(mutex_);
+        if (routingAnswersSuspended_.load(std::memory_order_acquire) ||
+            api_->routingRulesPublicationStopped() || !routingRules_ ||
+            !routingRules_->needsDns() || !journalHealthy_ || anyRecoveredLocked() ||
+            name.size() > MaximumSplitTunnelDomainBytes || (name.empty() && !addresses.empty())) return false;
+        if (addresses.empty() && std::ranges::none_of(routingAnswers_, [&](const auto& answer) {
+            return answer.expires <= now;
+        })) return true;
+        const auto active = std::ranges::find_if(legs_, [tunnelLuid](const Leg& leg) {
+            return leg.record.interfaceLuid == tunnelLuid && leg.routingRules &&
+                leg.record.committed && !leg.cleanupRequired && !leg.replacementDebt &&
+                !leg.suspensionPending &&
+                leg.record.plan.role == WindowsWireGuardNetworkPlanRole::Active;
+        });
+        if (active == legs_.end() || !active->inverseInterfaceGuid ||
+            api_->ownedRouteInterfaceExists(tunnelLuid, *active->inverseInterfaceGuid) != std::optional<bool>{true}) return false;
+        auto answers = routingAnswers_;
+        std::erase_if(answers, [&](const auto& answer) { return answer.expires <= now; });
+        const auto named = name.empty() ? WindowsRoutingDomainDecision{} : routingRules_->domainDecision(name);
+        if (named.action == RoutingRuleAction::Block || named.blockTcp || named.blockUdp) return false;
+        for (const auto& result : addresses) {
+            const auto& prefix = result.prefix;
+            const auto family = prefix.address.family;
+            if ((family != WireGuardAddressFamily::Ipv4 && family != WireGuardAddressFamily::Ipv6) ||
+                prefix.prefixLength != (family == WireGuardAddressFamily::Ipv4 ? 32U : 128U) ||
+                windowsWireGuardRoutingIsIpv4Mapped(prefix.address)) return false;
+            // Tunnel transports have independently verified route/identity.
+            if (std::ranges::any_of(legs_, [&](const Leg& leg) {
+                return leg.record.plan.endpoint.address == prefix.address;
+            })) continue;
+            const auto ttl = std::clamp(result.ttl, 5U, MaximumWindowsRoutingDnsTtl);
+            auto expires = now + std::chrono::seconds(ttl);
+            const auto prior = std::ranges::find_if(answers, [&](const auto& old) {
+                return old.name == name && old.prefix == prefix && old.allowDirect == result.allowDirect &&
+                    old.allowProxy == result.allowProxy;
+            });
+            if (prior != answers.end()) {
+                expires = std::max(expires, prior->expires);
+                answers.erase(prior);
+            }
+            answers.push_back({std::string(name), prefix, expires, named.action, result.allowDirect, result.allowProxy});
+        }
+        auto projected = projectRoutingAnswersLocked(*routingRules_, answers);
+        if (projected != routingHosts_ &&
+            applyRoutingRulesLocked(*active, routingRules_.get(), projected, true) != LocalAgentError::None) return false;
+        routingAnswers_ = std::move(answers);
+        routingHosts_ = std::move(projected);
+        return true;
+    } catch (...) { return false; }
+}
+
 bool WindowsWireGuardNetworkPolicy::synchronizeBypassResolvedLocked(const std::vector<WireGuardIpPrefix>& learned,
     const std::uint64_t activatingLuid, const bool requireActive)
 {
@@ -1943,7 +2788,7 @@ bool WindowsWireGuardNetworkPolicy::synchronizeBypassResolvedLocked(const std::v
         leg.record.plan.role == WindowsWireGuardNetworkPlanRole::Active) {
         if (!leg.inverseInterfaceGuid || api_->ownedRouteInterfaceExists(leg.record.interfaceLuid,
                 *leg.inverseInterfaceGuid) != std::optional<bool>{true} ||
-            !api_->observe(leg.record.interfaceLuid, leg.record.plan)) return refused(22U);
+            !observePayloadLocked(leg)) return refused(22U);
         active.push_back(leg.record.interfaceLuid);
     }
     if (active.empty()) {
@@ -2018,6 +2863,60 @@ bool WindowsWireGuardNetworkPolicy::releaseBypassLocked(const std::uint64_t inte
     }
 }
 
+VpnAdapterResult WindowsWireGuardNetworkPolicy::updateUserspaceCaptureRoutes(const std::uint64_t luid,
+    const std::vector<WireGuardIpPrefix>& routes) noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        auto* const leg = findLeg(luid);
+        if (!journalHealthy_ || anyRecoveredLocked() || !leg || leg->cleanupRequired ||
+            leg->replacementDebt || leg->suspensionPending || !leg->record.committed ||
+            leg->record.plan.role != WindowsWireGuardNetworkPlanRole::Active ||
+            !leg->record.plan.userspaceEndpointLease || !userspaceLeaseObservedLocked(*leg))
+            return {.error = VpnAdapterError::ObservationFailure};
+        if (routes.empty() && leg->userspaceCaptureRoutes.empty()) return {};
+        if (!leg->inverseInterfaceGuid) leg->inverseInterfaceGuid = api_->routeInterfaceGuid(luid);
+        if (!leg->inverseInterfaceGuid ||
+            api_->ownedRouteInterfaceExists(luid, *leg->inverseInterfaceGuid) != std::optional<bool>{true})
+            return {.error = VpnAdapterError::ObservationFailure};
+
+        const auto previous = leg->record.plan.routes;
+        auto desired = previous;
+        for (const auto& prefix : leg->userspaceCaptureRoutes) std::erase(desired, prefix);
+        std::vector<WireGuardIpPrefix> additions;
+        for (const auto& prefix : routes) {
+            if (!prefixIsValid(prefix, false)) return {.error = VpnAdapterError::InvalidConfiguration};
+            if (contains(desired, prefix)) continue;
+            additions.push_back(prefix);
+            desired.push_back(prefix);
+        }
+        auto staged = previous;
+        for (const auto& prefix : desired) appendInversePrefix(staged, prefix);
+        if (staged.size() > windowsWireGuardPayloadRouteLimit(leg->record.plan.inverseMode, true))
+            return {.error = VpnAdapterError::InvalidConfiguration};
+        const bool committed = [&] {
+            try {
+                return refreshInverseRoutesLocked(*leg, staged, false) &&
+                    api_->observeStagedRoutingPayload(luid, leg->record.plan) &&
+                    refreshInverseRoutesLocked(*leg, desired, false) && observePayloadLocked(*leg);
+            } catch (...) { return false; }
+        }();
+        if (committed) {
+            leg->userspaceCaptureRoutes = std::move(additions);
+            return {};
+        }
+        try {
+            if (!leg->replacementDebt) {
+                leg->cleanupRequired = false;
+                if (refreshInverseRoutesLocked(*leg, previous, false) && observePayloadLocked(*leg))
+                    return {.error = VpnAdapterError::NetworkCommitFailure};
+            }
+        } catch (...) { }
+        leg->cleanupRequired = true;
+        return {.error = VpnAdapterError::CleanupFailure};
+    } catch (...) { return {.error = VpnAdapterError::NetworkCommitFailure}; }
+}
+
 bool WindowsWireGuardNetworkPolicy::observe(
     const std::uint64_t interfaceLuid,
     const WireGuardConfiguration& configuration)
@@ -2028,14 +2927,21 @@ bool WindowsWireGuardNetworkPolicy::observe(
         // route readback. A learned-prefix refresh may finish while health is
         // waiting for this mutex; a pre-lock snapshot would reject its valid
         // newly committed payload routes as an active native failure.
-        const auto plan = makePayloadPlan(configuration);
+        auto plan = makePayloadPlan(configuration);
         const Leg* leg = findLeg(interfaceLuid);
+        if (leg && leg->record.plan.userspaceEndpointLease) {
+            for (const auto& prefix : leg->userspaceCaptureRoutes) appendInversePrefix(plan.routes, prefix);
+        }
         const WindowsRouteDiagnosticScope routeScope(WindowsRouteReason::NativeObservation,
             leg ? leg->diagnosticGeneration : 0U, 0U, true);
         auto stored = leg == nullptr ? WindowsWireGuardNetworkPlan{} : leg->record.plan;
         stored.physicalHostRoute.reset();
         stored.userspaceEndpointLease.reset();
         if (leg != nullptr && leg->record.plan.userspaceEndpointLease) stored.endpointTcp = false;
+        if (leg != nullptr && leg->routingRules) {
+            stored.routes = leg->routingBaseRoutes;
+            stored.routingBaseRouteCount = 0U;
+        }
         return journalHealthy_ && !anyRecoveredLocked() && leg != nullptr &&
                !leg->cleanupRequired && !leg->suspensionPending && stored == plan &&
                leg->record.committed &&
@@ -2043,7 +2949,7 @@ bool WindowsWireGuardNetworkPolicy::observe(
                (!leg->record.plan.physicalHostRoute ||
                 (leg->record.physicalHostRouteAdded &&
                  api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute))) &&
-               api_->observe(interfaceLuid, leg->record.plan);
+               observePayloadLocked(*leg);
     } catch (...) {
         return false;
     }
@@ -2076,32 +2982,35 @@ bool WindowsWireGuardNetworkPolicy::observeCurrent(
             return userspaceLeaseObservedLocked(*leg) || managedAwgPolicyFailure(3081U);
         }
         if (leg->record.plan.userspaceEndpointLease) {
+            const bool checkStandbyPayload = leg->record.plan.role == WindowsWireGuardNetworkPlanRole::Standby &&
+                applicationBoundXrayLease(*leg->record.plan.userspaceEndpointLease, leg->record.plan.endpointTcp);
             return (userspaceLeaseObservedLocked(*leg) &&
                 (leg->record.plan.endpointOnly
-                    ? prepared(*leg) && api_->observeUserspaceLeakGuard(interfaceLuid, leg->record.plan.endpoint, true)
+                    ? prepared(*leg) && (checkStandbyPayload ? api_->observe(interfaceLuid, leg->record.plan)
+                        : api_->observeUserspaceLeakGuard(interfaceLuid, leg->record.plan.endpoint, true))
                     : leg->record.committed && api_->observe(interfaceLuid, leg->record.plan))) ||
                 managedAwgPolicyFailure(3082U);
         }
         if (leg->record.plan.role == WindowsWireGuardNetworkPlanRole::ProbeStandby) {
-            if (leg->record.plan.inverseMode && splitTunnel_ &&
-                splitTunnel_->snapshot().applicationsMode == SplitTunnelMode::Include &&
-                !applicationProbeActiveRoutesPreferredLocked(interfaceLuid, leg->record.plan.routes)) return managedAwgPolicyFailure(3054U);
+            if (hasSuspendedActive(interfaceLuid)) return prepared(*leg) && leg->record.routeInterfaceGuid &&
+                api_->observePromotingStandbyProbe(interfaceLuid, leg->record.plan, *leg->record.routeInterfaceGuid);
+            if (leg->record.plan.inverseMode &&
+                !standbyProbeActiveRoutesPreferredLocked(interfaceLuid, leg->record.plan.routes)) return managedAwgPolicyFailure(3054U);
             return (prepared(*leg) && api_->observe(interfaceLuid, leg->record.plan)) ||
                 managedAwgPolicyFailure(3083U);
         }
         if (leg->record.plan.role != WindowsWireGuardNetworkPlanRole::Active) {
-            return (prepared(*leg) &&
-                api_->observeEndpointOnlyLeakGuard(interfaceLuid, leg->record.plan.endpoint) &&
-                (leg->record.plan.role == WindowsWireGuardNetworkPlanRole::SuspendedActive ||
-                 (leg->record.plan.physicalHostRoute &&
-                  api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute)))) ||
-                managedAwgPolicyFailure(3084U);
+            if (!prepared(*leg) || !api_->observeEndpointOnlyLeakGuard(interfaceLuid, leg->record.plan.endpoint))
+                return managedAwgPolicyFailure(3084U);
+            if (leg->record.plan.role == WindowsWireGuardNetworkPlanRole::SuspendedActive) return true;
+            return (leg->record.plan.physicalHostRoute && api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute) &&
+                (!leg->record.routeCreationReceipts || api_->observe(interfaceLuid, leg->record.plan))) || managedAwgPolicyFailure(3084U);
         }
         return (leg->record.committed &&
                (!leg->record.plan.physicalHostRoute ||
                 (leg->record.physicalHostRouteAdded &&
                  api_->observePhysicalEndpointRoute(*leg->record.plan.physicalHostRoute))) &&
-               api_->observe(interfaceLuid, leg->record.plan)) || managedAwgPolicyFailure(3085U);
+               observePayloadLocked(*leg)) || managedAwgPolicyFailure(3085U);
     } catch (...) {
         return managedAwgPolicyFailure(3055U);
     }
@@ -2443,6 +3352,14 @@ bool WindowsWireGuardNetworkPolicy::interfaceVanishedLocked(
     }
 }
 
+bool WindowsWireGuardNetworkPolicy::hasSuspendedActive(const std::uint64_t reserveLuid) const noexcept
+{
+    return std::ranges::any_of(legs_, [&](const Leg& active) {
+        return active.record.interfaceLuid != reserveLuid && !active.cleanupRequired && !active.replacementDebt &&
+            active.record.plan.role == WindowsWireGuardNetworkPlanRole::SuspendedActive && prepared(active);
+    });
+}
+
 bool WindowsWireGuardNetworkPolicy::prepared(const Leg& leg) const noexcept
 {
     const auto& record = leg.record;
@@ -2768,6 +3685,22 @@ bool WindowsWireGuardNetworkPolicy::rollbackLocked(Leg& leg, const WindowsRouteR
         leaseReferencedLocked(leg.record.interfaceLuid)) return false;
     if (!leg.record.plan.lanOnly && !leg.record.plan.endpointOnly) {
         if (!releaseBypassLocked(leg.record.interfaceLuid)) return false;
+        if (leg.routingRules) {
+            // Revoke grants before moving or deleting the underlay routes.
+            // Block policy stays installed until the owning guard is retired.
+            // After the exact-owned Stop opening, the interruption fence
+            // forbids publishing even a narrowed version of the old policy.
+            const bool retired = api_->routingRulesPublicationStopped()
+                ? api_->retireRoutingRulesForStop(leg.record.interfaceLuid)
+                : withdrawRoutingRulesDirectLocked(leg);
+            if (!retired) return false;
+            const bool otherHolder = std::ranges::any_of(legs_, [&](const Leg& other) {
+                return &other != &leg && other.routingRules && other.record.committed &&
+                    other.record.plan.role == WindowsWireGuardNetworkPlanRole::Active;
+            });
+            if (!otherHolder && !api_->removeRoutingRulesBypassRoutes(routingBypassRoutes_)) return false;
+            if (!otherHolder) routingBypassRoutes_.clear();
+        }
     }
     if (leg.record.plan.endpointOnly && leg.record.physicalHostRouteAdded) {
         if (!removePhysicalRouteLocked(leg)) {

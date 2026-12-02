@@ -59,6 +59,9 @@ type Handler struct {
 
 // New creates a new wireguard handler.
 func New(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
+	if err := conf.ValidateAmnezia(); err != nil {
+		return nil, err
+	}
 	v := core.MustFromContext(ctx)
 
 	endpoints, hasIPv4, hasIPv6, err := parseEndpoints(conf)
@@ -127,6 +130,7 @@ func (h *Handler) processWireGuard(ctx context.Context, dialer internet.Dialer) 
 		ctx:      ctx,
 		dialer:   dialer,
 		reserved: h.conf.Reserved,
+		amnezia:  h.conf.AmneziaObfuscation != nil,
 	}
 	defer func() {
 		if err != nil {
@@ -267,7 +271,7 @@ func (h *Handler) makeVirtualTun() (Tunnel, error) {
 	h.bind.dnsOption.IPv4Enable = h.hasIPv4
 	h.bind.dnsOption.IPv6Enable = h.hasIPv6
 
-	if err = t.BuildDevice(h.createIPCRequest(), h.bind); err != nil {
+	if err = t.BuildDevice(h.createIPCRequest(), h.bind, h.bind.amnezia); err != nil {
 		_ = t.Close()
 		return nil, err
 	}
@@ -279,6 +283,7 @@ func (h *Handler) createIPCRequest() string {
 	var request strings.Builder
 
 	request.WriteString(fmt.Sprintf("private_key=%s\n", h.conf.SecretKey))
+	appendAmneziaIPC(&request, h.conf.AmneziaObfuscation)
 
 	if !h.conf.IsClient {
 		// placeholder, we'll handle actual port listening on Xray

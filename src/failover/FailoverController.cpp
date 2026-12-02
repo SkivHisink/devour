@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #if defined(__ANDROID__)
@@ -30,8 +31,36 @@ namespace {
 constexpr auto StandbyPrepareTimeout = std::chrono::seconds(30);
 constexpr auto StandbyPrepareBackoff = std::chrono::seconds(30);
 constexpr auto EgressPromotionInterval = std::chrono::seconds(60);
+constexpr auto EgressRecoveryDelay = std::chrono::seconds(10);
+constexpr auto MaximumEgressDwellHold = std::chrono::seconds(15);
+constexpr auto MaximumSoftFailureHold = std::chrono::seconds(15);
+constexpr auto PromotedProofTimeout = std::chrono::seconds(5);
+constexpr auto RepeatedEgressComparisonWindow = std::chrono::seconds(30);
+constexpr auto RepeatedEgressHold = std::chrono::seconds(10);
+constexpr auto SupersededRecoveryDelay = std::chrono::seconds(1);
+// Leave room in the native-attempt interval for polling, authenticated
+// admission and cleanup debt before the next command reaches the service.
+constexpr auto MaximumRecoveryDelay = std::chrono::seconds(20);
+constexpr std::chrono::seconds MinimumFailedEntryCooldown = std::chrono::minutes(30);
+constexpr std::chrono::seconds MinimumPreferredPrimaryDwell = std::chrono::minutes(30);
+constexpr auto SwitchDecisionLogInterval = std::chrono::seconds(10);
+constexpr auto StandbyProofFreshness = std::chrono::milliseconds(45000);
 constexpr char ProtectedAttemptVetoError[] = "protected_attempt_vetoed";
 constexpr char ProtectedReplacementVetoError[] = "protected_replacement_vetoed";
+
+class RecoveryWorkScope final {
+public:
+    RecoveryWorkScope(std::optional<MonotonicTimePoint>& start, const MonotonicTimePoint now)
+        : start_(start), previous_(start)
+    {
+        if (!start_) start_ = now;
+    }
+    ~RecoveryWorkScope() { start_ = previous_; }
+
+private:
+    std::optional<MonotonicTimePoint>& start_;
+    const std::optional<MonotonicTimePoint> previous_;
+};
 
 [[nodiscard]] bool foreignVpnFailure(const std::string_view code) noexcept
 {
@@ -53,6 +82,7 @@ constexpr char ProtectedReplacementVetoError[] = "protected_replacement_vetoed";
         code == "profile_not_applied" || code == "selection_mismatch" ||
         code == "protocol_version_mismatch" || code == "stop_cleanup_pending" ||
         code == "unavailable" || code == "authentication_required" ||
+        code == "application_split_amneziawg_unsupported" ||
         code.starts_with("protection_") || foreignVpnFailure(code) ||
         code == "mobile_consent_required" || code == "mobile_consent_pending" ||
         code == "mobile_consent_denied" || code == "mobile_consent_revoked" ||
@@ -344,7 +374,7 @@ void FailoverController::publishPrimaryReadyAndMaintainStandby()
     if (generation != activeGeneration_ || handle != activeTunnelHandle_ ||
         state_ != ConnectionState::Online) return;
     if (cancelRequested()) {
-        finishTerminalFailure();
+        finishTerminalFailure(AutomaticStopReason::Cancelled);
         return;
     }
     requestStandbyMaintenance();
@@ -352,7 +382,17 @@ void FailoverController::publishPrimaryReadyAndMaintainStandby()
 
 bool FailoverController::cancelRequested() const
 {
-    return cancelProbe_ && cancelProbe_();
+    return serviceOwnerStopRequested() || (cancelProbe_ && cancelProbe_());
+}
+
+void FailoverController::setServiceOwnerStopProbe(CancelProbe probe)
+{
+    serviceOwnerStopProbe_ = std::move(probe);
+}
+
+bool FailoverController::serviceOwnerStopRequested() const
+{
+    return serviceOwnerStopProbe_ && serviceOwnerStopProbe_();
 }
 
 void FailoverController::enterBusyState(const ConnectionState state)
@@ -377,13 +417,19 @@ void FailoverController::connect()
 
 void FailoverController::beginRequest(const bool userRequested)
 {
-    if (!userRequested && recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_()) return;
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
+    if (!userRequested && recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_()) {
+        settleSupersededRecovery();
+        return;
+    }
+    reconnectOnNetworkAvailable_ = true;
     if (protectedAttemptVetoed()) {
         finishProtectedAttemptVeto();
         return;
     }
-    reconnectOnNetworkAvailable_ = true;
     if (userRequested) {
+        repeatedEgressFailure_.reset();
         const bool hadSwitches = !automaticSwitches_.empty();
         automaticSwitches_.clear();
         nextEgressPromotionAllowedAt_.reset();
@@ -392,16 +438,12 @@ void FailoverController::beginRequest(const bool userRequested)
         nextAutomaticRecovery_.reset();
         automaticRecoveryDelay_ = std::chrono::seconds(3);
         lastErrorCode_.clear();
-        requestAttempts_ = 0U;
+        resetAttemptPass();
         requestReachedOnline_ = false;
-        requestEntries_.clear();
-        requestProtocols_.clear();
         attemptCandidateIndex_.reset();
         failedCandidateIndex_.reset();
     }
-    // A vetoed request must not leave the user behind the block: ask before
-    // protection is requested, and release whatever an earlier attempt of
-    // this request still holds.
+    // Check admission before provisioning protection for a new request.
     if (attemptGate_ && !attemptGate_()) {
         DEVOUR_FAILOVER_TRACE(WARN, "code=463 event=connect_refused reason_code=1 reason=attempt_gate_refused");
         finishTerminalFailure();
@@ -409,6 +451,7 @@ void FailoverController::beginRequest(const bool userRequested)
     }
     // Busy from here on: shown before the first blocking call.
     enterBusyState(ConnectionState::Selecting);
+    if (serviceOwnerStopRequested()) return;
     if (protectedAttemptVetoed()) {
         finishProtectedAttemptVeto();
         return;
@@ -424,17 +467,32 @@ void FailoverController::beginRequest(const bool userRequested)
         return;
     }
 
-    // The user pressing Start or Retry is the signal that the cause of the
-    // earlier failures (another VPN, a dead network) may be gone: try the
-    // plan again instead of refusing at once. Automatic reconnects keep the
-    // cooldowns.
+    // A new user request clears candidate-level retry hints. The failed
+    // entry and its fault domain must still serve the full cooldown.
     if (userRequested && !clearCandidateCooldowns()) {
         handlePersistenceFailure();
-        return;
     }
 
     consecutiveFailures_ = 0;
-    (void)attemptAvailableCandidate(true);
+    (void)attemptAvailableCandidate(true, !userRequested);
+}
+
+void FailoverController::settleSupersededRecovery()
+{
+    if (!reconnectOnNetworkAvailable_ || cancelRequested()) return;
+    if (activeCandidateIndex_ && activeTunnelHandle_) {
+        state_ = ConnectionState::Degraded;
+        return;
+    }
+    activeCandidateIndex_.reset();
+    state_ = agent_.isKillSwitchEnabled()
+        ? ConnectionState::OfflineProtected
+        : ConnectionState::Disconnected;
+    // The superseded pass may have already consumed a capped backoff without
+    // submitting a command. Reconcile the latest request promptly.
+    const auto resumeAt = clock_.now() + SupersededRecoveryDelay;
+    if (!nextAutomaticRecovery_ || *nextAutomaticRecovery_ > resumeAt)
+        nextAutomaticRecovery_ = resumeAt;
 }
 
 bool FailoverController::clearCandidateCooldowns()
@@ -443,9 +501,9 @@ bool FailoverController::clearCandidateCooldowns()
     for (CandidateRuntime& runtime : candidates_) {
         if (runtime.cooldownUntil.has_value()) {
             runtime.cooldownUntil.reset();
-            runtime.connectivityRecoveryProbeEligible = false;
             cleared = true;
         }
+        runtime.lastOfflineProbeAt.reset();
         if (runtime.standbyCooldownUntil.has_value()) {
             runtime.standbyCooldownUntil.reset();
             cleared = true;
@@ -488,13 +546,18 @@ void FailoverController::disconnect()
 
 void FailoverController::disconnectProtected()
 {
+    disconnectProtected(AutomaticStopReason::Replacement);
+}
+
+void FailoverController::disconnectProtected(const AutomaticStopReason reason)
+{
     retainProtectionForReconnect();
     reconnectOnNetworkAvailable_ = false;
     nextAutomaticRecovery_.reset();
     automaticRecoveryDelay_ = std::chrono::seconds(3);
     const bool hadActiveHandle = activeTunnelHandle_.has_value();
     const bool standbyClean = tearDownStandbyTunnel();
-    tearDownActiveTunnel();
+    tearDownActiveTunnel(reason);
     if (!hadActiveHandle) {
         for (const auto& path : agent_.tunnels()) {
             if (path.state != PathState::Stopped) agent_.destroy(path.handle);
@@ -508,6 +571,35 @@ void FailoverController::disconnectProtected()
         std::ranges::none_of(remaining, [](const auto& path) { return path.state != PathState::Stopped; });
     state_ = clean ? ConnectionState::Disconnected : ConnectionState::OfflineProtected;
     if (!clean) lastErrorCode_ = "reconnect_cleanup_required";
+}
+
+void FailoverController::inheritRecoveryHistory(const FailoverController& previous)
+{
+    for (const auto& failed : previous.failedEntries_) {
+        rememberFailedEntry(failed.entryCode, failed.faultDomain, failed.until);
+    }
+    if (!previous.requestReachedOnline_) return;
+    requestReachedOnline_ = true;
+    lastOnlineCandidateId_ = previous.lastOnlineCandidateId_;
+    automaticSwitches_ = previous.automaticSwitches_;
+}
+
+void FailoverController::resumeAutomaticRecovery()
+{
+    if (activeCandidateIndex_ || activeTunnelHandle_) return;
+    // A confirmed replacement hand-off starts one restorative pass of its
+    // own. An earlier failed or superseded pass cannot exhaust its attempts.
+    reconnectOnNetworkAvailable_ = true;
+    nextAutomaticRecovery_.reset();
+    resetAttemptPass();
+    beginRequest(false);
+}
+
+void FailoverController::resetAttemptPass()
+{
+    requestAttempts_ = 0U;
+    requestEntries_.clear();
+    requestProtocols_.clear();
 }
 
 bool FailoverController::adoptProtectedDisconnect(const bool protectedState)
@@ -526,7 +618,15 @@ void FailoverController::retry()
         return;
     }
 
-    beginRequest(true);
+    if (!recoveringEstablishedConnection()) {
+        beginRequest(true);
+        return;
+    }
+    nextAutomaticRecovery_.reset();
+    requestAttempts_ = 0U;
+    requestEntries_.clear();
+    requestProtocols_.clear();
+    beginRequest(false);
 }
 
 void FailoverController::adoptRetainedProtection()
@@ -636,10 +736,13 @@ bool FailoverController::adoptServiceOwnedCleanup(const bool retainPrimary, cons
 
 void FailoverController::waitForNetwork()
 {
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
     networkAvailable_ = false;
     reconnectOnNetworkAvailable_ = true;
+    tearDownActiveTunnel(AutomaticStopReason::NetworkUnavailable, true);
     (void)tearDownStandbyTunnel();
-    tearDownActiveTunnel();
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     consecutiveFailures_ = 0U;
     clearActiveSampleRuntime();
@@ -649,21 +752,25 @@ void FailoverController::waitForNetwork()
         state_ = ConnectionState::Disconnected;
     }
     lastErrorCode_ = "network_unavailable";
-    if (recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_()) return;
     scheduleAutomaticRecovery();
+    if (recoveryDecisionInterceptor_) (void)recoveryDecisionInterceptor_();
 }
 
 void FailoverController::onNetworkChanged()
 {
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
     const bool shouldReconnect = reconnectOnNetworkAvailable_;
     networkAvailable_ = true;
-    (void)tearDownStandbyTunnel();
     if (activeTunnelHandle_) {
-        tearDownActiveTunnel();
+        tearDownActiveTunnel(AutomaticStopReason::NetworkChanged, shouldReconnect);
+        if (serviceOwnerStopRequested()) return;
         activeCandidateIndex_.reset();
         state_ = agent_.isKillSwitchEnabled()
             ? ConnectionState::OfflineProtected : ConnectionState::Disconnected;
     }
+    (void)tearDownStandbyTunnel();
+    if (serviceOwnerStopRequested()) return;
     resetNetworkScopedRuntime();
     nextAutomaticRecovery_.reset();
     automaticRecoveryDelay_ = std::chrono::seconds(3);
@@ -677,6 +784,8 @@ void FailoverController::onNetworkChanged()
 
 void FailoverController::onNetworkChanged(std::string networkScopeId)
 {
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
     if (!isValidNetworkScopeId(networkScopeId)) {
         handlePersistenceFailure();
         return;
@@ -698,14 +807,13 @@ void FailoverController::onNetworkChanged(std::string networkScopeId)
         return;
     }
 
-    // Normal-mode network loss releases protection and becomes Disconnected,
-    // but keeps the user's reconnect intent. A new underlay can satisfy it
-    // immediately; an explicit Stop has already cleared that intent.
+    // A new underlay can satisfy the user's reconnect intent immediately.
     const bool shouldReconnect = reconnectOnNetworkAvailable_;
     if (activeCandidateIndex_.has_value()) {
+        tearDownActiveTunnel(AutomaticStopReason::NetworkChanged, shouldReconnect);
         (void)tearDownStandbyTunnel();
-        tearDownActiveTunnel();
     }
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     clearActiveSampleRuntime();
     state_ = (shouldReconnect || agent_.isKillSwitchEnabled())
@@ -732,19 +840,19 @@ void FailoverController::onNetworkChanged(std::string networkScopeId)
 
 void FailoverController::onNetworkUnavailable()
 {
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
     networkAvailable_ = false;
-    const bool shouldProtect =
-        state_ != ConnectionState::Disconnected;
+    const bool initialAttempt = state_ != ConnectionState::Disconnected && !requestReachedOnline_;
     if (activeCandidateIndex_.has_value()) {
+        tearDownActiveTunnel(AutomaticStopReason::NetworkUnavailable, reconnectOnNetworkAvailable_);
         (void)tearDownStandbyTunnel();
-        tearDownActiveTunnel();
     }
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     consecutiveFailures_ = 0U;
     clearActiveSampleRuntime();
-    // Internet loss is not a reason to install or retain a Normal-mode block.
-    // Strict mode remains an explicit decision enforced by the agent.
-    if (shouldProtect && !retainProtectionOnFailure_) agent_.disableKillSwitch();
+    if (initialAttempt && !retainProtectionOnFailure_) agent_.disableKillSwitch();
     state_ = agent_.isKillSwitchEnabled()
         ? ConnectionState::OfflineProtected : ConnectionState::Disconnected;
     if (!foreignVpnFailure(lastErrorCode_) &&
@@ -752,12 +860,14 @@ void FailoverController::onNetworkUnavailable()
         lastErrorCode_ != "mobile_consent_revoked") {
         lastErrorCode_ = "network_unavailable";
     }
-    if (recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_()) return;
     if (reconnectOnNetworkAvailable_) scheduleAutomaticRecovery();
+    if (recoveryDecisionInterceptor_) (void)recoveryDecisionInterceptor_();
 }
 
 void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
 {
+    if (serviceOwnerStopRequested()) return;
+    const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
     if (!activeCandidateIndex_.has_value()
         || (state_ != ConnectionState::Connecting &&
             state_ != ConnectionState::Online &&
@@ -768,6 +878,7 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
     // established path. Presentation must not reuse an older country proof.
     lastHealthSample_ = snapshot;
     if (healthDecisionInterceptor_ && healthDecisionInterceptor_(snapshot)) return;
+    if (serviceOwnerStopRequested()) return;
     if (foreignVpnFailure(snapshot.errorCode)) {
         finishForeignVpnConflict(snapshot.errorCode);
         return;
@@ -788,22 +899,103 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
     }
     const auto now = clock_.now();
     const auto liveness = evaluateActiveHealth(snapshot, now);
-    const bool nativeFailure = snapshot.hardFailure || liveness.ownershipLost;
-    if (!snapshot.telemetryAvailable && !nativeFailure && !liveness.confirmedEgressOutage) {
+    bool nativeFailure = snapshot.hardFailure || liveness.ownershipLost;
+    const bool nativeLivenessLost = snapshot.telemetryAvailable && (!snapshot.engineHealthy ||
+        (snapshot.peerStatisticsAvailable && !snapshot.nativeAuthenticated));
+    const auto& activeEntry = candidates_[*activeCandidateIndex_].candidate.entryCode;
+    const bool freshEgress = snapshot.probeFresh && snapshot.egressVerified();
+    if (nativeFailure || nativeLivenessLost || (freshEgress && repeatedEgressFailure_ &&
+        (repeatedEgressFailure_->holdUntil || repeatedEgressFailure_->entryCode == activeEntry ||
+            now - repeatedEgressFailure_->observedAt >= RepeatedEgressComparisonWindow))) {
+        repeatedEgressFailure_.reset();
+    } else if (liveness.confirmedEgressOutage && snapshot.telemetryAvailable &&
+        snapshot.engineHealthy && snapshot.nativeAuthenticated && snapshot.peerStatisticsAvailable &&
+        (!snapshot.receiveRequired || snapshot.rxObserved)) {
+        if (repeatedEgressFailure_ && !repeatedEgressFailure_->holdUntil &&
+            repeatedEgressFailure_->entryCode != activeEntry &&
+            now - repeatedEgressFailure_->observedAt < RepeatedEgressComparisonWindow &&
+            repeatedEgressFailure_->dnsHealthy == snapshot.dnsHealthy &&
+            repeatedEgressFailure_->proofError == snapshot.lastProofError) {
+            repeatedEgressFailure_->holdUntil = now + RepeatedEgressHold;
+            egressFailureSince_ = now;
+            egressFailureConfirmed_ = true;
+            egressRefreshRequestedFor_.reset();
+        }
+        if (!repeatedEgressFailure_ || !repeatedEgressFailure_->holdUntil) {
+            repeatedEgressFailure_ = {activeEntry, now, snapshot.lastProofError, snapshot.dnsHealthy};
+        }
+    }
+    if (repeatedEgressFailure_ && repeatedEgressFailure_->holdUntil) {
+        const auto until = *repeatedEgressFailure_->holdUntil;
+        if (now < until) {
+            // Give a shared downstream fault time to clear. Sampling continues
+            // on the owned path, and fresh proof cancels this single hold.
+            pendingSwitchReason_ = SwitchReason::ConfirmedProbeFailure;
+            state_ = ConnectionState::Degraded;
+            lastErrorCode_ = "egress_probe_failed";
+            recordSwitchDecision(SwitchDecision::RepeatedEgressFailure);
+            return;
+        }
+        // A later inconclusive probe cannot erase the earlier confirmed outage.
+        repeatedEgressFailure_.reset();
+        egressFailureConfirmed_ = true;
+        egressFailureSince_ = until - RepeatedEgressHold;
+    }
+    bool promotedProofFailed = false;
+    if (promotedProofDeadline_) {
+        if (!nativeFailure && liveness.online && snapshot.telemetryAvailable &&
+            snapshot.probeFresh && snapshot.egressVerified()) {
+            promotedProofDeadline_.reset();
+            pendingSwitchReason_ = SwitchReason::ConfirmedProbeFailure;
+            recordSwitchDecision(SwitchDecision::PromotedEgressVerified);
+        } else if (!nativeFailure && !snapshot.egressCheckFailed && now < *promotedProofDeadline_) {
+            return;
+        } else {
+            promotedProofDeadline_.reset();
+            promotedProofFailed = true;
+            nativeFailure = true;
+            pendingSwitchReason_ = SwitchReason::PromotedPathTimeout;
+            lastErrorCode_ = "egress_probe_failed";
+            recordSwitchDecision(SwitchDecision::PromotedEgressFailed);
+        }
+    }
+    if (liveness.confirmedEgressOutage) {
+        if (!egressFailureSince_ || (snapshot.telemetryAvailable && !egressFailureConfirmed_)) {
+            egressFailureSince_ = now;
+            egressRefreshRequestedFor_.reset();
+        }
+        egressFailureConfirmed_ = egressFailureConfirmed_ || snapshot.telemetryAvailable;
+    } else if (snapshot.telemetryAvailable && !nativeFailure &&
+        (!egressFailureConfirmed_ || (snapshot.probeFresh && snapshot.egressVerified()))) {
+        egressFailureSince_.reset();
+        egressRefreshRequestedFor_.reset();
+        egressFailureConfirmed_ = false;
+    }
+    // An inconclusive sample does not reset an outage already confirmed by
+    // the active worker. A fresh success or an ownership change can end it.
+    const bool egressOutage = !nativeFailure && (liveness.confirmedEgressOutage || egressFailureConfirmed_);
+    if (!snapshot.telemetryAvailable && !nativeFailure && !egressOutage) {
         peerRxStall_.reset();
         pendingSwitchReason_ = SwitchReason::None;
         recordSwitchDecision(SwitchDecision::StatisticsUnknown);
+        // Unknown telemetry holds the established primary. Standby cleanup
+        // and expired retries still belong to this request.
+        if (state_ == ConnectionState::Online && (standbyCleanupDebt_ ||
+            (!standbyTunnelHandle_ && (nextStandbyPrepareAllowedAt_ ||
+                standbyUnavailableReason_ == StandbyUnavailableReason::CandidateInCooldown)))) {
+            requestStandbyMaintenance();
+        }
         return;
     }
-    if (liveness.statisticsUnknown && !nativeFailure && !liveness.confirmedEgressOutage) {
+    if (liveness.statisticsUnknown && !nativeFailure && !egressOutage) {
         peerRxStall_.reset();
         pendingSwitchReason_ = SwitchReason::None;
+        recordSwitchDecision(SwitchDecision::StatisticsUnknown);
         if (liveness.online) {
             if (activeGeneration_ != retainedReconnectOriginGeneration_) retainProtectionOnFailure_ = false;
             consecutiveFailures_ = 0U;
             publishPrimaryReadyAndMaintainStandby();
         }
-        recordSwitchDecision(SwitchDecision::StatisticsUnknown);
         return;
     }
 
@@ -811,26 +1003,41 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
             connectivityFailure(snapshot.errorCode))) {
         lastErrorCode_ = snapshot.errorCode;
     }
-    const bool peerRxStalled = detectsPostOnlinePeerRxStall(snapshot, now);
-    const auto failureReason = peerRxStalled ? SwitchReason::PeerRxStall
+    const bool peerRxStalled = !egressOutage &&
+        observePostOnlinePeerRx(snapshot, now) == PeerRxStallEvidence::SustainedDemand;
+    const auto failureReason = promotedProofFailed ? SwitchReason::PromotedPathTimeout
+        : peerRxStalled ? SwitchReason::PeerRxStall
         : nativeFailure ? SwitchReason::HardFailure
         : !snapshot.nativeAuthenticated ? SwitchReason::NativeUnauthenticated
         : SwitchReason::ConsecutiveFailures;
     pendingSwitchReason_ = failureReason;
-    if (liveness.confirmedEgressOutage && !peerRxStalled) {
-        // A failed check is diagnostic. Retain the established owned entry;
-        // only independent reserve egress proof permits an optimization.
-        consecutiveFailures_ = 0U;
-        state_ = ConnectionState::Online;
-        lastErrorCode_.clear();
+    if (egressOutage) {
+        peerRxStall_.reset();
         pendingSwitchReason_ = SwitchReason::ConfirmedProbeFailure;
+        const auto generation = activeGeneration_;
+        const auto active = activeTunnelHandle_;
+        const auto outage = now - *egressFailureSince_;
+        const bool holdingForProof = !egressFailureConfirmed_ || outage < EgressRecoveryDelay;
+        const bool holdingForDwell = !holdingForProof && outage < MaximumEgressDwellHold &&
+            now - activeSince_ < policy_.minimumDwell;
         if (maybePromoteReadyStandby(
-                StandbyUnavailableReason::StandbyUnhealthy, false, true)) {
+                StandbyUnavailableReason::StandbyUnhealthy, egressFailureConfirmed_, true,
+                !holdingForProof && !holdingForDwell)) {
             return;
         }
-        if (standbyCleanupDebt_ || !standbyTunnelHandle_) requestStandbyMaintenance(true);
-        pendingSwitchReason_ = SwitchReason::None;
-        return;
+        if (!egressFailureSince_ || generation != activeGeneration_ || active != activeTunnelHandle_) return;
+        if (holdingForProof || holdingForDwell) {
+            consecutiveFailures_ = 0U;
+            state_ = ConnectionState::Online;
+            lastErrorCode_.clear();
+            recordSwitchDecision(holdingForProof ? SwitchDecision::EgressProofHold : SwitchDecision::DwellHold);
+            if (standbyCleanupDebt_ || !standbyTunnelHandle_) requestStandbyMaintenance(true);
+            pendingSwitchReason_ = SwitchReason::None;
+            return;
+        }
+        // The confirmed outage outlived the reserve proof and dwell windows.
+        // Recover through the same cold path and switch budget as a dead peer.
+        lastErrorCode_ = "egress_probe_failed";
     }
     if (peerRxStalled) {
         activeGenerationEstablished_ = false;
@@ -842,14 +1049,14 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
             StandbyUnavailableReason::StandbyUnhealthy, peerRxStalled)) {
         return;
     }
-    if (!peerRxStalled && liveness.online) {
+    if (!egressOutage && !peerRxStalled && !nativeFailure && liveness.online) {
+        softFailureSince_.reset();
         if (activeGeneration_ != retainedReconnectOriginGeneration_) retainProtectionOnFailure_ = false;
-        if (!snapshot.nativeAuthenticated || snapshot.handshakeAgeBucket == 3U) {
-            recordSwitchDecision(SwitchDecision::RetainLive);
-        }
+        pendingSwitchReason_ = SwitchReason::None;
+        recordSwitchDecision(SwitchDecision::RetainLive);
         if (lastOnlineCandidateId_ &&
             *lastOnlineCandidateId_ != candidates_[*activeCandidateIndex_].candidate.id) {
-            automaticSwitches_.push_back(now);
+            rememberAutomaticSwitch(now);
             (void)persistState();
         }
         lastOnlineCandidateId_ = candidates_[*activeCandidateIndex_].candidate.id;
@@ -862,7 +1069,7 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         requestEntries_.clear();
         requestProtocols_.clear();
         failedCandidateIndex_.reset();
-        if (lastGoodCandidateIndex_ != activeCandidateIndex_) {
+        if (!candidates_[*activeCandidateIndex_].retired && lastGoodCandidateIndex_ != activeCandidateIndex_) {
             lastGoodCandidateIndex_ = activeCandidateIndex_;
             if (!persistState()) {
                 handlePersistenceFailure();
@@ -881,7 +1088,9 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         return;
     }
 
-    if (peerRxStalled || nativeFailure) {
+    if (!softFailureSince_) softFailureSince_ = now;
+    const bool softFailureExpired = now - *softFailureSince_ >= MaximumSoftFailureHold;
+    if (egressOutage || peerRxStalled || nativeFailure || softFailureExpired) {
         consecutiveFailures_ = policy_.failureThreshold;
     } else {
         ++consecutiveFailures_;
@@ -902,33 +1111,25 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         return;
     }
 
-    if (!peerRxStalled && !nativeFailure &&
+    if (!egressOutage && !peerRxStalled && !nativeFailure &&
         state_ != ConnectionState::Connecting &&
+        !softFailureExpired &&
         now - activeSince_ < policy_.minimumDwell) {
         recordSwitchDecision(SwitchDecision::DwellHold);
         return;
     }
 
-    if (readyStandbyAvailable() &&
+    if (!egressOutage && readyStandbyAvailable() &&
         maybePromoteReadyStandby(
             StandbyUnavailableReason::StandbyUnhealthy, peerRxStalled)) {
         return;
     }
+    if (serviceOwnerStopRequested()) return;
 
     pruneSwitchBudget();
-    if (automaticSwitches_.size() >= policy_.maxAutomaticSwitches) {
+    const bool switchBudgetFull = automaticSwitches_.size() >= policy_.maxAutomaticSwitches;
+    if (switchBudgetFull) {
         recordSwitchDecision(SwitchDecision::BudgetBlocked);
-        const std::size_t failedCandidate = *activeCandidateIndex_;
-        tearDownActiveTunnel();
-        forgetLastGoodIf(failedCandidate);
-        failedCandidateIndex_ = failedCandidate;
-        if (!markCandidateCoolingDown(failedCandidate)) {
-            handlePersistenceFailure();
-            return;
-        }
-        activeCandidateIndex_.reset();
-        finishTerminalFailure();
-        return;
     }
 
     const std::size_t previousCandidate = *activeCandidateIndex_;
@@ -937,31 +1138,45 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
     ++switchSequence_;
     recordSwitchDecision(SwitchDecision::ColdSwitch, true);
     enterBusyState(ConnectionState::Switching);
+    if (serviceOwnerStopRequested()) return;
     // A generic make-before-break backend may keep the current path during
     // the attempt, but establishTunnel() checks the active/target pair before
     // preparing anything concurrently. Unsupported targets fall back to
     // break-before-make inside that call.
     const bool keepCurrentPath =
-        !peerRxStalled && !liveness.ownershipLost &&
+        !switchBudgetFull && !egressOutage && !peerRxStalled && !promotedProofFailed && !liveness.ownershipLost &&
         agent_.capabilities().supportsMakeBeforeBreak;
+    if (requestReachedOnline_ && !keepCurrentPath) {
+        coolDownFailedEntry(previousCandidate);
+    } else {
+        candidates_[previousCandidate].cooldownUntil = now + policy_.candidateCooldown;
+    }
     if (!keepCurrentPath) {
-        tearDownActiveTunnel();
+        tearDownActiveTunnel(AutomaticStopReason::ColdSwitch, true);
+        if (serviceOwnerStopRequested()) return;
         activeCandidateIndex_.reset();
     }
-    candidates_[previousCandidate].cooldownUntil =
-        clock_.now() + policy_.candidateCooldown;
-    candidates_[previousCandidate].connectivityRecoveryProbeEligible =
-        peerRxStalled || connectivityFailure(lastErrorCode_);
     // A last-good path that just failed is no longer the one to start with.
     // (A warm-standby retain below restores it if it is still healthy.)
     forgetLastGoodIf(previousCandidate);
     consecutiveFailures_ = 0;
     if (!persistState()) {
         handlePersistenceFailure();
+    }
+
+    if (switchBudgetFull) {
+        // Keep the switch history and give an offline recovery pass its own
+        // deadline. The failed payload has already been retired above.
+        finishTerminalFailure(AutomaticStopReason::BudgetExhausted);
         return;
     }
 
     if (attemptAvailableCandidate(false) != AttemptOutcome::Exhausted) {
+        if (requestReachedOnline_ && keepCurrentPath &&
+            activeCandidateIndex_ != previousCandidate) {
+            coolDownFailedEntry(previousCandidate);
+            if (!persistState()) handlePersistenceFailure();
+        }
         return;
     }
     if (keepCurrentPath && activeCandidateIndex_.has_value() &&
@@ -974,7 +1189,10 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         consecutiveFailures_ = 0;
         return;
     }
-    activeCandidateIndex_.reset();
+    if (requestReachedOnline_ && keepCurrentPath) {
+        coolDownFailedEntry(previousCandidate);
+        if (!persistState()) handlePersistenceFailure();
+    }
     finishTerminalFailure();
 }
 
@@ -983,35 +1201,16 @@ void FailoverController::pollHealth()
     if (!activeCandidateIndex_ && automaticRecoveryPending() &&
         !cancelRequested() &&
         clock_.now() >= *nextAutomaticRecovery_) {
+        const RecoveryWorkScope recoveryWork(recoveryWorkStartedAt_, clock_.now());
         nextAutomaticRecovery_.reset();
         if (protectedAttemptVetoed() || (attemptGate_ && !attemptGate_())) {
-            reconnectOnNetworkAvailable_ = false;
+            scheduleAutomaticRecovery();
             return;
         }
         // One bounded pass per backoff interval. Never erase the successful
         // switch window or refill an exhausted pass in response to our own
         // adapter events.
-        requestAttempts_ = 0U;
-        requestEntries_.clear();
-        requestProtocols_.clear();
-        if (!selectCandidate(std::vector<bool>(candidates_.size(), false))) {
-            std::optional<std::size_t> oldest;
-            for (std::size_t index = 0U; index < candidates_.size(); ++index) {
-                const auto& runtime = candidates_[index];
-                if (!runtime.cooldownUntil || !runtime.connectivityRecoveryProbeEligible || (eligibleCandidateIds_ &&
-                    !eligibleCandidateIds_->contains(runtime.candidate.id))) continue;
-                if (!oldest || *runtime.cooldownUntil < *candidates_[*oldest].cooldownUntil)
-                    oldest = index;
-            }
-            // A missed NLM event must not leave all paths unusable for the
-            // five-minute advisory cooldown. Probe one allowlisted network
-            // failure after backoff; all other cooldowns remain intact.
-            if (oldest) {
-                candidates_[*oldest].cooldownUntil.reset();
-                candidates_[*oldest].connectivityRecoveryProbeEligible = false;
-                (void)persistState();
-            }
-        }
+        resetAttemptPass();
         // A dropped NLM event must not make an observed outage permanent.
         // The bounded native attempt is the next reachability observation.
         networkAvailable_ = true;
@@ -1094,7 +1293,68 @@ std::size_t FailoverController::eligibleCandidateCount() const noexcept
 {
     return eligibleCandidateIds_.has_value()
         ? eligibleCandidateIds_->size()
-        : candidates_.size();
+        : static_cast<std::size_t>(std::ranges::count(candidates_, false, &CandidateRuntime::retired));
+}
+
+void FailoverController::refreshConnectedPlan(
+    std::vector<Candidate> candidates, const FailoverPolicy& policy, const std::uint64_t manifestVersion,
+    std::optional<std::unordered_set<std::string>> eligible,
+    std::optional<std::unordered_set<std::string>> standbyEligible)
+{
+    FailoverController replacement(std::move(candidates), policy, agent_, clock_);
+    const auto remap = [&](const std::optional<std::size_t> index) -> std::optional<std::size_t> {
+        if (!index || candidates_[*index].retired) return std::nullopt;
+        const auto& previous = candidates_[*index].candidate;
+        const auto next = replacement.candidateIndexById(previous.id);
+        if (!next) return std::nullopt;
+        const auto& candidate = replacement.candidates_[*next].candidate;
+        return candidate.entryCode == previous.entryCode && candidate.protocol == previous.protocol &&
+            candidate.faultDomain == previous.faultDomain ? next : std::nullopt;
+    };
+    for (std::size_t index = 0U; index < candidates_.size(); ++index) {
+        if (const auto next = remap(index)) {
+            replacement.candidates_[*next].cooldownUntil = candidates_[index].cooldownUntil;
+            replacement.candidates_[*next].standbyCooldownUntil = candidates_[index].standbyCooldownUntil;
+            replacement.candidates_[*next].lastOfflineProbeAt = candidates_[index].lastOfflineProbeAt;
+        }
+    }
+    auto active = remap(activeCandidateIndex_);
+    if (!active && activeCandidateIndex_) {
+        auto retained = candidates_[*activeCandidateIndex_];
+        retained.retired = true;
+        active = replacement.candidates_.size();
+        replacement.candidates_.push_back(std::move(retained));
+    }
+    lastGoodCandidateIndex_ = remap(lastGoodCandidateIndex_);
+    attemptCandidateIndex_ = remap(attemptCandidateIndex_);
+    failedCandidateIndex_ = remap(failedCandidateIndex_);
+    standbyCandidateIndex_ = remap(standbyCandidateIndex_);
+    activeCandidateIndex_ = active;
+    candidates_ = std::move(replacement.candidates_);
+    policy_ = policy;
+    eligibleCandidateIds_ = std::move(eligible);
+    if (eligibleCandidateIds_ && eligibleCandidateIds_->empty()) eligibleCandidateIds_.reset();
+    standbyEligibleCandidateIds_ = std::move(standbyEligible);
+    nextStandbyPrepareAllowedAt_.reset();
+    if (standbyTunnelHandle_) {
+        standbyCleanupDebt_ = true;
+        standbyState_ = StandbyState::Preparing;
+        standbyUnavailableReason_ = StandbyUnavailableReason::None;
+        standbyErrorCode_.clear();
+    }
+    if (stateStore_ && stateContext_) {
+        stateContext_->manifestVersion = manifestVersion;
+        try {
+            const auto stored = stateStore_->load(*stateContext_);
+            stateRevision_ = stored.revision;
+            persistenceHealthy_ = stored.status == FailoverStateLoadStatus::Loaded ||
+                stored.status == FailoverStateLoadStatus::NotFound;
+        } catch (...) {
+            persistenceHealthy_ = false;
+        }
+        if (!failedEntries_.empty()) (void)persistState();
+    }
+    requestStandbyMaintenance();
 }
 
 bool FailoverController::setStandbyEligibleCandidateIds(
@@ -1136,7 +1396,7 @@ std::size_t FailoverController::standbyEligibleCandidateCount()
 {
     return standbyEligibleCandidateIds_.has_value()
         ? standbyEligibleCandidateIds_->size()
-        : candidates_.size();
+        : static_cast<std::size_t>(std::ranges::count(candidates_, false, &CandidateRuntime::retired));
 }
 
 ConnectionState FailoverController::state() const noexcept
@@ -1218,6 +1478,21 @@ StandbyState FailoverController::standbyState() const noexcept
     return standbyState_;
 }
 
+std::optional<std::uint32_t> FailoverController::standbyProofAgeMilliseconds() const noexcept
+{
+    const auto now = clock_.now();
+    if (!standbyProofObservedAt_ || standbyCleanupDebt_ || now < *standbyProofObservedAt_) return std::nullopt;
+    const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - *standbyProofObservedAt_);
+    constexpr auto maximumAge = std::chrono::milliseconds((std::numeric_limits<std::uint32_t>::max)() - 1U);
+    return static_cast<std::uint32_t>((std::min)(age, maximumAge).count());
+}
+
+bool FailoverController::standbyEgressVerified() const noexcept
+{
+    const auto age = standbyProofAgeMilliseconds();
+    return standbyEgressVerified_ && (!age || std::chrono::milliseconds(*age) <= StandbyProofFreshness);
+}
+
 StandbyUnavailableReason FailoverController::standbyUnavailableReason()
     const noexcept
 {
@@ -1292,6 +1567,13 @@ bool FailoverController::automaticRecoveryPending() const noexcept
     return reconnectOnNetworkAvailable_ && nextAutomaticRecovery_.has_value();
 }
 
+std::optional<std::chrono::milliseconds> FailoverController::automaticRecoveryRemaining() const noexcept
+{
+    if (!automaticRecoveryPending()) return std::nullopt;
+    return (std::max)(std::chrono::milliseconds::zero(),
+        std::chrono::ceil<std::chrono::milliseconds>(*nextAutomaticRecovery_ - clock_.now()));
+}
+
 const std::string& FailoverController::lastErrorCode() const noexcept
 {
     return lastErrorCode_;
@@ -1311,12 +1593,11 @@ bool FailoverController::activeCandidateStillPublished(
 }
 
 AgentConnectResult FailoverController::establishTunnel(
-    const Candidate& candidate)
+    const Candidate& candidate, const bool recovering)
 {
     if (protectedAttemptVetoed()) {
         return AgentConnectResult::failure(ProtectedAttemptVetoError);
     }
-    (void)tearDownStandbyTunnel();
     const std::optional<TunnelHandle> previous = activeTunnelHandle_;
     // First-primary admission has no old path to preserve. Warm-standby
     // discovery is optional and starts only after primary entry readiness.
@@ -1331,9 +1612,11 @@ AgentConnectResult FailoverController::establishTunnel(
     // concurrent prepare, so the existing tunnel has to go first. This is
     // the break in break-before-make; a failed attempt loses the active path.
     if (!makeBeforeBreak) {
-        tearDownActiveTunnel();
+        tearDownActiveTunnel(AutomaticStopReason::Replacement, recovering);
     }
+    (void)tearDownStandbyTunnel();
 
+    if (serviceOwnerStopRequested()) return AgentConnectResult::failure("cancelled");
     if (recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_())
         return AgentConnectResult::failure("service_request_retired");
 
@@ -1342,7 +1625,9 @@ AgentConnectResult FailoverController::establishTunnel(
             makeBeforeBreak ? ProtectedReplacementVetoError
                             : ProtectedAttemptVetoError);
     }
-    const TunnelPrepareResult prepared = agent_.prepare(candidate);
+    const TunnelPrepareResult prepared = recovering
+        ? agent_.prepareForRecovery(candidate) : agent_.prepare(candidate);
+    if (serviceOwnerStopRequested()) return AgentConnectResult::failure("cancelled");
     if (!prepared.prepared()) {
         // Under make-before-break the previous tunnel is still up and still
         // carrying traffic. Leave it alone: a failed replacement must not
@@ -1366,7 +1651,9 @@ AgentConnectResult FailoverController::establishTunnel(
             makeBeforeBreak ? ProtectedReplacementVetoError
                             : ProtectedAttemptVetoError);
     }
-    if (!agent_.activate(prepared.handle)) {
+    const bool activated = agent_.activate(prepared.handle);
+    if (serviceOwnerStopRequested()) return AgentConnectResult::failure("cancelled");
+    if (!activated) {
         agent_.destroy(prepared.handle);
         return AgentConnectResult::failure("activate_failed");
     }
@@ -1380,6 +1667,8 @@ AgentConnectResult FailoverController::establishTunnel(
         if (capabilities.supportsDrain) {
             agent_.drain(*previous);
         }
+        if (serviceOwnerStopRequested()) return AgentConnectResult::failure("cancelled");
+        recordAutomaticStop(AutomaticStopReason::Replacement);
         agent_.destroy(*previous);
     }
 
@@ -1389,19 +1678,40 @@ AgentConnectResult FailoverController::establishTunnel(
     return AgentConnectResult::success();
 }
 
-void FailoverController::tearDownActiveTunnel()
+void FailoverController::recordAutomaticStop(const AutomaticStopReason reason) const noexcept
 {
-    if (!activeTunnelHandle_.has_value()) {
+    if (reason == AutomaticStopReason::None) return;
+    diagnostics::record(diagnostics::Event::AutomaticStop, {
+        {diagnostics::Field::AutomaticStopReason, static_cast<std::uint64_t>(reason)},
+        {diagnostics::Field::Operation, static_cast<std::uint64_t>(pendingSwitchReason_)},
+        {diagnostics::Field::RoleGeneration, activeGeneration_},
+        {diagnostics::Field::ConnectionState, static_cast<std::uint64_t>(state_)},
+        {diagnostics::Field::CandidateFingerprint, activeCandidateIndex_
+            ? diagnostics::candidateFingerprint(candidates_[*activeCandidateIndex_].candidate.id) : 0U},
+    });
+}
+
+void FailoverController::tearDownActiveTunnel(const AutomaticStopReason reason, const bool recovering)
+{
+    if (!activeTunnelHandle_.has_value() || serviceOwnerStopRequested()) {
         return;
     }
 
-    agent_.destroy(*activeTunnelHandle_);
+    recordAutomaticStop(reason);
+    if (recovering) {
+        if (agent_.destroyForRecovery(*activeTunnelHandle_)) {
+            clearStandbyRuntime(StandbyState::Unsupported, StandbyUnavailableReason::AgentUnsupported);
+        }
+    } else {
+        agent_.destroy(*activeTunnelHandle_);
+    }
     activeTunnelHandle_.reset();
     clearActiveSampleRuntime();
 }
 
 bool FailoverController::tearDownStandbyTunnel()
 {
+    if (serviceOwnerStopRequested()) return false;
     if (!standbyTunnelHandle_.has_value()) {
         return !standbyCleanupDebt_;
     }
@@ -1464,6 +1774,11 @@ void FailoverController::clearActiveSampleRuntime() noexcept
 {
     lastHealthSample_ = {};
     peerRxStall_.reset();
+    egressFailureSince_.reset();
+    softFailureSince_.reset();
+    egressRefreshRequestedFor_.reset();
+    egressFailureConfirmed_ = false;
+    promotedProofDeadline_.reset();
     activePeerObservation_.reset();
     activeGenerationEstablished_ = false;
     promotedPeerAuthenticated_ = false;
@@ -1522,7 +1837,9 @@ FailoverController::ActiveHealthEvaluation FailoverController::evaluateActiveHea
     }
     if (!snapshot.peerStatisticsAvailable) {
         if (result.online) activeGenerationEstablished_ = true;
-        result.statisticsUnknown = activeGenerationEstablished_;
+        // Authenticated capture engines can report readiness without peer
+        // counters. Account that transition in the normal switch window.
+        result.statisticsUnknown = !result.online && activeGenerationEstablished_;
         result.online = result.online || activeGenerationEstablished_;
         result.confirmedEgressOutage = diagnosticFailure && result.online;
         return result;
@@ -1595,11 +1912,23 @@ FailoverController::ActiveHealthEvaluation FailoverController::evaluateActiveHea
 }
 
 void FailoverController::recordSwitchDecision(
-    const SwitchDecision decision, const bool startsSwitch) noexcept
+    const SwitchDecision decision, const bool startsSwitch, std::optional<std::size_t> target,
+    const std::chrono::milliseconds duration) noexcept
 {
     currentSwitchHealthInputs_.decision = static_cast<std::uint8_t>(decision);
     if (startsSwitch) lastSwitchHealthInputs_ = currentSwitchHealthInputs_;
     const auto& health = currentSwitchHealthInputs_;
+    const auto from = decision == SwitchDecision::ColdCandidate ? failedCandidateIndex_ : activeCandidateIndex_;
+    if (!target && decision != SwitchDecision::ColdSwitch) target = standbyCandidateIndex_;
+    const auto now = clock_.now();
+    const bool held = decision == SwitchDecision::EgressProofHold || decision == SwitchDecision::DwellHold ||
+        decision == SwitchDecision::ThresholdHold || decision == SwitchDecision::StatisticsUnknown ||
+        decision == SwitchDecision::ReserveUnavailable || decision == SwitchDecision::ProbePending;
+    if (!startsSwitch && lastSwitchDecisionLog_ && lastSwitchDecisionLog_->decision == decision &&
+        lastSwitchDecisionLog_->reason == pendingSwitchReason_ && lastSwitchDecisionLog_->from == from &&
+        lastSwitchDecisionLog_->to == target && lastSwitchDecisionLog_->generation == activeGeneration_ &&
+        (!held || (now >= lastSwitchDecisionLog_->at && now - lastSwitchDecisionLog_->at < SwitchDecisionLogInterval))) return;
+    lastSwitchDecisionLog_ = SwitchDecisionLog{decision, pendingSwitchReason_, from, target, activeGeneration_, now};
     diagnostics::record(diagnostics::Event::RouteSwitchDecision, {
         {diagnostics::Field::Operation, static_cast<std::uint64_t>(pendingSwitchReason_)},
         {diagnostics::Field::SwitchDecision, health.decision},
@@ -1612,6 +1941,19 @@ void FailoverController::recordSwitchDecision(
         {diagnostics::Field::HardFailure, health.hardFailure ? 1U : 0U},
         {diagnostics::Field::Count, consecutiveFailures_},
         {diagnostics::Field::Ready, readyStandbyAvailable() ? 1U : 0U},
+        {diagnostics::Field::FromCandidateFingerprint,
+            from ? diagnostics::candidateFingerprint(candidates_[*from].candidate.id) : 0U},
+        {diagnostics::Field::ToCandidateFingerprint,
+            target ? diagnostics::candidateFingerprint(candidates_[*target].candidate.id) : 0U},
+        {diagnostics::Field::HealthWindowMilliseconds, egressFailureSince_ && now >= *egressFailureSince_
+            ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - *egressFailureSince_).count())
+            : 0U},
+        {diagnostics::Field::ProbeAgeMilliseconds, standbyProofAgeMilliseconds().value_or(
+            (std::numeric_limits<std::uint32_t>::max)())},
+        {diagnostics::Field::ProofKind, static_cast<std::uint64_t>(standbyProofKind())},
+        {diagnostics::Field::LastProofError, standbyLastProofError_},
+        {diagnostics::Field::DurationMilliseconds, static_cast<std::uint64_t>(duration.count())},
+        {diagnostics::Field::RoleGeneration, activeGeneration_},
     });
 }
 
@@ -1629,6 +1971,11 @@ void FailoverController::clearStandbyRuntime(
     standbyTunnelHandle_.reset();
     standbyCandidateIndex_.reset();
     standbyPrepareStartedAt_.reset();
+    standbyProofObservedAt_.reset();
+    standbyProofKind_ = agent::EgressProofKind::None;
+    standbyEgressVerified_ = false;
+    standbyLastProofError_ = 0U;
+    standbyNativeFallbackReady_ = false;
     standbyCleanupDebt_ = false;
     standbyState_ = state;
     standbyUnavailableReason_ = reason;
@@ -1657,7 +2004,7 @@ void FailoverController::markStandbyCoolingDown(
         clock_.now() + policy_.candidateCooldown;
 }
 
-std::optional<std::size_t> FailoverController::selectStandbyCandidate()
+std::optional<std::size_t> FailoverController::selectStandbyCandidate(const bool forPreemption)
 {
     if (!activeCandidateIndex_.has_value()) {
         standbyUnavailableReason_ =
@@ -1667,6 +2014,18 @@ std::optional<std::size_t> FailoverController::selectStandbyCandidate()
 
     const Candidate& active =
         candidates_[*activeCandidateIndex_].candidate;
+    std::optional<std::size_t> primary;
+    if (forPreemption) {
+        for (std::size_t index = 0; index < candidates_.size(); ++index) {
+            const auto& candidate = candidates_[index];
+            if (candidate.retired || (eligibleCandidateIds_ && !eligibleCandidateIds_->contains(candidate.candidate.id)) ||
+                agent_.candidatePreference(candidate.candidate) == CandidatePreference::Incompatible) continue;
+            primary = index;
+            break;
+        }
+        if (!primary || *primary == *activeCandidateIndex_ ||
+            candidates_[*primary].candidate.priority >= active.priority) return std::nullopt;
+    }
     const auto generation = activeGeneration_;
     const auto handle = activeTunnelHandle_;
     if (active.faultDomain.empty()) {
@@ -1698,8 +2057,10 @@ std::optional<std::size_t> FailoverController::selectStandbyCandidate()
     // clear it together with the failure that prompted it.
     std::optional<std::size_t> failedEntryFallback;
     for (const bool requireSameProtocol : {true, false}) {
+        if (forPreemption && !requireSameProtocol) break;
         for (std::size_t index = 0; index < candidates_.size(); ++index) {
-            if (index == *activeCandidateIndex_) {
+            if (primary && index != *primary) continue;
+            if (candidates_[index].retired || candidates_[index].candidate.id == active.id) {
                 if (standbyEligibleCandidateIds_.has_value() &&
                     standbyEligibleCandidateIds_->contains(
                         candidates_[index].candidate.id)) {
@@ -1726,7 +2087,12 @@ std::optional<std::size_t> FailoverController::selectStandbyCandidate()
             }
             sawDifferentDomain = true;
 
-            if (sameStandbyProtocol(active.protocol, candidate.protocol) !=
+            if (failedEntryCoolingDown(index, now)) {
+                sawCooldown = true;
+                continue;
+            }
+
+            if (!forPreemption && sameStandbyProtocol(active.protocol, candidate.protocol) !=
                 requireSameProtocol) {
                 continue;
             }
@@ -1792,6 +2158,7 @@ std::optional<std::size_t> FailoverController::selectStandbyCandidate()
 
 bool FailoverController::observeStandbyHealth(const bool requireEgressProof)
 {
+    standbyNativeFallbackReady_ = false;
     // A failed drop owns the reserve until cleanup is confirmed. Health must
     // neither revive that reserve nor retry cleanup on every diagnostic sample;
     // sustainStandbyPool owns the bounded retry deadline for this debt.
@@ -1805,8 +2172,9 @@ bool FailoverController::observeStandbyHealth(const bool requireEgressProof)
         if (standbyCandidateIndex_.has_value()) {
             markStandbyCoolingDown(*standbyCandidateIndex_);
         }
-        (void)tearDownStandbyTunnel();
+        const bool dropped = tearDownStandbyTunnel();
         standbyState_ = StandbyState::Unavailable;
+        if (!dropped) return false;
         standbyUnavailableReason_ =
             StandbyUnavailableReason::PrepareFailed;
         standbyErrorCode_ = "standby_prepare_timeout";
@@ -1821,59 +2189,109 @@ bool FailoverController::observeStandbyHealth(const bool requireEgressProof)
     if (active != activeTunnelHandle_ || reserve != standbyTunnelHandle_ ||
         generation != activeGeneration_) return false;
     if (cancelRequested()) {
-        finishTerminalFailure();
+        finishTerminalFailure(AutomaticStopReason::Cancelled);
         return false;
     }
     const HealthSnapshot snapshot = agent_.health(*reserve);
     if (active != activeTunnelHandle_ || reserve != standbyTunnelHandle_ ||
         generation != activeGeneration_) return false;
+    if (serviceOwnerStopRequested()) return false;
     if (foreignVpnFailure(snapshot.errorCode)) {
         finishForeignVpnConflict(snapshot.errorCode);
         return false;
     }
     if (cancelRequested()) {
-        finishTerminalFailure();
+        finishTerminalFailure(AutomaticStopReason::Cancelled);
         return false;
     }
-    if (!snapshot.telemetryAvailable && !snapshot.hardFailure &&
-        path != PathState::Failed && path != PathState::Stopped) {
-        // Do not turn a lost read into readiness, promotion or cleanup. A
-        // previously Ready reserve is rechecked before any actual promotion.
+    if (snapshot.errorCode == "standby_profile_superseded") {
+        if (tearDownStandbyTunnel()) {
+            standbyState_ = StandbyState::Preparing;
+            standbyUnavailableReason_ = StandbyUnavailableReason::None;
+            nextStandbyPrepareAllowedAt_ = now;
+        }
         return false;
     }
     if (path == PathState::Failed || path == PathState::Stopped || snapshot.hardFailure) {
+        const bool preparing = standbyState_ == StandbyState::Preparing;
         if (standbyCandidateIndex_.has_value()) {
             markStandbyCoolingDown(*standbyCandidateIndex_);
         }
-        (void)tearDownStandbyTunnel();
+        const bool dropped = tearDownStandbyTunnel();
         standbyState_ = StandbyState::Unavailable;
+        if (!dropped) return false;
         standbyUnavailableReason_ =
-            StandbyUnavailableReason::StandbyUnhealthy;
-        standbyErrorCode_ = "standby_unhealthy";
+            preparing ? StandbyUnavailableReason::PrepareFailed : StandbyUnavailableReason::StandbyUnhealthy;
+        standbyErrorCode_ = !snapshot.errorCode.empty() ? snapshot.errorCode
+            : preparing ? "standby_prepare_failed" : "standby_unhealthy";
         nextStandbyPrepareAllowedAt_ = now + StandbyPrepareBackoff;
         return false;
     }
 
-    if (requireEgressProof && (!standbyHealthReady(snapshot) ||
-            !snapshot.probeFresh || !snapshot.egressVerified())) {
-        // A common diagnostic outage cannot retire a live reserve. Native
-        // failures above still release its slot for bounded replenishment.
-        return false;
+    if (snapshot.telemetryAvailable) {
+        standbyLastProofError_ = snapshot.lastProofError;
+        standbyProofKind_ = snapshot.proofKind;
+        standbyProofObservedAt_ = snapshot.probeAgeMilliseconds
+            ? std::optional{clock_.now() - std::chrono::milliseconds(*snapshot.probeAgeMilliseconds)}
+            : std::nullopt;
     }
-
-    if (standbyHealthReady(snapshot)) {
+    const bool ready = standbyHealthReady(snapshot);
+    const bool freshProof = ready && snapshot.probeFresh && !snapshot.egressCheckFailed && snapshot.egressVerified() &&
+        (!snapshot.probeAgeMilliseconds ||
+            std::chrono::milliseconds(*snapshot.probeAgeMilliseconds) <= StandbyProofFreshness);
+    standbyEgressVerified_ = freshProof;
+    standbyNativeFallbackReady_ = ready && snapshot.peerStatisticsAvailable &&
+        snapshot.handshakeAgeBucket == 2U && snapshot.rxObserved && snapshot.rxBytes != 0U &&
+        snapshot.counterIdentity.isPeer();
+    if (requireEgressProof && !freshProof && egressFailureConfirmed_ && egressRefreshRequestedFor_ != reserve &&
+        (ready || path == PathState::Ready || path == PathState::Preparing)) {
+        // A capture reserve may need a new probe to re-establish Ready.
+        egressRefreshRequestedFor_ = reserve;
+        agent_.requestStandbyEgressProof(*reserve);
+        if (active != activeTunnelHandle_ || reserve != standbyTunnelHandle_ ||
+            generation != activeGeneration_) return false;
+        if (cancelRequested()) {
+            finishTerminalFailure(AutomaticStopReason::Cancelled);
+            return false;
+        }
+    }
+    if (ready) {
         standbyState_ = StandbyState::Ready;
         standbyPrepareStartedAt_.reset();
         standbyUnavailableReason_ = StandbyUnavailableReason::None;
         standbyErrorCode_.clear();
-        return true;
+        return !requireEgressProof || freshProof;
     }
 
+    // An unknown read cannot authorize promotion or demote the last known
+    // state. A definitive read updates the readiness used by future polls.
+    if (!snapshot.telemetryAvailable || (requireEgressProof && !egressFailureConfirmed_)) return false;
     if (!standbyPrepareStartedAt_) standbyPrepareStartedAt_ = now;
     standbyState_ = StandbyState::Preparing;
     standbyUnavailableReason_ = StandbyUnavailableReason::None;
     standbyErrorCode_.clear();
     return false;
+}
+
+bool FailoverController::reconciledStandbyCandidateEligible()
+{
+    if (!standbyCandidateIndex_ || !activeCandidateIndex_ ||
+        *standbyCandidateIndex_ == *activeCandidateIndex_ ||
+        candidates_[*standbyCandidateIndex_].retired ||
+        failedEntryCoolingDown(*standbyCandidateIndex_, clock_.now())) return false;
+    const auto& runtime = candidates_[*standbyCandidateIndex_];
+    const auto now = clock_.now();
+    if ((runtime.cooldownUntil && now < *runtime.cooldownUntil) ||
+        (runtime.standbyCooldownUntil && now < *runtime.standbyCooldownUntil)) return false;
+    const auto& reserve = runtime.candidate;
+    const auto& active = candidates_[*activeCandidateIndex_].candidate;
+    // The reserve has its own scope and can use protocols outside the
+    // active-only pin. It still owes the same diversity and pair checks.
+    return (!standbyEligibleCandidateIds_ || standbyEligibleCandidateIds_->contains(reserve.id)) &&
+        reserve.entryCode != active.entryCode &&
+        !active.faultDomain.empty() && !reserve.faultDomain.empty() &&
+        reserve.faultDomain != active.faultDomain &&
+        agent_.standbySupport(reserve).supported;
 }
 
 void FailoverController::sustainStandbyPool(const bool requireEgressProof)
@@ -1897,7 +2315,7 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
     const auto continueWork = [&] {
         if (!samePrimary()) return false;
         if (!cancelRequested()) return true;
-        finishTerminalFailure();
+        finishTerminalFailure(AutomaticStopReason::Cancelled);
         return false;
     };
     if (!continueWork()) return;
@@ -1918,6 +2336,32 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
             return;
         }
         if (!continueWork()) return;
+    }
+
+    if (!standbyTunnelHandle_) {
+        const auto discovered = agent_.discoverServiceStandby();
+        if (!continueWork()) return;
+        if (discovered.pending) {
+            clearStandbyRuntime(StandbyState::Preparing, StandbyUnavailableReason::None);
+            nextStandbyPrepareAllowedAt_ = now;
+            return;
+        }
+        if (discovered.reserve) {
+            standbyTunnelHandle_ = discovered.reserve->handle;
+            standbyCandidateIndex_ = candidateIndexById(discovered.reserve->candidateId);
+            const auto path = discovered.reserve->state;
+            const bool usable = (path == PathState::Ready || path == PathState::Preparing) &&
+                reconciledStandbyCandidateEligible();
+            if (!continueWork()) return;
+            if (usable) {
+                standbyState_ = StandbyState::Preparing;
+                standbyPrepareStartedAt_ = now;
+                standbyUnavailableReason_ = StandbyUnavailableReason::None;
+                standbyErrorCode_.clear();
+            } else if (!tearDownStandbyTunnel() || !continueWork()) {
+                return;
+            }
+        }
     }
 
     if (protectedAttemptVetoed()) {
@@ -1953,9 +2397,29 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
         return;
     }
 
-    if (standbyTunnelHandle_.has_value()) {
-        (void)observeStandbyHealth(requireEgressProof);
-        return;
+    const auto preferred = state_ == ConnectionState::Online && !requireEgressProof && policy_.preemptToPrimary &&
+        !egressFailureSince_ && now - activeSince_ >= (std::max)(policy_.minimumDwell,
+            MinimumPreferredPrimaryDwell) &&
+        automaticSwitchesInWindow() < policy_.maxAutomaticSwitches &&
+        (!nextStandbyPrepareAllowedAt_ || now >= *nextStandbyPrepareAllowedAt_)
+        ? selectStandbyCandidate(true) : std::nullopt;
+    if (!continueWork()) return;
+    if (standbyTunnelHandle_ && standbyCandidateIndex_ &&
+        failedEntryCoolingDown(*standbyCandidateIndex_, now)) {
+        if (!tearDownStandbyTunnel() || !continueWork()) return;
+    }
+    if (standbyTunnelHandle_) {
+        if (preferred && preferred == standbyCandidateIndex_ && readyStandbyAvailable()) {
+            pendingSwitchReason_ = SwitchReason::PreferredPrimaryRecovered;
+            (void)maybePromoteReadyStandby(StandbyUnavailableReason::StandbyUnhealthy);
+            pendingSwitchReason_ = SwitchReason::None;
+            return;
+        }
+        if (!preferred || preferred == standbyCandidateIndex_) {
+            (void)observeStandbyHealth(requireEgressProof);
+            return;
+        }
+        if (!tearDownStandbyTunnel() || !continueWork()) return;
     }
 
     if (nextStandbyPrepareAllowedAt_.has_value() &&
@@ -1966,8 +2430,7 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
         return;
     }
 
-    const std::optional<std::size_t> candidateIndex =
-        selectStandbyCandidate();
+    const auto candidateIndex = preferred ? preferred : selectStandbyCandidate();
     if (!continueWork()) return;
     if (!candidateIndex.has_value()) {
         clearStandbyRuntime(
@@ -2017,6 +2480,7 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
     const TunnelPrepareResult prepared =
         agent_.prepareStandby(
             candidates_[*candidateIndex].candidate);
+    if (serviceOwnerStopRequested()) return;
     if (!samePrimary()) {
         // Retire only this stale reserve. Never mutate or release the primary
         // belonging to a newer generation that won during the agent call.
@@ -2040,10 +2504,20 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
             finishForeignVpnConflict(prepared.errorCode);
             return;
         }
-        markStandbyCoolingDown(*candidateIndex);
+        if (prepared.errorCode == "standby_reconciliation_pending" ||
+            prepared.errorCode == "standby_profile_superseded") {
+            clearStandbyRuntime(StandbyState::Preparing, StandbyUnavailableReason::None);
+            nextStandbyPrepareAllowedAt_ = now;
+            return;
+        }
+        // The service can stage a newer manifest before the client's signed
+        // plan refresh arrives. This refusal applies to the binding as a
+        // whole, so the next plan must be free to select the same entry.
+        if (prepared.errorCode != "profile_not_applied") markStandbyCoolingDown(*candidateIndex);
         clearStandbyRuntime(
             StandbyState::Unavailable,
-            StandbyUnavailableReason::PrepareFailed,
+            prepared.errorCode == "capability_unavailable" ? StandbyUnavailableReason::AgentUnsupported
+                : StandbyUnavailableReason::PrepareFailed,
             prepared.errorCode.empty()
                 ? "standby_prepare_failed"
                 : prepared.errorCode);
@@ -2057,21 +2531,7 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
     // Keep its handle and bind health/promotion to that actual candidate.
     standbyCandidateIndex_ = prepared.candidateId.empty()
         ? candidateIndex : candidateIndexById(prepared.candidateId);
-    const bool reconciledCandidateEligible = [&] {
-        if (!standbyCandidateIndex_ || !activeCandidateIndex_ ||
-            *standbyCandidateIndex_ == *activeCandidateIndex_) return false;
-        const auto& reserve = candidates_[*standbyCandidateIndex_].candidate;
-        const auto& active = candidates_[*activeCandidateIndex_].candidate;
-        // Standby has its own route scope, which can intentionally allow
-        // protocols outside the active-only pin. Reconciliation must still
-        // obey the current scope and the selector's diversity/pair rules.
-        return (!standbyEligibleCandidateIds_ ||
-                standbyEligibleCandidateIds_->contains(reserve.id)) &&
-            reserve.entryCode != active.entryCode &&
-            !active.faultDomain.empty() && !reserve.faultDomain.empty() &&
-            reserve.faultDomain != active.faultDomain &&
-            agent_.standbySupport(reserve).supported;
-    }();
+    const bool reconciledCandidateEligible = reconciledStandbyCandidateEligible();
     if (!continueWork()) return;
     if (!reconciledCandidateEligible) {
         (void)tearDownStandbyTunnel();
@@ -2090,7 +2550,7 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
     standbyUnavailableReason_ = StandbyUnavailableReason::None;
     standbyErrorCode_.clear();
     if (cancelRequested()) {
-        finishTerminalFailure();
+        finishTerminalFailure(AutomaticStopReason::Cancelled);
         return;
     }
     if (protectedAttemptVetoed()) {
@@ -2105,13 +2565,13 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
     (void)observeStandbyHealth(requireEgressProof);
 }
 
-bool FailoverController::detectsPostOnlinePeerRxStall(
+PeerRxStallEvidence FailoverController::observePostOnlinePeerRx(
     const HealthSnapshot& snapshot,
     const MonotonicTimePoint now)
 {
     if (!activeTunnelHandle_ || !activeCandidateIndex_ || !snapshot.peerStatisticsAvailable) {
         peerRxStall_.reset();
-        return false;
+        return PeerRxStallEvidence::None;
     }
     const auto actual = agent_.activeTunnel();
     auto observed = snapshot;
@@ -2125,46 +2585,63 @@ bool FailoverController::detectsPostOnlinePeerRxStall(
         observed.nativeAuthenticated = true;
         observed.rxObserved = true;
     }
+    const bool freshNativeResponse = snapshot.nativeAuthenticated && snapshot.handshakeAgeBucket == 2U;
+    const bool probeInconclusive = activeGenerationEstablished_ && !freshNativeResponse &&
+        !snapshot.probeFresh && !snapshot.egressVerified() && !snapshot.egressCheckFailed;
     return peerRxStall_.observe(policy_, activeGeneration_, *activeTunnelHandle_,
-        actual && *actual == *activeTunnelHandle_, observed, now);
+        actual && *actual == *activeTunnelHandle_, observed, now, false, probeInconclusive);
 }
 
 bool FailoverController::maybePromoteReadyStandby(
     const StandbyUnavailableReason triggerReason, const bool knownDeadPeer,
-    const bool requireEgressProof)
+    const bool requireEgressProof, const bool allowNativeFallback)
 {
+    const bool preemption = pendingSwitchReason_ == SwitchReason::PreferredPrimaryRecovered;
+    const bool legacyOptimization = requireEgressProof && !knownDeadPeer;
+    const bool optionalPromotion = preemption || legacyOptimization;
     if ((!requireEgressProof && !readyStandbyAvailable()) ||
         !standbyTunnelHandle_.has_value() || !standbyCandidateIndex_.has_value() ||
         !activeTunnelHandle_.has_value() ||
-        !activeCandidateIndex_.has_value()) {
+        !activeCandidateIndex_.has_value() ||
+        failedEntryCoolingDown(*standbyCandidateIndex_, clock_.now())) {
         return false;
     }
     // A machine-wide refusal observed on the reserve ends the whole request.
     // Tell the active-health caller that it has already been handled.
-    if (!observeStandbyHealth(requireEgressProof)) {
-        if (!requireEgressProof) recordSwitchDecision(SwitchDecision::ReserveUnavailable);
+    const bool proofRequired = requireEgressProof || preemption;
+    const bool reserveHealthReady = observeStandbyHealth(proofRequired) &&
+        (!preemption || (standbyProofAgeMilliseconds() && standbyEgressVerified()));
+    if (serviceOwnerStopRequested()) return true;
+    const bool verifyPromotedEgress = !reserveHealthReady && !optionalPromotion && allowNativeFallback &&
+        standbyNativeFallbackReady_ && readyStandbyAvailable();
+    if (!reserveHealthReady && !verifyPromotedEgress) {
+        if (preemption) recordSwitchDecision(SwitchDecision::EgressProofHold);
+        else if (!requireEgressProof) recordSwitchDecision(SwitchDecision::ReserveUnavailable);
         return !activeCandidateIndex_.has_value();
     }
 
     if (protectedAttemptVetoed()) {
         // An optimization never turns a policy veto into failure of the
         // established active entry. New work is simply refused.
-        if (requireEgressProof) return false;
+        if (optionalPromotion) return false;
         recordSwitchDecision(SwitchDecision::VetoBlocked);
         finishProtectedAttemptVeto();
         return true;
     }
     const auto now = clock_.now();
-    if (requireEgressProof && nextEgressPromotionAllowedAt_ &&
+    if (legacyOptimization && nextEgressPromotionAllowedAt_ &&
         now < *nextEgressPromotionAllowedAt_) return false;
-    if (!requireEgressProof) pruneSwitchBudget();
-    if (!requireEgressProof && automaticSwitches_.size() >= policy_.maxAutomaticSwitches) {
+    if (!legacyOptimization) pruneSwitchBudget();
+    if (!legacyOptimization && automaticSwitches_.size() >= policy_.maxAutomaticSwitches &&
+        (preemption || !standbyEgressVerified())) {
         recordSwitchDecision(SwitchDecision::BudgetBlocked);
+        if (preemption) return false;
         const auto failed = *activeCandidateIndex_;
         failedCandidateIndex_ = failed;
         forgetLastGoodIf(failed);
-        if (!markCandidateCoolingDown(failed)) persistenceHealthy_ = false;
-        finishTerminalFailure();
+        coolDownFailedEntry(failed);
+        if (!persistState()) handlePersistenceFailure();
+        finishTerminalFailure(AutomaticStopReason::BudgetExhausted);
         return true;
     }
     const std::size_t oldCandidate = *activeCandidateIndex_;
@@ -2174,20 +2651,26 @@ bool FailoverController::maybePromoteReadyStandby(
 
     lastSwitchReason_ = pendingSwitchReason_;
     ++switchSequence_;
-    recordSwitchDecision(SwitchDecision::Promote, true);
-    if (requireEgressProof) {
+    recordSwitchDecision(verifyPromotedEgress
+        ? SwitchDecision::PromoteWithNativeEvidence : SwitchDecision::Promote, true);
+    if (legacyOptimization) {
         nextEgressPromotionAllowedAt_ = now + EgressPromotionInterval;
-    } else {
+    } else if (!preemption) {
         enterBusyState(ConnectionState::Switching);
     }
-    if (!requireEgressProof && protectedAttemptVetoed()) {
+    if (serviceOwnerStopRequested()) return true;
+    if (!optionalPromotion && protectedAttemptVetoed()) {
         recordSwitchDecision(SwitchDecision::VetoBlocked);
         finishProtectedAttemptVeto();
         return true;
     }
-    egressOptimizationInProgress_ = requireEgressProof;
+    egressOptimizationInProgress_ = optionalPromotion;
     const TunnelPromotionResult result = agent_.promoteStandby(oldActive, reserve);
     egressOptimizationInProgress_ = false;
+    if (serviceOwnerStopRequested()) return true;
+    recordSwitchDecision(result.promoted && !result.protectedTerminal
+            ? SwitchDecision::PromotionCommitted : SwitchDecision::PromotionFailed, false, reserveCandidate,
+        std::chrono::duration_cast<std::chrono::milliseconds>(clock_.now() - now));
 
     if (foreignVpnFailure(result.errorCode)) {
         if (result.protectedTerminal) {
@@ -2203,54 +2686,49 @@ bool FailoverController::maybePromoteReadyStandby(
     if (result.promoted && !result.protectedTerminal) {
         activeTunnelHandle_ = reserve;
         activeCandidateIndex_ = reserveCandidate;
-        standbyTunnelHandle_.reset();
-        standbyCandidateIndex_.reset();
-        standbyPrepareStartedAt_.reset();
-        standbyState_ = StandbyState::Unavailable;
-        standbyUnavailableReason_ =
-            StandbyUnavailableReason::NoEligibleCandidate;
-        standbyErrorCode_.clear();
+        clearStandbyRuntime(StandbyState::Unavailable, StandbyUnavailableReason::NoEligibleCandidate);
         if (protectedAttemptVetoed()) {
             forgetLastGoodIf(oldCandidate);
-            finishProtectedAttemptVeto(requireEgressProof);
+            finishProtectedAttemptVeto(optionalPromotion);
             return true;
         }
         markActiveGenerationStarted();
         promotedPeerAuthenticated_ = true;
         activeGenerationEstablished_ = true;
         activeSince_ = clock_.now();
-        if (requireEgressProof) {
-            // The reserve's owned native readiness survives route commitment.
-            // Its egress proof chooses the optimization, never native liveness.
+        if (optionalPromotion) {
+            // Preemption and legacy optimization leave the former path
+            // eligible for a future independent reserve.
             failedCandidateIndex_.reset();
-            lastOnlineCandidateId_ = candidates_[reserveCandidate].candidate.id;
+            if (legacyOptimization) lastOnlineCandidateId_ = candidates_[reserveCandidate].candidate.id;
             lastGoodCandidateIndex_ = reserveCandidate;
         } else {
             failedCandidateIndex_ = oldCandidate;
-            candidates_[oldCandidate].cooldownUntil =
-                clock_.now() + policy_.candidateCooldown;
+            coolDownFailedEntry(oldCandidate);
             forgetLastGoodIf(oldCandidate);
         }
         lastErrorCode_.clear();
         consecutiveFailures_ = 0U;
         requestAttempts_ = 0U;
         requestReachedOnline_ = true;
-        if (!requireEgressProof && lastOnlineCandidateId_ &&
+        if (!legacyOptimization && lastOnlineCandidateId_ &&
             *lastOnlineCandidateId_ != candidates_[reserveCandidate].candidate.id) {
-            automaticSwitches_.push_back(clock_.now());
+            rememberAutomaticSwitch(clock_.now());
             lastOnlineCandidateId_ = candidates_[reserveCandidate].candidate.id;
         }
-        if (!persistState()) {
-            handlePersistenceFailure();
-            return true;
+        if (!persistState()) handlePersistenceFailure();
+        // The agent starts a new probe on the committed interface. A promotion
+        // admitted on peer health alone must verify egress in that generation.
+        if (verifyPromotedEgress) {
+            promotedProofDeadline_ = clock_.now() + PromotedProofTimeout;
+            state_ = ConnectionState::Connecting;
+        } else {
+            state_ = ConnectionState::Online;
         }
-        // The agent validated native readiness and the committed route/guard.
-        // A missing public DNS/HTTPS proof cannot retire the promoted entry.
-        state_ = ConnectionState::Online;
         const auto sample = activeTunnelHealth();
         lastHealthSample_ = sample;
         if (cancelRequested()) {
-            finishTerminalFailure();
+            finishTerminalFailure(AutomaticStopReason::Cancelled);
             return true;
         }
         onHealthSample(sample);
@@ -2258,10 +2736,15 @@ bool FailoverController::maybePromoteReadyStandby(
     }
 
     if (result.protectedTerminal) {
+        if (!optionalPromotion) coolDownFailedEntry(oldCandidate);
+        coolDownFailedEntry(reserveCandidate);
+        if (!persistState()) handlePersistenceFailure();
         activeTunnelHandle_.reset();
         activeCandidateIndex_.reset();
         standbyTunnelHandle_.reset();
         standbyCandidateIndex_.reset();
+        standbyProofObservedAt_.reset();
+        standbyProofKind_ = agent::EgressProofKind::None;
         clearActiveSampleRuntime();
         standbyState_ = StandbyState::Failed;
         standbyUnavailableReason_ = triggerReason;
@@ -2273,7 +2756,7 @@ bool FailoverController::maybePromoteReadyStandby(
         return true;
     }
 
-    if (!requireEgressProof && protectedAttemptVetoed()) {
+    if (!optionalPromotion && protectedAttemptVetoed()) {
         finishProtectedAttemptVeto();
         return true;
     }
@@ -2298,8 +2781,8 @@ bool FailoverController::maybePromoteReadyStandby(
         // Rollback proves restored configuration, not peer liveness. A new
         // active health sample must satisfy the normal readiness contract
         // before the controller can return to Online or clear failures.
-        state_ = requireEgressProof ? ConnectionState::Online : ConnectionState::Degraded;
-        consecutiveFailures_ = requireEgressProof ? 0U :
+        state_ = optionalPromotion ? ConnectionState::Online : ConnectionState::Degraded;
+        consecutiveFailures_ = optionalPromotion ? 0U :
             (std::max)(consecutiveFailures_, std::size_t{1U});
         peerRxStall_.reset();
         // A rollback restores configuration, not this known-dead peer's
@@ -2311,6 +2794,9 @@ bool FailoverController::maybePromoteReadyStandby(
     activeCandidateIndex_.reset();
     clearActiveSampleRuntime();
     lastErrorCode_ = standbyErrorCode_;
+    if (!optionalPromotion) coolDownFailedEntry(oldCandidate);
+    coolDownFailedEntry(reserveCandidate);
+    if (!persistState()) handlePersistenceFailure();
     finishTerminalFailure();
     return true;
 }
@@ -2323,7 +2809,7 @@ std::size_t FailoverController::attemptBudget() const noexcept
     if (requestReachedOnline_) {
         return policyBudget;
     }
-    // Never online yet: give up quickly and give the internet back.
+    // Limit the initial pass. A separate bounded retry can reopen the path.
     return (std::min)(policyBudget, InitialConnectAttemptLimit);
 }
 
@@ -2337,7 +2823,7 @@ bool FailoverController::attemptPermitted()
 
 FailoverController::AttemptOutcome
 FailoverController::attemptAvailableCandidate(
-    const bool settleIfExhausted)
+    const bool settleIfExhausted, const bool probeCoolingEntry)
 {
     std::vector<bool> attempted(candidates_.size(), false);
 
@@ -2349,7 +2835,11 @@ FailoverController::attemptAvailableCandidate(
             return AttemptOutcome::Stopped;
         }
         state_ = ConnectionState::Selecting;
-        const std::optional<std::size_t> candidateIndex = selectCandidate(attempted);
+        auto candidateIndex = selectCandidate(attempted);
+        const bool coolingProbe = !candidateIndex && probeCoolingEntry && requestAttempts_ == 0U;
+        if (coolingProbe) {
+            candidateIndex = selectCoolingRecoveryCandidate();
+        }
 
         if (!candidateIndex.has_value()) {
             DEVOUR_FAILOVER_TRACE(WARN, "code=462 event=connect_refused reason_code=1 reason=no_available_candidate total=%zu eligible=%zu attempts=%zu",
@@ -2376,23 +2866,37 @@ FailoverController::attemptAvailableCandidate(
         const auto& protocol = candidates_[*candidateIndex].candidate.protocol;
         requestProtocols_.insert(protocol);
         attemptCandidateIndex_ = *candidateIndex;
+        if (!settleIfExhausted && failedCandidateIndex_)
+            recordSwitchDecision(SwitchDecision::ColdCandidate, false, candidateIndex);
         const auto& selectedCandidate = candidates_[*candidateIndex].candidate;
         DEVOUR_FAILOVER_TRACE(INFO, "code=460 event=connect_select candidate=%zu entry=%s protocol=%s attempt=%zu eligible=%zu",
             *candidateIndex, logToken(selectedCandidate.entryCode), logToken(selectedCandidate.protocol),
             requestAttempts_, eligibleCandidateCount());
         enterBusyState(ConnectionState::Connecting);
+        if (serviceOwnerStopRequested()) return AttemptOutcome::Stopped;
 
-        const AgentConnectResult result =
-            establishTunnel(candidates_[*candidateIndex].candidate);
+        if (coolingProbe) candidates_[*candidateIndex].lastOfflineProbeAt = clock_.now();
+        const AgentConnectResult result = establishTunnel(
+            candidates_[*candidateIndex].candidate, probeCoolingEntry || !settleIfExhausted);
+        if (serviceOwnerStopRequested()) return AttemptOutcome::Stopped;
 
+        const auto generation = activeGeneration_;
+        const auto handle = activeTunnelHandle_;
         if (result.errorCode == "service_request_retired" ||
-            (recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_()))
+            (recoveryDecisionInterceptor_ && recoveryDecisionInterceptor_())) {
+            if (result.connected && reconnectOnNetworkAvailable_ && !cancelRequested() &&
+                activeGeneration_ == generation && activeTunnelHandle_ == handle) {
+                activeCandidateIndex_ = *candidateIndex;
+                activeSince_ = clock_.now();
+            }
+            settleSupersededRecovery();
             return AttemptOutcome::Stopped;
+        }
 
         // Cancelled while the attempt ran: whatever it brought up goes with
         // the request, before activation or the next candidate.
         if (cancelRequested()) {
-            finishTerminalFailure();
+            finishTerminalFailure(AutomaticStopReason::Cancelled);
             return AttemptOutcome::Stopped;
         }
 
@@ -2436,7 +2940,7 @@ FailoverController::attemptAvailableCandidate(
         }
 
         if (!activeCandidateIndex_.has_value()) {
-            tearDownActiveTunnel();
+            tearDownActiveTunnel(AutomaticStopReason::CandidateExhaustion);
         }
         forgetLastGoodIf(*candidateIndex);
         failedCandidateIndex_ = *candidateIndex;
@@ -2448,26 +2952,83 @@ FailoverController::attemptAvailableCandidate(
     }
 }
 
+std::vector<std::optional<CandidatePreference>>
+FailoverController::eligibleCandidatePreferences() const
+{
+    std::vector<std::optional<CandidatePreference>> preferences;
+    preferences.reserve(candidates_.size());
+    bool hasCompatibleCandidate = false;
+    for (const auto& runtime : candidates_) {
+        if (runtime.retired || (eligibleCandidateIds_ && !eligibleCandidateIds_->contains(runtime.candidate.id))) {
+            preferences.push_back(std::nullopt);
+            continue;
+        }
+        const auto preference = agent_.candidatePreference(runtime.candidate);
+        preferences.push_back(preference);
+        hasCompatibleCandidate = hasCompatibleCandidate || preference != CandidatePreference::Incompatible;
+    }
+    if (hasCompatibleCandidate) {
+        for (auto& preference : preferences) {
+            if (preference == CandidatePreference::Incompatible) preference.reset();
+        }
+    }
+    // An entirely incompatible eligible plan still reaches Prepare so the
+    // backend can return its precise policy refusal (including explicit pins).
+    return preferences;
+}
+
+std::optional<std::size_t> FailoverController::selectCoolingRecoveryCandidate() const
+{
+    const auto preferences = eligibleCandidatePreferences();
+    // Probe every eligible route before revisiting a higher-preference one.
+    // Preserve preference and cooldown ordering for equal probe ages.
+    const auto order = [&](const std::size_t rank) {
+        return std::tuple(candidates_[rank].lastOfflineProbeAt,
+            -static_cast<int>(*preferences[rank]), candidates_[rank].cooldownUntil);
+    };
+    std::optional<std::size_t> oldest;
+    for (std::size_t index = 0; index < candidates_.size(); ++index) {
+        if (!preferences[index]) continue;
+        if (!oldest || order(index) < order(*oldest)) {
+            oldest = index;
+        }
+    }
+    // This exception applies to one offline attempt. Keep the cooldown in
+    // force for standby preparation, elective return and subsequent passes.
+    return oldest;
+}
+
 std::optional<std::size_t> FailoverController::selectCandidate(
     const std::vector<bool>& attempted) const
 {
     const auto now = clock_.now();
+    const auto preferences = eligibleCandidatePreferences();
 
     const auto isAvailable =
         [&](const std::size_t index) {
-            if (attempted[index]) {
+            if (!preferences[index] || attempted[index] || failedEntryCoolingDown(index, now)) {
                 return false;
             }
-            if (eligibleCandidateIds_.has_value() &&
-                !eligibleCandidateIds_->contains(
-                    candidates_[index].candidate.id)) {
-                return false;
+            if (requestReachedOnline_ && activeCandidateIndex_) {
+                const auto& active = candidates_[*activeCandidateIndex_].candidate;
+                const auto& candidate = candidates_[index].candidate;
+                if (candidate.entryCode == active.entryCode ||
+                    (!active.faultDomain.empty() && candidate.faultDomain == active.faultDomain))
+                    return false;
             }
             const auto cooldownUntil =
                 candidates_[index].cooldownUntil;
             return !cooldownUntil.has_value() ||
                 now >= *cooldownUntil;
         };
+
+    std::optional<CandidatePreference> bestAvailable;
+    for (std::size_t index = 0U; index < candidates_.size(); ++index) {
+        if (isAvailable(index) && preferences[index] > bestAvailable) {
+            bestAvailable = preferences[index];
+        }
+    }
+    if (!bestAvailable) return std::nullopt;
 
     // With only a few attempts before the connection has been online, spend
     // them on different entries (fault domains) before another protocol of an
@@ -2503,6 +3064,7 @@ std::optional<std::size_t> FailoverController::selectCandidate(
     // then other independent entries, before repeating an already tried entry.
     for (const int tier : {0, 1, 2, 3}) {
         const auto preferred = [&](const std::size_t index) {
+            if (preferences[index] != bestAvailable) return false;
             return tier == 0 ? freshEntry(index) && freshProtocol(index)
                 : tier == 1 ? freshProtocol(index)
                 : tier == 2 ? freshEntry(index) : true;
@@ -2541,8 +3103,49 @@ bool FailoverController::markCandidateCoolingDown(
     const std::size_t candidateIndex)
 {
     candidates_[candidateIndex].cooldownUntil = clock_.now() + policy_.candidateCooldown;
-    candidates_[candidateIndex].connectivityRecoveryProbeEligible = connectivityFailure(lastErrorCode_);
     return persistState();
+}
+
+void FailoverController::coolDownFailedEntry(const std::size_t candidateIndex)
+{
+    const auto now = clock_.now();
+    const auto& failed = candidates_[candidateIndex].candidate;
+    rememberFailedEntry(failed.entryCode, failed.faultDomain,
+        now + (std::max)(policy_.candidateCooldown, MinimumFailedEntryCooldown));
+    const auto until = now + policy_.candidateCooldown;
+    for (auto& runtime : candidates_) {
+        const auto& candidate = runtime.candidate;
+        if (candidate.entryCode == failed.entryCode ||
+            (!failed.faultDomain.empty() && candidate.faultDomain == failed.faultDomain)) {
+            runtime.cooldownUntil = (std::max)(runtime.cooldownUntil.value_or(until), until);
+        }
+    }
+}
+
+void FailoverController::rememberFailedEntry(const std::string_view entryCode,
+    const std::string_view faultDomain, const MonotonicTimePoint until)
+{
+    const auto now = clock_.now();
+    std::erase_if(failedEntries_, [now](const FailedEntry& entry) { return entry.until <= now; });
+    if (until <= now) return;
+    const auto existing = std::ranges::find_if(failedEntries_, [&](const FailedEntry& entry) {
+        return entry.entryCode == entryCode && entry.faultDomain == faultDomain;
+    });
+    if (existing != failedEntries_.end()) {
+        existing->until = (std::max)(existing->until, until);
+    } else {
+        failedEntries_.push_back({std::string(entryCode), std::string(faultDomain), until});
+    }
+}
+
+bool FailoverController::failedEntryCoolingDown(
+    const std::size_t candidateIndex, const MonotonicTimePoint now) const
+{
+    const auto& candidate = candidates_[candidateIndex].candidate;
+    return std::ranges::any_of(failedEntries_, [&](const FailedEntry& failed) {
+        return now < failed.until && (candidate.entryCode == failed.entryCode ||
+            (!failed.faultDomain.empty() && candidate.faultDomain == failed.faultDomain));
+    });
 }
 
 void FailoverController::pruneSwitchBudget()
@@ -2555,6 +3158,16 @@ void FailoverController::pruneSwitchBudget()
         });
 }
 
+void FailoverController::rememberAutomaticSwitch(const MonotonicTimePoint now)
+{
+    pruneSwitchBudget();
+    // Restoring a failed payload can exceed the elective budget. The most
+    // recent persistable window still covers every supported budget threshold.
+    if (automaticSwitches_.size() == MaximumPersistedSwitches)
+        automaticSwitches_.erase(automaticSwitches_.begin());
+    automaticSwitches_.push_back(now);
+}
+
 bool FailoverController::retainHealthyCurrentPathAfterFailedReplacement(
     const std::size_t candidateIndex)
 {
@@ -2565,10 +3178,12 @@ bool FailoverController::retainHealthyCurrentPathAfterFailedReplacement(
 
 void FailoverController::enterOfflineProtected()
 {
+    if (serviceOwnerStopRequested()) return;
     // With warm standby the previous tunnel is deliberately kept up across a
     // switch attempt. If every candidate failed, it must not survive into
     // OfflineProtected, which promises that no tunnel is carrying traffic.
     tearDownActiveTunnel();
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     state_ = ConnectionState::OfflineProtected;
 }
@@ -2576,15 +3191,14 @@ void FailoverController::enterOfflineProtected()
 void FailoverController::finishProtectedAttemptVeto(
     const bool observeRetainedActive)
 {
-    nextAutomaticRecovery_.reset();
-    reconnectOnNetworkAvailable_ = false;
+    if (serviceOwnerStopRequested()) return;
     // A prepare aborted before activation may have retained the old path.
     // Re-observe it: the earlier state/sample cannot prove that it is online.
     if (observeRetainedActive && activeCandidateIndex_.has_value() &&
         activeTunnelHandle_.has_value()) {
         const auto sample = activeTunnelHealth();
         lastHealthSample_ = sample;
-        if (sample.isOnline() &&
+        if (sample.isOnline() && !sample.egressCheckFailed &&
             retainHealthyCurrentPathAfterFailedReplacement(
                 *activeCandidateIndex_)) {
             state_ = ConnectionState::Online;
@@ -2596,63 +3210,78 @@ void FailoverController::finishProtectedAttemptVeto(
         const auto failedCandidate = *activeCandidateIndex_;
         failedCandidateIndex_ = failedCandidate;
         forgetLastGoodIf(failedCandidate);
-        if (!markCandidateCoolingDown(failedCandidate)) {
-            persistenceHealthy_ = false;
-        }
+        if (recoveringEstablishedConnection()) coolDownFailedEntry(failedCandidate);
+        else candidates_[failedCandidate].cooldownUntil = clock_.now() + policy_.candidateCooldown;
+        if (!persistState()) handlePersistenceFailure();
     }
     (void)tearDownStandbyTunnel();
-    tearDownActiveTunnel();
+    tearDownActiveTunnel(AutomaticStopReason::PolicyVeto);
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     consecutiveFailures_ = 0U;
-    // Retain the live protected-reconnect guard and the separate own-source
-    // transition guard. Neither predicate installs protection or retry intent.
-    if (!retainProtectionOnFailure_ && !retainProtectionOnRefusal() &&
+    const bool recover = recoveringEstablishedConnection();
+    if (!recover && !retainProtectionOnFailure_ && !retainProtectionOnRefusal() &&
         agent_.isKillSwitchEnabled()) agent_.disableKillSwitch();
     state_ = agent_.isKillSwitchEnabled()
         ? ConnectionState::OfflineProtected
         : ConnectionState::Disconnected;
+    scheduleAutomaticRecovery();
 }
 
-void FailoverController::finishTerminalFailure()
+void FailoverController::finishTerminalFailure(const AutomaticStopReason reason)
 {
+    if (serviceOwnerStopRequested()) return;
     if (protectedAttemptVetoed()) {
         finishProtectedAttemptVeto();
         return;
     }
-    (void)tearDownStandbyTunnel();
-    tearDownActiveTunnel();
+    if (reason == AutomaticStopReason::BudgetExhausted) {
+        tearDownActiveTunnel(reason, true);
+        (void)tearDownStandbyTunnel();
+    } else {
+        (void)tearDownStandbyTunnel();
+        tearDownActiveTunnel(reason);
+    }
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     consecutiveFailures_ = 0U;
     const bool retainGuard = retainProtectionOnRefusal();
-    if (!retainProtectionOnFailure_ && !retainGuard) agent_.disableKillSwitch();
+    const bool recover = recoveringEstablishedConnection();
+    if (!recover && !retainProtectionOnFailure_ && !retainGuard) agent_.disableKillSwitch();
     state_ = agent_.isKillSwitchEnabled()
         ? ConnectionState::OfflineProtected
         : ConnectionState::Disconnected;
-    if (!retainGuard && !cancelRequested() && (!attemptGate_ || attemptGate_())) {
-        scheduleAutomaticRecovery();
-    } else {
-        reconnectOnNetworkAvailable_ = false;
-        nextAutomaticRecovery_.reset();
-    }
+    if (cancelRequested()) retireAutomaticRecovery();
+    else scheduleAutomaticRecovery();
+}
+
+void FailoverController::onForeignVpnDetected()
+{
+    if (reconnectOnNetworkAvailable_) finishForeignVpnConflict("foreign_vpn_full_tunnel");
 }
 
 void FailoverController::finishForeignVpnConflict(std::string errorCode)
 {
-    // Candidate switches cannot change a foreign machine-wide route/policy.
-    // Leave path history intact and require a new explicit Connect/Retry once
-    // the user has resolved the conflict, including after network events.
+    if (serviceOwnerStopRequested()) return;
+    const bool established = recoveringEstablishedConnection();
+    const bool consentRevoked = errorCode == "mobile_consent_revoked" || errorCode == "mobile_consent_denied";
     lastErrorCode_ = std::move(errorCode);
-    reconnectOnNetworkAvailable_ = false;
-    nextAutomaticRecovery_.reset();
-    automaticRecoveryDelay_ = std::chrono::seconds(3);
     (void)tearDownStandbyTunnel();
-    tearDownActiveTunnel();
+    tearDownActiveTunnel(AutomaticStopReason::ForeignVpn);
+    if (serviceOwnerStopRequested()) return;
     activeCandidateIndex_.reset();
     consecutiveFailures_ = 0U;
-    if (!retainProtectionOnFailure_) agent_.disableKillSwitch();
+    if (!established && !retainProtectionOnFailure_) agent_.disableKillSwitch();
     state_ = agent_.isKillSwitchEnabled()
         ? ConnectionState::OfflineProtected
         : ConnectionState::Disconnected;
+    if (!consentRevoked) scheduleAutomaticRecovery();
+    else retireAutomaticRecovery();
+}
+
+bool FailoverController::recoveringEstablishedConnection() const
+{
+    return reconnectOnNetworkAvailable_ && requestReachedOnline_;
 }
 
 void FailoverController::handlePersistenceFailure()
@@ -2664,17 +3293,19 @@ void FailoverController::handlePersistenceFailure()
 
 void FailoverController::scheduleAutomaticRecovery()
 {
-    if (!reconnectOnNetworkAvailable_ || candidates_.empty() || protectedAttemptVetoed()) return;
-    nextAutomaticRecovery_ = clock_.now() + automaticRecoveryDelay_;
-    automaticRecoveryDelay_ = (std::min)(automaticRecoveryDelay_ * 2,
-        std::chrono::seconds(30));
+    if (nextAutomaticRecovery_ || !reconnectOnNetworkAvailable_ || cancelRequested()) return;
+    const auto now = clock_.now();
+    nextAutomaticRecovery_ = (std::min)(now + automaticRecoveryDelay_,
+        recoveryWorkStartedAt_.value_or(now) + MaximumRecoveryDelay);
+    automaticRecoveryDelay_ = (std::min)(automaticRecoveryDelay_ * 2, MaximumRecoveryDelay);
 }
 
 void FailoverController::resetNetworkScopedRuntime()
 {
+    repeatedEgressFailure_.reset();
     for (CandidateRuntime& runtime : candidates_) {
         runtime.cooldownUntil.reset();
-        runtime.connectivityRecoveryProbeEligible = false;
+        runtime.lastOfflineProbeAt.reset();
         runtime.standbyCooldownUntil.reset();
     }
     automaticSwitches_.clear();
@@ -2805,6 +3436,12 @@ bool FailoverController::restoreHints()
         candidates_[index].cooldownUntil =
             monotonicNow + std::chrono::seconds(remaining);
     }
+    for (const auto& failed : loaded.state->failedEntries) {
+        if (failed.remainingSeconds > elapsed) {
+            rememberFailedEntry(failed.entryCode, failed.faultDomain,
+                monotonicNow + std::chrono::seconds(failed.remainingSeconds - elapsed));
+        }
+    }
     for (const std::uint64_t age : restoredSwitchAges) {
         automaticSwitches_.push_back(
             monotonicNow - std::chrono::seconds(age));
@@ -2857,7 +3494,7 @@ bool FailoverController::persistHints()
     };
     snapshot.candidateCooldowns.reserve(candidates_.size());
     for (const CandidateRuntime& runtime : candidates_) {
-        if (!runtime.cooldownUntil.has_value() ||
+        if (runtime.retired || !runtime.cooldownUntil.has_value() ||
             *runtime.cooldownUntil <= monotonicNow) {
             continue;
         }
@@ -2872,6 +3509,15 @@ bool FailoverController::persistHints()
             .candidateId = runtime.candidate.id,
             .remainingSeconds =
                 static_cast<std::uint64_t>(remaining),
+        });
+    }
+    for (const auto& failed : failedEntries_) {
+        if (failed.until <= monotonicNow) continue;
+        snapshot.failedEntries.push_back({
+            .entryCode = failed.entryCode,
+            .faultDomain = failed.faultDomain,
+            .remainingSeconds = static_cast<std::uint64_t>(
+                std::chrono::ceil<std::chrono::seconds>(failed.until - monotonicNow).count()),
         });
     }
 
@@ -2889,7 +3535,7 @@ bool FailoverController::persistHints()
         snapshot.automaticSwitchAgesSeconds.push_back(
             static_cast<std::uint64_t>(age));
     }
-    if (lastGoodCandidateIndex_.has_value()) {
+    if (lastGoodCandidateIndex_.has_value() && !candidates_[*lastGoodCandidateIndex_].retired) {
         snapshot.lastGoodCandidateId =
             candidates_[*lastGoodCandidateIndex_].candidate.id;
     }
@@ -2934,7 +3580,7 @@ FailoverController::candidateIndexById(
     const std::string_view candidateId) const noexcept
 {
     for (std::size_t index = 0; index < candidates_.size(); ++index) {
-        if (candidates_[index].candidate.id == candidateId) {
+        if (!candidates_[index].retired && candidates_[index].candidate.id == candidateId) {
             return index;
         }
     }

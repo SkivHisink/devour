@@ -2,6 +2,7 @@
 #include "control/RuntimePresentationTranslations.h"
 #include "client_runtime/RuntimePresentationView.h"
 #include "client_runtime/ClientKeyPool.h"
+#include "profile/ServerDescriptionJson.h"
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,7 +33,13 @@ constexpr Field Fields[]{
     {"","activeRouteSummary","QString"},
     {"","activeProtocolName","QString"},
     {"","standbyState","QString"},
+    {"","nameRulesDnsState","nameRulesDnsState"},
+    {"","standbyProofAgeMilliseconds","double"},
+    {"","standbyProofState","QString"},
+    {"","standbyProofKind","standbyProofKind"},
+    {"","standbyLastProofError","quint32"},
     {"","standbyUnavailableReason","QString"},
+    {"","standbyErrorCode","QString"},
     {"","standbyRouteSummary","QString"},
     {"","standbyEligibleCandidateCount","int"},
     {"","connectionProgress","QString"},
@@ -45,6 +52,7 @@ constexpr Field Fields[]{
     {"","busy","bool"},
     {"","stopping","bool"},
     {"","stopRetryAvailable","bool"},
+    {"","automaticReconnectSeconds","int"},
     {"","offlineProtected","bool"},
     {"","prototypeProtectionEnabled","bool"},
     {"","protectionState","QString"},
@@ -116,6 +124,7 @@ constexpr Field Fields[]{
     {"","temporaryExitRegion","QString"},
     {"","subscription","QVariantMap"},
     {"","exits","QVariantMap"},
+    {"","exitSwitchElapsedSeconds","int"},
     {"keyPool","keys","QVariantList"},
     {"keyPool","busy","bool"},
     {"keyPool","available","bool"},
@@ -129,9 +138,6 @@ constexpr Field Fields[]{
     {"keyPool.installer","remoteMayHaveChanged","bool"},
     {"keyPool.installer","succeeded","bool"},
     {"keyPool.installer","importedKeys","int"},
-    {"keyPool.installer","preparedWireGuardMode","bool"},
-    {"keyPool.installer","publicServerMetadata","QString"},
-    {"keyPool.installer","prerequisite","QString"},
     {"metadataController","notices","QVariantList"},
     {"metadataController","services","QVariantList"},
     {"metadataController","enabled","bool"},
@@ -256,6 +262,8 @@ constexpr Field Nested[]{
     {"entryServers","code","QString"},
     {"entryServers","displayName","QString"},
     {"entryServers","city","QString"},
+    {"entryServers","description","QString"},
+    {"entryServers","descriptionTranslations","serverDescription"},
     {"entryServers","protocols","QStringList"},
     {"clientAccounts","id","QString"},
     {"clientAccounts","title","QString"},
@@ -272,6 +280,7 @@ constexpr Field Nested[]{
     {"devicePairing","error","QString"},
     {"exits","available","bool"},
     {"exits","busy","bool"},
+    {"exits","pendingCode","QString"},
     {"exits","chooseEntry","bool"},
     {"exits","chooseExit","bool"},
     {"exits","error","QString"},
@@ -281,6 +290,8 @@ constexpr Field Nested[]{
     {"exits.options","code","QString"},
     {"exits.options","region","QString"},
     {"exits.options","label","QString"},
+    {"exits.options","description","QString"},
+    {"exits.options","descriptionTranslations","serverDescription"},
     {"exits.options","entryCount","int"},
     {"exits.options","limited","bool"},
     {"exits.options","locked","bool"},
@@ -427,6 +438,34 @@ bool projectMap(const QJsonObject& input,const QString& scope,bool nested,QJsonO
 }
 bool projectValue(const QJsonValue& input,const QString& type,const QString& scope,QJsonValue* out) {
     if(type=="bool") { if(!input.isBool())return false;*out=input;return true; }
+    if (type == "serverDescription") {
+        const auto translations = input.toObject();
+        if (translations.isEmpty() || translations.size() > 8) return false;
+        const auto bytes = QJsonDocument(QJsonObject{{"description", translations}}).toJson(QJsonDocument::Compact);
+        if (bytes.size() > 4096) return false;
+        const auto parsed = nlohmann::json::parse(bytes.constBegin(), bytes.constEnd(), nullptr, false);
+        profile::ServerDescription description;
+        if (parsed.is_discarded() || !profile::readServerDescription(parsed, description)) return false;
+        QJsonObject safe;
+        for (auto it = translations.begin(); it != translations.end(); ++it) {
+            safe.insert(it.key(), safeText(it.value().toString()));
+        }
+        *out = safe;
+        return true;
+    }
+    if (type == "nameRulesDnsState") {
+        constexpr auto maximum = static_cast<int>(agent::LocalAgentNameRulesDnsState::ProtectedDnsUnavailable);
+        const auto state = input.toInt(-1);
+        if (state < 0 || state > maximum) return false;
+        *out = state;
+        return true;
+    }
+    if (type == "standbyProofKind") {
+        const auto kind = input.toString();
+        if (kind != "none" && kind != "https" && kind != "bound_udp_dns") return false;
+        *out = input;
+        return true;
+    }
     if(type=="QString") {
         const auto maximum=scope=="diagnosticsController.preview"?32768:4096;
         if(!input.isString() || input.toString().size()>maximum)return false;*out=safeText(input.toString());return true;
@@ -519,7 +558,13 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("activeRouteSummary",encode(view.activeRouteSummary()));
     properties.insert("activeProtocolName",encode(view.activeProtocolName()));
     properties.insert("standbyState",encode(runtime.standbyState()));
+    properties.insert("nameRulesDnsState",static_cast<int>(runtime.nameRulesDnsState()));
+    properties.insert("standbyProofAgeMilliseconds",encode(runtime.standbyProofAgeMilliseconds()));
+    properties.insert("standbyProofState",encode(runtime.standbyProofState()));
+    properties.insert("standbyProofKind",encode(runtime.standbyProofKind()));
+    properties.insert("standbyLastProofError",encode(runtime.standbyLastProofError()));
     properties.insert("standbyUnavailableReason",encode(runtime.standbyUnavailableReason()));
+    properties.insert("standbyErrorCode",encode(runtime.standbyErrorCode()));
     properties.insert("standbyRouteSummary",encode(view.standbyRouteSummary()));
     properties.insert("standbyEligibleCandidateCount",encode(runtime.standbyEligibleCandidateCount()));
     properties.insert("connectionProgress",encode(view.connectionProgress()));
@@ -532,6 +577,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("busy",encode(runtime.busy()));
     properties.insert("stopping",encode(runtime.stopping()));
     properties.insert("stopRetryAvailable",encode(runtime.stopRetryAvailable()));
+    properties.insert("automaticReconnectSeconds",encode(runtime.automaticReconnectSeconds()));
     properties.insert("offlineProtected",encode(runtime.offlineProtected()));
     properties.insert("prototypeProtectionEnabled",encode(runtime.prototypeProtectionEnabled()));
     properties.insert("protectionState",encode(runtime.protectionState()));
@@ -603,6 +649,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("temporaryExitRegion",encode(view.temporaryExitRegion()));
     properties.insert("subscription",encode(view.subscription()));
     properties.insert("exits",encode(view.exits()));
+    properties.insert("exitSwitchElapsedSeconds",encode(runtime.exitSwitchElapsedSeconds()));
     if(const auto* object=qobject_cast<const app::ClientKeyPool*>(runtime.keyPool())) {
         QJsonObject model{{"keys",encode(object->keys())},{"busy",encode(object->busy())},
             {"available",encode(object->available())},{"error",encode(object->error())}};
@@ -619,9 +666,6 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
         if(const auto index=object->metaObject()->indexOfProperty("remoteMayHaveChanged");index>=0) model.insert("remoteMayHaveChanged",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("succeeded");index>=0) model.insert("succeeded",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("importedKeys");index>=0) model.insert("importedKeys",encode(object->metaObject()->property(index).read(object)));
-        if(const auto index=object->metaObject()->indexOfProperty("preparedWireGuardMode");index>=0) model.insert("preparedWireGuardMode",encode(object->metaObject()->property(index).read(object)));
-        if(const auto index=object->metaObject()->indexOfProperty("publicServerMetadata");index>=0) model.insert("publicServerMetadata",encode(object->metaObject()->property(index).read(object)));
-        if(const auto index=object->metaObject()->indexOfProperty("prerequisite");index>=0) model.insert("prerequisite",encode(object->metaObject()->property(index).read(object)));
         models.insert("keyPool.installer",model);
     }
     if(const auto* object=runtime.metadataController()) {
@@ -837,7 +881,28 @@ QJsonObject localizeRuntimePresentation(const QJsonObject& source)
         }
         *value=row;
     }
-    properties.insert("clientAccounts",accounts);checked.insert("properties",properties);return checked;
+    properties.insert("clientAccounts", accounts);
+    const auto localizeDescriptions = [&locale](QJsonArray rows) {
+        for (auto it = rows.begin(); it != rows.end(); ++it) {
+            auto row = it->toObject();
+            const auto translations = row.value("descriptionTranslations").toObject();
+            if (translations.isEmpty()) continue;
+            const auto localized = translations.value(locale).toString();
+            row.insert("description", localized.isEmpty() ? translations.value("en").toString() : localized);
+            *it = row;
+        }
+        return rows;
+    };
+    if (properties.contains("entryServers")) {
+        properties.insert("entryServers", localizeDescriptions(properties.value("entryServers").toArray()));
+    }
+    auto exits = properties.value("exits").toObject();
+    if (exits.contains("options")) {
+        exits.insert("options", localizeDescriptions(exits.value("options").toArray()));
+        properties.insert("exits", exits);
+    }
+    checked.insert("properties", properties);
+    return checked;
 }
 QVariantMap runtimePresentationProperties(const QJsonObject& source) {
     QJsonObject checked;return redactRuntimePresentation(source,&checked)?values(checked.value("properties").toObject(),{}):QVariantMap{};

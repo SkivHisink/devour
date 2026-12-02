@@ -34,6 +34,8 @@ type Config struct {
 	MasqString           string                 `protobuf:"bytes,9,opt,name=masq_string,json=masqString,proto3" json:"masq_string,omitempty"`
 	MasqStringHeaders    map[string]string      `protobuf:"bytes,10,rep,name=masq_string_headers,json=masqStringHeaders,proto3" json:"masq_string_headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	MasqStringStatusCode int32                  `protobuf:"varint,11,opt,name=masq_string_status_code,json=masqStringStatusCode,proto3" json:"masq_string_status_code,omitempty"`
+	DevourLeafPinSha256  []byte                 `protobuf:"bytes,12,opt,name=devour_leaf_pin_sha256,json=devourLeafPinSha256,proto3" json:"devour_leaf_pin_sha256,omitempty"`
+	DevourDeferSni       bool                   `protobuf:"varint,13,opt,name=devour_defer_sni,json=devourDeferSni,proto3" json:"devour_defer_sni,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -145,11 +147,25 @@ func (x *Config) GetMasqStringStatusCode() int32 {
 	return 0
 }
 
+func (x *Config) GetDevourLeafPinSha256() []byte {
+	if x != nil {
+		return x.DevourLeafPinSha256
+	}
+	return nil
+}
+
+func (x *Config) GetDevourDeferSni() bool {
+	if x != nil {
+		return x.DevourDeferSni
+	}
+	return false
+}
+
 var File_transport_internet_hysteria_config_proto protoreflect.FileDescriptor
 
 const file_transport_internet_hysteria_config_proto_rawDesc = "" +
 	"\n" +
-	"(transport/internet/hysteria/config.proto\x12 xray.transport.internet.hysteria\"\xa3\x04\n" +
+	"(transport/internet/hysteria/config.proto\x12 xray.transport.internet.hysteria\"\x82\x05\n" +
 	"\x06Config\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x12\n" +
 	"\x04auth\x18\x02 \x01(\tR\x04auth\x12(\n" +
@@ -163,7 +179,9 @@ const file_transport_internet_hysteria_config_proto_rawDesc = "" +
 	"masqString\x12o\n" +
 	"\x13masq_string_headers\x18\n" +
 	" \x03(\v2?.xray.transport.internet.hysteria.Config.MasqStringHeadersEntryR\x11masqStringHeaders\x125\n" +
-	"\x17masq_string_status_code\x18\v \x01(\x05R\x14masqStringStatusCode\x1aD\n" +
+	"\x17masq_string_status_code\x18\v \x01(\x05R\x14masqStringStatusCode\x123\n" +
+	"\x16devour_leaf_pin_sha256\x18\f \x01(\fR\x13devourLeafPinSha256\x12(\n" +
+	"\x10devour_defer_sni\x18\r \x01(\bR\x0edevourDeferSni\x1aD\n" +
 	"\x16MasqStringHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x82\x01\n" +

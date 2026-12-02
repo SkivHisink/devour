@@ -340,6 +340,31 @@ void coldProxyHandshakeHasBoundedThreeSecondPhasesAndFiveSecondPoints() {
     }
 }
 
+void bothPrivateOriginsMustGoUnanswered() {
+    class Native final : public IWindowsUserspaceReserveProbeNativeApi {
+    public:
+        WindowsUserspaceProxyHttpsObservation requestHttps204(
+            const WindowsUserspaceReserveProbeRequest&, const WindowsTunnelProbeEndpoint& endpoint,
+            Clock::time_point, std::stop_token) noexcept override {
+            if (respond && endpoint.host.find("primary") != std::string::npos) {
+                auto response = success();
+                response.httpStatus = 503U;
+                return response;
+            }
+            return {.unanswered = true};
+        }
+        bool respond{false};
+    } native;
+    const auto value = request(std::make_shared<FakeWitness>());
+    const auto silent = observeWindowsUserspaceReserveProbeCycle(value, configuration(), native);
+    expect(silent.ready && silent.unanswered && !silent.healthy() && !silent.confirmedUnanswered,
+        "one cycle of private proxy silence was lost or treated as a confirmed outage");
+    native.respond = true;
+    const auto originError = observeWindowsUserspaceReserveProbeCycle(value, configuration(), native);
+    expect(originError.ready && !originError.healthy() && !originError.unanswered,
+        "a received origin error was classified as entry silence");
+}
+
 class RacingNative final : public IWindowsUserspaceReserveProbeNativeApi {
 public:
     WindowsUserspaceProxyHttpsObservation requestHttps204(
@@ -541,7 +566,7 @@ void missingListenerPublishesTwoDistinctPostOnlineFailures() {
     const auto diedAt = Clock::now();
     WindowsUserspaceReserveProbeSnapshot first;
     WindowsUserspaceReserveProbeSnapshot second;
-    while (Clock::now() < diedAt + 16s) {
+    while (Clock::now() < diedAt + 6s) {
         const auto current = probe.sample(value);
         if (current.sequence == initial.sequence + 1U) first = current;
         if (current.sequence >= initial.sequence + 2U) { second = current; break; }
@@ -549,15 +574,43 @@ void missingListenerPublishesTwoDistinctPostOnlineFailures() {
     }
     expect(first.ready && !first.healthy() && !first.hardFailure && first.consecutiveFailures == 1U &&
         second.ready && !second.healthy() && !second.hardFailure && second.consecutiveFailures == 2U &&
-        second.sequence == first.sequence + 1U && Clock::now() - diedAt < 16s,
+        second.sequence == first.sequence + 1U && Clock::now() - diedAt < 6s,
         "missing listener lost cycle identity or escaped the two-cycle post-Online failure budget");
     expect(probe.sample(value).sequence == second.sequence,
         "sampling one completed reserve failure created another failure cycle");
 }
 
+void standbyRefreshUsesTheOwnedProxyBeforeThePeriodicTick() {
+    const auto witness = std::make_shared<FakeWitness>();
+    auto value = request(witness);
+    value.standby = true;
+    const auto native = std::make_shared<FakeNative>();
+    WindowsUserspaceReserveProbe probe(configuration(), native);
+    expect(probe.arm(value), "standby worker did not arm");
+    const auto initialDeadline = Clock::now() + 3s;
+    auto initial = probe.sample(value);
+    while (!initial.healthy() && Clock::now() < initialDeadline) {
+        std::this_thread::sleep_for(10ms);
+        initial = probe.sample(value);
+    }
+    expect(initial.healthy() && initial.lastProofAt == initial.observedAt,
+        "standby proof did not publish its successful cycle timestamp");
+    probe.refresh();
+    const auto refreshDeadline = Clock::now() + 3s;
+    auto refreshed = probe.sample(value);
+    while (refreshed.sequence == initial.sequence && Clock::now() < refreshDeadline) {
+        std::this_thread::sleep_for(10ms);
+        refreshed = probe.sample(value);
+    }
+    expect(refreshed.healthy() && refreshed.sequence > initial.sequence &&
+        refreshed.processIdentity == initial.processIdentity &&
+        refreshed.slotEpoch == initial.slotEpoch, "standby refresh lost the owned proxy identity");
+}
+
 } // namespace
 
 int main() {
+    standbyRefreshUsesTheOwnedProxyBeforeThePeriodicTick();
     const std::pair<const char*, void(*)()> tests[]{
         {"optional operator country stays request bound", userspaceOperatorCountryIsOptionalAndExactRequestBound},
         {"private names and credentials", privateNamesAndCredentialsAreStrict},
@@ -567,6 +620,7 @@ int main() {
         {"fixed diagnostic flags", proxyDiagnosticsKeepOnlyFixedObservationBits},
         {"fixed engine slot epoch attribution", probeDiagnosticsAttributeEngineSlotAndEpochWithoutNetworkIo},
         {"cold proxy deadline budget", coldProxyHandshakeHasBoundedThreeSecondPhasesAndFiveSecondPoints},
+        {"both private origins must go unanswered", bothPrivateOriginsMustGoUnanswered},
         {"first valid origin cancels loser", firstValidOriginCancelsTheOtherWithoutJoiningIt},
         {"late 204 rejected", late204CannotAcquireReadinessAfterTheSharedDeadline},
         {"freshness and cancellation", evidenceExpiresAndCancellationDoesNoIo},

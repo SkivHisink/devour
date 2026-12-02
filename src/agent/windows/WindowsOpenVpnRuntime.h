@@ -72,6 +72,8 @@ struct WindowsOpenVpnRuntimeConfiguration {
     WindowsOpenVpnLanTransport lanTransport{WindowsOpenVpnLanTransport::DirectUnderlay};
     // Per-remote remaining startup budget; fixed service configuration leaves it empty.
     std::optional<std::chrono::milliseconds> attemptTimeout;
+    // Native launch receives this resolved endpoint as observation metadata.
+    std::optional<WireGuardEndpoint> trafficJournalEndpoint;
 };
 
 [[nodiscard]] bool isValidWindowsOpenVpnRuntimeConfiguration(

@@ -480,6 +480,7 @@ WindowsUserCommand windowsUserCommandForAgentCommand(const LocalAgentCommand com
     case LocalAgentCommand::EncryptionIdentity:
     case LocalAgentCommand::EgressProofCapabilities:
     case LocalAgentCommand::SplitTunnelCapabilities:
+    case LocalAgentCommand::LiveRoutingRulesCapabilities:
     case LocalAgentCommand::ApplicationSplitTunnelCapabilities: return WindowsUserCommand::ScopeIdentity;
     case LocalAgentCommand::StageProfile:
     case LocalAgentCommand::StageLocalKeys: return WindowsUserCommand::ScopeStage;

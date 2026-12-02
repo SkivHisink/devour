@@ -1,5 +1,6 @@
 [D-BUS Service]
 Name=app.devour.client.Agent1
-Exec=@CMAKE_INSTALL_FULL_LIBEXECDIR@/devour-vpn-agent
+# Only the systemd unit may activate the privileged agent.
+Exec=/bin/false
 User=root
 SystemdService=devour-vpn-agent.service

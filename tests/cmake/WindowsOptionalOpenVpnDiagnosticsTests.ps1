@@ -1,12 +1,15 @@
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param([Parameter(Mandatory)][string]$SourceDirectory,[Parameter(Mandatory)][string]$HelperDirectory)
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $path=Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1'
 . $path
+. (Join-Path $SourceDirectory 'tests/helpers/WindowsInstallerNativeFixture.ps1')
+$null=Import-DevourInstallerNativeFixture $HelperDirectory
+function Initialize-DevourInstallerNative {}
 function Check([bool]$Condition,[string]$Message){if(-not $Condition){throw $Message}}
 $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$errors)
 Check ($errors.Count -eq 0) 'Diagnostics parse failed'
-# Compile the native helper only for its pure metadata merge policy. All log
+# Use the built native helper only for its pure metadata merge policy. All log
 # IO is replaced with this in-memory fake before the result writer executes.
 Initialize-DevourInstallLogNative
 Add-Type -TypeDefinition @'
@@ -45,9 +48,10 @@ try {throw [InvalidOperationException]::new('driver identity mismatch password=s
 Initialize-DevourInstallFailureDetails $source
 Set-DevourOptionalOpenVpnFailure -Failure $source -Stage 'PreflightRuntime'
 $first=$script:DevourOptionalOpenVpnRecord
-Check ($script:OpenVpnUnavailableReason -like '*driver identity mismatch*' -and $script:OpenVpnUnavailableReason -notlike '*synthetic-private-value*') 'Precise public reason missing or leaked a credential'
+Check ($script:OpenVpnUnavailableReason -ceq 'component_unavailable') 'Public reason escaped the fixed component classifier'
 Check (-not $script:DevourAttemptPrimary -and (Read-DevourInstallAttempt $id).State -ceq 'PENDING') 'Optional diagnostic terminalized the core attempt'
 $details=($first|ConvertFrom-Json).optional_component_failure
+Check ($details.message -like '*driver identity mismatch*' -and $details.message -notlike '*synthetic-private-value*') 'Protected reason lost its detail or leaked a credential'
 Check ($details.source_file -ceq 'WindowsOptionalOpenVpnDiagnosticsTests.ps1' -and $details.source_line -gt 0) 'Optional origin source was not retained'
 Set-DevourOptionalOpenVpnFailure -Failure ([Exception]::new('later failure')) -Stage 'PublicationValues'
 Check ($script:DevourOptionalOpenVpnRecord -ceq $first) 'Later optional error replaced the original cause'

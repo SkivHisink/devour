@@ -6,6 +6,8 @@ public final class ConnectivityManager {
     public void registerNetworkCallback(NetworkRequest request, NetworkCallback next) { callback = next; }
     public void unregisterNetworkCallback(NetworkCallback old) { if (callback == old) callback = null; }
     public Network[] getAllNetworks() { return networks.toArray(new Network[0]); }
+    public int getConnectionOwnerUid(int protocol, java.net.InetSocketAddress local,
+            java.net.InetSocketAddress remote) { return -1; }
     public NetworkCapabilities getNetworkCapabilities(Network network) { return new NetworkCapabilities(networks.contains(network)); }
     public void availableForContract(Network network) {
         networks.add(network);

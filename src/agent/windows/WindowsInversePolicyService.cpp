@@ -55,6 +55,25 @@ bool unhex(const Json& value, std::array<std::uint8_t, N>& bytes)
 bool boundedUnsigned(const Json& value, const std::uint64_t maximum)
 { return value.is_number_unsigned() && value.get<std::uint64_t>() <= maximum; }
 
+bool readRoutingRules(const Json& value, SplitTunnelPolicy& policy)
+{
+    if (!value.is_array() || value.size() != 2U || !boundedUnsigned(value[0], 2U) ||
+        !value[1].is_array() || value[1].size() > MaximumRoutingRules) return false;
+    policy.routingRulesEnabled = true;
+    policy.routingFinal = static_cast<RoutingRuleAction>(value[0].get<unsigned>());
+    for (const auto& entry : value[1]) {
+        if (!entry.is_array() || (entry.size() != 3U && entry.size() != 4U) ||
+            !boundedUnsigned(entry[0], static_cast<unsigned>(RoutingRuleAction::Block)) ||
+            !entry[1].is_array() || !entry[2].is_array() ||
+            entry[1].size() + entry[2].size() > MaximumRoutingRuleMatchers ||
+            (entry.size() == 4U && !boundedUnsigned(entry[3], static_cast<unsigned>(RoutingRuleNetwork::Udp)))) return false;
+        policy.routingRules.push_back({.action = static_cast<RoutingRuleAction>(entry[0].get<unsigned>()),
+            .domains = entry[1].get<std::vector<std::string>>(), .ips = entry[2].get<std::vector<std::string>>(),
+            .network = entry.size() == 4U ? static_cast<RoutingRuleNetwork>(entry[3].get<unsigned>()) : RoutingRuleNetwork::Any});
+    }
+    return true;
+}
+
 bool validLearned(const WireGuardIpPrefix& prefix)
 {
     if (prefix.address.family == WireGuardAddressFamily::Ipv4) {
@@ -73,6 +92,7 @@ bool validRecord(const WindowsInversePolicyRecord& record)
 {
     if (!isValidSplitTunnelPolicy(record.policy) ||
         record.learned.size() > MaximumWindowsInverseLearnedPrefixes) return false;
+    if (record.policy.routingRulesEnabled && record.principal == AuthenticatedDiagnosticActor::OwnerKey{}) return false;
     if (record.policy.mode == SplitTunnelMode::Off) return record.learned.empty();
     const bool excludedDomains = record.policy.mode == SplitTunnelMode::Exclude && !record.policy.domains.empty();
     if (record.policy.mode != SplitTunnelMode::Include && !excludedDomains && !record.learned.empty()) return false;
@@ -112,11 +132,21 @@ std::optional<std::string> encodeWindowsInversePolicyRecord(const WindowsInverse
         for (const auto& prefix : record.policy.ipv6Prefixes) ipv6.push_back({hex(prefix.address), prefix.length});
         for (const auto& prefix : record.learned) learned.push_back({static_cast<unsigned>(prefix.address.family),
             hex(prefix.address.bytes), prefix.prefixLength});
-        auto text = Json{{"schema", 2U}, {"principal", hex(record.principal)},
+        Json encoded{{"schema", record.policy.routingRulesEnabled ? 3U : 2U}, {"principal", hex(record.principal)},
             {"mode", static_cast<unsigned>(record.policy.mode)}, {"ipv4", std::move(prefixes)},
             {"ipv6", std::move(ipv6)}, {"domains", record.policy.domains}, {"learned", std::move(learned)},
             {"applications_mode", static_cast<unsigned>(record.policy.applicationsMode)},
-            {"executables", record.policy.executables}}.dump();
+            {"executables", record.policy.executables}};
+        if (record.policy.routingRulesEnabled) {
+            auto rules = Json::array();
+            for (const auto& rule : record.policy.routingRules) {
+                auto entry = Json::array({static_cast<unsigned>(rule.action), rule.domains, rule.ips});
+                if (rule.network != RoutingRuleNetwork::Any) entry.push_back(static_cast<unsigned>(rule.network));
+                rules.push_back(std::move(entry));
+            }
+            encoded["routing_rules"] = Json::array({static_cast<unsigned>(record.policy.routingFinal), std::move(rules)});
+        }
+        auto text = encoded.dump();
         if (text.size() > MaximumWindowsInversePolicyBytes) return {};
         return text;
     } catch (...) { return {}; }
@@ -128,9 +158,8 @@ std::optional<WindowsInversePolicyRecord> decodeWindowsInversePolicyRecord(const
         if (text.empty() || text.size() > MaximumWindowsInversePolicyBytes) return {};
         const auto value = Json::parse(text);
         if (!value.is_object() || !value.contains("schema") ||
-            !boundedUnsigned(value.at("schema"), 2U) ||
-            (value.at("schema") != 1U && value.at("schema") != 2U) ||
-            value.size() != (value.at("schema") == 1U ? 7U : 9U) ||
+            !boundedUnsigned(value.at("schema"), 3U) || value.at("schema") == 0U ||
+            value.size() != (value.at("schema") == 1U ? 7U : value.at("schema") == 2U ? 9U : 10U) ||
             !value.contains("mode") || !boundedUnsigned(value.at("mode"), 2U) ||
             !value.contains("principal") || !value.contains("ipv4") || !value.at("ipv4").is_array() ||
             value.at("ipv4").size() > MaximumSplitTunnelPrefixes ||
@@ -141,7 +170,7 @@ std::optional<WindowsInversePolicyRecord> decodeWindowsInversePolicyRecord(const
             !value.contains("learned") || !value.at("learned").is_array() ||
             value.at("learned").size() > MaximumWindowsInverseLearnedPrefixes) return {};
         WindowsInversePolicyRecord record;
-        if (value.at("schema") == 2U) {
+        if (value.at("schema") != 1U) {
             if (!value.contains("applications_mode") || !boundedUnsigned(value.at("applications_mode"), 2U) ||
                 !value.contains("executables") || !value.at("executables").is_array() ||
                 value.at("executables").size() > 100U) return {};
@@ -151,6 +180,7 @@ std::optional<WindowsInversePolicyRecord> decodeWindowsInversePolicyRecord(const
                 record.policy.executables.push_back(executable.get<std::string>());
             }
         }
+        if (value.at("schema") == 3U && !readRoutingRules(value.at("routing_rules"), record.policy)) return {};
         if (!unhex(value.at("principal"), record.principal)) return {};
         record.policy.mode = static_cast<SplitTunnelMode>(value.at("mode").get<unsigned>());
         for (const auto& prefix : value.at("ipv4")) {
@@ -206,7 +236,8 @@ bool WindowsInversePolicyService::configureDnsLocked(const SplitTunnelPolicy& po
     configuredDnsPolicy_.reset();
     if (!operations_.configureDns(selected)) { configuredDnsPolicy_.reset(); return false; }
     configuredDnsPolicy_ = selected;
-    dnsCleanupComplete_.store(selected.mode == SplitTunnelMode::Off || selected.domains.empty(), std::memory_order_release);
+    dnsCleanupComplete_.store(!selected.routingRulesEnabled &&
+        (selected.mode == SplitTunnelMode::Off || selected.domains.empty()), std::memory_order_release);
     return true;
 }
 
@@ -328,7 +359,8 @@ bool WindowsInversePolicyService::restoreConnectionPolicy(
 }
 
 LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnosticActor& actor,
-    const SplitTunnelPolicy& policy, const bool explicitPolicyUpdate) noexcept
+    const SplitTunnelPolicy& policy, const bool explicitPolicyUpdate,
+    const LiveRoutingRulesApply& applyLiveRules) noexcept
 {
     const auto command = explicitPolicyUpdate ? LocalAgentCommand::SetSplitTunnelPolicy : LocalAgentCommand::ConnectSession;
     const auto result = [command](const unsigned reason, const LocalAgentError error) {
@@ -340,7 +372,7 @@ LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnostic
         const std::lock_guard lock(mutex_);
         if (!restored_) return result(302U, LocalAgentError::CapabilityUnavailable);
         const bool retained = record_.policy.mode == SplitTunnelMode::Include || !record_.policy.domains.empty() ||
-            record_.policy.applicationsMode != SplitTunnelMode::Off;
+            record_.policy.applicationsMode != SplitTunnelMode::Off || record_.policy.routingRulesEnabled;
         if (retained && actor.principalKey() != record_.principal)
             return result(303U, LocalAgentError::Rejected);
         if (!explicitPolicyUpdate && retained && policy != record_.policy)
@@ -352,7 +384,8 @@ LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnostic
             // Connect is a binding check, never a preference edit. Otherwise
             // replaying an older Connect idempotency key could replace a later
             // explicit Set or re-enable a policy after its explicit Off.
-            if ((policy.mode == SplitTunnelMode::Include || !policy.domains.empty() || policy.applicationsMode != SplitTunnelMode::Off) &&
+            if ((policy.mode == SplitTunnelMode::Include || !policy.domains.empty() || policy.routingRulesEnabled ||
+                    policy.applicationsMode != SplitTunnelMode::Off) &&
                 record_.policy != policy) return result(305U, LocalAgentError::Rejected);
             if (policy.mode == SplitTunnelMode::Exclude && record_.policy.mode == SplitTunnelMode::Include)
                 return result(306U, LocalAgentError::Rejected);
@@ -364,6 +397,18 @@ LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnostic
                 if (!actor.alive()) return result(310U, LocalAgentError::AuthenticationRequired);
                 if (!activateLocked()) return result(activationFailureReason_ ? activationFailureReason_ : 312U,
                     LocalAgentError::Unavailable);
+            } else if (healthy_ && !dormant && !policy.executables.empty()) {
+                // A cold reconnect can follow an app update without a prior
+                // owner Stop. Refresh exact image IDs under the already
+                // admitted paths, without changing their durable authority.
+                if (!actor.alive()) return result(310U, LocalAgentError::AuthenticationRequired);
+                if (!operations_.configureApplications || !operations_.configureApplications(record_.policy))
+                    return result(323U, LocalAgentError::Unavailable);
+                if (!operations_.protect(record_.learned)) {
+                    healthy_ = false;
+                    staged_ = true;
+                    return result(324U, LocalAgentError::Unavailable);
+                }
             }
             return healthy_ ? LocalAgentError::None : result(314U, LocalAgentError::Unavailable);
         }
@@ -388,9 +433,55 @@ LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnostic
             }
             return result(317U, LocalAgentError::None);
         }
-        if ((policy.mode != policy_->snapshot().mode ||
-                policy.applicationsMode != policy_->snapshot().applicationsMode ||
-                policy.executables != policy_->snapshot().executables) && !dormant && operations_.modeChangeAllowed &&
+        const auto current = policy_->snapshot();
+        if (!dormant && applyLiveRules && (current.routingRulesEnabled || policy.routingRulesEnabled) &&
+            current.mode == current.applicationsMode && policy.mode == current.mode &&
+            policy.applicationsMode == current.applicationsMode && policy.executables == current.executables &&
+            current.prefixes.empty() && current.ipv6Prefixes.empty() && current.domains.empty() &&
+            policy.prefixes.empty() && policy.ipv6Prefixes.empty() && policy.domains.empty()) {
+            const auto ownership = policy_->connectionOwnership(actor.principalKey(), actor.authorizationEpoch());
+            if (ownership && !*ownership) return result(303U, LocalAgentError::Rejected);
+            auto next = WindowsInversePolicyRecord{actor.principalKey(), policy, {}};
+            auto binding = policy;
+            bool authorityUncertain = false;
+            const auto verifyPrevious = [&] {
+                const auto observed = state_->load();
+                return (observed.status == WindowsInversePolicyLoadStatus::Loaded && observed.record == record_) ||
+                    (observed.status == WindowsInversePolicyLoadStatus::Missing && record_ == WindowsInversePolicyRecord{});
+            };
+            const auto commit = [&] {
+                if (!actor.alive() || !actor.authorizationEpoch()) return false;
+                try {
+                    if (!state_->save(next)) {
+                        // The atomic writer can replace the record and then
+                        // fail its readback. Restore the exact old authority.
+                        authorityUncertain = !verifyPrevious() && !state_->save(record_) && !verifyPrevious();
+                        return false;
+                    }
+                    if (!policy_->bindConnection(std::move(binding), actor.principalKey(), actor.authorizationEpoch())) {
+                        authorityUncertain = !state_->save(record_) && !verifyPrevious();
+                        return false;
+                    }
+                } catch (...) {
+                    authorityUncertain = true;
+                    try { authorityUncertain = !verifyPrevious() && !state_->save(record_) && !verifyPrevious(); }
+                    catch (...) {}
+                    return false;
+                }
+                record_ = std::move(next);
+                configuredDnsPolicy_.reset();
+                return true;
+            };
+            if (const auto live = applyLiveRules(current, policy, commit)) {
+                const auto error = authorityUncertain ? LocalAgentError::RoutingRulesRollbackFailed : *live;
+                if (error == LocalAgentError::RoutingRulesRollbackFailed) healthy_ = false;
+                return result(329U, error);
+            }
+        }
+        if ((policy.mode != current.mode || policy.applicationsMode != current.applicationsMode ||
+                policy.executables != current.executables || policy.routingRulesEnabled != current.routingRulesEnabled ||
+                policy.routingFinal != current.routingFinal || policy.routingRules != current.routingRules) &&
+            !dormant && operations_.modeChangeAllowed &&
             !operations_.modeChangeAllowed()) return result(308U, LocalAgentError::Rejected);
         if (policy.mode == SplitTunnelMode::Exclude) {
             if (record_.policy.mode == SplitTunnelMode::Include &&

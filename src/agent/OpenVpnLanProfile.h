@@ -39,4 +39,7 @@ struct OpenVpnLanProfileResult {
     std::string_view routesText,
     std::string_view serverNameOverride = {}) noexcept;
 
+// Import preview, before the user supplies routes or a name override.
+[[nodiscard]] bool openVpnLanProfileUsesCaAndServerEkuOnly(const profile::SecretBytes& ovpn) noexcept;
+
 } // namespace devour::agent

@@ -1072,6 +1072,31 @@ void ownerStopMarkerHasStrictOptionalStatusExtension()
         "legacy reconnect receipt accepted a new-shape-only null placeholder");
 }
 
+void ownerStopCleanupOutcomeBelongsToTheCurrentOwnerStop()
+{
+    using namespace devour::agent;
+    protection::Generation stop; stop.machineSessionId.fill(7U); stop.value = 42U;
+    for (const auto outcome : {OwnerStopCleanup::Retrying, OwnerStopCleanup::EmergencySweepCompleted, OwnerStopCleanup::EmergencySweepFailed}) {
+        const ProtectionSnapshot snapshot{.available = true, .generation = stop, .observed = ProtectionObservation::Open,
+            .error = protection::ProtectionError::CleanupRequired, .lastOwnerStop = stop, .ownerStopCleanup = outcome};
+        const auto bytes = encodeLocalAgentResponse({.requestId = std::string(RequestId), .protection = snapshot});
+        const auto json = Json::from_cbor(bytes);
+        const auto decoded = decodeLocalAgentResponse(bytes);
+        expect(decoded.decoded() && decoded.value->protection->ownerStopCleanup == outcome &&
+            json[4].size() == 16U && json[4][14].is_null(), "owner Stop cleanup outcome did not round-trip");
+        for (unsigned fault = 0U; fault != 4U; ++fault) {
+            auto bad = json;
+            switch (fault) {
+            case 0U: bad[4][15] = 4U; break;
+            case 1U: bad[4][15] = 0U; break;
+            case 2U: bad[4][13][1] = stop.value - 1U; break;
+            default: bad[4][10] = static_cast<unsigned>(protection::ProtectionError::None); break;
+            }
+            expect(!decodeLocalAgentResponse(Json::to_cbor(bad)).decoded(), "invalid or mismatched Stop cleanup outcome was accepted");
+        }
+    }
+}
+
 void explicitStartGrantIsPrivateStrictAndSeparatelyNegotiated()
 {
     using namespace devour::agent;
@@ -1240,10 +1265,16 @@ void androidTrafficJournalCborMatchesEngineEncoder()
         bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(index, 2U), nullptr, 16)));
     const auto decoded = decodeTrafficJournalCbor(bytes);
     expect(decoded && decoded->enabled && decoded->nextSequence == 3U && decoded->entries.size() == 2U &&
+        decoded->state == TrafficJournalState::Recording && decoded->error.empty() && decoded->generation == 0U &&
         decoded->entries[0] == TrafficJournalEntry{1U, 1731650000123LL, "tcp", "5.255.255.5:443", "yandex.ru", "u1", "direct"} &&
         decoded->entries[1].destination == "[2001:db8::1]:443" && decoded->entries[1].domain.empty() &&
         decoded->entries[1].rule == "final" && decoded->entries[1].outbound == "proxy",
         "engine journal CBOR did not decode");
+    auto legacy = Json::from_cbor(encodeLocalAgentResponse({.requestId = std::string(RequestId)}));
+    legacy[4] = Json::from_cbor(bytes);
+    const auto wireDecoded = decodeLocalAgentResponse(Json::to_cbor(legacy));
+    expect(wireDecoded.decoded() && wireDecoded.value->trafficJournal == decoded,
+        "legacy pipe response no longer matches the standalone v1 decoder");
     const auto mutated = [&](const std::function<void(nlohmann::json&)>& change) {
         auto value = nlohmann::json::from_cbor(bytes);
         change(value);
@@ -1259,6 +1290,89 @@ void androidTrafficJournalCborMatchesEngineEncoder()
         !mutated([](auto& v) { v.push_back(1); }) &&
         !decodeTrafficJournalCbor({}) && !decodeTrafficJournalCbor({0xffU}),
         "malformed engine journal accepted");
+}
+
+void trafficJournalV2CarriesObserverFieldsAndRejectsMalformedSnapshots()
+{
+    using namespace devour::agent;
+    const std::string image = "App \xd0\x90.exe";
+    TrafficJournal journal;
+    const auto initial = journal.snapshot(0U, 1000);
+    expect(!initial.enabled && initial.state == TrafficJournalState::Off && initial.generation != 0U,
+        "new journal did not begin off with a process generation");
+    journal.setEnabled(true);
+    expect(journal.snapshot(0U, 1000).state == TrafficJournalState::NotConnected,
+        "enabled journal acquired a source before platform selection");
+    journal.setState(TrafficJournalState::Unavailable, "ETW start failed (5)");
+    const auto unavailable = journal.snapshot(0U, 1000);
+    expect(unavailable.state == TrafficJournalState::Unavailable && unavailable.error == "ETW start failed (5)" &&
+        decodeTrafficJournalCbor(encodeTrafficJournalCbor(unavailable)) == unavailable,
+        "unavailable source state did not round trip");
+    journal.setState(TrafficJournalState::Recording);
+    for (const auto* engine : {"wireguard", "amneziawg", "hysteria2", "openvpn"}) {
+        journal.record({.sequence = 999U, .unixMilliseconds = 1000, .network = "udp",
+            .destination = "[2001:db8::1]:443", .domain = "example.invalid", .rule = "tunnel",
+            .outbound = "proxy", .app = image, .engine = engine});
+    }
+    journal.record({.unixMilliseconds = 1001, .network = "tcp", .destination = "192.0.2.1:443",
+        .rule = "split", .outbound = "proxy", .engine = "wireguard"});
+    const auto snapshot = journal.snapshot(0U, 1001);
+    expect(snapshot.state == TrafficJournalState::Recording && snapshot.error.empty() &&
+        snapshot.generation == initial.generation && snapshot.entries.size() == 4U && snapshot.nextSequence == 5U &&
+        snapshot.entries.front().sequence == 1U && snapshot.entries.front().app == image &&
+        snapshot.entries.front().engine == "wireguard" && snapshot.entries.back().engine == "openvpn",
+        "journal did not assign contiguous sequences to valid observer entries");
+    const auto bytes = encodeTrafficJournalCbor(snapshot);
+    const auto frame = encodeLocalAgentResponse({.requestId = std::string(RequestId), .trafficJournal = snapshot});
+    const auto decoded = decodeLocalAgentResponse(frame);
+    expect(Json::from_cbor(bytes)[0] == "traffic_journal_v2" &&
+        decodeTrafficJournalCbor(bytes) == snapshot && decoded.decoded() && decoded.value->trafficJournal == snapshot,
+        "observer snapshot did not round trip through both v2 boundaries");
+
+    const auto rejects = [&](const std::function<void(Json&)>& change) {
+        auto standalone = Json::from_cbor(bytes);
+        change(standalone);
+        auto wire = Json::from_cbor(frame);
+        wire[4] = standalone;
+        return !decodeTrafficJournalCbor(Json::to_cbor(standalone)) &&
+            !decodeLocalAgentResponse(Json::to_cbor(wire)).decoded();
+    };
+    expect(rejects([](auto& v) { v[1] = false; }) &&
+        rejects([](auto& v) { v[2] = 3U; }) &&
+        rejects([](auto& v) { v[3][0][0] = 0U; }) &&
+        rejects([](auto& v) { v[3][0][1] = (std::numeric_limits<std::uint64_t>::max)(); }) &&
+        rejects([](auto& v) { v[3][1][0] = 1U; }) &&
+        rejects([](auto& v) { v[3][0][2] = "icmp"; }) &&
+        rejects([](auto& v) { v[3][0][3] = "has space"; }) &&
+        rejects([](auto& v) { v[3][0][4] = std::string(261U, 'a'); }) &&
+        rejects([](auto& v) { v[3][0][5] = "default"; }) &&
+        rejects([](auto& v) { v[3][0][6] = "direct"; }) &&
+        rejects([](auto& v) { v[3][0][7] = "App\n.exe"; }) &&
+        rejects([](auto& v) { v[3][0][7] = "C:\\App.exe"; }) &&
+        rejects([](auto& v) { v[3][0][7] = std::string(261U, 'a'); }) &&
+        rejects([](auto& v) { v[3][0][8] = "other"; }) &&
+        rejects([](auto& v) { v[3][0].erase(8); }) &&
+        rejects([](auto& v) { v[4] = "starting"; }) &&
+        rejects([](auto& v) { v[4] = "unavailable"; }) &&
+        rejects([](auto& v) { v[5] = "unexpected error"; }) &&
+        rejects([](auto& v) { v[6] = 0U; }),
+        "malformed v2 snapshot accepted");
+
+    // A delayed buffer arrives with a timestamp older than the first row.
+    journal.record({.unixMilliseconds = TrafficJournalRetentionMilliseconds + 2000, .network = "tcp",
+        .destination = "192.0.2.1:443", .rule = "split", .outbound = "direct", .engine = "wireguard"});
+    journal.record({.unixMilliseconds = 1001, .network = "tcp", .destination = "192.0.2.2:443",
+        .rule = "split", .outbound = "direct", .engine = "wireguard"});
+    const auto current = journal.snapshot(0U, TrafficJournalRetentionMilliseconds + 2000);
+    expect(current.entries.size() == 1U && current.entries.front().destination == "192.0.2.1:443",
+        "out-of-order expired traffic escaped retention");
+    journal.setEnabled(false);
+    expect(journal.snapshot(0U, 1000).entries.empty() && journal.snapshot(0U, 1000).state == TrafficJournalState::Off,
+        "disabled journal preserved observer data or source state");
+    TrafficJournal restarted;
+    const auto fresh = restarted.snapshot(0U, 1000);
+    expect(fresh.generation != initial.generation && fresh.nextSequence == 1U,
+        "new journal could not be distinguished from the original sample stream");
 }
 
 void trafficJournalParsesXrayDispatcherLinesAndRoundTrips()
@@ -1278,6 +1392,27 @@ void trafficJournalParsesXrayDispatcherLinesAndRoundTrips()
         "[devour-reality] for [udp:[2001:db8::1]:443]");
     expect(v6 && v6->outbound == "proxy" && v6->network == "udp" && v6->destination == "[2001:db8::1]:443",
         "IPv6 destination not parsed");
+    // Windows Xray 26.3.27 (d2758a0), with a local SOCKS inbound and blackhole outbound.
+    constexpr std::string_view noRuleLine = "2026/11/24 00:46:26.193048 [Info] [3694357173] app/dispatcher: "
+        "taking detour [devour-reality] for [tcp:203.0.113.9:443]";
+    const auto noRule = parseXrayRouteLogLine(noRuleLine);
+    expect(noRule && noRule->rule == "default" && noRule->outbound == "proxy" && noRule->destination == "203.0.113.9:443",
+        "untagged Xray detour was not journaled");
+    const auto fallback = parseXrayRouteLogLine("2026/11/24 00:46:26.193048 [Info] [2158240148] app/dispatcher: "
+        "default route for tcp:[2001:db8::9]:8443");
+    expect(fallback && fallback->rule == "default" && fallback->outbound == "proxy" &&
+        fallback->network == "tcp" && fallback->destination == "[2001:db8::9]:8443",
+        "Xray default handler was not journaled");
+    const auto tagged = parseXrayRouteLogLine("2026/11/24 00:46:26.193048 [Info] [1634238970] app/dispatcher: "
+        "Hit route rule: [u1] so taking detour [devour-reality] for [tcp:203.0.113.9:444]");
+    expect(tagged && tagged->rule == "u1" && tagged->outbound == "proxy" && tagged->destination == "203.0.113.9:444",
+        "tagged Xray decision was not journaled");
+    const auto forced = parseXrayRouteLogLine("2026/11/15 05:00:00.123500 [Info] app/dispatcher: "
+        "taking platform initialized detour [devour-direct] for [tcp:192.0.2.8:443]");
+    expect(forced && forced->session == 0U && forced->rule == "default" && forced->outbound == "direct",
+        "forced Xray detour without a session ID was not journaled");
+    expect(!parseXrayRouteLogLine("x [Info] [9] app/dispatcher: taking detour [devour-reality] for [tcp:192.0.2.1:443] extra"),
+        "malformed detour suffix parsed");
     expect(!parseXrayRouteLogLine("x [Info] [9] app/dispatcher: Hit route rule: [p] so taking detour "
         "[devour-reserve-probe] for [tcp:1.1.1.1:80]"), "private probe traffic was journaled");
     expect(!parseXrayRouteLogLine("Xray 26.3.27 started"), "unrelated line parsed");
@@ -1291,6 +1426,7 @@ void trafficJournalParsesXrayDispatcherLinesAndRoundTrips()
     const auto snapshot = journal.snapshot(0U, 1002);
     expect(snapshot.enabled && snapshot.entries.size() == 1U && snapshot.entries[0].domain == "music.yandex.ru" &&
         snapshot.entries[0].rule == "u1" && snapshot.entries[0].outbound == "direct" &&
+        snapshot.entries[0].engine == "xray" && snapshot.entries[0].app.empty() &&
         snapshot.entries[0].unixMilliseconds == 1001, "journal lost the routing decision or its sniffed name");
     expect(journal.snapshot(snapshot.entries[0].sequence, 1002).entries.empty(), "since cursor repeated an entry");
 
@@ -1304,9 +1440,43 @@ void trafficJournalParsesXrayDispatcherLinesAndRoundTrips()
 
     expect(journal.snapshot(0U, 1001 + TrafficJournalRetentionMilliseconds + 1).entries.empty(),
         "journal kept entries beyond retention");
-    journal.observeXrayLine(hitLine, 5000);
+    constexpr auto afterExpiry = 1001 + TrafficJournalRetentionMilliseconds + 2;
+    journal.observeXrayLine(noRuleLine, afterExpiry);
+    const auto defaultRows = journal.snapshot(0U, afterExpiry).entries;
+    expect(defaultRows.size() == 1U && defaultRows.front().rule == "default" && defaultRows.front().engine == "xray",
+        "the journal discarded Xray traffic with no route rule tag");
     journal.setEnabled(false);
-    expect(journal.snapshot(0U, 5000).entries.empty(), "disabling did not clear the journal");
+    expect(journal.snapshot(0U, afterExpiry).entries.empty(), "disabling did not clear the journal");
+}
+
+void liveRoutingRulesNegotiationUsesAnOptionalCommand()
+{
+    using namespace devour::agent;
+    const LocalAgentRequestContext context{"11111111-1111-4111-8111-111111111111", 1234, {}};
+    const auto request = decodeLocalAgentRequest(encodeLiveRoutingRulesCapabilitiesRequest(context));
+    expect(request.decoded() && request.value->command == LocalAgentCommand::LiveRoutingRulesCapabilities &&
+        !request.value->splitTunnelPolicy, "live capability is a read-only extension");
+    for (const bool supported : {false, true}) {
+        const auto response = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = context.requestId, .liveRoutingRulesCapabilities = supported}));
+        expect(response.decoded() && response.value->liveRoutingRulesCapabilities == supported,
+            "live capability did not round trip");
+    }
+    for (const auto error : {LocalAgentError::RoutingRulesApplyFailed, LocalAgentError::RoutingRulesRollbackFailed}) {
+        const auto response = decodeLocalAgentResponse(encodeLocalAgentResponse({.requestId = context.requestId, .error = error}));
+        expect(response.decoded() && response.value->error == error, "typed routing apply failure did not round trip");
+    }
+#ifdef _WIN32
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        auto policy = SplitTunnelPolicy{.mode = mode, .applicationsMode = mode,
+            .executables = {"C:\\Programs\\Browser\\browser.exe"}, .routingRulesEnabled = true};
+        const auto mutation = decodeLocalAgentRequest(encodeSetSplitTunnelPolicyRequest(context, policy, true));
+        expect(mutation.decoded() && mutation.value->applicationPolicyUpdate &&
+            mutation.value->splitTunnelPolicy == policy, "application capture overlay lost selectors");
+        policy.domains = {"example.test"};
+        expect(!isValidSplitTunnelPolicy(policy), "site policy unexpectedly mixed with destination rules");
+    }
+#endif
 }
 
 void routingRulesImportExportAndPresetsStayXrayCompatible()
@@ -1314,21 +1484,29 @@ void routingRulesImportExportAndPresetsStayXrayCompatible()
     using namespace devour::agent;
     const std::string xray = R"({"log":{"loglevel":"warning"},"routing":{"domainStrategy":"IPIfNonMatch","rules":[
         {"type":"field","outboundTag":"direct","domain":["geosite:category-ru","Yandex.RU","domain:vk.com","ext:x.dat:y"],"ip":["geoip:ru","10.0.0.0/8"]},
-        {"type":"field","outboundTag":"block","domain":["domain:creatives.afp.ai"]},
+        {"type":"field","outboundTag":"block","domain":["domain:creatives.afp.ai"],"network":"udp"},
         {"type":"field","outboundTag":"proxy","port":"443"},
-        {"type":"field","outboundTag":"proxy","ip":["geoip:!ru"]}]}})";
+        {"type":"field","outboundTag":"proxy","ip":["geoip:ru"],"network":"tcp,udp"},
+        {"type":"field","outboundTag":"proxy","ip":["geoip:!ru"],"network":"tcp"}]}})";
     const auto imported = importRoutingRulesJson(xray);
     expect(imported.document.has_value() && imported.error.empty(), "Xray config import failed");
-    expect(imported.skippedRules == 1U && imported.skippedValues == 1U, "port rule or ext: value was not reported as skipped");
+    expect(imported.skippedRules == 2U && imported.skippedValues == 1U, "unsupported selector was not reported as skipped");
     const auto& document = *imported.document;
     expect(document.rules.size() == 3U && document.rules[0].action == RoutingRuleAction::Direct &&
         document.rules[0].domains == std::vector<std::string>{"geosite:category-ru", "keyword:yandex.ru", "domain:vk.com"} &&
         document.rules[0].ips == std::vector<std::string>{"geoip:ru", "10.0.0.0/8"} &&
-        document.rules[1].action == RoutingRuleAction::Block && document.rules[2].action == RoutingRuleAction::Proxy,
+        document.rules[0].network == RoutingRuleNetwork::Any &&
+        document.rules[1].action == RoutingRuleAction::Block && document.rules[1].network == RoutingRuleNetwork::Udp &&
+        document.rules[2].action == RoutingRuleAction::Proxy && document.rules[2].network == RoutingRuleNetwork::Tcp,
         "imported rules lost order, action or Xray matcher meaning");
     const auto exported = exportRoutingRulesJson(document);
     const auto reimported = importRoutingRulesJson(exported);
     expect(reimported.document == document && reimported.skippedRules == 0U, "export did not re-import exactly");
+    const auto portable = Json::parse(exported);
+    const auto& portableRules = portable["routing"]["rules"];
+    expect(portable["devour"]["version"] == 2U && !portableRules[0].contains("network") &&
+        portableRules[1]["network"] == "udp" && portableRules[2]["network"] == "tcp",
+        "transport selectors did not use a version that old consumers refuse");
     expect(importRoutingRulesJson("not json").error == "json" && importRoutingRulesJson("{}").error == "shape" &&
         importRoutingRulesJson(R"({"rules":[{"outboundTag":"proxy","port":"80"}]})").error == "empty",
         "import refusals lost their reason codes");
@@ -1366,8 +1544,8 @@ void deviceRoutingRulesRoundTripAndRefuseAmbiguity()
     SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Proxy,
         .routingRules = {
             {.action = RoutingRuleAction::Direct, .domains = {"geosite:category-ru", "domain:music.yandex.ru"},
-             .ips = {"geoip:ru"}},
-            {.action = RoutingRuleAction::Block, .domains = {"domain:creatives.afp.ai"}},
+             .ips = {"geoip:ru"}, .network = RoutingRuleNetwork::Tcp},
+            {.action = RoutingRuleAction::Block, .domains = {"domain:creatives.afp.ai"}, .network = RoutingRuleNetwork::Udp},
             {.action = RoutingRuleAction::Proxy, .ips = {"2001:db8::/32"}}}};
     expect(isValidSplitTunnelPolicy(rules), "canonical device routing rules refused");
     const auto roundtrip = decodeLocalAgentRequest(encodeSetSplitTunnelPolicyRequest(context({}), rules));
@@ -1376,6 +1554,39 @@ void deviceRoutingRulesRoundTripAndRefuseAmbiguity()
     // decoder layout must not silently accept it as a plain full tunnel.
     const auto encoded = Json::from_cbor(encodeSetSplitTunnelPolicyRequest(context({}), rules));
     expect(encoded.dump().find("routing_rules_v1") != std::string::npos, "rules extension tag missing");
+    const auto& ruleRows = encoded[4][2][2];
+    expect(ruleRows[0][3] == 1U && ruleRows[1][3] == 2U && ruleRows[2].size() == 3U,
+        "transport restrictions or legacy Any shape changed");
+    auto legacy = encoded;
+    legacy[4][2][2][0].erase(3U);
+    legacy[4][2][2][1].erase(3U);
+    auto expectedLegacy = rules;
+    expectedLegacy.routingRules[0].network = RoutingRuleNetwork::Any;
+    expectedLegacy.routingRules[1].network = RoutingRuleNetwork::Any;
+    const auto oldClient = decodeLocalAgentRequest(Json::to_cbor(legacy));
+    expect(oldClient.decoded() && oldClient.value->splitTunnelPolicy == expectedLegacy,
+        "old rules without a network selector did not default to Any");
+    legacy[4][2][2][0].push_back(0U);
+    const auto explicitAny = decodeLocalAgentRequest(Json::to_cbor(legacy));
+    expect(explicitAny.decoded() && explicitAny.value->splitTunnelPolicy == expectedLegacy,
+        "explicit Any network refused");
+    for (const auto& invalid : {Json(3U), Json(256U), Json(-1), Json(1.0), Json(false), Json("tcp"), Json(nullptr)}) {
+        auto malformed = encoded;
+        malformed[4][2][2][0][3] = invalid;
+        expect(!decodeLocalAgentRequest(Json::to_cbor(malformed)).decoded(), "invalid network accepted");
+    }
+    auto invalidNetwork = rules;
+    invalidNetwork.routingRules[0].network = static_cast<RoutingRuleNetwork>(3U);
+    expect(!isValidSplitTunnelPolicy(invalidNetwork), "invalid in-process network accepted");
+    for (const bool standby : {false, true}) {
+        const auto requestContext = context(standby ? "prepare-standby:11111111-1111-4111-8111-111111111111"
+            : "connect-session:11111111-1111-4111-8111-111111111111");
+        const auto request = standby ? encodePrepareStandbyRequest(requestContext, selection(), rules)
+            : encodeConnectSessionRequest(requestContext, selection(), rules);
+        const auto decoded = decodeLocalAgentRequest(request);
+        expect(decoded.decoded() && decoded.value->splitTunnelPolicy == rules,
+            "Connect or Prepare lost the network selector");
+    }
 
     auto mixed = rules;
     mixed.domains = {"example.org"};
@@ -1402,7 +1613,16 @@ void deviceRoutingRulesRoundTripAndRefuseAmbiguity()
 
     for (const auto* xray : {"xray_client", "vmess", "trojan", "shadowsocks", "vless_tls"})
         expect(routingRulesProtocolSupported(xray), std::string("rules mode refused for ") + xray);
-    for (const auto* other : {"wg_adaptive", "amneziawg", "hysteria2", "hy2_client", "openvpn", "unknown"})
+    for (const auto* native : {"wg_adaptive", "amneziawg", "hysteria2", "hy2_client", "hy2_adaptive",
+             "hy2_adaptive_lan", "hy2_xray", "hy2_xray_lan"}) {
+#ifdef _WIN32
+        expect(routingRulesProtocolSupported(native), std::string("Windows must support routing rules for ") + native);
+#else
+        expect(!routingRulesProtocolSupported(native), std::string("native rules admitted without a backend for ") + native);
+#endif
+    }
+    // The agent accepts executable candidate codes. The catalog labels WireGuard as "wireguard".
+    for (const auto* other : {"openvpn", "wireguard", "unknown"})
         expect(!routingRulesProtocolSupported(other), std::string("rules mode admitted for ") + other);
 }
 
@@ -1632,6 +1852,9 @@ void applicationCapabilityIsSeparateOptionalAndStrict()
         "application capability command lost identity");
     auto malformed = Json::from_cbor(request); malformed[4] = Json::array();
     expect(!decodeLocalAgentRequest(Json::to_cbor(malformed)).decoded(), "application capability accepted payload");
+    const auto perProtocol = decodeLocalAgentRequest(encodeApplicationSplitTunnelCapabilitiesRequest(context({}), true));
+    expect(perProtocol.decoded() && perProtocol.value->includeApplicationSplitTunnelProtocols,
+        "per-protocol application capability was not negotiated");
     for (const bool available : {false, true}) {
         const LocalAgentWireResponse response{.requestId = std::string(RequestId), .applicationSplitTunnelCapabilities = available};
         const auto encoded = encodeLocalAgentResponse(response);
@@ -1641,6 +1864,21 @@ void applicationCapabilityIsSeparateOptionalAndStrict()
         malformed = Json::from_cbor(encoded); malformed[4][1] = 1U;
         expect(!decodeLocalAgentResponse(Json::to_cbor(malformed)).decoded(), "application capability accepted nonboolean");
     }
+    const LocalAgentWireResponse extended{.requestId = std::string(RequestId),
+        .applicationSplitTunnelCapabilities = true,
+        .applicationSplitTunnelProtocols = std::vector<std::string>{"wg_adaptive", "xray_client", "amneziawg", "hy2_xray"}};
+    const auto extendedBytes = encodeLocalAgentResponse(extended);
+    const auto roundTrip = decodeLocalAgentResponse(extendedBytes);
+    expect(roundTrip.decoded() && roundTrip.value->applicationSplitTunnelProtocols == extended.applicationSplitTunnelProtocols,
+        "per-protocol capability did not retain exact canonical codes");
+    for (const auto& protocols : {Json::array({"wg_adaptive", "wg_adaptive"}), Json::array({"openvpn"}), Json::array({1})}) {
+        malformed = Json::from_cbor(extendedBytes); malformed[4][2] = protocols;
+        expect(!decodeLocalAgentResponse(Json::to_cbor(malformed)).decoded(), "invalid per-protocol capability decoded");
+    }
+    const auto refusal = decodeLocalAgentResponse(encodeLocalAgentResponse({.requestId = std::string(RequestId),
+        .error = LocalAgentError::ApplicationSplitAmneziaWireGuardUnsupported}));
+    expect(refusal.decoded() && refusal.value->error == LocalAgentError::ApplicationSplitAmneziaWireGuardUnsupported,
+        "AWG-only application refusal lost its typed reason");
     const LocalAgentWireResponse legacy{.requestId = std::string(RequestId),
         .capabilities = LocalAgentCapabilities{.available = true, .protocolVersion = LocalAgentProtocolVersion,
             .maximumRequestBytes = MaximumAgentRequestBytes, .applicationSplitTunnelAvailable = true}};
@@ -2067,6 +2305,199 @@ void negotiatedEgressProofPreservesFreshStandbyAndCountry()
     expect(active.decoded() && active.value->counterHealth->snapshot == health, "active actual exit evidence lost");
 }
 
+void standbyProofAgeExtensionIsOptInAndBoundToReserve()
+{
+    using namespace devour::agent;
+    const auto legacy = encodeEgressProofRequest(context({}), LocalAgentCommand::StandbyHealthProof);
+    const auto legacyRequest = decodeLocalAgentRequest(legacy);
+    expect(Json::from_cbor(legacy)[4].is_null() && legacyRequest.decoded() &&
+        legacyRequest.value->standbyProofDetails == LocalAgentStandbyProofDetails::None &&
+        !legacyRequest.value->reserveIdentity,
+        "legacy standby proof request no longer uses its null payload");
+
+    const auto ageQuery = encodeStandbyProofRequest(context({}));
+    const auto query = decodeLocalAgentRequest(ageQuery);
+    expect(Json::from_cbor(ageQuery)[4] == Json::array({"standby_proof_age_v1", nullptr}) &&
+        query.decoded() && query.value->command == LocalAgentCommand::StandbyHealthProof &&
+        query.value->standbyProofDetails == LocalAgentStandbyProofDetails::Age && !query.value->reserveIdentity,
+        "age query did not negotiate the reply without requesting a refresh");
+
+    const auto reserve = reserveIdentity();
+    const auto refresh = Json::from_cbor(encodeStandbyProofRequest(context({}), &reserve));
+    const auto decoded = decodeLocalAgentRequest(Json::to_cbor(refresh));
+    expect(decoded.decoded() && decoded.value->standbyProofDetails == LocalAgentStandbyProofDetails::Age &&
+        decoded.value->reserveIdentity == reserve,
+        "refresh lost the exact selection, generation or full interface LUID");
+    const std::vector<std::function<void(Json&)>> badRequests{
+        [](Json& request) { request[4][0] = "standby_proof_age_v2"; },
+        [](Json& request) { request[4].push_back(nullptr); },
+        [](Json& request) { request[4][1] = true; },
+        [](Json& request) { request[4][1][1] = 0U; },
+        [](Json& request) { request[4][1][2] = nullptr; },
+        [](Json& request) { request[3][2] = "refresh"; },
+        [](Json& request) { request[2] = static_cast<unsigned>(LocalAgentCommand::EgressHealth); },
+    };
+    for (const auto& mutate : badRequests) {
+        auto bad = refresh;
+        mutate(bad);
+        expect(!decodeLocalAgentRequest(Json::to_cbor(bad)).decoded(),
+            "malformed or misplaced standby refresh payload accepted");
+    }
+
+    auto health = reserveHealthSnapshot();
+    health.dnsHealthy = true;
+    health.egressProbeHealthy = true;
+    health.probeFresh = true;
+    health.probeAgeMilliseconds = 35000U;
+    LocalAgentWireResponse response{.requestId = std::string(RequestId),
+        .standbyHealth = LocalAgentStandbyHealthResult{.reserveHealth = health},
+        .includeEgressProof = true};
+    const auto legacyReply = Json::from_cbor(encodeLocalAgentResponse(response));
+    const auto decodedLegacy = decodeLocalAgentResponse(Json::to_cbor(legacyReply));
+    expect(legacyReply[4].size() == 5U && legacyReply[4][0] == "standby_health_v2" &&
+        decodedLegacy.decoded() && decodedLegacy.value->standbyHealth &&
+        decodedLegacy.value->standbyHealth->reserveHealth &&
+        !decodedLegacy.value->standbyHealth->reserveHealth->probeAgeMilliseconds,
+        "age escaped into the legacy v2 response");
+
+    response.standbyProofDetails = LocalAgentStandbyProofDetails::Age;
+    const auto reply = Json::from_cbor(encodeLocalAgentResponse(response));
+    const auto proof = decodeLocalAgentResponse(Json::to_cbor(reply));
+    expect(reply[4].size() == 6U && reply[4][0] == "standby_health_v3" && reply[4][5] == 35000U &&
+        proof.decoded() && proof.value->standbyHealth && proof.value->standbyHealth->reserveHealth == health,
+        "v3 response lost reserve proof age or freshness");
+
+    auto current = reply;
+    current[4][5] = 0U;
+    const auto justProved = decodeLocalAgentResponse(Json::to_cbor(current));
+    expect(justProved.decoded() && justProved.value->standbyHealth &&
+        justProved.value->standbyHealth->reserveHealth &&
+        justProved.value->standbyHealth->reserveHealth->probeAgeMilliseconds == 0U,
+        "zero age was treated as missing proof");
+
+    const std::vector<std::function<void(Json&)>> badReplies{
+        [](Json& value) { value[4][5] = -1; },
+        [](Json& value) { value[4][5] = 35000.0; },
+        [](Json& value) { value[4][5] = "35000"; },
+        [](Json& value) { value[4][5] = std::uint64_t{1} << 32U; },
+        [](Json& value) { value[4][4] = nullptr; },
+        [](Json& value) { value[4].erase(5U); },
+        [](Json& value) { value[4][0] = "standby_health_v2"; },
+    };
+    for (const auto& mutate : badReplies) {
+        auto bad = reply;
+        mutate(bad);
+        expect(!decodeLocalAgentResponse(Json::to_cbor(bad)).decoded(),
+            "malformed standby proof age accepted");
+    }
+
+    auto& snapshot = *response.standbyHealth->reserveHealth;
+    snapshot.probeFresh = false;
+    snapshot.egressProbeHealthy = false;
+    const auto failed = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+    expect(failed.decoded() && failed.value->standbyHealth && failed.value->standbyHealth->reserveHealth == snapshot,
+        "latest failure erased the age of the last successful reserve proof");
+    snapshot.probeAgeMilliseconds.reset();
+    const auto absent = Json::from_cbor(encodeLocalAgentResponse(response));
+    const auto noProof = decodeLocalAgentResponse(Json::to_cbor(absent));
+    expect(absent[4][5].is_null() && noProof.decoded() && noProof.value->standbyHealth &&
+        noProof.value->standbyHealth->reserveHealth == snapshot,
+        "missing age failed the opt-in response round trip");
+
+    const auto diagnosticsQuery = decodeLocalAgentRequest(
+        encodeStandbyProofRequest(context({}), &reserve, LocalAgentStandbyProofDetails::Diagnostics));
+    expect(diagnosticsQuery.decoded() &&
+        diagnosticsQuery.value->standbyProofDetails == LocalAgentStandbyProofDetails::Diagnostics &&
+        diagnosticsQuery.value->reserveIdentity == reserve,
+        "proof diagnostics negotiation lost the exact reserve");
+    response.standbyProofDetails = LocalAgentStandbyProofDetails::Diagnostics;
+    snapshot.lastProofError = 0x80090331U;
+    const auto failureReply = Json::from_cbor(encodeLocalAgentResponse(response));
+    const auto failure = decodeLocalAgentResponse(Json::to_cbor(failureReply));
+    expect(failureReply[4].size() == 7U && failureReply[4][0] == "standby_health_v4" &&
+        failureReply[4][5].is_null() && failureReply[4][6] == 0x80090331U &&
+        failure.decoded() && failure.value->standbyHealth &&
+        failure.value->standbyHealth->reserveHealth == snapshot,
+        "proof diagnostics lost the failed Schannel status with no successful proof");
+    auto invalidReply = failureReply;
+    invalidReply[4][6] = std::uint64_t{1} << 32U;
+    expect(!decodeLocalAgentResponse(Json::to_cbor(invalidReply)).decoded(),
+        "proof diagnostics accepted an overflowing native error");
+    response.standbyHealth->reserveHealth.reset();
+    const auto empty = Json::from_cbor(encodeLocalAgentResponse(response));
+    expect(empty[4][5].is_null() && empty[4][6] == 0U &&
+        decodeLocalAgentResponse(Json::to_cbor(empty)).decoded(),
+        "proof diagnostics did not emit an empty age and error for an empty reserve");
+
+    const auto kindRequest = encodeStandbyProofRequest(context({}), &reserve, LocalAgentStandbyProofDetails::Kind);
+    const auto kindQuery = decodeLocalAgentRequest(kindRequest);
+    expect(Json::from_cbor(kindRequest)[4][0] == "standby_proof_diagnostics_v2" &&
+        kindQuery.decoded() && kindQuery.value->standbyProofDetails == LocalAgentStandbyProofDetails::Kind &&
+        kindQuery.value->reserveIdentity == reserve,
+        "proof-kind negotiation lost the exact reserve");
+    response.standbyHealth->reserveHealth = health;
+    response.standbyHealth->reserveHealth->proofKind = EgressProofKind::BoundUdpDns;
+    const auto oldAgent = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+    expect(oldAgent.decoded() && oldAgent.value->standbyHealth &&
+        oldAgent.value->standbyHealth->reserveHealth == health,
+        "v4 changed shape or exposed kind to a client that did not request it");
+
+    response.standbyProofDetails = LocalAgentStandbyProofDetails::Kind;
+    const auto kindReply = Json::from_cbor(encodeLocalAgentResponse(response));
+    const auto proofKind = decodeLocalAgentResponse(Json::to_cbor(kindReply));
+    expect(kindReply[4].size() == 8U && kindReply[4][0] == "standby_health_v5" &&
+        kindReply[4][5] == 35000U && kindReply[4][7] == 2U &&
+        proofKind.decoded() && proofKind.value->standbyHealth &&
+        proofKind.value->standbyHealth->reserveHealth == response.standbyHealth->reserveHealth,
+        "bound UDP DNS proof kind or age was lost");
+    const std::vector<std::function<void(Json&)>> badKindReplies{
+        [](Json& value) { value[4][7] = 3U; },
+        [](Json& value) { value[4][7] = -1; },
+        [](Json& value) { value[4][7] = "2"; },
+        [](Json& value) { value[4][5] = nullptr; },
+        [](Json& value) { value[4][4] = nullptr; value[4][5] = nullptr; },
+        [](Json& value) { value[4].erase(7U); },
+    };
+    for (const auto& mutate : badKindReplies) {
+        auto bad = kindReply;
+        mutate(bad);
+        expect(!decodeLocalAgentResponse(Json::to_cbor(bad)).decoded(), "malformed standby proof kind accepted");
+    }
+}
+
+void nameRulesDnsStateExtendsActiveHealthOnlyWhenRequested()
+{
+    using namespace devour::agent;
+    const auto requestBytes = encodeEgressHealthWithNameRulesDnsRequest(context({}));
+    const auto request = decodeLocalAgentRequest(requestBytes);
+    expect(request.decoded() && request.value->command == LocalAgentCommand::EgressHealth &&
+        request.value->includeNameRulesDnsState, "active name-rules DNS observation was not requested");
+    auto wrongCommand = Json::from_cbor(requestBytes);
+    wrongCommand[2] = static_cast<unsigned>(LocalAgentCommand::CounterHealth);
+    expect(!decodeLocalAgentRequest(Json::to_cbor(wrongCommand)).decoded(),
+        "legacy CounterHealth accepted the active DNS extension payload");
+
+    LocalAgentWireResponse response{.requestId = std::string(RequestId),
+        .counterHealth = LocalAgentHealthResult{.snapshot = reserveHealthSnapshot()},
+        .includeEgressProof = true};
+    response.counterHealth->snapshot->nameRulesDnsState = LocalAgentNameRulesDnsState::PausedDnsUnavailable;
+    const auto legacy = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+    expect(legacy.decoded() && legacy.value->counterHealth->snapshot->nameRulesDnsState == LocalAgentNameRulesDnsState::Unavailable,
+        "an unextended health request received the state");
+
+    response.includeNameRulesDnsState = true;
+    for (const auto state : {LocalAgentNameRulesDnsState::Unavailable, LocalAgentNameRulesDnsState::Active,
+             LocalAgentNameRulesDnsState::PausedDnsUnavailable, LocalAgentNameRulesDnsState::ProtectedDnsUnavailable}) {
+        response.counterHealth->snapshot->nameRulesDnsState = state;
+        const auto decoded = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+        expect(decoded.decoded() && decoded.value->counterHealth->snapshot == response.counterHealth->snapshot,
+            "typed DNS status or active health evidence was lost");
+    }
+    auto invalid = Json::from_cbor(encodeLocalAgentResponse(response));
+    invalid[4][5] = 4U;
+    expect(!decodeLocalAgentResponse(Json::to_cbor(invalid)).decoded(), "unknown DNS status was accepted");
+}
+
 void operatorProbeOriginIsOptionalStrictAndDigestBound()
 {
     auto request = validStageRequest();
@@ -2134,7 +2565,7 @@ void stageValidityErrorsRemainDistinctFromCryptographicRejection()
         expect(decoded.decoded() && decoded.value->error == stageError,
             "typed stage validity error lost across wire");
         auto unknown = Json::from_cbor(encoded);
-        unknown[3] = static_cast<std::uint64_t>(LocalAgentError::SplitPolicyRecoveryRequired) + 1U;
+        unknown[3] = static_cast<std::uint64_t>(LocalAgentError::RoutingRulesRollbackFailed) + 1U;
         expect(!devour::agent::decodeLocalAgentResponse(Json::to_cbor(unknown)).decoded(),
             "unassigned stage error was accepted");
     }
@@ -2155,10 +2586,12 @@ void splitPolicyRecoveryIsTypedAndBounded()
     expect(decoded.decoded() && decoded.value->error == response.error &&
         devour::agent::localAgentErrorCode(response.error) == "split_policy_recovery_required",
         "retained policy recovery lost its exact typed identity");
-    auto unknown = Json::from_cbor(encoded);
-    unknown[3] = 11U;
-    expect(!devour::agent::decodeLocalAgentResponse(Json::to_cbor(unknown)).decoded(),
-        "unassigned recovery response was accepted");
+    static_assert(static_cast<unsigned>(LocalAgentError::RoutingRuleNetworkUnsupported) == 11U);
+    response.error = LocalAgentError::RoutingRuleNetworkUnsupported;
+    const auto unsupported = devour::agent::decodeLocalAgentResponse(devour::agent::encodeLocalAgentResponse(response));
+    expect(unsupported.decoded() && unsupported.value->error == response.error &&
+        devour::agent::localAgentErrorCode(response.error) == "routing_rule_network_unsupported",
+        "unsupported rule network lost its exact typed identity");
 }
 
 void wrongVersionAndExtraFieldsFailClosed()
@@ -2210,6 +2643,65 @@ void versionMismatchRetainsOnlyValidatedPublicRequestHeader()
                 "malformed foreign-version envelope gained a usable request context");
         }
     }
+}
+
+void frameDepthIsBoundedBeforePayloadDecoding()
+{
+    using namespace devour::agent;
+    const SplitTunnelPolicy policy{.routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Proxy,
+        .routingRules = {{.action = RoutingRuleAction::Direct, .domains = {"domain:example.org"}}}};
+    const auto connect = decodeLocalAgentRequest(encodeConnectSessionRequest(
+        context("connect-session:11111111-1111-4111-8111-111111111111"), selection(), policy));
+    expect(connect.decoded() && connect.value->splitTunnelPolicy == policy,
+        "the deepest valid connection-owned routing policy exceeded the frame depth budget");
+
+    auto request = Json::from_cbor(encodeCapabilitiesRequest(context({})));
+    request[0] = LocalAgentProtocolVersion + 1U;
+    for (std::size_t index = 0; index < 6U; ++index) {
+        request[4] = Json::array({std::move(request[4])});
+    }
+    expect(decodeLocalAgentRequest(Json::to_cbor(request)).error == LocalAgentError::ProtocolVersionMismatch,
+        "a seven-level frame lost its bounded version negotiation");
+    request[4] = Json::array({std::move(request[4])});
+    const auto tooDeep = decodeLocalAgentRequest(Json::to_cbor(request));
+    expect(!tooDeep.value && tooDeep.error == LocalAgentError::InvalidRequest,
+        "an eight-level frame reached version negotiation");
+
+    for (const auto arrayOrMap : {std::uint8_t{0x81}, std::uint8_t{0xa1}}) {
+        const LocalAgentWireBytes frame(MaximumAgentRequestBytes, arrayOrMap);
+        expect(!decodeLocalAgentRequest(frame).decoded() &&
+            !decodeLocalAgentResponse(frame).decoded() &&
+            !decodeClientHello(frame).decoded() && !decodeStageProfilePayload(frame).decoded(),
+            "a 5 MiB sequence of container headers reached a frame decoder");
+        const LocalAgentWireBytes mobileJournalFrame(1024U * 1024U, arrayOrMap);
+        expect(!decodeTrafficJournalCbor(mobileJournalFrame),
+            "a sequence of container headers reached the mobile journal decoder");
+    }
+}
+
+void frameItemCountCoversFullJournalAndRejectsExcess()
+{
+    using namespace devour::agent;
+    constexpr std::size_t JournalFrameItems = 13U + 10U * MaximumTrafficJournalResponseEntries;
+    TrafficJournalSnapshot snapshot{.enabled = true, .nextSequence = MaximumTrafficJournalResponseEntries + 1U,
+        .state = TrafficJournalState::Recording, .generation = 1U};
+    for (std::size_t index = 1U; index <= MaximumTrafficJournalResponseEntries; ++index) {
+        snapshot.entries.push_back({.sequence = index, .unixMilliseconds = 1, .network = "tcp",
+            .destination = "192.0.2.1:443", .rule = "tunnel", .outbound = "proxy", .engine = "wireguard"});
+    }
+    const LocalAgentWireResponse response{.requestId = std::string(RequestId), .trafficJournal = snapshot};
+    const auto decoded = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+    expect(decoded.decoded() && decoded.value->trafficJournal == snapshot,
+        "the largest valid journal response exceeded the frame item budget");
+    expect(decodeTrafficJournalCbor(encodeTrafficJournalCbor(snapshot)) == snapshot,
+        "the largest valid mobile journal payload exceeded its item budget");
+
+    auto request = Json::from_cbor(encodeCapabilitiesRequest(context({})));
+    request[0] = LocalAgentProtocolVersion + 1U;
+    request[4] = Json(std::vector<std::nullptr_t>(JournalFrameItems, nullptr));
+    const auto oversized = decodeLocalAgentRequest(Json::to_cbor(request));
+    expect(!oversized.value && oversized.error == LocalAgentError::InvalidRequest,
+        "a wide frame reached version negotiation beyond the item budget");
 }
 
 void malformedContextAndProfileFailClosed()
@@ -3085,7 +3577,9 @@ int main()
             {"explicit isolated local key source", localKeyStageIsExplicitAndIsolated},
             {"device routing rules round trip and refusals", deviceRoutingRulesRoundTripAndRefuseAmbiguity},
             {"routing rules import/export and presets", routingRulesImportExportAndPresetsStayXrayCompatible},
+            {"live routing rules negotiation", liveRoutingRulesNegotiationUsesAnOptionalCommand},
             {"traffic journal parse, retention and wire", trafficJournalParsesXrayDispatcherLinesAndRoundTrips},
+            {"traffic journal v2 fields and validation", trafficJournalV2CarriesObserverFieldsAndRejectsMalformedSnapshots},
             {"android engine journal CBOR", androidTrafficJournalCborMatchesEngineEncoder},
             {"LAN strict independent requests", openVpnLanCommandsHaveIsolatedStrictPayloads},
             {"LAN bounded secret-free status", openVpnLanStatusCannotCarrySecretTextOrAmbiguousState},
@@ -3126,6 +3620,7 @@ int main()
             {"atomic connection split policy and legacy Off", connectionSplitPolicyIsAtomicStrictAndLegacyOff},
             {"automatic Connect exact Start authority and legacy compatibility", automaticConnectAuthorityIsStrictAndLegacyCompatible},
             {"owner Stop status marker strict optional extension", ownerStopMarkerHasStrictOptionalStatusExtension},
+            {"owner Stop cleanup outcome is scoped to the current Stop", ownerStopCleanupOutcomeBelongsToTheCurrentOwnerStop},
             {"private explicit Start handoff grant strict separate negotiation", explicitStartGrantIsPrivateStrictAndSeparatelyNegotiated},
             {"owner Stop status request explicitly negotiates extension", ownerStopStatusExtensionRequiresExplicitRequestNegotiation},
             {"private owner Stop proof minimal unavailable marker", ownerStopRevocationProofIsMinimalAcrossPrivateOwnerBoundary},
@@ -3144,6 +3639,8 @@ int main()
             {"counter health liveness metadata", counterHealthLivenessMetadataIsAuthenticatedAndStrict},
             {"diagnostic failure preserves native health and legacy shape", diagnosticFailureKeepsNativeSnapshotWithoutChangingWireShape},
             {"negotiated active and standby egress proof", negotiatedEgressProofPreservesFreshStandbyAndCountry},
+            {"opt-in standby proof age and identity-bound refresh", standbyProofAgeExtensionIsOptInAndBoundToReserve},
+            {"opt-in active name-rules DNS state", nameRulesDnsStateExtendsActiveHealthOnlyWhenRequested},
             {"optional authorized operator probe origin", operatorProbeOriginIsOptionalStrictAndDigestBound},
             {"explicit protection release", explicitProtectionReleaseRequiresMutationContext},
             {"cancel exact connect operation", cancelConnectTargetsExactlyOneCanonicalConnectOperation},
@@ -3164,6 +3661,8 @@ int main()
                 wrongVersionAndExtraFieldsFailClosed,
             },
             {"version mismatch exposes only validated public header", versionMismatchRetainsOnlyValidatedPublicRequestHeader},
+            {"frame depth bound and 5 MiB container regressions", frameDepthIsBoundedBeforePayloadDecoding},
+            {"frame item bound and largest journal response", frameItemCountCoversFullJournalAndRejectsExcess},
             {
                 "context and profile fail closed",
                 malformedContextAndProfileFailClosed,

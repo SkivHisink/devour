@@ -34,7 +34,7 @@ with name-only EXCLUDED_TEST_FIXTURE markers; their contents are never opened.
 The only prebuilt runtime binary placed in a bundle is the official
 Authenticode-signed Wintun 0.14.1 driver library and its license.
 
--OwnerSingleBuild is an explicit AWG/Hy2/Xray exception for an owner
+-OwnerSingleBuild is an explicit AWG/Hy2 exception for an owner
 CPU limit: exactly one stripped build reusing the selected Go build cache,
 without the second build or an unstripped twin. Its manifest never claims
 reproducibility or the unexecuted symbol audit. The default release path above
@@ -72,17 +72,20 @@ param(
 
     # A dependency-free named-file test; never loads the native DLL or changes
     # Windows networking. Available only with the explicit owner exception.
-    [switch] $OwnerRunRouteChoiceTest
+    [switch] $OwnerRunRouteChoiceTest,
+
+    # First build of a new Xray source pin into a separate output directory.
+    # Still requires both offline rebuilds and the linked-symbol audit.
+    [switch] $RecordNewXrayOutputPin
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if ($OwnerSingleBuild) {
-    [Diagnostics.Process]::GetCurrentProcess().PriorityClass =
-        $(if ($Engine -ceq 'xray') { [Diagnostics.ProcessPriorityClass]::Idle } else { [Diagnostics.ProcessPriorityClass]::High })
-    if ($Engine -cnotin @('amneziawg', 'hysteria', 'xray') -or -not $OwnerBuildCacheDirectory) {
-        throw '-OwnerSingleBuild requires a single -Engine amneziawg/hysteria/xray and an existing -OwnerBuildCacheDirectory.'
+    [Diagnostics.Process]::GetCurrentProcess().PriorityClass = [Diagnostics.ProcessPriorityClass]::High
+    if ($Engine -cnotin @('amneziawg', 'hysteria') -or -not $OwnerBuildCacheDirectory) {
+        throw '-OwnerSingleBuild requires a single -Engine amneziawg/hysteria and an existing -OwnerBuildCacheDirectory.'
     }
     if ($OwnerRunRouteChoiceTest -and $Engine -cne 'amneziawg') { throw '-OwnerRunRouteChoiceTest is AWG-only.' }
 }
@@ -92,6 +95,9 @@ elseif ($OwnerBuildCacheDirectory -or $OwnerRecordNewOutputPin -or $OwnerRunRout
 
 if ($FlatOutput -and $Engine -eq 'all') {
     throw '-FlatOutput requires a single -Engine (amneziawg, hysteria or xray).'
+}
+if ($RecordNewXrayOutputPin -and ($Engine -cne 'xray' -or $OwnerSingleBuild)) {
+    throw '-RecordNewXrayOutputPin requires a reproducible, Xray-only build.'
 }
 
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -237,19 +243,19 @@ $xrayPin = @{
     Contract = 'RXRY0004'
     Directory = 'xray'
     SourceDirectory = 'third_party/xray-core'
-    SourceTreeDigest = '2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904'
-    SourceTreeFiles = 3730
+    SourceTreeDigest = 'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3'
+    SourceTreeFiles = 3815
     Version = '26.3.27'
     Tag = 'v26.3.27'
     Repository = 'https://github.com/XTLS/Xray-core.git'
     Commit = 'd2758a023cd7f4174a5a5fa4ff66e487d4342ba0'
     Tree = 'dbcb1d31713edfcf5860cf35feee0632e9117893'
     Output = 'xray.exe'
-    Bytes = 35804672
-    Sha256 = 'd50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd'
+    Bytes = 36254720
+    Sha256 = '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35'
     ModuleFiles = [ordered]@{
-        'go.mod' = @(2026, '41fe9d8813caefc68dd7abebd4a1a6ae54283c96943d650ccc418c1ed5c9a07a')
-        'go.sum' = @(14167, '725284cd11ee35039dbec59b4a86f595a6441aec1d3cfadde11e509641822284')
+        'go.mod' = @(2073, '1539aee97266902f76407439a8e5ba04bd9a012f4e96bfe3f180606b53f75ef3')
+        'go.sum' = @(14362, '4342f460b89baf4148e183025dc08282b4f9b0865b434a30aff697787a54e04c')
     }
     UpstreamGoModSha256 = '59b6bcc54671552945b07780021177a137a1e85d4c32b374e9a49a68ae018749'
     UpstreamGoSumSha256 = '73b6160af7e1cc8769d5a5911fb931e8f0659e967314e2748c83fe315c922d14'
@@ -263,6 +269,7 @@ $xrayPin = @{
         'golang.org/x/crypto' = 'v0.56.0'
         'golang.org/x/net' = 'v0.58.0'
         'golang.org/x/sys' = 'v0.47.0'
+        'github.com/amnezia-vpn/amneziawg-go/v3' = 'v3.0.1'
         'golang.org/x/text' = 'v0.41.0'
     }
 }
@@ -771,7 +778,8 @@ function Invoke-ReproducibleBuild {
         throw "$($Pin.Contract) rebuilds are not byte-for-byte reproducible: $($results.a.Bytes)/$($results.a.Sha256) != $($results.b.Bytes)/$($results.b.Sha256)"
     }
     Write-Host "  reproducible: $($results.a.Bytes) bytes sha256=$($results.a.Sha256)"
-    if ($results.a.Bytes -ne $Pin.Bytes -or $results.a.Sha256 -cne $Pin.Sha256) {
+    if (-not ($RecordNewXrayOutputPin -and $Pin.Directory -ceq 'xray') -and
+        ($results.a.Bytes -ne $Pin.Bytes -or $results.a.Sha256 -cne $Pin.Sha256)) {
         throw "$($Pin.Contract) $($Pin.Output) is $($results.a.Bytes) bytes/$($results.a.Sha256), expected $($Pin.Bytes) bytes/$($Pin.Sha256)."
     }
 
@@ -1199,6 +1207,10 @@ function Build-Xray {
     Write-Host "$($pin.Contract) Xray $($pin.Tag) from $($pin.SourceDirectory)"
     Assert-SourceTree -Pin $pin -Root $source -Stage 'before build'
     Assert-ModuleFiles -Pin $pin -Root $source
+    $awgSource = Get-SourceTreeDigest -Root (Join-Path $source 'vendor/github.com/amnezia-vpn/amneziawg-go/v3')
+    if ($awgSource.Digest -cne '4a8a48648896df71c2200dbc8da1d29e08f543a5f7b3239071a7d7f911e7cded' -or $awgSource.Files -ne 79) {
+        throw 'Xray AmneziaWG-Go source differs from the reviewed Windows tunnel module.'
+    }
     $overlay = Join-Path $repositoryRoot 'packaging\xray-v26.3.27-security\windows'
     foreach ($name in @('go.mod', 'go.sum')) {
         Assert-ExactFile -Path (Join-Path $overlay $name) `
@@ -1215,15 +1227,7 @@ function Build-Xray {
         ('.work-xray-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($workRoot) | Out-Null
     try {
-        $build = if ($OwnerSingleBuild) {
-            Invoke-OwnerSingleBuild -Pin $pin -SourceRoot $source `
-                -WorkRoot $workRoot -Workspace 'off' -Cgo $false `
-                -ReleaseArguments @('-p=1', '-mod=vendor', '-trimpath', '-buildvcs=false',
-                    '-gcflags=all=-l=4',
-                    "-ldflags=-X github.com/xtls/xray-core/core.build=$commitShort -s -w -buildid=") `
-                -Target './main'
-        } else {
-          Invoke-ReproducibleBuild -Pin $pin -SourceRoot $source `
+        $build = Invoke-ReproducibleBuild -Pin $pin -SourceRoot $source `
             -WorkRoot $workRoot -Workspace 'off' -Cgo $false `
             -ReleaseArguments @('-mod=vendor', '-trimpath', '-buildvcs=false',
                 '-gcflags=all=-l=4',
@@ -1232,7 +1236,6 @@ function Build-Xray {
                 '-gcflags=all=-l=4',
                 "-ldflags=-X github.com/xtls/xray-core/core.build=$commitShort -buildid=") `
             -Target './main'
-        }
         Assert-BuildMetadata -Pin $pin -Artifact $build.Path -SourceRoot $source `
             -Environment $build.Environment -BuildMode 'exe' -CgoEnabled '0'
         Assert-NotSigned -Pin $pin -Artifact $build.Path
@@ -1256,24 +1259,14 @@ function Build-Xray {
         $manifest.dependencyCryptoVersion = $pin.Dependencies['golang.org/x/crypto']
         $manifest.dependencyNetVersion = $pin.Dependencies['golang.org/x/net']
         $manifest.dependencyTextVersion = $pin.Dependencies['golang.org/x/text']
+        $manifest.dependencyAmneziawgGoVersion = $pin.Dependencies['github.com/amnezia-vpn/amneziawg-go/v3']
+        $manifest.amneziawgGoSourceTreeDigest = $awgSource.Digest
+        $manifest.amneziawgGoSourceTreeFiles = $awgSource.Files
         $manifest.buildFlags =
             'CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off -mod=vendor -trimpath -buildvcs=false -gcflags=all=-l=4 -ldflags=-X_core.build_COMMIT_-s_-w_-buildid='
         $manifest.signature = $buildSignature
         $manifest.authenticode = 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD'
-        if ($OwnerSingleBuild) {
-            $manifest.signature = 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD'
-            $manifest.authenticode = 'NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
-            $manifest.ownerBuildCount = 1
-            $manifest.reproducibilityVerified = $false
-            $manifest.symbolAudit = 'NOT_RUN_OWNER_CPU_LIMIT'
-            $manifest.ownerCpuLimitMax2 = $true
-            $manifest.buildPriority = 'Idle'
-            $manifest.buildParallelism = 1
-            $manifest.goBuildCache = 'REUSED_EXISTING_CACHE_NOT_CLEANED'
-            $manifest.goArchive = $goArchiveName
-            $manifest.goArchiveBytes = $goArchiveBytes
-            $manifest.goArchiveSha256 = $goArchiveSha256
-        }
+        $manifest.reproducibilityVerified = $true
         $manifest.platform = 'windows'
         $manifest.architecture = 'amd64'
         $manifest.executable = $pin.Output

@@ -36,19 +36,25 @@ type tunCreator func(localAddresses []netip.Addr, mtu int, handler promiscuousMo
 type promiscuousModeHandler func(dest net.Destination, conn net.Conn)
 
 type Tunnel interface {
-	BuildDevice(ipc string, bind conn.Bind) error
+	BuildDevice(ipc string, bind conn.Bind, amnezia bool) error
 	DialContextTCPAddrPort(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
 	DialUDPAddrPort(laddr, raddr netip.AddrPort) (net.Conn, error)
 	Close() error
 }
 
+type tunnelDevice interface {
+	IpcSet(string) error
+	Up() error
+	Close()
+}
+
 type tunnel struct {
 	tun    tun.Device
-	device *device.Device
+	device tunnelDevice
 	rw     sync.Mutex
 }
 
-func (t *tunnel) BuildDevice(ipc string, bind conn.Bind) (err error) {
+func (t *tunnel) BuildDevice(ipc string, bind conn.Bind, amnezia bool) (err error) {
 	t.rw.Lock()
 	defer t.rw.Unlock()
 
@@ -71,7 +77,11 @@ func (t *tunnel) BuildDevice(ipc string, bind conn.Bind) (err error) {
 		},
 	}
 
-	t.device = device.NewDevice(t.tun, bind, logger)
+	if amnezia {
+		t.device = newAmneziaDevice(t.tun, bind, logger)
+	} else {
+		t.device = device.NewDevice(t.tun, bind, logger)
+	}
 	if err = t.device.IpcSet(ipc); err != nil {
 		return err
 	}

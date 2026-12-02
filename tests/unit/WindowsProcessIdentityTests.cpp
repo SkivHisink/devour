@@ -128,6 +128,38 @@ void fileHashPreservesNativeOpenFailureAndExactDigest()
     expect(windowsManagedAwgDiagnosticDetail().step == WindowsManagedAwgDiagnosticStep::None,
         "successful native hash captured stale error");
 }
+
+void verifiedEngineImageDeniesWritesAndReplacement()
+{
+    const auto base = std::filesystem::canonical(std::filesystem::temp_directory_path());
+    const auto drive = base.root_name().native();
+    expect(drive.size() == 2 && drive[0] != L'W' && drive[0] != L'w', "unsafe test temp");
+    const auto file = base / ("devour-held-image-" + std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); } } cleanup{file};
+    { std::ofstream out(file, std::ios::binary); out << "abc"; expect(bool(out), "fixture write failed"); }
+    constexpr auto KnownPin = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    expect(!holdWindowsVerifiedImage(file, std::string(64U, '0')), "wrong image pin admitted");
+    constexpr DWORD Sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const auto existingWriter = CreateFileW(file.c_str(), GENERIC_WRITE, Sharing, nullptr, OPEN_EXISTING, 0, nullptr);
+    expect(existingWriter != INVALID_HANDLE_VALUE, "fixture writer could not open");
+    const bool refusedWriter = !holdWindowsVerifiedImage(file, KnownPin);
+    CloseHandle(existingWriter);
+    expect(refusedWriter, "verification accepted an already-open writer");
+    const auto competingOpen = [&](DWORD access) {
+        const auto opened = CreateFileW(file.c_str(), access, Sharing, nullptr, OPEN_EXISTING, 0, nullptr);
+        const auto status = opened == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (opened != INVALID_HANDLE_VALUE) CloseHandle(opened);
+        return status;
+    };
+    auto hold = holdWindowsVerifiedImage(file, KnownPin);
+    expect(hold && competingOpen(GENERIC_READ) == ERROR_SUCCESS &&
+        competingOpen(GENERIC_WRITE) == ERROR_SHARING_VIOLATION &&
+        competingOpen(DELETE) == ERROR_SHARING_VIOLATION, "verified image left a write or replace window");
+    hold.reset();
+    expect(competingOpen(GENERIC_WRITE) == ERROR_SUCCESS && competingOpen(DELETE) == ERROR_SUCCESS,
+        "destroying the held image did not release its sharing restrictions");
+}
 }
 
 int main()
@@ -138,6 +170,7 @@ int main()
         {"durable protection principal and logon scope", protectionOwnerSurvivesProcessRestartButNotAnotherPrincipal},
         {"capture guards precede native process calls", captureGuardsRejectBeforeAnyNativeProcessCall},
         {"native hash error and known digest", fileHashPreservesNativeOpenFailureAndExactDigest},
+        {"held engine image denies writes and replacement", verifiedEngineImageDeniesWritesAndReplacement},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

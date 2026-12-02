@@ -288,11 +288,13 @@ bool isCompatibleLocalAgentPromotionIdentityPair(
     const LocalAgentTunnelIdentity& reserve) noexcept
 {
     try {
+        // The active role may retain a superseded lease until handover.
+        // The service must separately authorize the reserve against its current stage.
         return isValidLocalAgentTunnelIdentity(active, true) &&
             isValidLocalAgentTunnelIdentity(reserve, true) &&
             active.selection.profileId == reserve.selection.profileId &&
             active.selection.deviceId == reserve.selection.deviceId &&
-            active.selection.manifestVersion ==
+            active.selection.manifestVersion <=
                 reserve.selection.manifestVersion &&
             active.selection.candidateId !=
                 reserve.selection.candidateId &&
@@ -636,8 +638,29 @@ bool inverseSplitTunnelProtocolSupported(const std::string_view protocol) noexce
 
 bool applicationSplitTunnelProtocolSupported(const std::string_view protocol) noexcept
 {
+    return applicationSplitTunnelProtocolSupported(protocol, false);
+}
+
+bool applicationSplitTunnelProtocolSupported(const std::string_view protocol,
+    const bool captureExtensions) noexcept
+{
+    // Xray selects an outbound after identifying the process. Native
+    // adapters receive already-routed traffic and cannot steer it by app ID.
     const auto* descriptor = findProtocolDescriptor(protocol);
-    return descriptor && descriptor->engine == ProtocolEngineKind::XrayReality;
+    return descriptor && (descriptor->engine == ProtocolEngineKind::XrayReality ||
+        (captureExtensions && (descriptor->engine == ProtocolEngineKind::WireGuard ||
+            descriptor->engine == ProtocolEngineKind::AmneziaWireGuard ||
+            descriptor->engine == ProtocolEngineKind::Hysteria2)));
+}
+
+bool applicationSplitTunnelProtocolAdvertised(const LocalAgentCapabilities& capabilities,
+    const std::string_view protocol) noexcept
+{
+    if (!capabilities.applicationSplitTunnelAvailable) return false;
+    return capabilities.applicationSplitTunnelProtocols
+        ? std::ranges::find(*capabilities.applicationSplitTunnelProtocols, protocol) !=
+            capabilities.applicationSplitTunnelProtocols->end()
+        : applicationSplitTunnelProtocolSupported(protocol);
 }
 
 namespace {
@@ -927,6 +950,8 @@ bool isValidRoutingRules(const SplitTunnelPolicy& policy) noexcept
         for (const auto& rule : policy.routingRules) {
             if (rule.action != RoutingRuleAction::Direct && rule.action != RoutingRuleAction::Proxy &&
                 rule.action != RoutingRuleAction::Block) return false;
+            if (rule.network != RoutingRuleNetwork::Any && rule.network != RoutingRuleNetwork::Tcp &&
+                rule.network != RoutingRuleNetwork::Udp) return false;
             const auto count = rule.domains.size() + rule.ips.size();
             if (count == 0U || count > MaximumRoutingRuleMatchers) return false;
             total += count;
@@ -949,15 +974,23 @@ bool isValidRoutingRules(const SplitTunnelPolicy& policy) noexcept
 bool routingRulesProtocolSupported(const std::string_view protocol) noexcept
 {
     const auto* descriptor = findProtocolDescriptor(protocol);
-    return descriptor && descriptor->engine == ProtocolEngineKind::XrayReality;
+    if (!descriptor) return false;
+#ifdef _WIN32
+    if (descriptor->engine == ProtocolEngineKind::WireGuard ||
+        descriptor->engine == ProtocolEngineKind::AmneziaWireGuard ||
+        descriptor->engine == ProtocolEngineKind::Hysteria2) return true;
+#endif
+    return descriptor->engine == ProtocolEngineKind::XrayReality;
 }
 
 bool isValidSplitTunnelPolicy(const SplitTunnelPolicy& policy) noexcept
 {
     if (!isValidRoutingRules(policy)) return false;
-    if (policy.routingRulesEnabled)
-        return policy.mode == SplitTunnelMode::Off && policy.prefixes.empty() && policy.ipv6Prefixes.empty() &&
-            policy.domains.empty() && policy.applicationsMode == SplitTunnelMode::Off && policy.executables.empty();
+    if (policy.routingRulesEnabled && (!policy.prefixes.empty() || !policy.ipv6Prefixes.empty() ||
+            !policy.domains.empty() || policy.mode != policy.applicationsMode)) return false;
+#ifndef _WIN32
+    if (policy.routingRulesEnabled && policy.applicationsMode != SplitTunnelMode::Off) return false;
+#endif
     const auto total = policy.prefixes.size() + policy.ipv6Prefixes.size() + policy.domains.size();
     if (policy.applicationsMode == SplitTunnelMode::Off) {
         if (!policy.executables.empty()) return false;
@@ -1044,6 +1077,14 @@ std::string_view localAgentErrorCode(
         return "profile_not_yet_valid";
     case LocalAgentError::SplitPolicyRecoveryRequired:
         return "split_policy_recovery_required";
+    case LocalAgentError::RoutingRuleNetworkUnsupported:
+        return "routing_rule_network_unsupported";
+    case LocalAgentError::ApplicationSplitAmneziaWireGuardUnsupported:
+        return "application_split_amneziawg_unsupported";
+    case LocalAgentError::RoutingRulesApplyFailed:
+        return "routing_rules_apply_failed";
+    case LocalAgentError::RoutingRulesRollbackFailed:
+        return "routing_rules_rollback_failed";
     }
     return "unknown";
 }

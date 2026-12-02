@@ -1,4 +1,5 @@
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticPhaseLog.h"
 #include "diagnostics/DiagnosticSpan.h"
 #include "diagnostics/DiagnosticLogPathPolicy.h"
 
@@ -130,12 +131,13 @@ void validate(const Json& value)
         expect(value.at(name).get<std::uint64_t>() > 0U, "missing timing or process identity");
     }
     std::set<std::string> events, fields;
-    for (unsigned index = 0; index <= static_cast<unsigned>(Event::ForeignRouteAssessment); ++index)
+    for (unsigned index = 0; index <= static_cast<unsigned>(Event::AutomaticStop); ++index)
         events.insert(std::string(eventName(static_cast<Event>(index))));
-    for (unsigned index = 0; index <= static_cast<unsigned>(Field::ListenerIpv6PidRows); ++index)
+    for (unsigned index = 0; index <= static_cast<unsigned>(Field::TlsIntercepted); ++index)
         fields.insert(std::string(fieldName(static_cast<Field>(index))));
     expect(events.contains(value.at("event").get<std::string>()), "event escaped allowlist");
-    expect(value.at("fields").is_object() && value.at("fields").size() <= 16U, "unbounded fields");
+    expect(value.at("fields").is_object() && value.at("fields").size() <= MaximumDiagnosticEventFields,
+        "unbounded fields");
     for (const auto& [key, item] : value.at("fields").items()) {
         expect(fields.contains(key), "field escaped allowlist");
         expect(item.is_number_unsigned(), "free text, array, or object field escaped boundary");
@@ -145,16 +147,21 @@ void validate(const Json& value)
 void allNamesAreFixedAndInvalidEnumsAreEmpty()
 {
     std::set<std::string_view> events, fields;
-    for (unsigned index = 0; index <= static_cast<unsigned>(Event::ForeignRouteAssessment); ++index) {
+    for (unsigned index = 0; index <= static_cast<unsigned>(Event::AutomaticStop); ++index) {
         const auto name = eventName(static_cast<Event>(index));
         expect(!name.empty() && events.insert(name).second, "duplicate or missing event name");
     }
-    for (unsigned index = 0; index <= static_cast<unsigned>(Field::ListenerIpv6PidRows); ++index) {
+    for (unsigned index = 0; index <= static_cast<unsigned>(Field::TlsIntercepted); ++index) {
         const auto name = fieldName(static_cast<Field>(index));
         expect(!name.empty() && fields.insert(name).second, "duplicate or missing field name");
     }
     expect(eventName(static_cast<Event>(255)).empty(), "invalid event has name");
     expect(fieldName(static_cast<Field>(255)).empty(), "invalid field has name");
+    expect(eventName(Event::AutomaticStop) == "automatic_stop" &&
+        fieldName(Field::AutomaticStopReason) == "automatic_stop_reason" &&
+        fieldName(Field::LastProofError) == "last_proof_error" &&
+        fieldName(Field::ProofKind) == "proof_kind" &&
+        fieldName(Field::TlsIntercepted) == "tls_intercepted", "failover decision diagnostics names changed");
     expect(eventName(Event::DeadlineExpired) == "deadline_expired", "expiry name changed");
     expect(fieldName(Field::DurationMilliseconds) == "duration_milliseconds", "duration name changed");
     expect(fieldName(Field::AdapterError) == "adapter_error", "adapter stage name changed");
@@ -235,7 +242,15 @@ void allNamesAreFixedAndInvalidEnumsAreEmpty()
         "UDP diagnostics names changed");
     expect(eventName(Event::StandbyTransition) == "standby_transition" &&
         fieldName(Field::WalPhase) == "wal_phase" &&
-        fieldName(Field::RoleGeneration) == "role_generation",
+        fieldName(Field::RoleGeneration) == "role_generation" &&
+        static_cast<unsigned>(Field::StandbyPhase) == 122U &&
+        fieldName(Field::StandbyPhase) == "standby_phase" &&
+        fieldName(Field::CandidateFingerprint) == "candidate_fingerprint" &&
+        fieldName(Field::StandbyState) == "standby_state" &&
+        fieldName(Field::StandbyReason) == "standby_reason" &&
+        fieldName(Field::StandbyErrorCode) == "standby_error_code" &&
+        fieldName(Field::SessionError) == "session_error" &&
+        fieldName(Field::TransportError) == "transport_error",
         "standby transition names changed");
     expect(eventName(Event::MemoryBudgetExceeded) == "memory_budget_exceeded" &&
         fieldName(Field::PrivateBytes) == "private_bytes" &&
@@ -338,19 +353,109 @@ void connectSubspansPreserveOrdinalsAndWorkerCorrelation()
         "fake-clock duration/offset accounting changed");
 }
 
+void steadyPollsCoalesceOnlyPhaseDetail()
+{
+    Fixture fixture;
+    fixture.begin();
+    PollLog log;
+    const auto start = SpanClock::now();
+    const auto poll = [&](const unsigned seconds, const bool healthy, const unsigned elapsedMs) {
+        DiagnosticPhaseBatch batch;
+        record(Event::AgentRequestSpan, {{Field::Command, 34U}});
+        record(Event::ConnectPhase, {{Field::Ready, healthy}});
+        record(Event::StandbyTransition, {{Field::Ready, healthy}});
+        if (!log.recordDetail({healthy}, start + std::chrono::seconds(seconds),
+                std::chrono::milliseconds(elapsedMs), 34U)) batch.discard();
+    };
+    poll(0U, true, 1U);
+    poll(1U, true, 2U);
+    poll(2U, true, 5U);
+    poll(60U, true, 1U);
+    poll(61U, true, 2U);
+    poll(62U, false, 1U);
+    {
+        DiagnosticPhaseBatch batch;
+        record(Event::ConnectPhase, {{Field::Ready, 0U}});
+        record(Event::ProtectionRelease, {{Field::Success, 0U}});
+        expect(batch.required(), "protection release did not preserve its enclosing phase detail");
+        batch.discard();
+    }
+    stop();
+
+    unsigned requestSpans = 0U, connectPhases = 0U, standbyEvents = 0U;
+    std::vector<Json> summaries;
+    for (const auto& entry : records(fixture.directory)) {
+        validate(entry);
+        if (entry.at("event") == "agent_request_span") ++requestSpans;
+        if (entry.at("event") == "connect_phase") ++connectPhases;
+        if (entry.at("event") == "standby_transition") ++standbyEvents;
+        if (entry.at("event") == "poll_summary") summaries.push_back(entry.at("fields"));
+    }
+    expect(requestSpans == 3U && connectPhases == 4U && standbyEvents == 6U,
+        "poll did not retain first, periodic and changed spans or suppressed other events");
+    expect(summaries.size() == 2U && summaries[0].at("command") == 34U &&
+        summaries[0].at("count") == 2U && summaries[0].at("duration_microseconds") == 5000U &&
+        summaries[0].at("health_window_milliseconds") == 60000U &&
+        summaries[1].at("count") == 1U && summaries[1].at("duration_microseconds") == 2000U,
+        "poll summary omitted the window, count or maximum suppressed duration");
+
+    fixture.begin();
+    {
+        DiagnosticPhaseBatch batch;
+        record(Event::ConnectPhase, {{Field::Operation, 1U}});
+        stop();
+        fixture.begin();
+        record(Event::ConnectPhase, {{Field::Operation, 2U}});
+    }
+    stop();
+    const auto afterRestart = records(fixture.directory);
+    std::vector<std::uint64_t> operations;
+    for (const auto& entry : afterRestart) {
+        if (entry.at("event") == "connect_phase" && entry.at("fields").contains("operation"))
+            operations.push_back(entry.at("fields").at("operation").get<std::uint64_t>());
+    }
+    expect(operations == std::vector<std::uint64_t>{2U}, "phase batch crossed a diagnostic run boundary");
+}
+
+void stableLanDnsPollsProduceOneMinuteSummary()
+{
+    Fixture fixture;
+    fixture.begin(Role::Agent);
+    PollLog log;
+    const auto started = SpanClock::now();
+    const auto observe = [&](const auto at, const std::uint64_t reason) {
+        if (log.recordDetail({1U, reason, 2U, 3U, 2U}, at, 4ms, 0U, SpanPhase::LanDnsDiscovery,
+                false, PollLog::PeriodicRecord::SummaryOnly)) {
+            record(Event::LanDnsDecision, {{Field::LanDnsReason, reason}});
+        }
+    };
+    for (unsigned poll = 0U; poll <= 30U; ++poll)
+        observe(started + std::chrono::seconds{poll * 2U}, 1U);
+    observe(started + 62s, 2U);
+    stop();
+    const auto entries = records(fixture.directory);
+    expect(entries.size() == 3U && entries[0].at("fields").at("lan_dns_reason") == 1U &&
+        entries[1].at("event") == "poll_summary" &&
+        entries[1].at("fields").at("span_phase") == static_cast<unsigned>(SpanPhase::LanDnsDiscovery) &&
+        entries[1].at("fields").at("health_window_milliseconds") == 60000U &&
+        entries[1].at("fields").at("count") == 30U &&
+        entries[2].at("fields").at("lan_dns_reason") == 2U,
+        "LAN DNS polls must retain changed decisions and one periodic summary");
+}
+
 void schemaAllowlistAndMaximumNumericValues()
 {
     Fixture fixture;
     fixture.begin(Role::Agent);
-    for (unsigned index = 0; index <= static_cast<unsigned>(Event::ForeignRouteAssessment); ++index)
+    for (unsigned index = 0; index <= static_cast<unsigned>(Event::AutomaticStop); ++index)
         record(static_cast<Event>(index));
-    for (unsigned index = 0; index <= static_cast<unsigned>(Field::ListenerIpv6PidRows); ++index)
+    for (unsigned index = 0; index <= static_cast<unsigned>(Field::TlsIntercepted); ++index)
         record(Event::RuntimeFailure, {{static_cast<Field>(index), (std::numeric_limits<std::uint64_t>::max)()}});
     stop();
     expect(!status().active && !status().writeFailed && status().dropped == 0U, "ordinary trace was lost");
     const auto entries = records(fixture.directory);
-    const auto expectedEntries = static_cast<std::size_t>(Event::ForeignRouteAssessment)
-        + static_cast<std::size_t>(Field::ListenerIpv6PidRows) + 2U;
+    const auto expectedEntries = static_cast<std::size_t>(Event::AutomaticStop)
+        + static_cast<std::size_t>(Field::TlsIntercepted) + 2U;
     expect(entries.size() == expectedEntries, "allowlisted trace incomplete");
     std::uint64_t sequence = 0;
     for (const auto& entry : entries) {
@@ -391,13 +496,17 @@ void malformedInputDropsWholeEvent()
         {Field::Error, 1}, {Field::ApiError, 1}, {Field::ProfileError, 1}, {Field::ActivationError, 1},
         {Field::AgentError, 1}, {Field::CatalogError, 1}, {Field::TrustError, 1}, {Field::CacheError, 1},
         {Field::GuardError, 1}, {Field::EnrollmentState, 1}, {Field::ConnectionState, 1}, {Field::ProtectionState, 1},
-        {Field::Protocol, 1}, {Field::Command, 1}, {Field::HttpStatus, 1}, {Field::Count, 1}, {Field::Operation, 1},
+        {Field::Protocol, 1}, {Field::Command, 1}, {Field::HttpStatus, 1}, {Field::Count, 1},
+        {Field::Operation, 1}, {Field::LastProofError, 10013U}, {Field::ProbeAgeMilliseconds, 1150U},
+        {Field::ProofKind, 2U},
     });
     record(Event::CleanupResult, {
         {Field::Error, 1}, {Field::ApiError, 1}, {Field::ProfileError, 1}, {Field::ActivationError, 1},
         {Field::AgentError, 1}, {Field::CatalogError, 1}, {Field::TrustError, 1}, {Field::CacheError, 1},
         {Field::GuardError, 1}, {Field::EnrollmentState, 1}, {Field::ConnectionState, 1}, {Field::ProtectionState, 1},
         {Field::Protocol, 1}, {Field::Command, 1}, {Field::HttpStatus, 1}, {Field::Count, 1},
+        {Field::LastProofError, 10013U}, {Field::ProbeAgeMilliseconds, 1150U},
+        {Field::ProofKind, 2U},
     });
     stop();
     expect(status().dropped == 4U && !status().writeFailed, "malformed event accounting changed");
@@ -406,10 +515,22 @@ void malformedInputDropsWholeEvent()
     for (const auto& entry : records(fixture.directory)) {
         validate(entry);
         if (entry.at("event") == "logs_dropped") dropped += entry.at("fields").at("count").get<std::uint64_t>();
-        else { ++accepted; expect(entry.at("event") == "cleanup_result" && entry.at("fields").size() == 16U,
-            "part of a malformed event was written"); }
+        else {
+            ++accepted;
+            expect(entry.at("event") == "cleanup_result" &&
+                entry.at("fields").size() == MaximumDiagnosticEventFields &&
+                entry.at("fields").at("last_proof_error") == 10013U &&
+                entry.at("fields").at("probe_age_milliseconds") == 1150U &&
+                entry.at("fields").at("proof_kind") == 2U,
+                "part of a malformed event was written or maximum-sized record was truncated");
+        }
     }
     expect(dropped == 4U && accepted == 1U, "drop marker missing");
+    const auto recent = readRecent();
+    const auto complete = std::ranges::find(recent.events, Event::CleanupResult, &RecentLogEntry::event);
+    expect(complete != recent.events.end() && complete->count == MaximumDiagnosticEventFields &&
+        complete->fields.back().field == Field::ProofKind && complete->fields.back().value == 2U,
+        "recent diagnostics omitted the last field of a maximum-sized record");
 }
 
 void crashFlushDrainsWithoutStopping()
@@ -427,6 +548,34 @@ void crashFlushDrainsWithoutStopping()
     stop();
     expect(!flushForCrash(), "stopped crash flush reported success");
 }
+
+#ifdef _WIN32
+void nativeFlushesAreBatchedAndDecisionsArePrompt()
+{
+    for (const auto role : {Role::Client, Role::Agent}) {
+        Fixture fixture;
+        expect(start({fixture.directory, role, AgentDiagnosticFileBytes, WindowsDecisionFileBytes}),
+            "dual-series logger did not start");
+        for (unsigned index = 0U; index < 64U; ++index)
+            record(Event::AgentRequestSpan, {{Field::Count, index}});
+        const auto timerDeadline = std::chrono::steady_clock::now() + 5s;
+        while (status().nativeFlushes == 0U && std::chrono::steady_clock::now() < timerDeadline)
+            std::this_thread::sleep_for(5ms);
+        expect(status().nativeFlushes == 1U, "steady trace did not use one native timer flush");
+        record(Event::RouteSwitchDecision, {{Field::Operation, 98U}});
+        const auto decisionDeadline = std::chrono::steady_clock::now() + 5s;
+        while (status().nativeFlushes < 2U && std::chrono::steady_clock::now() < decisionDeadline)
+            std::this_thread::sleep_for(5ms);
+        expect(status().nativeFlushes == 2U, "decision series did not flush automatically");
+        record(Event::RuntimeFailure, {{Field::Operation, 99U}});
+        expect(flushForCrash() && status().nativeFlushes == 3U, "crash did not flush pending trace");
+        record(Event::ProcessStopping);
+        stop();
+        expect(status().nativeFlushes == 4U, "exit did not flush pending trace");
+        expect(records(fixture.directory).size() == 67U, "flush batching lost entries");
+    }
+}
+#endif
 
 void highestHelperErrorFieldCoexistsWithGenericError()
 {
@@ -507,6 +656,41 @@ void rotationKeepsExactlyBoundedFiles()
         "rotation lost newest event");
     for (const auto& entry : entries) validate(entry);
 }
+
+#ifdef _WIN32
+void pollRotationPreservesDecisionsAcrossRestart()
+{
+    Fixture fixture;
+    const Options options{fixture.directory, Role::Client, 4096U, 4096U};
+    expect(start(options), "private decision sink did not start");
+    record(Event::RouteSwitchDecision, {{Field::SwitchDecision, 1U}});
+    record(Event::StandbyTransition, {{Field::LastProofError, 10013U}});
+    record(Event::AutomaticStop, {{Field::AutomaticStopReason, 1U}});
+    for (std::uint64_t index = 0U; index < 300U; ++index) {
+        record(Event::PollSummary, {{Field::Count, index}});
+    }
+    stop();
+    expect(!status().writeFailed && status().dropped == 0U, "rotating client trace lost admitted entries");
+    const auto decisionFile = fixture.directory / "diagnostic-decisions-current.jsonl";
+    const auto originalDecisions = read(decisionFile);
+    const auto entries = records(fixture.directory);
+    expect(entries.size() > 3U && entries.size() < 303U &&
+        entries.front().at("event") == "route_switch_decision" &&
+        entries[1].at("event") == "standby_transition" &&
+        entries[2].at("event") == "automatic_stop" &&
+        entries[3].at("sequence").get<std::uint64_t>() > 4U &&
+        entries.back().at("fields").at("count") == 299U,
+        "trace rotation discarded decisions or failed to rotate early poll noise");
+    expect(std::filesystem::exists(fixture.directory / "diagnostic-3.jsonl") &&
+        !std::filesystem::exists(fixture.directory / "diagnostic-decisions-1.jsonl"),
+        "polls rotated the decision series");
+    expect(start(options), "decision sink did not restart");
+    record(Event::RouteSwitched);
+    stop();
+    expect(!status().writeFailed && read(decisionFile).starts_with(originalDecisions),
+        "restart failed to append to the decision series");
+}
+#endif
 
 void agentRetentionPreservesBusyTraceAndSafetyMarkers()
 {
@@ -671,6 +855,106 @@ void writerFailureIsObservableWithoutBlockingRecord()
     record(Event::RuntimeFailure);
 }
 
+#ifdef _WIN32
+void rotationRecoversAfterSharingViolation()
+{
+    Fixture fixture;
+    for (unsigned index = 0U; index < 2; ++index) {
+        fixture.begin();
+        for (unsigned line = 0U; line < 100U; ++line)
+            record(Event::RuntimeFailure, {{Field::Count, line}});
+        stop();
+        if (index == 0U)
+            std::filesystem::rename(fixture.directory / "diagnostic-current.jsonl",
+                fixture.directory / "diagnostic-1.jsonl");
+    }
+    for (const auto* name : {"diagnostic-current.jsonl", "diagnostic-1.jsonl"})
+        std::filesystem::resize_file(fixture.directory / name, 4000U);
+    fixture.begin(Role::Client, 4096U);
+    const auto history = fixture.directory / "diagnostic-1.jsonl";
+    const auto reader = CreateFileW(history.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(reader != INVALID_HANDLE_VALUE, "cannot arrange a reader that denies deletion");
+    record(Event::RuntimeFailure);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (status().dropped == 0U && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(5ms);
+    CloseHandle(reader);
+    expect(status().active && status().dropped > 0U, "blocked rotation retired the writer or hid loss");
+    const auto recoveryDeadline = std::chrono::steady_clock::now() + 5s;
+    bool dropMarker = false;
+    while (!dropMarker && std::chrono::steady_clock::now() < recoveryDeadline) {
+        const auto page = readRecent();
+        dropMarker = std::ranges::any_of(page.events, [](const auto& entry) {
+            return entry.event == Event::LogsDropped;
+        });
+        if (!dropMarker) std::this_thread::sleep_for(20ms);
+    }
+    expect(dropMarker, "rotation did not retry and report the gap without a new producer");
+    record(Event::RuntimeFailure, {{Field::Operation, 99U}});
+    const auto writeDeadline = std::chrono::steady_clock::now() + 5s;
+    do {
+        std::this_thread::sleep_for(20ms);
+        const auto page = readRecent();
+        if (std::ranges::any_of(page.events, [](const auto& entry) {
+                return entry.event == Event::RuntimeFailure && entry.count != 0U &&
+                    entry.fields[0].value == 99U;
+            })) {
+            stop();
+            expect(std::filesystem::file_size(fixture.directory / "diagnostic-current.jsonl") <= 4096U,
+                "recovery exceeded the size bound");
+            return;
+        }
+    } while (std::chrono::steady_clock::now() < writeDeadline);
+    expect(false, "logging did not recover after the reader closed");
+}
+
+void decisionRotationRetainsTheBlockedTail()
+{
+    Fixture fixture;
+    const auto current = fixture.directory / "diagnostic-decisions-current.jsonl";
+    const auto history = fixture.directory / "diagnostic-decisions-1.jsonl";
+    for (unsigned generation = 0U; generation < 2; ++generation) {
+        expect(start({fixture.directory, Role::Agent, 4096U, 4096U}), "decision fixture could not start");
+        record(Event::RouteSwitchDecision);
+        stop();
+        if (generation == 0U) std::filesystem::rename(current, history);
+    }
+    std::filesystem::resize_file(current, 4000U);
+    expect(start({fixture.directory, Role::Agent, 4096U, 4096U}), "decision fixture could not restart");
+    const auto reader = CreateFileW(history.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(reader != INVALID_HANDLE_VALUE, "cannot block decision rotation");
+    record(Event::ConnectionCommand, {{Field::Operation, 97U}});
+    record(Event::RouteSwitchDecision, {{Field::Operation, 98U}});
+    record(Event::RuntimeFailure, {{Field::Operation, 99U}});
+    bool traceWritten = false;
+    const auto dispatched = std::chrono::steady_clock::now() + 5s;
+    while (!traceWritten && std::chrono::steady_clock::now() < dispatched) {
+        const auto page = readRecent();
+        traceWritten = std::ranges::any_of(page.events, [](const auto& entry) {
+            return entry.event == Event::RuntimeFailure;
+        });
+        if (!traceWritten) std::this_thread::sleep_for(10ms);
+    }
+    const bool crashOverstatedDurability = flushForCrash();
+    CloseHandle(reader);
+    expect(traceWritten && status().active && status().dropped == 0U && !crashOverstatedDurability,
+        "blocked decision rotation lost decisions or incorrectly confirmed a crash flush");
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    std::vector<std::uint64_t> recovered;
+    while (recovered.size() < 2U && std::chrono::steady_clock::now() < deadline) {
+        recovered.clear();
+        for (const auto& entry : readRecent().events)
+            if (entry.event == Event::ConnectionCommand || entry.event == Event::RouteSwitchDecision)
+                recovered.push_back(entry.fields[0].value);
+        if (recovered.size() < 2U) std::this_thread::sleep_for(10ms);
+    }
+    expect(recovered == std::vector<std::uint64_t>{97U, 98U} && flushForCrash() && status().dropped == 0U,
+        "blocked decision tail did not recover in order without another producer");
+}
+#endif
+
 void unsafePathsAreRejectedBeforeCreation()
 {
     Fixture fixture;
@@ -834,6 +1118,20 @@ void nativeOwnershipLockIsExclusiveAndReusable()
 // bounded saturation and reuse; threads would only hit the in-process singleton.
 int diagnosticChild(const std::filesystem::path& parent, const std::string& id)
 {
+#ifdef _WIN32
+    if (id == "crash") {
+        if (!start({parent / "diagnostics", Role::Agent, 4096U, 4096U})) return 2;
+        record(Event::ConnectionCommand, {{Field::Operation, 41U}});
+        record(Event::RouteSwitchDecision, {{Field::Operation, 42U}});
+        record(Event::RuntimeFailure, {{Field::Operation, 43U}});
+        // The build host may preempt a single 200 ms attempt. Allow the
+        // fixture to call the same bounded hook again before simulating exit.
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!flushForCrash())
+            if (std::chrono::steady_clock::now() >= deadline || status().writeFailed) return 3;
+        ExitProcess(97U); // Simulate process loss after the crash hook, bypassing normal drain.
+    }
+#endif
     const bool active = start({parent / "diagnostics", Role::Client, 4096U});
     if (active) {
         for (unsigned index = 0; index < 300U; ++index)
@@ -906,7 +1204,7 @@ public:
         const bool result = GetExitCodeProcess(process_, &code) != FALSE;
         CloseHandle(process_);
         released_ = true;
-        expect(result && code == 0U, "diagnostic child failed");
+        expect(result && code == (id_ == "crash" ? 97U : 0U), "diagnostic child failed");
 #else
         int status = 0;
         expect(waitpid(process_, &status, 0) == process_, "diagnostic child wait failed");
@@ -924,6 +1222,27 @@ private:
     pid_t process_{-1};
 #endif
 };
+
+#ifdef _WIN32
+void simulatedCrashRetainsLastStopAndFailoverDecisions()
+{
+    Fixture fixture;
+    DiagnosticChild child(fixture.parent, "crash");
+    child.release();
+    const auto persisted = records(fixture.directory);
+    expect(persisted.size() == 3U, "simulated crash lost an admitted diagnostic line");
+    std::set<unsigned> operations;
+    for (const auto& entry : persisted) {
+        const auto operation = entry.at("fields").at("operation").get<unsigned>();
+        operations.insert(operation);
+        expect((operation == 41U && entry.at("event") == "connection_command") ||
+            (operation == 42U && entry.at("event") == "route_switch_decision") ||
+            (operation == 43U && entry.at("event") == "runtime_failure"),
+            "simulated crash lost the Stop or failover decision context");
+    }
+    expect(operations == std::set<unsigned>{41U, 42U, 43U}, "simulated crash recovered incomplete decisions");
+}
+#endif
 
 void concurrentClientsKeepIndependentBoundedHistory()
 {
@@ -1008,18 +1327,31 @@ int main(int argc, char* argv[])
         {"numeric-only schema and all enum mappings", schemaAllowlistAndMaximumNumericValues},
         {"correlated monotonic spans and context restoration", correlatedSpansUseMonotonicNumericFieldsAndRestoreContext},
         {"connect subspans keep ordinals and worker correlation", connectSubspansPreserveOrdinalsAndWorkerCorrelation},
+        {"steady poll summaries preserve changed spans and safety events", steadyPollsCoalesceOnlyPhaseDetail},
+        {"stable LAN DNS polls produce a periodic summary", stableLanDnsPollsProduceOneMinuteSummary},
         {"crash flush drains without stopping", crashFlushDrainsWithoutStopping},
+#ifdef _WIN32
+        {"timed native flushes and prompt decision durability", nativeFlushesAreBatchedAndDecisionsArePrompt},
+        {"simulated crash retains the last Stop and failover decisions", simulatedCrashRetainsLastStopAndFailoverDecisions},
+#endif
         {"idle writer receives publication and shutdown notifications", idleWriterReceivesEventsAndStopsWithoutPolling},
         {"malformed enums counts duplicates and drop markers", malformedInputDropsWholeEvent},
         {"highest helper error field coexists with generic error", highestHelperErrorFieldCoexistsWithGenericError},
         {"bounded options and disabled calls", optionsAreBoundedAndDisabledCallsAreHarmless},
         {"restart preserves history and separates runs", restartPreservesHistoryAndSeparatesRuns},
         {"four-file bounded rotation", rotationKeepsExactlyBoundedFiles},
+#ifdef _WIN32
+        {"poll rotations preserve decision history across restart", pollRotationPreservesDecisionsAcrossRestart},
+#endif
         {"busy agent retention preserves history and safety markers", agentRetentionPreservesBusyTraceAndSafetyMarkers},
         {"concurrent bounded producers and exact loss accounting", concurrentProducersAreBoundedAndDropsAreVisible},
         {"stop restart race", stopRestartRacesDoNotLeakIntoInvalidStorage},
         {"stop flushes last admitted malformed drops", stoppingFlushesAllAdmittedMalformedDrops},
         {"writer failure is observable", writerFailureIsObservableWithoutBlockingRecord},
+#ifdef _WIN32
+        {"rotation recovers after a reader releases its handle", rotationRecoversAfterSharingViolation},
+        {"decision rotation retains the blocked tail", decisionRotationRetainsTheBlockedTail},
+#endif
         {"unsafe directory syntax and missing parents", unsafePathsAreRejectedBeforeCreation},
 #ifdef _WIN32
         {"all drive letters share pure syntax policy without W IO", everyDriveLetterUsesTheSamePurePathPolicy},

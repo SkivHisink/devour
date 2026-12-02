@@ -132,10 +132,10 @@ public:
     { return trap<std::optional<client::SubscriptionStatus>>(); }
     std::optional<client::DeviceExits> refreshExits() override
     { return trap<std::optional<client::DeviceExits>>(); }
-    std::optional<client::DeviceExits> selectExit(const std::string&) override
-    { return trap<std::optional<client::DeviceExits>>(); }
-    std::optional<client::DeviceExits> selectExitThroughEntry(const std::string&) override
-    { return trap<std::optional<client::DeviceExits>>(); }
+    client::ClientApiResult<client::DeviceExits> selectExit(const std::string&) override
+    { return trap<client::ClientApiResult<client::DeviceExits>>(); }
+    client::ClientApiResult<client::DeviceExits> selectExitThroughEntry(const std::string&) override
+    { return trap<client::ClientApiResult<client::DeviceExits>>(); }
     client::SignedProfileImportDocument offlineProfileRequest() override
     { return trap<client::SignedProfileImportDocument>(); }
     app::CatalogRefreshSnapshot refreshCatalog() override { return trap<app::CatalogRefreshSnapshot>(); }
@@ -358,10 +358,13 @@ private:
 void checkKeyPoolPort()
 {
     const auto observed = std::make_shared<PoolObservation>();
+    QTemporaryDir intentSettings;
+    expect(intentSettings.isValid(), "saved-key intent test directory unavailable");
     unsigned vpnFactories = 0U;
     app::ClientOrchestrator controller(app::ClientLifecycleRuntimeFactory{},
         app::LocalAgentVpnAgentFactory{[&vpnFactories](agent::LocalAgentVpnProfileBinding)
             -> std::unique_ptr<failover::IVpnAgent> { ++vpnFactories; return {}; }});
+    controller.enableDesktopConnectionIntent(intentSettings.filePath(QStringLiteral("intent.ini")));
     auto pool = std::make_unique<InertKeyPool>(observed);
     InertKeyPool second(std::make_shared<PoolObservation>());
     unsigned poolSignals = 0U, routeSignals = 0U;
@@ -384,10 +387,12 @@ void checkKeyPoolPort()
     expect(controller.connectPoolKey(QStringLiteral("fixture-key")),
         "explicit saved-key selection never reached its injected staging port");
     expect(observed->stages == 1U && observed->stagedKey == QStringLiteral("fixture-key") &&
-        !controller.poolConnectionPending() && !controller.poolSourceActive() &&
-        !controller.connectionRequestedForTesting() && !controller.online() &&
-        !observed->connectionActive && !observed->tunnelUp,
-        "refused stage did not clear pending source/connection authority through the original callback");
+        !controller.poolConnectionPending() && !controller.poolSourceActive(),
+        "refused stage left a pending or admitted binding");
+    expect(!controller.connectionRequestedForTesting() && !controller.online() && !observed->tunnelUp,
+        "refused stage retained Connect intent or invented an active tunnel");
+    expect(!observed->connectionActive,
+        "refused stage left the catalog marked as held by a tunnel attempt");
     expect(vpnFactories == 0U && observed->catalogMutations == 0U && observed->externalEffects == 0U,
         "saved-key callback touched catalog/installer/native/network/storage effects");
     const auto signalsBeforeDestruction = poolSignals;
@@ -412,7 +417,8 @@ struct ExpectedProperty {
 struct ExpectedMethod { const char* signature; const char* result; bool signal; };
 
 // Frozen from the original .42/A1 header before extraction, not generated
-// from either current adapter or orchestrator when this test runs.
+// from either current adapter or orchestrator when this test runs. Explicit
+// additions record later presentation contract changes.
 static const ExpectedProperty expectedProperties[] = {
     {"QObject*", "keyPool", "keyPoolChanged", false, false},
     {"bool", "poolSourceActive", "keyPoolChanged", false, false},
@@ -433,7 +439,13 @@ static const ExpectedProperty expectedProperties[] = {
     {"QString", "activeRouteSummary", "presentationChanged", false, false},
     {"QString", "activeProtocolName", "connectionChanged", false, false},
     {"QString", "standbyState", "connectionChanged", false, false},
+    {"QString", "standbyProofState", "connectionChanged", false, false},
+    {"QString", "standbyProofKind", "connectionChanged", false, false},
+    {"double", "standbyProofAgeMilliseconds", "connectionChanged", false, false},
+    {"quint32", "standbyLastProofError", "connectionChanged", false, false},
+    {"ClientOrchestrator::NameRulesDnsState", "nameRulesDnsState", "connectionChanged", false, false},
     {"QString", "standbyUnavailableReason", "connectionChanged", false, false},
+    {"QString", "standbyErrorCode", "connectionChanged", false, false},
     {"QString", "standbyRouteSummary", "presentationChanged", false, false},
     {"int", "standbyEligibleCandidateCount", "connectionChanged", false, false},
     {"QString", "connectionProgress", "presentationChanged", false, false},
@@ -446,6 +458,7 @@ static const ExpectedProperty expectedProperties[] = {
     {"bool", "busy", "connectionChanged", false, false},
     {"bool", "stopping", "connectionChanged", false, false},
     {"bool", "stopRetryAvailable", "connectionChanged", false, false},
+    {"int", "automaticReconnectSeconds", "connectionChanged", false, false},
     {"bool", "offlineProtected", "connectionChanged", false, false},
     {"bool", "prototypeProtectionEnabled", "connectionChanged", false, false},
     {"QString", "protectionState", "connectionChanged", false, false},
@@ -485,6 +498,8 @@ static const ExpectedProperty expectedProperties[] = {
     {"QString", "openVpnLanState", "openVpnLanChanged", false, false},
     {"QString", "openVpnLanError", "openVpnLanChanged", false, false},
     {"QStringList", "openVpnLanRoutes", "openVpnLanChanged", false, false},
+    {"bool", "openVpnLanProfileCaAndServerEkuOnly", "openVpnLanProfileInspectionChanged", false, false},
+    {"bool", "openVpnLanProfileInspecting", "openVpnLanProfileInspectionChanged", false, false},
     {"QString", "openVpnComponentState", "openVpnLanChanged", false, false},
     {"QString", "openVpnLegacyVersion", "openVpnLanChanged", false, false},
     {"QString", "openVpnUnavailableReason", "openVpnLanChanged", false, false},
@@ -526,6 +541,7 @@ static const ExpectedProperty expectedProperties[] = {
     {"QString", "temporaryExitRegion", "connectionChanged", false, false},
     {"QVariantMap", "subscription", "subscriptionDataChanged", false, false},
     {"QVariantMap", "exits", "clientLifecycleChanged", false, false},
+    {"int", "exitSwitchElapsedSeconds", "exitSwitchProgressChanged", false, false},
 };
 static const ExpectedMethod expectedMethods[] = {
     {"resetApplicationData(QObject*,QObject*)", "bool", false},
@@ -540,6 +556,7 @@ static const ExpectedMethod expectedMethods[] = {
     {"installOpenVpnComponent()", "void", false},
     {"openInstalledApps()", "void", false},
     {"connectOpenVpnLanFile(const QUrl&,const QString&,const QString&)", "void", false},
+    {"inspectOpenVpnLanFile(const QUrl&)", "void", false},
     {"disconnectOpenVpnLan()", "void", false},
     {"releaseOpenVpnLanProtection()", "void", false},
     {"resetLocalKeys()", "void", false},
@@ -598,6 +615,7 @@ static const ExpectedMethod expectedMethods[] = {
     {"devicePairingChanged()", "void", true},
     {"connectionChanged()", "void", true},
     {"clientLifecycleChanged()", "void", true},
+    {"exitSwitchProgressChanged()", "void", true},
     {"clientProfileReadyChanged()", "void", true},
     {"applicationResetChanged()", "void", true},
     {"homeActionErrorChanged()", "void", true},
@@ -605,6 +623,7 @@ static const ExpectedMethod expectedMethods[] = {
     {"routeValidationContextChanged()", "void", true},
     {"diagnosticsChanged()", "void", true},
     {"openVpnLanChanged()", "void", true},
+    {"openVpnLanProfileInspectionChanged()", "void", true},
     {"diagnosticReportRequested(const QString&)", "void", true},
     {"subscriptionDataChanged()", "void", true},
     {"subscriptionReminderMessage(const QString&,const QString&)", "void", true},
@@ -623,7 +642,9 @@ void checkGuiMetaobjectParity()
         expect(index >= 0, expected.name);
         const auto property = meta.property(index);
         const auto expectedType = QByteArray(expected.type) == "quint32"
-            ? QMetaType::fromType<quint32>() : QMetaType::fromName(expected.type);
+            ? QMetaType::fromType<quint32>()
+            : QByteArray(expected.type) == "ClientOrchestrator::NameRulesDnsState"
+                ? QMetaType::fromType<app::ClientOrchestrator::NameRulesDnsState>() : QMetaType::fromName(expected.type);
         expect(property.metaType() == expectedType && property.isReadable() &&
             property.isWritable() == expected.writable && property.isConstant() == expected.constant,
             expected.name);

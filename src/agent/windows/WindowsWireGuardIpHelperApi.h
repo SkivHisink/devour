@@ -66,6 +66,13 @@ using WindowsDnsFamilyReader = std::function<std::optional<WindowsWireGuardNetwo
 
 class IWindowsWireGuardLeakGuard {
 public:
+    [[nodiscard]] virtual bool installWireGuardStandbyTransport(std::uint64_t,
+        const WireGuardEndpoint&, std::uint64_t) { return false; }
+    [[nodiscard]] virtual bool supportsStandbyProbeGuard() const noexcept { return false; }
+    [[nodiscard]] virtual bool installStandbyProbeGuard(std::uint64_t,
+        std::span<const WireGuardIpAddress>) noexcept { return false; }
+    [[nodiscard]] virtual bool observeStandbyProbeGuard(std::uint64_t) noexcept { return false; }
+    [[nodiscard]] virtual bool removeStandbyProbeGuard(std::uint64_t) noexcept { return true; }
     [[nodiscard]] virtual bool blockingProtectionRequested() const noexcept { return true; }
     // Authenticated selected Hy2 profile only. Empty withdraws its ephemeral
     // direct-LAN permits; it never changes the global blocking mode.
@@ -86,6 +93,9 @@ public:
     [[nodiscard]] virtual bool install(
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) = 0;
+    [[nodiscard]] virtual bool install(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, bool endpointTcp)
+    { return !endpointTcp && install(interfaceLuid, endpoint); }
 
     // Drop one tunnel's exceptions. Narrows the policy to the tunnels that
     // remain; it never stops blocking, because the other tunnels depend on
@@ -96,6 +106,8 @@ public:
     [[nodiscard]] virtual bool observe(
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) = 0;
+    [[nodiscard]] virtual bool setSessionIpv6Protection(std::uint64_t, bool) noexcept { return true; }
+    [[nodiscard]] virtual bool observeSessionIpv6Protection() noexcept { return true; }
 
     [[nodiscard]] virtual bool installEndpointOnly(
         std::uint64_t interfaceLuid,
@@ -145,6 +157,16 @@ public:
     [[nodiscard]] virtual bool setBypass(std::uint64_t interfaceLuid,
         const std::vector<WireGuardIpPrefix>& prefixes)
     { (void)interfaceLuid; (void)prefixes; return false; }
+    [[nodiscard]] virtual bool setRoutingRules(std::uint64_t,
+        const std::vector<WireGuardIpPrefix>&, const std::vector<WireGuardIpPrefix>&,
+        const std::vector<WindowsRoutingRuleBlock>&, std::uint64_t, bool, bool)
+    { return false; }
+    [[nodiscard]] virtual bool updateRoutingRules(std::uint64_t luid,
+        const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+        const std::vector<WindowsRoutingRuleBlock>& block, std::uint64_t underlay, bool lan)
+    { return setRoutingRules(luid, direct, proxy, block, underlay, true, lan); }
+    [[nodiscard]] virtual bool routingRulesPublicationStopped() const noexcept { return false; }
+    [[nodiscard]] virtual bool retireRoutingRulesForStop(std::uint64_t) noexcept { return false; }
     [[nodiscard]] virtual bool setInversePolicy(bool enabled,
         const std::vector<WireGuardIpPrefix>& prefixes)
     { (void)enabled; (void)prefixes; return false; }
@@ -156,6 +178,8 @@ class IWindowsIpHelperNativeApi {
 public:
     [[nodiscard]] virtual std::optional<std::vector<MIB_IPFORWARD_ROW2>>
         routeSnapshot() noexcept { return std::nullopt; }
+    [[nodiscard]] virtual std::optional<std::vector<MIB_UNICASTIPADDRESS_ROW>>
+        unicastSnapshot(std::uint64_t) noexcept { return std::nullopt; }
     [[nodiscard]] virtual std::optional<std::vector<MIB_IPINTERFACE_ROW>>
         ipInterfaceSnapshot() noexcept { return std::nullopt; }
     [[nodiscard]] virtual bool lanRoutesConflictFree(std::uint64_t interfaceLuid,
@@ -239,6 +263,8 @@ public:
         ReadRoute readRoute = &GetIpForwardEntry2) noexcept;
     [[nodiscard]] std::optional<std::vector<MIB_IPFORWARD_ROW2>>
         routeSnapshot() noexcept override;
+    [[nodiscard]] std::optional<std::vector<MIB_UNICASTIPADDRESS_ROW>>
+        unicastSnapshot(std::uint64_t interfaceLuid) noexcept override;
 
     [[nodiscard]] std::optional<std::vector<MIB_IPINTERFACE_ROW>>
         ipInterfaceSnapshot() noexcept override;
@@ -321,6 +347,8 @@ public:
     [[nodiscard]] bool recoverJournaledBypassRoutes() noexcept;
     [[nodiscard]] bool installUserspaceLeakGuard(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint, bool endpointOnly) override;
+    [[nodiscard]] bool configureSessionIpv6Protection(std::uint64_t,
+        const WindowsWireGuardNetworkPlan&) noexcept override;
     [[nodiscard]] bool observeUserspaceLeakGuard(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint, bool endpointOnly) override;
     [[nodiscard]] bool registerAgentManagedEndpoint(
@@ -332,6 +360,14 @@ public:
     [[nodiscard]] bool installEndpointOnlyLeakGuard(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint,
         bool endpointTcp = false) override;
+    [[nodiscard]] bool installStandbyTransportGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, std::uint64_t underlayLuid) override;
+    [[nodiscard]] bool supportsStandbyProbeGuard() const noexcept override
+    { return leakGuard_->supportsStandbyProbeGuard(); }
+    [[nodiscard]] bool installStandbyProbeGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, std::uint64_t underlayLuid,
+        std::span<const WireGuardIpAddress> dnsServers) override;
+    [[nodiscard]] bool removeStandbyProbeGuard(std::uint64_t interfaceLuid) noexcept override;
     [[nodiscard]] bool observeEndpointOnlyLeakGuard(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint,
         bool endpointTcp = false) override;
@@ -354,6 +390,21 @@ public:
     [[nodiscard]] WindowsLanUnderlayCreateResult addBypassRoute(const WindowsBypassRoute& route) override;
     [[nodiscard]] bool removeBypassRoute(const WindowsBypassRoute& route) noexcept override;
     [[nodiscard]] bool observeBypassRoute(const WindowsBypassRoute& route) override;
+    [[nodiscard]] bool addRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>&) override;
+    [[nodiscard]] bool observeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>&) override;
+    [[nodiscard]] bool removeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>&) override;
+    [[nodiscard]] bool setRoutingRules(std::uint64_t interfaceLuid,
+        const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+        const std::vector<WindowsRoutingRuleBlock>& block, std::uint64_t underlayLuid, bool active,
+        bool lanAccess = false) override;
+    [[nodiscard]] bool updateRoutingRules(std::uint64_t,
+        const std::vector<WireGuardIpPrefix>& direct, const std::vector<WireGuardIpPrefix>& proxy,
+        const std::vector<WindowsRoutingRuleBlock>& block, std::uint64_t underlayLuid, bool lanAccess) override;
+    [[nodiscard]] bool routingRulesPublicationStopped() const noexcept override;
+    [[nodiscard]] bool retireRoutingRulesForStop(std::uint64_t interfaceLuid) noexcept override;
+    [[nodiscard]] bool observeRoutingRoutePreference(std::uint64_t interfaceLuid,
+        std::span<const WireGuardIpPrefix> routes) override;
+    [[nodiscard]] bool observeStagedRoutingPayload(std::uint64_t, const WindowsWireGuardNetworkPlan&) override;
     [[nodiscard]] bool setBypassPermits(std::uint64_t interfaceLuid,
         const std::vector<WireGuardIpPrefix>& prefixes) override;
     void sweepBypassRoutes() noexcept override;
@@ -370,6 +421,8 @@ public:
     [[nodiscard]] bool installLeakGuard(
         std::uint64_t interfaceLuid,
         const WireGuardEndpoint& endpoint) override;
+    [[nodiscard]] bool installLeakGuard(std::uint64_t interfaceLuid,
+        const WireGuardEndpoint& endpoint, bool endpointTcp) override;
 
     [[nodiscard]] bool setDirectLanChoice(const std::optional<WireGuardEndpoint>& endpoint) override;
 
@@ -482,11 +535,12 @@ private:
     // blocks IPv6 outside the tunnel.
     [[nodiscard]] bool ipv6Absent(std::uint64_t interfaceLuid, bool requireAbsence = false) noexcept;
     [[nodiscard]] bool removeOwnedBypassRoute(const WindowsBypassRouteReceipt&) noexcept;
+    [[nodiscard]] bool retireBypassRoutesLocked(std::span<const WindowsBypassRoute>, bool all = false);
     [[nodiscard]] bool observeInternal(std::uint64_t, const WindowsWireGuardNetworkPlan&, bool requireRouteSafety);
     [[nodiscard]] bool userspacePayloadRoutesPreferred(std::uint64_t,
         const WindowsWireGuardNetworkPlan&, bool ipv6Absent, std::uint64_t& failureDetail);
     [[nodiscard]] bool ownedUserspaceLocalRoute(const MIB_IPFORWARD_ROW2&,
-        const WireGuardIpPrefix&);
+        const WireGuardIpPrefix&, std::optional<std::uint64_t> exactLease = {});
     [[nodiscard]] WindowsOwnedRouteCreateResult createOwnedRouteWithMetric(
         std::uint64_t, const WireGuardIpPrefix&, const WindowsRouteInterfaceGuid&, std::uint32_t);
     [[nodiscard]] bool finalizeOwnedRouteWithMetric(

@@ -693,16 +693,18 @@ class CompatibilitySocket final : public IWindowsTunnelProbeCompatibilitySocket 
 public:
     explicit CompatibilitySocket(const WireGuardAddressFamily family) : family_(family) {
         WSADATA data{};
-        startup_ = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        error_ = WSAStartup(MAKEWORD(2, 2), &data);
+        startup_ = error_ == 0U;
         if (!startup_) return;
         socket_ = socket(family_ == WireGuardAddressFamily::Ipv4 ? AF_INET : AF_INET6,
             SOCK_STREAM, IPPROTO_TCP);
-        if (socket_ == INVALID_SOCKET) return;
+        if (socket_ == INVALID_SOCKET) { error_ = WSAGetLastError(); return; }
         u_long nonblocking = 1U;
         DWORD ipv6Only = 1U;
         if (ioctlsocket(socket_, FIONBIO, &nonblocking) != 0 ||
             (family_ == WireGuardAddressFamily::Ipv6 && setsockopt(socket_, IPPROTO_IPV6, IPV6_V6ONLY,
                 reinterpret_cast<const char*>(&ipv6Only), sizeof(ipv6Only)) != 0)) {
+            error_ = WSAGetLastError();
             closesocket(socket_); socket_ = INVALID_SOCKET;
         }
     }
@@ -715,10 +717,12 @@ public:
         const bool ipv4 = family_ == WireGuardAddressFamily::Ipv4;
         DWORD value = ipv4 ? htonl(index) : index;
         const auto address = ipSockaddr(source);
-        return setsockopt(socket_, ipv4 ? IPPROTO_IP : IPPROTO_IPV6,
+        const bool bound = setsockopt(socket_, ipv4 ? IPPROTO_IP : IPPROTO_IPV6,
             ipv4 ? IP_UNICAST_IF : IPV6_UNICAST_IF, reinterpret_cast<const char*>(&value), sizeof(value)) == 0 &&
             ::bind(socket_, reinterpret_cast<const sockaddr*>(&address),
                 ipv4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) == 0;
+        if (!bound) error_ = WSAGetLastError();
+        return bound;
     }
     bool connect(const WireGuardIpAddress& target, const SteadyClock::time_point deadline,
         const std::stop_token stop) noexcept override {
@@ -729,12 +733,19 @@ public:
         if (::connect(socket_, reinterpret_cast<const sockaddr*>(&address),
                 family_ == WireGuardAddressFamily::Ipv4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) == 0) return true;
         const auto error = WSAGetLastError();
-        if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS) return false;
+        if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS) {
+            error_ = error;
+            return false;
+        }
         if (!wait(true, deadline, stop)) return false;
         int completedError = 0;
         int size = sizeof(completedError);
-        return getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&completedError), &size) == 0 &&
-            completedError == 0 && active(deadline, stop);
+        if (getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&completedError), &size) != 0) {
+            error_ = WSAGetLastError();
+            return false;
+        }
+        error_ = completedError;
+        return error_ == 0U && active(deadline, stop);
     }
     bool bound(const std::uint32_t index, const WireGuardIpAddress& source) noexcept override {
         const bool ipv4 = family_ == WireGuardAddressFamily::Ipv4;
@@ -764,7 +775,9 @@ public:
             const auto count = ::send(socket_, reinterpret_cast<const char*>(bytes.data() + sent),
                 static_cast<int>(bytes.size() - sent), 0);
             if (count > 0) { sent += static_cast<std::size_t>(count); continue; }
-            if (count == 0 || WSAGetLastError() != WSAEWOULDBLOCK || !wait(true, deadline, stop)) return false;
+            const auto error = count == 0 ? WSAECONNRESET : WSAGetLastError();
+            if (error != WSAEWOULDBLOCK) { error_ = error; return false; }
+            if (!wait(true, deadline, stop)) return false;
         }
         return sent == bytes.size() && active(deadline, stop);
     }
@@ -773,10 +786,13 @@ public:
         while (!bytes.empty() && active(deadline, stop)) {
             const auto count = recv(socket_, reinterpret_cast<char*>(bytes.data()), static_cast<int>(bytes.size()), 0);
             if (count > 0) return static_cast<std::size_t>(count);
-            if (count == 0 || WSAGetLastError() != WSAEWOULDBLOCK || !wait(false, deadline, stop)) return 0U;
+            const auto error = count == 0 ? WSAECONNRESET : WSAGetLastError();
+            if (error != WSAEWOULDBLOCK) { error_ = error; return 0U; }
+            if (!wait(false, deadline, stop)) return 0U;
         }
         return 0U;
     }
+    std::uint32_t lastError() const noexcept override { return error_; }
 private:
     static bool active(const SteadyClock::time_point deadline, const std::stop_token stop) noexcept {
         return !stop.stop_requested() && SteadyClock::now() < deadline;
@@ -790,7 +806,14 @@ private:
             const auto millis = (std::min)(remainingProbeBudget(deadline), std::chrono::milliseconds(25));
             timeval timeout{0L, static_cast<long>(millis.count() * 1000)};
             const auto result = select(0, writing ? nullptr : &ready, writing ? &ready : nullptr, &errors, &timeout);
-            if (result == SOCKET_ERROR || (result > 0 && FD_ISSET(socket_, &errors))) return false;
+            if (result == SOCKET_ERROR) { error_ = WSAGetLastError(); return false; }
+            if (result > 0 && FD_ISSET(socket_, &errors)) {
+                int status = 0;
+                int size = sizeof(status);
+                error_ = getsockopt(socket_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&status), &size) == 0
+                    ? status : WSAGetLastError();
+                return false;
+            }
             if (result > 0 && FD_ISSET(socket_, &ready)) return active(deadline, stop);
         }
         return false;
@@ -798,20 +821,23 @@ private:
     WireGuardAddressFamily family_;
     bool startup_{false};
     SOCKET socket_{INVALID_SOCKET};
+    std::uint32_t error_{0U};
 };
 
 class CompatibilityPlatform final : public IWindowsTunnelProbeCompatibilityPlatform {
 public:
-    explicit CompatibilityPlatform(const std::uint64_t constrainedLuid = 0U) : constrainedLuid_(constrainedLuid) {}
+    explicit CompatibilityPlatform(const std::uint64_t constrainedLuid = 0U, const bool standby = false)
+        : constrainedLuid_(constrainedLuid), standby_(standby) {}
     WindowsTunnelProbeOriginRoute route(const WireGuardIpAddress& target) noexcept override { return originRoute(target, constrainedLuid_); }
     std::unique_ptr<IWindowsTunnelProbeCompatibilitySocket> openSocket(const WireGuardAddressFamily family) override {
         return std::make_unique<CompatibilitySocket>(family);
     }
     std::unique_ptr<IWindowsDiagnosticTlsContext> openTls(const std::string& host) override {
-        return makeWindowsTunnelProbeSystemTls(host);
+        return makeWindowsTunnelProbeSystemTls(host, standby_);
     }
 private:
     std::uint64_t constrainedLuid_{0U};
+    bool standby_{false};
 };
 
 [[nodiscard]] HttpsObservation probeHttps(
@@ -1061,26 +1087,30 @@ private:
         left.httpsHealthy == right.httpsHealthy &&
         left.hardFailure == right.hardFailure &&
         left.inconclusive == right.inconclusive &&
+        left.proofKind == right.proofKind &&
         left.detail == right.detail;
 }
 
 // One tunnel_probe event per check stage, numeric codes only: stage 1 DNS
 // over the tunnel (system_error = A status, count = usable addresses, with
 // the AAAA status as a second stage-2 event), 3 HTTPS (system_error =
-// WinHTTP error, http_status, probe_binding), 4 the bound UDP DNS proof per
-// resolver (probe_resolver = its position, system_error = 0 when answered),
+// WinHTTP error, http_status, probe_binding), 4 the bound UDP DNS proof,
 // 5 origins skipped because another VPN owns their specific destination.
 void recordWindowsTunnelProbeObservation(
     const std::size_t endpointIndex,
-    const WindowsTunnelProbeEndpointObservation& observation) noexcept
+    const WindowsTunnelProbeEndpointObservation& observation,
+    const WindowsTunnelHealthProbeRequest& request) noexcept
 {
     using diagnostics::Event;
     using diagnostics::Field;
     const auto target = static_cast<std::uint64_t>(endpointIndex);
     const auto& detail = observation.detail;
+    const auto phase = request.interfaceBoundStandby ?
+        static_cast<std::uint64_t>(diagnostics::StandbyPhase::Proof) : 0U;
     if (detail.skippedForeignRoutes != 0U) {
         diagnostics::record(Event::TunnelProbe, {
             {Field::ProbeTarget, target}, {Field::ProbeStage, 5U},
+            {Field::StandbyPhase, phase}, {Field::InterfaceLuid, request.interfaceLuid},
             {Field::Count, detail.skippedForeignRoutes},
             {Field::Ready, observation.inconclusive ? 0U : 1U},
         });
@@ -1088,6 +1118,7 @@ void recordWindowsTunnelProbeObservation(
     diagnostics::record(Event::TunnelProbe, {
         {Field::ProbeTarget, target},
         {Field::ProbeStage, 1U},
+        {Field::StandbyPhase, phase}, {Field::InterfaceLuid, request.interfaceLuid},
         {Field::Success, observation.dnsHealthy ? 1U : 0U},
         {Field::SystemError, detail.dnsIpv4Status},
         {Field::Count, detail.dnsAddresses},
@@ -1095,12 +1126,14 @@ void recordWindowsTunnelProbeObservation(
     diagnostics::record(Event::TunnelProbe, {
         {Field::ProbeTarget, target},
         {Field::ProbeStage, 2U},
+        {Field::StandbyPhase, phase}, {Field::InterfaceLuid, request.interfaceLuid},
         {Field::SystemError, detail.dnsIpv6Status},
     });
     if (detail.httpsAttempted) {
         diagnostics::record(Event::TunnelProbe, {
             {Field::ProbeTarget, target},
             {Field::ProbeStage, 3U},
+            {Field::StandbyPhase, phase}, {Field::InterfaceLuid, request.interfaceLuid},
             {Field::Success, observation.httpsHealthy ? 1U : 0U},
             {Field::SystemError, detail.httpsError},
             {Field::HttpStatus, detail.httpStatus},
@@ -1109,16 +1142,18 @@ void recordWindowsTunnelProbeObservation(
             // 0 = unknown (the normal public-endpoint response).
             {Field::Count, static_cast<std::uint64_t>(detail.exitRegion)},
             {Field::TlsFailureFlags, detail.httpsSecureFailureFlags},
+            {Field::TlsIntercepted, detail.tlsIntercepted ? 1U : 0U},
+            {Field::LastProofError, detail.httpsNativeTlsError ? detail.httpsNativeTlsError : detail.httpsError},
         });
     }
-    for (std::size_t resolver = 0U; resolver < detail.proofResolvers &&
-         resolver < detail.proofResults.size(); ++resolver) {
+    if (detail.udpProofResult) {
         diagnostics::record(Event::TunnelProbe, {
             {Field::ProbeTarget, target},
             {Field::ProbeStage, 4U},
-            {Field::ProbeResolver, static_cast<std::uint64_t>(resolver)},
-            {Field::Success, detail.proofResults[resolver] == 0U ? 1U : 0U},
-            {Field::SystemError, detail.proofResults[resolver]},
+            {Field::StandbyPhase, phase}, {Field::InterfaceLuid, request.interfaceLuid},
+            {Field::ProofKind, static_cast<std::uint64_t>(EgressProofKind::BoundUdpDns)},
+            {Field::Success, observation.proofKind == EgressProofKind::BoundUdpDns ? 1U : 0U},
+            {Field::Error, static_cast<std::uint64_t>(*detail.udpProofResult)},
         });
     }
 }
@@ -1150,10 +1185,13 @@ WindowsTunnelProbeHttpsVerdict requestWindowsTunnelProbeCompatibilityHttps(
         return WindowsTunnelProbeHttpsVerdict{.error = active() ? error : ERROR_WINHTTP_TIMEOUT};
     };
     // Which TLS step refused, for the diagnostic log only.
-    const auto tlsFailed = [&](const WindowsTunnelProbeCompatibilityTlsStage stage, const Tls status = Tls::Failed) {
+    const auto tlsFailed = [&](const WindowsTunnelProbeCompatibilityTlsStage stage, const Tls status = Tls::Failed,
+                               const std::uint32_t nativeError = 0U) {
         auto verdict = failed(ERROR_WINHTTP_SECURE_FAILURE);
-        if (verdict.error == ERROR_WINHTTP_SECURE_FAILURE)
+        if (verdict.error == ERROR_WINHTTP_SECURE_FAILURE) {
             verdict.secureFailureFlags = (static_cast<std::uint64_t>(stage) << 32U) | static_cast<std::uint8_t>(status);
+            verdict.nativeTlsError = nativeError;
+        }
         return verdict;
     };
     if (!windowsTunnelProbeResolutionOptionAccepted(false, resolutionOptionError) || !active() ||
@@ -1165,9 +1203,13 @@ WindowsTunnelProbeHttpsVerdict requestWindowsTunnelProbeCompatibilityHttps(
         before.sourceAddress.family != target.family || !usableAddress(before.sourceAddress) || !usableAddress(target))
         return failed(ERROR_NETWORK_UNREACHABLE);
     auto socket = platform.openSocket(target.family);
+    const auto socketFailed = [&] {
+        const auto error = socket ? socket->lastError() : 0U;
+        return failed(error ? error : ERROR_GEN_FAILURE);
+    };
     if (!socket || !active() || !socket->bind(interfaceIndex, before.sourceAddress) ||
         !socket->bound(interfaceIndex, before.sourceAddress) || !active() ||
-        !socket->connect(target, deadline, stop) || !active()) return failed();
+        !socket->connect(target, deadline, stop) || !active()) return socketFailed();
     const auto peerBefore = socket->peerBinding(target);
     if (peerBefore == WindowsTunnelProbeBinding::Escaped) return {.hardFailure = true};
     if (peerBefore != WindowsTunnelProbeBinding::Bound && peerBefore != WindowsTunnelProbeBinding::ViaLocalProxy)
@@ -1182,29 +1224,39 @@ WindowsTunnelProbeHttpsVerdict requestWindowsTunnelProbeCompatibilityHttps(
     pending.reserve(BufferLimit);
     bool established = false;
     auto lastHandshake = Tls::Continue;
+    std::uint32_t nativeError = 0U;
     for (unsigned leg = 0U; leg < 64U && active(); ++leg) {
         const auto step = tls->handshake(pending, token);
         lastHandshake = step.status;
+        nativeError = step.systemError;
         if (!active() || step.consumed > pending.size() || token.size() > BufferLimit) break;
-        if (!token.empty() && !socket->send(token, deadline, stop)) break;
+        if (!token.empty() && !socket->send(token, deadline, stop)) return socketFailed();
         pending.erase(pending.begin(), pending.begin() + step.consumed);
         if (step.status == Tls::Complete) { established = true; break; }
         if (step.status != Tls::Continue && step.status != Tls::NeedInput) break;
         if (step.status == Tls::Continue && !pending.empty()) continue;
         std::array<std::uint8_t, BufferLimit> input{};
         const auto count = socket->receive(std::span(input).first(BufferLimit - pending.size()), deadline, stop);
-        if (!count || count > BufferLimit - pending.size()) break;
+        if (!count) return socketFailed();
+        if (count > BufferLimit - pending.size()) break;
         pending.insert(pending.end(), input.begin(), input.begin() + count);
     }
-    if (!established || !active())
-        return tlsFailed(WindowsTunnelProbeCompatibilityTlsStage::Handshake, lastHandshake);
-    if (!tls->validatePeer(approved) || !active())
-        return tlsFailed(WindowsTunnelProbeCompatibilityTlsStage::PeerValidation);
+    if (!established || !active()) {
+        auto verdict = tlsFailed(WindowsTunnelProbeCompatibilityTlsStage::Handshake, lastHandshake, nativeError);
+        verdict.intercepted = tls->peerIntercepted();
+        return verdict;
+    }
+    if (!tls->validatePeer(approved) || !active()) {
+        auto verdict = tlsFailed(WindowsTunnelProbeCompatibilityTlsStage::PeerValidation);
+        verdict.intercepted = tls->peerIntercepted();
+        return verdict;
+    }
     if (!socket->bound(interfaceIndex, before.sourceAddress)) return {.hardFailure = true};
     const auto request = "GET " + endpoint.path + " HTTP/1.1\r\nHost: " + endpoint.host +
         "\r\nUser-Agent: DevourVpnAgent/0.3.92\r\nConnection: close\r\nCache-Control: no-store\r\nPragma: no-cache\r\n\r\n";
     if (!tls->encrypt(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()), token) ||
-        token.empty() || token.size() > BufferLimit || !active() || !socket->send(token, deadline, stop)) return failed();
+        token.empty() || token.size() > BufferLimit || !active()) return failed();
+    if (!socket->send(token, deadline, stop)) return socketFailed();
     std::string headers;
     headers.reserve(HeaderLimit);
     bool complete = false;
@@ -1226,7 +1278,8 @@ WindowsTunnelProbeHttpsVerdict requestWindowsTunnelProbeCompatibilityHttps(
         if (pending.size() == BufferLimit || headers.size() == HeaderLimit) break;
         std::array<std::uint8_t, BufferLimit> input{};
         const auto count = socket->receive(std::span(input).first(BufferLimit - pending.size()), deadline, stop);
-        if (!count || count > BufferLimit - pending.size()) break;
+        if (!count) return socketFailed();
+        if (count > BufferLimit - pending.size()) break;
         pending.insert(pending.end(), input.begin(), input.begin() + count);
     }
     if (!complete || !active()) return failed();
@@ -1630,6 +1683,14 @@ std::chrono::seconds windowsTunnelProbeNextDelay(
         : (std::min)(WindowsTunnelProbeEstablishmentRetry, refreshInterval);
 }
 
+std::optional<std::uint32_t> windowsProbeAgeMilliseconds(
+    const SteadyClock::time_point observedAt, const SteadyClock::time_point now) noexcept
+{
+    if (observedAt == SteadyClock::time_point{} || observedAt > now) return std::nullopt;
+    const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - observedAt);
+    return static_cast<std::uint32_t>((std::min)(age.count(), static_cast<decltype(age.count())>(UINT32_MAX - 1U)));
+}
+
 SteadyClock::time_point windowsTunnelProbeNextStart(
     const SteadyClock::time_point cycleStarted, const bool healthySinceArmed,
     const std::chrono::seconds refreshInterval) noexcept
@@ -1753,6 +1814,14 @@ WindowsSystemTunnelProbeNativeApi::probeEndpointBounded(
             return probeInterfaceEndpointBounded(interfaceLuid, endpoint, expectedExitRegion,
                 policy, *dns, remaining, stop, true);
         }
+        if (inverse_.routingRulesUpstreams) {
+            if (const auto dns = inverse_.routingRulesUpstreams(interfaceLuid)) {
+                const auto remaining = remainingProbeBudget(deadline);
+                if (remaining < std::chrono::milliseconds(250)) return {};
+                return probeInterfaceEndpointBounded(interfaceLuid, endpoint, expectedExitRegion,
+                    policy, *dns, remaining, stop, false);
+            }
+        }
         // The region is still carried and still validated as a token even
         // when the policy does not assert it, so a malformed profile stays
         // a hard failure rather than silently degrading to a weaker probe.
@@ -1818,6 +1887,7 @@ WindowsSystemTunnelProbeNativeApi::probeEndpointBounded(
         detail.httpsAttempted = true;
         detail.httpsError = https.error;
         detail.httpsSecureFailureFlags = https.secureFailureFlags;
+        detail.httpsNativeTlsError = https.nativeTlsError;
         detail.httpStatus = https.httpStatus;
         detail.binding = https.binding;
         detail.exitRegion = https.exitRegion;
@@ -1885,18 +1955,29 @@ WindowsSystemTunnelProbeNativeApi::probeInterfaceEndpointBounded(
         if (inverse && families.ipv4) families.ipv6 = false;
         const auto dnsApi = makeWindowsOperatorEgressProbeNativeApi();
         auto network = dnsApi ? dnsApi->boundNetwork(interfaceLuid, dnsServers) : std::nullopt;
-        if (!network || network->interfaceLuid != interfaceLuid || network->interfaceIndex != index)
+        if (!network || network->interfaceLuid != interfaceLuid || network->interfaceIndex != index) {
+            detail.dnsIpv4Status = detail.dnsIpv6Status = ERROR_NOT_READY;
             return {.detail = detail};
+        }
         // The raw resolver must keep waiting if an unsupported AAAA answer
         // arrives before the IPv4 family this dormant interface can carry.
         std::erase_if(network->preferredLocalAddresses, [&](const auto& source) {
             const bool ipv6 = source.find(':') != std::string::npos;
             return ipv6 ? !families.ipv6 : !families.ipv4;
         });
-        if (network->preferredLocalAddresses.empty()) return {.detail = detail};
+        if (network->preferredLocalAddresses.empty()) {
+            detail.dnsIpv4Status = detail.dnsIpv6Status = ERROR_NETWORK_UNREACHABLE;
+            return {.detail = detail};
+        }
+        const bool allowUdpProof = standby && !agentHealthProbePolicyAssertsExitRegion(policy);
+        const auto httpsDeadline = allowUdpProof
+            ? deadline - (std::min)(std::chrono::milliseconds(700), timeout / 3)
+            : deadline;
         const WindowsDiagnosticBudget dnsBudget{deadline,
-            SteadyClock::now() + windowsTunnelProbeDnsBudget(remainingProbeBudget(deadline)), stop};
+            SteadyClock::now() + windowsTunnelProbeDnsBudget(remainingProbeBudget(httpsDeadline)), stop};
         const auto resolved = dnsApi->resolveBound(*network, endpoint.host, dnsBudget);
+        detail.dnsIpv4Status = families.ipv4 ? ERROR_HOST_UNREACHABLE : ERROR_NOT_SUPPORTED;
+        detail.dnsIpv6Status = families.ipv6 ? ERROR_HOST_UNREACHABLE : ERROR_NOT_SUPPORTED;
         std::vector<WireGuardIpAddress> addresses;
         for (const auto& text : resolved) {
             WireGuardIpAddress address;
@@ -1910,33 +1991,69 @@ WindowsSystemTunnelProbeNativeApi::probeInterfaceEndpointBounded(
         }
         if (inverse && (!inverse_.ensureRoutes || addresses.empty() ||
                 !inverse_.ensureRoutes(interfaceLuid, endpoint.host, addresses))) return {.detail = detail};
+        const bool ordinaryActive = !standby && !inverse;
+        if (ordinaryActive && inverse_.routingRulesTunnelTarget && !addresses.empty()) {
+            std::erase_if(addresses, [&](const auto& address) {
+                return !inverse_.routingRulesTunnelTarget(endpoint.host, address);
+            });
+            if (addresses.empty()) return {.dnsHealthy = true, .detail = detail, .inconclusive = true};
+        }
         // The inverse owner installs only approved probe-origin host routes.
         // A standby verifies its explicit source/interface route because the
         // same address's lower-metric active route intentionally wins normally.
         std::erase_if(addresses, [&](const auto& address) {
-            const auto route = originRoute(address, inverse && !standby ? 0U : interfaceLuid);
+            const auto route = originRoute(address, standby ? interfaceLuid : 0U);
             return !windowsTunnelProbeOriginRouteStable(route, route, interfaceLuid);
         });
         detail.dnsAddresses = static_cast<std::uint8_t>(addresses.size());
-        if (addresses.empty()) return {.detail = detail};
-        const auto before = originRoute(addresses.front());
-        CompatibilityPlatform platform(interfaceLuid);
-        const auto https = requestWindowsTunnelProbeCompatibilityHttps(ERROR_WINHTTP_INVALID_OPTION,
-            platform, interfaceLuid, index, endpoint, expectedExitRegion, addresses.front(), deadline, stop);
-        detail.httpsAttempted = true; detail.httpsError = https.error;
+        if (addresses.empty() && !allowUdpProof) return {.detail = detail};
+        for (const auto& address : addresses) {
+            if (address.family == WireGuardAddressFamily::Ipv4) detail.dnsIpv4Status = ERROR_SUCCESS;
+            else detail.dnsIpv6Status = ERROR_SUCCESS;
+        }
+        const auto before = standby ? WindowsTunnelProbeOriginRoute{} : originRoute(addresses.front());
+        CompatibilityPlatform platform(interfaceLuid, standby);
+        WindowsTunnelProbeHttpsVerdict https;
+        if (!addresses.empty()) {
+            detail.httpsAttempted = true;
+            https = ordinaryActive
+                ? probeHttps(widenAscii(endpoint.host), widenAscii(endpoint.path), expectedExitRegion, policy,
+                    interfaceLuid, addresses, httpsDeadline, stop)
+                : requestWindowsTunnelProbeCompatibilityHttps(ERROR_WINHTTP_INVALID_OPTION,
+                    platform, interfaceLuid, index, endpoint, expectedExitRegion, addresses.front(), httpsDeadline, stop);
+        }
+        detail.httpsError = https.error;
         detail.httpsSecureFailureFlags = https.secureFailureFlags;
+        detail.httpsNativeTlsError = https.nativeTlsError;
+        detail.tlsIntercepted = https.intercepted;
         detail.httpStatus = https.httpStatus; detail.binding = https.binding; detail.exitRegion = https.exitRegion;
         // A dormant interface's constrained route cannot attest a local TLS
         // scanner's onward path. Active inverse additionally requires its
         // unrestricted owned host route to remain identical around HTTPS.
-        const bool exact = https.binding == static_cast<std::uint8_t>(
+        const bool exact = ordinaryActive ? windowsTunnelProbeEgressHealthy(https, false) :
+            https.binding == static_cast<std::uint8_t>(
             static_cast<std::uint8_t>(WindowsTunnelProbeBinding::Bound) + 1U) ||
             (inverse && !standby && https.binding == static_cast<std::uint8_t>(
                 static_cast<std::uint8_t>(WindowsTunnelProbeBinding::BoundViaLocalProxy) + 1U) &&
                 windowsTunnelProbeOriginRouteStable(before, originRoute(addresses.front()), interfaceLuid));
-        return {.dnsHealthy = true,
-            .httpsHealthy = exact && !stop.stop_requested() && SteadyClock::now() < deadline && https.healthy,
-            .hardFailure = https.hardFailure, .detail = detail, .actualExitRegion = https.actualExitRegion};
+        const bool httpsHealthy = exact && https.healthy && !stop.stop_requested() && SteadyClock::now() < httpsDeadline;
+        auto proofKind = httpsHealthy ? EgressProofKind::Https : EgressProofKind::None;
+        if (allowUdpProof && !httpsHealthy && !https.hardFailure && (https.httpStatus == 0U || https.httpStatus == 204U) &&
+            !stop.stop_requested() && SteadyClock::now() < deadline) {
+            // A proxy can abort before Schannel exposes its certificate. In
+            // that case the TLS outcome stays unknown, but a separate bound
+            // UDP transaction can still establish internet reachability.
+            WindowsDiagnosticNativeOperations operations(makeWindowsDiagnosticSystemNativePlatform(),
+                std::make_shared<WindowsDiagnosticSystemSteadyClock>());
+            const auto proof = operations.proveStandbyUdpEgress(*network, {deadline, deadline, stop});
+            detail.udpProofResult = proof.reason;
+            if (proof.outcome == WindowsDiagnosticNativeOutcome::Passed &&
+                proof.evidence == WindowsDiagnosticNativeEvidence::BoundEgress)
+                proofKind = EgressProofKind::BoundUdpDns;
+        }
+        return {.dnsHealthy = !addresses.empty() || proofKind == EgressProofKind::BoundUdpDns,
+            .httpsHealthy = httpsHealthy, .hardFailure = https.hardFailure, .detail = detail,
+            .actualExitRegion = httpsHealthy ? https.actualExitRegion : std::string{}, .proofKind = proofKind};
     } catch (...) { return {.hardFailure = true}; }
 }
 
@@ -1966,6 +2083,11 @@ WindowsOperatorEgressObservation WindowsSystemTunnelProbeNativeApi::probeOperato
                     }
                     return !addresses.empty() && inverse_.ensureOperatorRoutes(luid, approvedOrigin, addresses);
                 });
+        }
+        if (inverse_.routingRulesUpstreams) {
+            if (const auto dns = inverse_.routingRulesUpstreams(request.interfaceLuid))
+                return probeWindowsOperatorEgressBound(*request.operatorEgressProbe, request.interfaceLuid,
+                    *dns, deadline, stop);
         }
         return probeWindowsOperatorEgressBound(*request.operatorEgressProbe, request.interfaceLuid,
             request.dnsServers, deadline, stop);
@@ -2015,6 +2137,8 @@ struct WindowsTunnelHealthProbe::State {
             }
             const WindowsTunnelHealthProbeRequest
                 currentRequest = *request;
+            refreshRequested = false;
+            cycleRunning = true;
             const std::uint64_t currentGeneration =
                 generation;
             const auto operationStop = cancellation.get_token();
@@ -2023,7 +2147,7 @@ struct WindowsTunnelHealthProbe::State {
                 healthyGeneration = currentGeneration;
             }
             try {
-                if (currentRequest.operatorEgressProbe) {
+                if (currentRequest.operatorEgressProbe && !currentRequest.interfaceBoundStandby) {
                     auto next = std::make_shared<CountryState>();
                     next->started = SteadyClock::now();
                     previousCountryState = countryState;
@@ -2052,14 +2176,16 @@ struct WindowsTunnelHealthProbe::State {
                 logged = {};
             }
             const auto cycleStarted = SteadyClock::now();
-            const auto cycleDeadline = cycleStarted + WindowsTunnelProbeCycleTimeout;
+            const auto cycleBudget = currentRequest.interfaceBoundStandby ? WindowsStandbyProbeBudget :
+                currentRequest.fastOutageDetection ? WindowsTunnelProbeActiveBudget : WindowsTunnelProbeCycleTimeout;
+            const auto cycleDeadline = cycleStarted + cycleBudget;
             struct Cycle {
                 std::mutex mutex;
                 std::condition_variable condition;
                 std::stop_source cancellation;
                 std::array<std::optional<WindowsTunnelProbeEndpointObservation>, WindowsTunnelProbeEndpointCount> results;
                 std::size_t completed{0U};
-                bool healthy{false};
+                EgressProofKind proofKind{EgressProofKind::None};
             };
             const auto cycle = std::make_shared<Cycle>();
             std::stop_callback cancelled(operationStop, [cycle] {
@@ -2069,9 +2195,9 @@ struct WindowsTunnelHealthProbe::State {
             try {
                 for (std::size_t index = 0U; index < configuration.endpoints.size(); ++index) {
                     const auto endpoint = configuration.endpoints[index];
-                    const auto budget = currentRequest.requireTcpEgress ? WindowsTunnelProbeCycleTimeout
-                        : (std::min)(configuration.endpointTimeout,
-                            std::chrono::duration_cast<std::chrono::milliseconds>(MaximumProbeEndpointBudget));
+                    const auto budget = currentRequest.interfaceBoundStandby || currentRequest.requireTcpEgress
+                        ? cycleBudget : (std::min)(configuration.endpointTimeout,
+                            (std::min)(cycleBudget, std::chrono::duration_cast<std::chrono::milliseconds>(MaximumProbeEndpointBudget)));
                     // Every I/O owner retains its API, request, buffers and
                     // cancellation state. Publishing a winner never joins a
                     // slow losing origin or touches a later generation.
@@ -2087,9 +2213,16 @@ struct WindowsTunnelHealthProbe::State {
                                 static_cast<std::uint8_t>(WindowsTunnelProbeBinding::ViaLocalProxy) + 1U))
                             result.httpsHealthy = false;
                         std::scoped_lock cycleLock(cycle->mutex);
-                        if (SteadyClock::now() >= cycleDeadline) result.httpsHealthy = false;
-                        cycle->healthy = cycle->healthy ||
-                            (result.dnsHealthy && result.httpsHealthy && !result.hardFailure && !result.inconclusive);
+                        const bool usable = SteadyClock::now() < cycleDeadline && result.dnsHealthy &&
+                            !result.hardFailure && !result.inconclusive;
+                        if (!usable) result.httpsHealthy = false;
+                        const bool udp = usable && currentRequest.interfaceBoundStandby &&
+                            !agentHealthProbePolicyAssertsExitRegion(currentRequest.policy) &&
+                            result.proofKind == EgressProofKind::BoundUdpDns;
+                        result.proofKind = result.httpsHealthy ? EgressProofKind::Https
+                            : udp ? EgressProofKind::BoundUdpDns : EgressProofKind::None;
+                        if (cycle->proofKind == EgressProofKind::None || result.proofKind == EgressProofKind::Https)
+                            cycle->proofKind = result.proofKind;
                         cycle->results[index] = result;
                         ++cycle->completed;
                         cycle->condition.notify_all();
@@ -2097,7 +2230,7 @@ struct WindowsTunnelHealthProbe::State {
                 }
                 std::unique_lock cycleLock(cycle->mutex);
                 cycle->condition.wait_until(cycleLock, cycleDeadline, [&] {
-                    return operationStop.stop_requested() || cycle->healthy ||
+                    return operationStop.stop_requested() || cycle->proofKind != EgressProofKind::None ||
                         cycle->completed == configuration.endpoints.size();
                 });
                 cycle->cancellation.request_stop();
@@ -2108,25 +2241,42 @@ struct WindowsTunnelHealthProbe::State {
                     const auto& result = *cycle->results[index];
                     if (!logged[index] || !sameWindowsTunnelProbeOutcome(*logged[index], result)) {
                         logged[index] = result;
-                        recordWindowsTunnelProbeObservation(index, result);
+                        recordWindowsTunnelProbeObservation(index, result, currentRequest);
+                    }
+                    if (!result.httpsHealthy && !observed.lastProofError) {
+                        const auto& detail = result.detail;
+                        observed.lastProofError = detail.httpsNativeTlsError ? detail.httpsNativeTlsError :
+                            detail.httpsError ? detail.httpsError :
+                            detail.dnsIpv4Status && detail.dnsIpv4Status != ERROR_NOT_SUPPORTED ? detail.dnsIpv4Status :
+                            detail.dnsIpv6Status != ERROR_NOT_SUPPORTED ? detail.dnsIpv6Status : 0U;
                     }
                     observed.dnsHealthy = observed.dnsHealthy || result.dnsHealthy;
                     observed.hardFailure = observed.hardFailure || result.hardFailure;
                     skipped = skipped || result.inconclusive;
                     applicable = applicable || !result.inconclusive;
                 }
-                observed.egressHealthy = cycle->healthy;
+                observed.proofKind = cycle->proofKind;
+                // UDP cannot override an explicit route escape or exit
+                // mismatch already reported by another origin.
+                if (observed.hardFailure && observed.proofKind == EgressProofKind::BoundUdpDns)
+                    observed.proofKind = EgressProofKind::None;
+                observed.egressHealthy = observed.proofKind != EgressProofKind::None;
+                if (observed.egressHealthy) observed.lastProofError = 0U;
+                else if (!observed.lastProofError) observed.lastProofError = cycle->completed == configuration.endpoints.size()
+                    ? ERROR_GEN_FAILURE : ERROR_TIMEOUT;
                 // An unrelated bad origin cannot invalidate another origin's
                 // complete, strictly bound HTTPS proof.
                 if (observed.egressHealthy) observed.hardFailure = false;
-                observed.inconclusive = skipped && !applicable &&
+                observed.inconclusive = skipped && (currentRequest.fastOutageDetection || !applicable) &&
                     !observed.egressHealthy && !observed.hardFailure;
             } catch (...) {
                 cycle->cancellation.request_stop();
                 observed.hardFailure = true;
+                observed.lastProofError = ERROR_UNHANDLED_EXCEPTION;
             }
 
             lock.lock();
+            cycleRunning = false;
             if (request.has_value() &&
                 generation == currentGeneration &&
                 *request == currentRequest) {
@@ -2136,18 +2286,24 @@ struct WindowsTunnelHealthProbe::State {
                     ? 0U : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
                 snapshot = observed;
                 observedAt = SteadyClock::now();
+                if (observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure) {
+                    lastProofAt = observedAt;
+                    lastProofKind = observed.proofKind;
+                }
+                condition.notify_all();
             }
             healthySinceArmed = healthySinceArmed ||
                 (observed.dnsHealthy && observed.egressHealthy &&
                  !observed.hardFailure);
             condition.wait_until(
                 lock,
-                windowsTunnelProbeNextStart(cycleStarted,
-                    healthySinceArmed, configuration.refreshInterval),
+                currentRequest.interfaceBoundStandby ? cycleStarted + WindowsStandbyProbeInterval :
+                    currentRequest.fastOutageDetection ? cycleStarted + WindowsTunnelProbeActiveInterval :
+                    windowsTunnelProbeNextStart(cycleStarted, healthySinceArmed, configuration.refreshInterval),
                 [this, token, currentGeneration] {
                     return token.stop_requested() ||
                         generation != currentGeneration ||
-                        !request.has_value();
+                        !request.has_value() || refreshRequested;
                 });
         }
     }
@@ -2160,6 +2316,10 @@ struct WindowsTunnelHealthProbe::State {
     std::condition_variable condition;
     std::optional<WindowsTunnelHealthProbeRequest> request;
     WindowsTunnelHealthProbeSnapshot snapshot;
+    SteadyClock::time_point lastProofAt{};
+    EgressProofKind lastProofKind{EgressProofKind::None};
+    bool refreshRequested{false};
+    bool cycleRunning{false};
     SteadyClock::time_point observedAt{};
     std::uint64_t generation{0U};
     std::stop_source cancellation;
@@ -2211,6 +2371,8 @@ bool WindowsTunnelHealthProbe::arm(
         state_->cancellation = std::stop_source{};
         state_->snapshot = {};
         state_->observedAt = {};
+        state_->lastProofAt = {};
+        state_->lastProofKind = EgressProofKind::None;
         state_->countryState.reset();
         state_->previousCountryState.reset();
         ++state_->generation;
@@ -2221,6 +2383,30 @@ bool WindowsTunnelHealthProbe::arm(
     }
 }
 
+void WindowsTunnelHealthProbe::refresh(const WindowsTunnelHealthProbeRequest& request) noexcept
+{
+    const std::scoped_lock lock(state_->mutex);
+    if (state_->request == request && !state_->cycleRunning) {
+        state_->refreshRequested = true;
+        state_->condition.notify_all();
+    }
+}
+
+bool WindowsTunnelHealthProbe::validatePolicyChange(const WindowsTunnelHealthProbeRequest& request)
+{
+    // Discard the in-flight pre-change cycle and reuse the same bounded
+    // two-origin worker as normal health, while session decisions are locked.
+    stop();
+    if (!arm(request)) return false;
+    std::unique_lock lock(state_->mutex);
+    const auto generation = state_->generation;
+    if (!state_->condition.wait_for(lock, WindowsTunnelProbeActiveBudget + std::chrono::milliseconds(500), [&] {
+            return state_->generation != generation || state_->snapshot.sequence != 0U;
+        }) || state_->generation != generation) return false;
+    const auto& proof = state_->snapshot;
+    return proof.dnsHealthy && proof.egressHealthy && !proof.hardFailure && !proof.inconclusive;
+}
+
 void WindowsTunnelHealthProbe::stop() noexcept
 {
     try {
@@ -2229,6 +2415,8 @@ void WindowsTunnelHealthProbe::stop() noexcept
         state_->cancellation.request_stop();
         state_->snapshot = {};
         state_->observedAt = {};
+        state_->lastProofAt = {};
+        state_->lastProofKind = EgressProofKind::None;
         state_->countryState.reset();
         state_->previousCountryState.reset();
         ++state_->generation;
@@ -2253,15 +2441,17 @@ WindowsTunnelHealthProbe::sample(
         if (!state_->snapshot.ready) {
             return {};
         }
-        if (SteadyClock::now() - state_->observedAt >
-            state_->configuration.staleAfter) {
-            return {};
-        }
+        const auto now = SteadyClock::now();
+        const auto age = windowsProbeAgeMilliseconds(state_->lastProofAt, now);
+        if (now - state_->observedAt > state_->configuration.staleAfter)
+            return {.probeAgeMilliseconds = age, .lastProofError = state_->snapshot.lastProofError,
+                .proofKind = state_->lastProofKind};
         auto result = state_->snapshot;
+        result.probeAgeMilliseconds = age;
+        result.proofKind = state_->lastProofKind;
         // Metadata never delays independent connectivity readiness. Only a
         // completed, same-request operator response can annotate a fresh proof.
         if (result.dnsHealthy && result.egressHealthy && !result.hardFailure) {
-            const auto now = SteadyClock::now();
             for (const auto& country : {state_->countryState, state_->previousCountryState}) {
                 if (!country) continue;
                 std::scoped_lock countryLock(country->mutex);

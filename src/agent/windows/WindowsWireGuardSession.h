@@ -27,6 +27,8 @@ namespace devour::agent {
 
 class IWindowsWireGuardSessionJournal;
 class IWindowsWireGuardStandbyJournal;
+class SplitTunnelPolicyStore;
+struct WindowsTrafficJournalBindingObservation;
 struct WindowsWireGuardStandbyAsyncState;
 
 using WindowsWireGuardSessionSelection =
@@ -85,13 +87,18 @@ using WindowsInverseTunnelRouteReader = std::function<
 using WindowsWireGuardStandbyExecutor =
     std::function<void(std::function<void()>)>;
 
-// Creating a second Windows tunnel changes machine-wide interface, route and
-// WFP state. Until that path has traffic-isolation evidence, production uses
-// cold failover. The opt-in exists only for isolated native regression fixtures;
-// no IPC request or staged profile can enable it.
+// Production uses native endpoint-only reserves. The fixture policy also
+// exercises the separate diagnostic and userspace reserve implementations.
 enum class WindowsWarmStandbyPolicy : std::uint8_t {
     ColdFailover,
+    Production,
     IsolatedTestsOnly,
+};
+
+enum class WindowsWarmStandbyHandover : std::uint8_t {
+    Unavailable,
+    NoBlocking,
+    Guarded,
 };
 
 // Native-only, short-lived transport evidence for a nested LAN connection.
@@ -113,6 +120,14 @@ struct WindowsSelectedDirectLanChoice {
     bool enabled{false};
     WireGuardEndpoint endpoint;
     WindowsDirectLanChoiceError error{WindowsDirectLanChoiceError::None};
+};
+
+struct WindowsLiveRoutingRulesRoles {
+    bool nativeActive{false};
+    bool nativeReserve{false};
+    bool captureActive{false};
+    bool captureReserve{false};
+    std::function<bool()> validateNativeHealth;
 };
 
 class WindowsWireGuardSession final {
@@ -141,7 +156,7 @@ public:
         WindowsForeignVpnRouteChecker foreignVpnRouteChecker = {},
         std::shared_ptr<IWindowsTunnelHealthProbe> standbyProbe = {},
         std::function<std::chrono::steady_clock::time_point()> connectMonotonicNow = {},
-        WindowsWarmStandbyPolicy warmStandbyPolicy = WindowsWarmStandbyPolicy::ColdFailover);
+        WindowsWarmStandbyPolicy warmStandbyPolicy = WindowsWarmStandbyPolicy::Production);
 
     WindowsWireGuardSession(
         std::shared_ptr<
@@ -167,7 +182,7 @@ public:
         WindowsForeignVpnRouteChecker foreignVpnRouteChecker = {},
         std::shared_ptr<IWindowsTunnelHealthProbe> standbyProbe = {},
         std::function<std::chrono::steady_clock::time_point()> connectMonotonicNow = {},
-        WindowsWarmStandbyPolicy warmStandbyPolicy = WindowsWarmStandbyPolicy::ColdFailover);
+        WindowsWarmStandbyPolicy warmStandbyPolicy = WindowsWarmStandbyPolicy::Production);
 
     WindowsWireGuardSession(
         const WindowsWireGuardSession&) = delete;
@@ -188,7 +203,14 @@ public:
     [[nodiscard]] bool setDirectLanEndpointResolver(
         std::shared_ptr<IWindowsWireGuardEndpointResolver> resolver) noexcept;
     [[nodiscard]] bool setInverseTunnelDnsReader(WindowsInverseTunnelDnsReader reader) noexcept;
+    [[nodiscard]] bool setWarmStandbyHandoverCheck(
+        std::function<WindowsWarmStandbyHandover()> check) noexcept;
     [[nodiscard]] bool setInverseTunnelRouteReader(WindowsInverseTunnelRouteReader reader) noexcept;
+    [[nodiscard]] bool setCaptureRoutingPolicy(std::shared_ptr<const SplitTunnelPolicyStore> policy,
+        bool captureHysteriaForLiveRules = false) noexcept;
+    [[nodiscard]] bool setRoutingRulesDnsHandover(std::function<bool(bool native)> switchDns) noexcept;
+    [[nodiscard]] std::optional<LocalAgentError> withLiveRoutingRulesRoles(
+        const std::function<LocalAgentError(const WindowsLiveRoutingRulesRoles&)>& apply) noexcept;
 
     [[nodiscard]] WindowsWireGuardSessionResult
     recover() noexcept;
@@ -227,9 +249,15 @@ public:
     [[nodiscard]] WindowsWireGuardSessionStatus
     status() noexcept;
 
+    // A fresh-key replay of the exact connected selection needs no native or
+    // protection transition. The caller still verifies owner and policy.
+    [[nodiscard]] bool isDuplicateActiveConnect(const WindowsWireGuardSessionSelection& selection,
+        const std::string& idempotencyKey) noexcept;
+
     // Read-only stage fence. A local source cannot replace admission while
     // any active, reserved, retired or unacknowledged session still owns it.
     [[nodiscard]] bool canReplaceLocalSourceStage() const noexcept;
+    void stagedProfileChanged() noexcept;
 
     // StageLocalKeys may renew only the exact live own WG roster. This never
     // replaces the durable stage, its revision, routes, candidates or source.
@@ -242,6 +270,7 @@ public:
     health() noexcept;
 
     [[nodiscard]] LocalAgentTunnelRouteResult tunnelRoute() noexcept;
+    [[nodiscard]] WindowsTrafficJournalBindingObservation trafficJournalBinding() const noexcept;
 
     [[nodiscard]] LocalAgentStandbyCapabilities
     extensionCapabilities() noexcept;
@@ -249,14 +278,14 @@ public:
     // Admission must inspect this before inline split-policy/coordinator work.
     // It is immutable native composition state, independent of IPC payloads.
     [[nodiscard]] bool warmStandbyEnabled() const noexcept
-    { return warmStandbyPolicy_ == WindowsWarmStandbyPolicy::IsolatedTestsOnly; }
+    { return warmStandbyPolicy_ != WindowsWarmStandbyPolicy::ColdFailover; }
 
     [[nodiscard]] LocalAgentStandbyResult prepareStandby(
         const WindowsWireGuardSessionSelection& selection,
         const std::string& idempotencyKey) noexcept;
 
-    [[nodiscard]] LocalAgentStandbyHealthResult standbyHealth()
-        noexcept;
+    [[nodiscard]] LocalAgentStandbyHealthResult standbyHealth(
+        const std::optional<LocalAgentTunnelIdentity>& refreshIdentity = std::nullopt) noexcept;
 
     [[nodiscard]] LocalAgentPromotionResult promoteStandby(
         const LocalAgentTunnelIdentity& expectedActive,
@@ -302,6 +331,8 @@ public:
     [[nodiscard]] protection::ConnectionReadinessEvidence protectionReadiness() noexcept;
 
 private:
+    [[nodiscard]] std::shared_ptr<IVpnAdapter> adapterForCandidate(std::string_view protocol) const noexcept;
+    [[nodiscard]] bool usesXray(const std::shared_ptr<IVpnAdapter>& adapter) const noexcept;
     [[nodiscard]] WindowsWireGuardSessionError beginOwnLocalNetworkLeaseLocked(
         const std::optional<OwnWireGuardLocalNetwork>& own) noexcept;
     [[nodiscard]] WindowsWireGuardSessionError checkOwnLocalNetworkLeaseLocked() noexcept;
@@ -365,6 +396,12 @@ private:
     [[nodiscard]] WindowsWireGuardSessionError checkProfileValidityLocked(
         bool newConnection) noexcept;
 
+    [[nodiscard]] WindowsWireGuardSessionError admitStandbyProfileLocked(
+        const StageProfileJournalRecord&, const WindowsWireGuardSessionSelection&,
+        ProfileValidityLease&) noexcept;
+    void reconcileProfileRefreshLocked(const StageProfileJournalRecord&);
+    [[nodiscard]] bool reserveProfileSupersededLocked() const noexcept;
+
     void reconcileStandbyWorkerLocked() noexcept;
 
     [[nodiscard]] bool standbyMutationOrDebtLocked()
@@ -414,6 +451,7 @@ private:
     std::shared_ptr<IWindowsWireGuardAdapter> adapter_;
     std::shared_ptr<IWindowsWireGuardEndpointResolver> directLanEndpointResolver_;
     std::string activeProtocol_;
+    std::atomic<bool> journalDisconnecting_{false};
     std::shared_ptr<IWindowsTunnelHealthProbe>
         healthProbe_;
     std::shared_ptr<IWindowsTunnelHealthProbe> standbyProbe_;
@@ -444,14 +482,30 @@ private:
     WindowsTunnelRouteReader tunnelRouteReader_;
     WindowsInverseTunnelDnsReader inverseTunnelDnsReader_;
     WindowsInverseTunnelRouteReader inverseTunnelRouteReader_;
+    std::shared_ptr<const SplitTunnelPolicyStore> captureRoutingPolicy_;
+    bool captureHysteriaForLiveRules_{false};
+    std::function<bool(bool native)> routingRulesDnsHandover_;
     std::shared_ptr<IWindowsWireGuardStandbyJournal>
         standbyJournal_;
     WindowsWireGuardStandbyExecutor standbyExecutor_;
     const WindowsWarmStandbyPolicy warmStandbyPolicy_;
+    [[nodiscard]] WindowsWarmStandbyHandover warmStandbyHandoverLocked() const noexcept;
+    std::function<WindowsWarmStandbyHandover()> warmStandbyHandoverCheck_;
     std::shared_ptr<WindowsWireGuardStandbyAsyncState>
         standbyAsyncState_;
     std::optional<WindowsWireGuardSessionSelection>
         activeSelection_;
+    struct CandidateBinding {
+        std::string entryCode;
+        std::string faultDomain;
+        profile::CandidateTransport transport{};
+        std::optional<std::array<std::uint8_t, 32>> configurationDigest;
+    };
+    CandidateBinding activeBinding_;
+    CandidateBinding reserveBinding_;
+    // The original Connect receipt remains replayable across an in-place rebind.
+    std::uint64_t activeReceiptManifestVersion_{0U};
+    std::uint64_t stagedManifestVersion_{0U};
     // The instance this session owns. Held alongside the selection because
     // the adapter can hold more than one: "the active tunnel" stopped being a
     // question the adapter could answer on its own.
@@ -486,6 +540,7 @@ private:
     std::uint64_t connectWatchdogGeneration_{0U};
     // When the current attempt's watchdog was armed (connectAttemptOverdue).
     std::chrono::steady_clock::time_point connectWatchdogArmedAt_{};
+    std::optional<std::chrono::steady_clock::time_point> standbyHandoverDeadline_;
     std::chrono::steady_clock::duration activeConnectGrace_{ConnectLinkDeadline};
     bool connectWatchdogPending_{false};
     bool connectHealthEstablished_{false};

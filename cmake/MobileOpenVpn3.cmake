@@ -254,13 +254,36 @@ function(devour_configure_mobile_openvpn3)
     endif()
 
     if(ANDROID)
+        # Keep the exact upstream checkout pristine. The Android builder's
+        # two TUN handoffs are patched in the generated include shadow.
+        set(_journal_include "${CMAKE_CURRENT_BINARY_DIR}/openvpn3-journal-include")
+        set(_builder_client "${DEVOUR_MOBILE_OPENVPN3_SOURCE_DIR}/openvpn/tun/builder/client.hpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_builder_client}")
+        file(READ "${_builder_client}" _builder)
+        set(_read "        parent.tun_recv(pfp->buf);")
+        set(_write "            return impl->write(buf);")
+        string(FIND "${_builder}" "${_read}" _read_offset)
+        string(FIND "${_builder}" "${_write}" _write_offset)
+        if(_read_offset LESS 0 OR _write_offset LESS 0)
+            message(FATAL_ERROR "OpenVPN3 packet tap requires the pinned TUN builder handoffs")
+        endif()
+        string(REPLACE "#include <memory>" "#include <memory>\n#include \"android/openvpn3-fork/OpenVpnJournal.h\""
+            _builder "${_builder}")
+        string(REPLACE "${_read}" "        devour::openvpnjournal::observe(pfp->buf.c_data(), pfp->buf.size(), true);\n${_read}"
+            _builder "${_builder}")
+        string(REPLACE "${_write}" "        {\n            const bool written = impl->write(buf);\n            if (written) devour::openvpnjournal::observe(buf.c_data(), buf.size(), false);\n            return written;\n        }"
+            _builder "${_builder}")
+        file(CONFIGURE OUTPUT "${_journal_include}/openvpn/tun/builder/client.hpp" CONTENT "${_builder}" @ONLY)
         add_library(devour_mobile_openvpn3 SHARED
             "${CMAKE_CURRENT_SOURCE_DIR}/mobile/openvpn3-fork/DevourOpenVpn3Bridge.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/android/openvpn3-fork/jni.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/android/openvpn3-fork/OpenVpnJournal.cpp"
             "${DEVOUR_MOBILE_OPENVPN3_SOURCE_DIR}/client/ovpncli.cpp"
             "${DEVOUR_MOBILE_OPENVPN3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
+        target_include_directories(devour_mobile_openvpn3 SYSTEM PRIVATE "${_journal_include}")
         set_target_properties(devour_mobile_openvpn3 PROPERTIES
             OUTPUT_NAME devour-openvpn3)
+        target_link_options(devour_mobile_openvpn3 PRIVATE "-Wl,-z,max-page-size=16384")
     else()
         add_library(devour_mobile_openvpn3 STATIC
             "${CMAKE_CURRENT_SOURCE_DIR}/mobile/openvpn3-fork/DevourOpenVpn3Bridge.cpp"

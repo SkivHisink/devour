@@ -587,6 +587,10 @@ void testGuardFailureAndJournalFailureLocksRuntimeClosed()
     expect(
         retried.error == VpnAdapterError::BackendUnavailable,
         "runtime retried after ambiguous journal cleanup");
+    fixture.journal->saveError = LinuxUserspaceRuntimeJournalError::None;
+    expect(fixture.runtime.stopAll().succeeded() && fixture.runtime.journalHealthy() &&
+        fixture.runtime.releaseProtection().succeeded() && !fixture.guard->active,
+        "a transient cleanup journal failure blocked later recovery");
 }
 
 void testObservationFailureReclaimsEverything()
@@ -802,6 +806,23 @@ void testEngineStopsBehindGuardBeforeBlockedDnsCleanup()
            "blocking DNS cleanup delayed engine stop or withdrew the verified output barrier");
 }
 
+void testUnconfirmedChildStopPreservesTunnel()
+{
+    Fixture fixture;
+    const auto started = fixture.runtime.start(
+        CandidateId, endpoint(), LinuxUserspaceEndpointTransport::Udp, 1500U,
+        SecretBytes(std::vector<std::uint8_t>{1U}));
+    expect(started.created(), "owned tunnel fixture did not start");
+    fixture.process->stopSucceeds = false;
+    expect(!fixture.runtime.stop(started.handle).succeeded() && fixture.process->active &&
+               fixture.guard->active && fixture.interfaceApi->present && fixture.interfaceApi->removeCalls == 0,
+           "unconfirmed child retirement removed the persistent tunnel or its protection");
+    fixture.process->stopSucceeds = true;
+    expect(fixture.runtime.stop(started.handle).succeeded() && !fixture.process->active &&
+               fixture.interfaceApi->removeCalls == 1 && !fixture.interfaceApi->present,
+           "confirmed child retirement failed to remove the persistent tunnel");
+}
+
 } // namespace
 
 int main()
@@ -821,6 +842,7 @@ int main()
         testFailedCleanupInvalidatesBlockedAndFutureHealth();
         testSamePlanRecreationCannotReviveOldObservation();
         testEngineStopsBehindGuardBeforeBlockedDnsCleanup();
+        testUnconfirmedChildStopPreservesTunnel();
     } catch (const std::exception& error) {
         std::cerr << "Linux userspace tunnel runtime test failed: "
                   << error.what() << '\n';

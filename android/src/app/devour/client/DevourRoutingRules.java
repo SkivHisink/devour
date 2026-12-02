@@ -79,12 +79,6 @@ final class DevourRoutingRules {
         return DevourUserspaceNativeBridge.setRouting(document, directory);
     }
 
-    /** VPN process; -1 keeps the switch, 0 off, 1 on. */
-    static byte[] journal(long since, int setEnabled) {
-        if (since < 0 || setEnabled < -1 || setEnabled > 1) return null;
-        return DevourUserspaceNativeBridge.trafficJournal(since, setEnabled);
-    }
-
     /** App process, called from Qt: reads the VPN process journal over the private Binder. */
     static byte[] trafficJournal(Context context, long since, int setEnabled) {
         if (context == null || since < 0 || setEnabled < -1 || setEnabled > 1) return null;

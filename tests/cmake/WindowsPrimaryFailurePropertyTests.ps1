@@ -1,6 +1,7 @@
-param([Parameter(Mandatory)][Alias('SourceDirectory')][string]$PropR13SourceDirectory,[Alias('EvidencePath')][string]$PropR13EvidencePath,[Alias('GraphOnly')][switch]$PropR13GraphOnly,[string]$PropR13ProductCopyRoot,[string]$PropR13SubsetSelectors,[switch]$PropR13RowsOnly)
+param([Parameter(Mandatory)][Alias('SourceDirectory')][string]$PropR13SourceDirectory,[Alias('EvidencePath')][string]$PropR13EvidencePath,[Alias('GraphOnly')][switch]$PropR13GraphOnly,[string]$PropR13ProductCopyRoot,[string]$PropR13SubsetSelectors,[switch]$PropR13RowsOnly,[Alias('BinaryDirectory')][string]$PropR13BinaryDirectory=(Join-Path $PropR13SourceDirectory 'out/build/desktop-windows-release'))
 $ErrorActionPreference='Stop'
 . (Join-Path $PropR13SourceDirectory 'tests/helpers/ProvisioningCoordinatorFixture.ps1') -SourceDirectory $PropR13SourceDirectory -R13FixtureProductionDirectory $PropR13ProductCopyRoot
+. (Join-Path $PropR13SourceDirectory 'tests/helpers/InstallDiagnosticsTranscript.ps1')
 # Match the production script execution contract, not permissive missing fields.
 Set-StrictMode -Version Latest
 $PropR13transition=$null
@@ -74,7 +75,7 @@ $PropR13writerBefore=[IO.File]::ReadAllBytes($PropR13writerProbe);$PropR13writer
 try{[void](Write-R13Evidence $PropR13writerProbe $null $null @() @() @())}catch{$PropR13writerRefused=$true}
 Ensure-R13 ($PropR13writerRefused -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($PropR13writerProbe)) -ceq [Convert]::ToBase64String($PropR13writerBefore)) 'Streaming evidence must refuse existing file unchanged'
 [IO.File]::Delete($PropR13writerProbe)
-$PropR13decoder=Join-Path $PropR13SourceDirectory 'out/build/desktop-windows-release/devour_windows_msi_guard_boundary_tests.exe'
+$PropR13decoder=Join-Path $PropR13BinaryDirectory 'devour_windows_msi_guard_boundary_tests.exe'
 function Report-Primary($PropR13Failure){
  $PropR13mapped=Get-DevourInstallFailure $PropR13Failure
  $PropR13stdout=[IO.StringWriter]::new();$PropR13old=[Console]::Out
@@ -88,9 +89,10 @@ function Report-Primary($PropR13Failure){
  $PropR13import=Get-DevourInstallFailure $PropR13parent
  $PropR13decode=(& $PropR13decoder --decode-attempt $PropR13path|Out-String).Trim()
  $PropR13line=$PropR13mapped.Code+': '+$PropR13mapped.Message+$(if($PropR13mapped.BootstrapReason){' ['+$PropR13mapped.BootstrapCode+']'}else{''})
- Ensure-R13 ($PropR13stdout.ToString().TrimEnd() -ceq $PropR13line -and $PropR13line -cmatch '^[\x20-\x7E]+$' -and $PropR13import.Code -ceq $PropR13mapped.Code -and $PropR13import.BootstrapReason -eq $PropR13mapped.BootstrapReason) 'ASCII/parent sinks differ'
+ $PropR13primaryLine=Get-DevourTestPrimaryTranscriptLine $PropR13stdout.ToString() $PropR13line $PropR13mapped.Code $PropR13mapped.BootstrapReason $PropR13mapped.BootstrapCode $PropR13exception.Data['DevourFailureDetailsV1']
+ Ensure-R13 ($PropR13import.Code -ceq $PropR13mapped.Code -and $PropR13import.BootstrapReason -eq $PropR13mapped.BootstrapReason) 'Parent sink differs'
  Ensure-R13 ($LASTEXITCODE -eq 0 -and $PropR13decode -ceq ($PropR13mapped.Code+$(if($PropR13mapped.BootstrapReason){'/'+$PropR13mapped.BootstrapCode}else{''}))) 'MSI sink differs'
- return [pscustomobject]@{Code=$PropR13mapped.Code;Reason=$PropR13mapped.BootstrapReason;Secondary=@($PropR13record.SecondaryResults);Stdout=$PropR13line;Decode=$PropR13decode;Attempt=(Get-R13FixtureValue 'InstallAttemptId');DurableCode=$PropR13record.Code;DurableReason=$PropR13record.Reason;ParentCode=$PropR13import.Code;ParentReason=$PropR13import.BootstrapReason}
+ return [pscustomobject]@{Code=$PropR13mapped.Code;Reason=$PropR13mapped.BootstrapReason;Secondary=@($PropR13record.SecondaryResults);Stdout=$PropR13primaryLine;Decode=$PropR13decode;Attempt=(Get-R13FixtureValue 'InstallAttemptId');DurableCode=$PropR13record.Code;DurableReason=$PropR13record.Reason;ParentCode=$PropR13import.Code;ParentReason=$PropR13import.BootstrapReason}
 }
 # Row-only TEMP mutant runs skip helper-level evidence, not production rows.
 if(-not $PropR13RowsOnly){
@@ -113,9 +115,15 @@ Ensure-R13 ($PropR13refused -and [Convert]::ToBase64String([IO.File]::ReadAllByt
 $PropR13transition=Report-Primary $PropR13failure
 Remove-DevourPreflightScratch $PropR13scratch
 [IO.File]::AppendAllText($PropR13path,"`n{broken auxiliary",[Text.UTF8Encoding]::new($false))
+$PropR13readRefused=$false
+try{[void](Read-DevourInstallAttempt (Get-R13FixtureValue 'InstallAttemptId'))}catch{$PropR13readRefused=$true}
+Ensure-R13 $PropR13readRefused 'Native protected logger accepted damaged auxiliary metadata'
+# The native logger rejects the damaged record as a whole. This attempt
+# already retained its first pair in process, which must survive read refusal.
 $PropR13import=Get-DevourFirstInstallFailure ([Exception]::new('generic parent')) (Get-R13FixtureValue 'InstallAttemptId')
-Ensure-R13 ((Get-DevourInstallFailure $PropR13import).Code -ceq 'RB_AGENT_ADMISSION' -and (Get-DevourInstallFailure $PropR13import).BootstrapReason -eq 15) 'Torn metadata hid terminal header'
-Ensure-R13 ((Read-DevourInstallAttempt (Get-R13FixtureValue 'InstallAttemptId')).SecondaryResults -ccontains 'ReportingFailed') 'Torn metadata must be reported separately'
+$PropR13retained=Get-DevourInstallFailure $PropR13import
+Ensure-R13 ($PropR13retained.Code -ceq 'RB_AGENT_ADMISSION' -and $PropR13retained.BootstrapReason -eq 15) 'Damaged metadata replaced the in-process primary'
+Ensure-R13 ($PropR13retained.SecondaryResults -ccontains 'ReportingFailed') 'Damaged metadata must be reported separately'
 # A successful child pre-probe can leave pending; a later OWN parent failure
 # must terminalize it. Failed child absent/pending/invalid means no-result.
 Reset-Coordinator 'ordinary';$PropR13scratch=New-DevourPreflightScratch
@@ -200,7 +208,7 @@ function Describe-Origin($PropR13Event){
     if($PropR13t.CatchClauses.Count -eq 1 -and -not$PropR13t.CatchClauses[0].CatchTypes.Count){
      $PropR13c=$PropR13t.CatchClauses[0];$PropR13normal=@($PropR13c.Body.Statements|Where-Object {$_ -is [Management.Automation.Language.TryStatementAst]})
      $PropR13captures=@($PropR13c.Body.FindAll({param($PropR13n)$PropR13n -is [Management.Automation.Language.CommandAst] -and $PropR13n.GetCommandName() -ceq 'Initialize-DevourPrimaryFailure'},$true))
-     $PropR13selects=@($PropR13captures.CommandElements|Where-Object {$_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'Primary'})
+     $PropR13selects=@($PropR13captures|ForEach-Object {$_.CommandElements}|Where-Object {$_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'Primary'})
      if($PropR13normal.Count -eq 1 -and $PropR13captures.Count -eq 1 -and -not$PropR13selects.Count){
       $PropR13body=$PropR13normal[0].Body
       $PropR13throws=@($PropR13body.FindAll({param($PropR13n)$PropR13n -is [Management.Automation.Language.ThrowStatementAst]},$true))
@@ -230,7 +238,28 @@ function Describe-Origin($PropR13Event){
  }
  $PropR13description=[pscustomobject]@{Stage=$PropR13stage;Regions=@($PropR13regions);ProbeRegions=@($PropR13probes);GraphKey=($PropR13regions -join '>')+'|'+$PropR13stage};$PropR13OriginDescriptions[$PropR13cache]=$PropR13description;return $PropR13description
 }
-$PropR13classes=@('ordinary','prepared','prepared-replacement','legacy','ordinary-openvpn-cold','legacy-openvpn-cold','ordinary-openvpn-intent')
+# This direct coordinator invocation has no cached MSI removal action. An
+# existing legacy SCM image must not be accepted as the new root's authority.
+# WindowsMsiHandoffContractTests exercises the supported MSI relocation route.
+foreach($PropR13legacyClass in @('legacy','legacy-openvpn-cold')){
+ Reset-Coordinator $PropR13legacyClass
+ $PropR13oldImage=(Get-Service -Name 'DevourVpnAgent').ImagePath
+ $PropR13oldImagePath=$PropR13oldImage.Trim('"')
+ $PropR13oldImageHash=(Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $PropR13oldImagePath).Hash
+ $PropR13oldIdentity=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Devour\VpnAgent').IdentityDirectory
+ $PropR13refusal=$null
+ try{Invoke-DevourProvisioningCoordinator Install 6>$null 3>$null|Out-Null}catch{$PropR13refusal=$_}
+ Ensure-R13 ([bool]$PropR13refusal) ('A direct install adopted a registered legacy image '+$PropR13legacyClass)
+ $PropR13legacyFailure=Get-DevourInstallFailure $PropR13refusal
+ $PropR13legacyOrigin=Get-DevourPrimaryOrigin $PropR13refusal
+ Ensure-R13 ($PropR13legacyFailure.Code -ceq 'RB_CUTOVER_STOP' -and $PropR13legacyOrigin.Message -ceq 'Foreign or conflicting service registration; no service was controlled') ('Legacy registration refusal lost the first error '+$PropR13legacyClass)
+ Ensure-R13 ((Read-DevourInstallAttempt (Get-R13FixtureValue 'InstallAttemptId')).Code -ceq $PropR13legacyFailure.Code) ('Legacy registration refusal lost its durable primary '+$PropR13legacyClass)
+ Ensure-R13 ((Get-Service -Name 'DevourVpnAgent').ImagePath -ceq $PropR13oldImage -and
+    (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $PropR13oldImagePath).Hash -ceq $PropR13oldImageHash -and
+    (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Devour\VpnAgent').IdentityDirectory -ceq $PropR13oldIdentity) ('Legacy refusal changed retained authority '+$PropR13legacyClass)
+ Write-Output ('R13 direct retained legacy registration refusal PASS '+$PropR13legacyClass)
+}
+$PropR13classes=@('ordinary','prepared','prepared-replacement','ordinary-openvpn-cold','ordinary-openvpn-intent')
 $script:PropR13ReplayTraces=@{}
 $PropR13graph=[Collections.Generic.List[object]]::new();$PropR13origins=[Collections.Generic.List[object]]::new()
 foreach($PropR13class in $PropR13classes){
@@ -252,18 +281,10 @@ foreach($PropR13class in $PropR13classes){
  foreach($PropR13o in $PropR13groups.Values|Sort-Object {$_.Event.Key}){$PropR13origins.Add($PropR13o)}
 }
 Write-Host ('Production graph origins='+$PropR13origins.Count+'; observed primitives='+$PropR13graph.Count)
-foreach($PropR13profile in @('ordinary-openvpn-cold','legacy-openvpn-cold')){
- foreach($PropR13requiredStage in @('RB_OPENVPN_INSTALL_FAILED','RB_OPENVPN_VERIFY_FAILED','RB_AGENT_START_FAILED','RB_AGENT_ADMISSION')){
-  Ensure-R13 (@($PropR13origins|Where-Object {$_.Class -ceq $PropR13profile -and $_.Ast.Stage -ceq $PropR13requiredStage}).Count -gt 0) ('Required production region missing '+$PropR13profile+'/'+$PropR13requiredStage)
- }
+foreach($PropR13requiredStage in @('RB_OPENVPN_INSTALL_FAILED','RB_OPENVPN_VERIFY_FAILED','RB_AGENT_START_FAILED','RB_AGENT_ADMISSION')){
+ Ensure-R13 (@($PropR13origins|Where-Object {$_.Class -ceq 'ordinary-openvpn-cold' -and $_.Ast.Stage -ceq $PropR13requiredStage}).Count -gt 0) ('Required production region missing ordinary-openvpn-cold/'+$PropR13requiredStage)
 }
 if($PropR13GraphOnly){[void](Write-R13Evidence -Path $PropR13EvidencePath -Origins $PropR13origins -OriginsOnly);return}
-if($PropR13SubsetSelectors){
- $PropR13selection=Get-Content -LiteralPath $PropR13SubsetSelectors -Raw|ConvertFrom-Json
- $PropR13selected=@($PropR13origins|Where-Object {$PropR13selection -ccontains ($_.Class+'|'+$_.Event.Key)})
- Ensure-R13 ($PropR13selected.Count -eq $PropR13selection.Count) 'Subset selectors must match exact production origins'
- $PropR13origins=$PropR13selected
-}
 Set-R13FixtureControl 'CollectRawFrames' ($false) # baseline graph already contains all source/anonymous frames
 if(-not $PropR13RowsOnly){
 # Helper-level protocol regressions, NOT production property rows.
@@ -276,12 +297,24 @@ Ensure-R13 ((Get-R13FixtureValue 'ReplayProtocolFailure') -and (Get-R13FixtureVa
 # Real production recoverable runtime-pin handler also cannot erase the flag.
 $PropR13probeOrigin=@($PropR13origins|Where-Object {$_.Class -ceq 'ordinary-openvpn-intent' -and $_.Event.Primitive -ceq 'Get-AuthenticodeSignature' -and $_.Ast.ProbeRegions.Count})[0]
 Reset-Coordinator $PropR13probeOrigin.Class;(Get-R13FixtureValue 'RowsTrace').Clear();Set-R13FixtureControl 'Seen' (@{});Set-R13FixtureControl 'ReplayBoundaryIndex' (0)
+$PropR13intentPath=Get-DevourOpenVpnIntentPath
+$PropR13intentHash=(Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $PropR13intentPath).Hash
 Set-R13FixtureControl 'ReplayPrefix' (@($script:PropR13ReplayTraces[$PropR13probeOrigin.Class]));(Get-R13FixtureValue 'ReplayPrefix')[$PropR13probeOrigin.Event.Sequence]='WRONG_PREFIX'
 Set-R13FixtureControl 'ReplayTargetPrimitive' ('unreachable');Set-R13FixtureControl 'ReplayTargetSequence' (-1);Set-R13FixtureControl 'FaultTarget' ('unreachable');$PropR13caughtProtocol=$null
 try{Invoke-DevourProvisioningCoordinator Install 6>$null 3>$null|Out-Null}catch{$PropR13caughtProtocol=$_}
 Ensure-R13 ((Get-R13FixtureValue 'ReplayProtocolFailure') -and (Get-R13FixtureValue 'ReplayProtocolFailure').Sequence -eq $PropR13probeOrigin.Event.Sequence -and -not(Get-R13FixtureValue 'PrimaryRaised')) 'Production handler hid prefix failure'
-Ensure-R13 ($PropR13caughtProtocol -and (Get-DevourInstallFailure $PropR13caughtProtocol).Code -ceq 'RB_OPENVPN_INTENT') 'Recoverable catch protocol regression did not reach separate retained-intent refusal'
+$PropR13protocolCode=if($PropR13caughtProtocol){(Get-DevourInstallFailure $PropR13caughtProtocol).Code}else{'success'}
+Ensure-R13 ($PropR13protocolCode -ceq 'success' -and -not(Get-R13FixtureValue 'DevourAttemptPrimary')) ('Recoverable optional probe terminalized the core attempt: '+$PropR13protocolCode)
+Ensure-R13 ((Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Devour\VpnAgent').EnableOpenVpn -eq 0 -and
+    (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $PropR13intentPath).Hash -ceq $PropR13intentHash) 'Optional probe did not preserve the intent while publishing the core tuple'
+Write-Output 'R13 recoverable OpenVPN probe retained the replay protocol failure and kept the core attempt pending'
 Reset-Coordinator 'ordinary'
+}
+if($PropR13SubsetSelectors){
+ $PropR13selection=[string[]](Get-Content -LiteralPath $PropR13SubsetSelectors -Raw|ConvertFrom-Json)
+ $PropR13selected=@($PropR13origins|Where-Object {$PropR13selection -ccontains ($_.Class+'|'+$_.Event.Key)})
+ Ensure-R13 ($PropR13selected.Count -eq $PropR13selection.Count) 'Subset selectors must match exact production origins'
+ $PropR13origins=$PropR13selected
 }
 $PropR13rows=[Collections.Generic.List[object]]::new();$PropR13totals=@{Rows=0;Constructible=0;Passed=0;BaselinePassed=0;SecondaryPassed=0;NonConstructible=0;HandledProbes=0}
 $PropR13faultSets=@(@(),@('receipt'),@('scratch'),@('reader'),@('rollback'),@('receipt','scratch'),@('receipt','reader'),@('receipt','rollback'),@('scratch','reader'),@('scratch','rollback'),@('reader','rollback'))

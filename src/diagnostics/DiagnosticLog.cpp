@@ -1,4 +1,5 @@
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticPhaseLog.h"
 #include "diagnostics/DiagnosticLogPathPolicy.h"
 #ifdef _WIN32
 #include "agent/windows/WindowsUpdateLaunch.h"
@@ -12,8 +13,11 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,10 +47,17 @@
 namespace devour::diagnostics {
 namespace {
 constexpr std::size_t QueueCapacity = 512U;
-constexpr std::size_t FieldCapacity = 16U;
 constexpr std::uint64_t MinimumFileBytes = 4096U;
 constexpr std::uint64_t MaximumFileBytes = AgentDiagnosticFileBytes;
-constexpr std::array<std::string_view, 45> EventNames{
+#ifdef _WIN32
+using SinkClock = std::chrono::steady_clock;
+constexpr auto TraceFlushInterval = std::chrono::milliseconds(1500);
+constexpr auto RotationRetryInterval = std::chrono::seconds(1);
+constexpr std::size_t DeferredDecisionCapacity = 64U;
+constexpr DWORD SeriesSharing = FILE_SHARE_READ | FILE_SHARE_DELETE;
+#endif
+enum class AppendResult { Written, Retry, Failed };
+constexpr std::array<std::string_view, 48> EventNames{
     "process_started", "process_stopping", "bootstrap_started", "bootstrap_result",
     "activation_started", "activation_result", "recovery_started", "recovery_result",
     "catalog_refresh_started", "catalog_refresh_result", "profile_refresh_started",
@@ -59,9 +70,10 @@ constexpr std::array<std::string_view, 45> EventNames{
     "agent_request_result", "route_switched", "route_switch_decision",
     "agent_call_begin", "agent_call_end", "agent_request_span", "connect_phase",
     "capability_verification", "primary_ready_notification",
-    "route_withdrawal", "route_presence", "foreign_route_assessment",
+    "route_withdrawal", "route_presence", "foreign_route_assessment", "poll_summary", "lan_dns_decision",
+    "automatic_stop",
 };
-constexpr std::array<std::string_view, 122> FieldNames{
+constexpr std::array<std::string_view, 142> FieldNames{
     "error", "api_error", "profile_error", "activation_error", "agent_error", "catalog_error",
     "trust_error", "cache_error", "guard_error", "enrollment_state", "connection_state",
     "protection_state", "protocol", "command", "http_status", "duration_milliseconds",
@@ -100,24 +112,38 @@ constexpr std::array<std::string_view, 122> FieldNames{
     "listener_rows_dropped", "listener_local_port", "listener_local_address_0",
     "listener_local_address_1", "listener_scope_id",
     "listener_native_state", "listener_ipv4_pid_rows", "listener_ipv6_pid_rows",
+    "standby_phase", "candidate_fingerprint", "standby_state", "standby_reason",
+    "standby_error_code", "session_error", "transport_error",
+    "active_manifest_version", "reserve_manifest_version", "staged_manifest_version",
+    "from_candidate_fingerprint", "to_candidate_fingerprint", "health_window_milliseconds", "probe_age_milliseconds",
+    "lan_dns_reason", "dns_suffix_count",
+    "automatic_stop_reason", "last_proof_error", "proof_kind", "tls_intercepted",
 };
 struct FileSet {
-    std::array<std::string, 4> files{
+    using Names = std::array<std::string, 4>;
+    Names files{
         "diagnostic-current.jsonl", "diagnostic-1.jsonl", "diagnostic-2.jsonl", "diagnostic-3.jsonl",
     };
     std::string lock{".diagnostic.lock"};
+    static Names seriesNames(const std::string& prefix)
+    {
+        Names result;
+        result[0] = prefix + "-current.jsonl";
+        for (std::size_t index = 1U; index < result.size(); ++index)
+            result[index] = prefix + "-" + std::to_string(index) + ".jsonl";
+        return result;
+    }
     void select(std::size_t slot)
     {
         if (slot == 0U) return; // Preserve legacy agent and first-client names.
-        const auto prefix = "diagnostic-client-" + std::to_string(slot);
+        prefix = "diagnostic-client-" + std::to_string(slot);
         lock = "." + prefix + ".lock";
-        files[0] = prefix + "-current.jsonl";
-        for (std::size_t index = 1U; index < files.size(); ++index)
-            files[index] = prefix + "-" + std::to_string(index) + ".jsonl";
+        files = seriesNames(prefix);
     }
+    std::string prefix{"diagnostic"};
 };
-static_assert(EventNames.size() == static_cast<std::size_t>(Event::ForeignRouteAssessment) + 1U);
-static_assert(FieldNames.size() == static_cast<std::size_t>(Field::ListenerIpv6PidRows) + 1U);
+static_assert(EventNames.size() == static_cast<std::size_t>(Event::AutomaticStop) + 1U);
+static_assert(FieldNames.size() == static_cast<std::size_t>(Field::TlsIntercepted) + 1U);
 thread_local bool diagnosticWriter = false;
 std::atomic<bool> loggerDestroyed{false};
 
@@ -138,10 +164,24 @@ std::uint64_t monotonicMilliseconds() noexcept
 struct Entry {
     Event event{};
     std::uint8_t count{0};
-    std::array<Value, FieldCapacity> fields{};
+    std::array<Value, MaximumDiagnosticEventFields> fields{};
     std::uint64_t utc{0};
     std::uint64_t monotonic{0};
 };
+
+// A poll's nested phases can precede its response. Retain them on this thread
+// until its outcome is known. If the buffer fills, emit the entire trace.
+struct PhaseBatch {
+    struct CapturedPhase {
+        Entry entry;
+        std::uint64_t generation{};
+    };
+    std::array<CapturedPhase, 96U> entries;
+    std::size_t count{0U};
+    bool active{false};
+    bool required{false};
+};
+thread_local PhaseBatch phaseBatch;
 
 struct Cell {
     std::atomic<std::uint64_t> turn{0};
@@ -151,6 +191,23 @@ static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
     "Diagnostic enqueue requires lock-free 64-bit atomics");
 
 #ifdef _WIN32
+bool retainsDecision(Event event) noexcept
+{
+    switch (event) {
+    case Event::AutomaticStop:
+    case Event::ConnectionCommand:
+    case Event::LanDnsDecision:
+    case Event::ProtectionRelease:
+    case Event::RouteSwitched:
+    case Event::RouteSwitchDecision:
+    case Event::RouteWithdrawal:
+    case Event::StandbyTransition:
+        return true;
+    default:
+        return false;
+    }
+}
+
 class Handle final {
 public:
     explicit Handle(HANDLE value = INVALID_HANDLE_VALUE) noexcept : value_(value) {}
@@ -174,11 +231,19 @@ struct LocalFreeDeleter { void operator()(void* value) const noexcept { if (valu
 using SecurityPointer = std::unique_ptr<void, LocalFreeDeleter>;
 
 class NativeSink final {
+    struct Series {
+        FileSet::Names names;
+        Handle current;
+        std::uint64_t maximum{}, size{};
+        bool dirty{};
+        std::optional<std::size_t> rotationStep;
+        SinkClock::time_point retryAt{SinkClock::time_point::max()};
+    };
 public:
+    explicit NativeSink(std::atomic<std::uint64_t>& nativeFlushes) noexcept : nativeFlushes_(nativeFlushes) {}
     bool open(const Options& options)
     {
         directory_ = options.directory;
-        maximum_ = options.maximumFileBytes;
         if (GetDriveTypeW(directory_.root_path().c_str()) != DRIVE_FIXED) return false;
         Handle token;
         HANDLE rawToken = nullptr;
@@ -234,23 +299,53 @@ public:
             if (!contended) return false;
         }
         if (!lock_.valid()) return false;
-        for (const auto& name : names_.files) if (!validateFile(name)) return false;
-        current_ = openFile(names_.files[0], true, FILE_SHARE_READ);
-        return current_.valid() && readSize(current_.get(), size_) && size_ <= maximum_;
+        return openSeries(trace_, std::move(names_.files), options.maximumFileBytes) &&
+            (options.decisionFileBytes == 0U || openSeries(decisions_,
+                FileSet::seriesNames(names_.prefix + "-decisions"), options.decisionFileBytes));
     }
 
-    bool append(const std::string& line)
+    AppendResult append(const std::string& line, Event event)
     {
-        if (line.size() > maximum_ || !safeHandle(current_.get(), false) || !privateAcl(current_.get())) return false;
-        if (size_ + line.size() > maximum_ && !rotate()) return false;
+        auto& series = keepsDecision(event) ? decisions_ : trace_;
+        if (line.size() > series.maximum) return AppendResult::Failed;
+        if (series.rotationStep || series.size + line.size() > series.maximum) {
+            const auto result = rotate(series, SinkClock::now());
+            if (result != AppendResult::Written) return result;
+        }
         DWORD written = 0U;
-        if (!WriteFile(current_.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) ||
-            written != line.size() || !FlushFileBuffers(current_.get())) return false;
-        size_ += written;
+        if (!WriteFile(series.current.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr) ||
+            written != line.size()) return AppendResult::Failed;
+        series.size += written;
+        series.dirty = true;
+        if (&series == &decisions_ && !flush(series)) return AppendResult::Failed;
+        return AppendResult::Written;
+    }
+
+    bool flush() noexcept { return flush(trace_) && flush(decisions_); }
+    bool traceDirty() const noexcept { return trace_.dirty; }
+    bool keepsDecision(Event event) const noexcept { return decisions_.maximum != 0U && retainsDecision(event); }
+    bool decisionRotationBlocked() const noexcept { return decisions_.rotationStep.has_value(); }
+
+    SinkClock::time_point retryAt() const noexcept { return (std::min)(trace_.retryAt, decisions_.retryAt); }
+
+    bool retryRotation(SinkClock::time_point now)
+    {
+        for (auto* series : {&trace_, &decisions_}) {
+            if (series->retryAt <= now && rotate(*series, now) == AppendResult::Failed) return false;
+        }
         return true;
     }
 
 private:
+    bool flush(Series& series) noexcept
+    {
+        if (!series.dirty) return true;
+        const auto success = FlushFileBuffers(series.current.get()) != FALSE;
+        nativeFlushes_.fetch_add(1U, std::memory_order_relaxed);
+        if (success) series.dirty = false;
+        return success;
+    }
+
     std::shared_ptr<void> privateParent_;
     static bool readSize(HANDLE handle, std::uint64_t& size) noexcept
     {
@@ -293,14 +388,19 @@ private:
         }
         return true;
     }
-    Handle openFile(const std::string& name, bool create, DWORD share, bool* contended = nullptr)
+    Handle openFile(const std::string& name, bool create, DWORD share, bool* contended = nullptr,
+        DWORD extraAccess = 0U)
     {
         SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security_.get(), FALSE};
-        Handle handle(CreateFileW((directory_ / name).c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+        Handle handle(CreateFileW((directory_ / name).c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL | extraAccess,
             share, &attributes, create ? OPEN_ALWAYS : OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (!handle.valid()) {
-            if (contended) *contended = GetLastError() == ERROR_SHARING_VIOLATION;
+            if (contended) {
+                const auto error = GetLastError();
+                *contended = error == ERROR_SHARING_VIOLATION ||
+                    (extraAccess == DELETE && error == ERROR_ACCESS_DENIED);
+            }
             return Handle{};
         }
         LARGE_INTEGER end{};
@@ -308,36 +408,82 @@ private:
             !SetFilePointerEx(handle.get(), end, nullptr, FILE_END)) return Handle{};
         return handle;
     }
-    bool validateFile(const std::string& name)
+    bool validateFile(const std::string& name, std::uint64_t maximum, bool* contended = nullptr)
     {
         const auto path = directory_ / name;
         const auto attributes = GetFileAttributesW(path.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND;
-        auto handle = openFile(name, false, FILE_SHARE_READ);
-        std::uint64_t size = 0;
-        return handle.valid() && readSize(handle.get(), size) && size <= maximum_;
-    }
-    bool rotate()
-    {
-        current_.reset();
-        for (const auto& name : names_.files) if (!validateFile(name)) return false;
-        if (!DeleteFileW((directory_ / names_.files[3]).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-        for (std::size_t index = 3U; index > 0U; --index) {
-            if (!MoveFileExW((directory_ / names_.files[index - 1U]).c_str(),
-                    (directory_ / names_.files[index]).c_str(), MOVEFILE_WRITE_THROUGH) &&
-                GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            // A delete-shared reader can keep an already retired generation
+            // delete-pending. Wait for the name to become reusable.
+            if (contended) *contended = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION;
+            return error == ERROR_FILE_NOT_FOUND;
         }
-        current_ = openFile(names_.files[0], true, FILE_SHARE_READ);
-        size_ = 0U;
-        return current_.valid();
+        if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U) return false;
+        auto handle = openFile(name, false, SeriesSharing, contended, contended ? DELETE : 0U);
+        std::uint64_t size = 0;
+        return handle.valid() && readSize(handle.get(), size) && size <= maximum;
     }
+    bool openSeries(Series& series, FileSet::Names names, std::uint64_t maximum)
+    {
+        series.maximum = maximum;
+        series.names = std::move(names);
+        for (const auto& name : series.names) if (!validateFile(name, series.maximum)) return false;
+        series.current = openFile(series.names.front(), true, SeriesSharing);
+        return series.current.valid() && readSize(series.current.get(), series.size) && series.size <= series.maximum;
+    }
+    AppendResult rotate(Series& series, SinkClock::time_point now)
+    {
+        if (now < series.retryAt && series.retryAt != SinkClock::time_point::max()) return AppendResult::Retry;
+        const auto retry = [&] {
+            series.retryAt = now + RotationRetryInterval;
+            return AppendResult::Retry;
+        };
+        const auto mutationFailure = [&](DWORD error) {
+            return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION || error == ERROR_ACCESS_DENIED
+                ? retry() : AppendResult::Failed;
+        };
+        if (!series.rotationStep) {
+            if (!flush(series)) return AppendResult::Failed;
+            series.current.reset();
+            series.rotationStep = series.names.size();
+        }
+        for (const auto& name : series.names) {
+            bool contended = false;
+            if (!validateFile(name, series.maximum, &contended))
+                return contended ? retry() : AppendResult::Failed;
+        }
+        auto& step = *series.rotationStep;
+        if (step == series.names.size()) {
+            if (!DeleteFileW((directory_ / series.names.back()).c_str())) {
+                const auto error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND) return mutationFailure(error);
+            }
+            --step;
+        }
+        for (; step > 0U; --step) {
+            if (!MoveFileExW((directory_ / series.names[step - 1U]).c_str(),
+                    (directory_ / series.names[step]).c_str(), MOVEFILE_WRITE_THROUGH)) {
+                const auto error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND) return mutationFailure(error);
+            }
+        }
+        bool contended = false;
+        series.current = openFile(series.names.front(), true, SeriesSharing, &contended);
+        if (!series.current.valid()) return contended ? retry() : AppendResult::Failed;
+        if (!readSize(series.current.get(), series.size) || series.size != 0U) return AppendResult::Failed;
+        series.rotationStep.reset();
+        series.retryAt = SinkClock::time_point::max();
+        return AppendResult::Written;
+    }
+    std::atomic<std::uint64_t>& nativeFlushes_;
     std::filesystem::path directory_;
-    std::uint64_t maximum_{0}, size_{0};
     std::vector<unsigned char> user_;
     PSID sid_{nullptr};
     SecurityPointer security_;
     std::vector<Handle> ancestors_;
-    Handle lock_, current_;
+    Handle lock_;
+    Series trace_, decisions_;
     FileSet names_;
 };
 #else
@@ -370,6 +516,7 @@ profile::storage::posix_policy::NodeMetadata metadata(const struct stat& value) 
 
 class NativeSink final {
 public:
+    explicit NativeSink(std::atomic<std::uint64_t>&) noexcept {}
     bool open(const Options& options)
     {
         namespace policy = profile::storage::posix_policy;
@@ -411,21 +558,21 @@ public:
         size_ = static_cast<std::uint64_t>(info.st_size);
         return size_ <= maximum_;
     }
-    bool append(const std::string& line)
+    AppendResult append(const std::string& line, Event)
     {
         struct stat info{};
         if (line.size() > maximum_ || !privateFile(current_.get(), info) ||
-            static_cast<std::uint64_t>(info.st_size) != size_) return false;
-        if (size_ + line.size() > maximum_ && !rotate()) return false;
+            static_cast<std::uint64_t>(info.st_size) != size_) return AppendResult::Failed;
+        if (size_ + line.size() > maximum_ && !rotate()) return AppendResult::Failed;
         std::size_t offset = 0U;
         while (offset < line.size()) {
             const auto written = write(current_.get(), line.data() + offset, line.size() - offset);
             if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) return false;
+            if (written <= 0) return AppendResult::Failed;
             offset += static_cast<std::size_t>(written);
         }
         size_ += line.size();
-        return fsync(current_.get()) == 0;
+        return fsync(current_.get()) == 0 ? AppendResult::Written : AppendResult::Failed;
     }
 private:
     static bool localFilesystem(int descriptor) noexcept
@@ -514,10 +661,22 @@ public:
             if (worker_.joinable()) return false;
             failed_.store(false);
             dropped_.store(0U);
+            nativeFlushes_.store(0U);
+#ifdef _WIN32
+            if (!writerEvent_.valid()) { failed_.store(true); return false; }
+            firstFlushRequest_ = flushRequests_.load();
+            lastUnwritten_.store(0U);
+#endif
             if ((options.role != Role::Client && options.role != Role::Agent) ||
                 options.maximumFileBytes < MinimumFileBytes || options.maximumFileBytes > MaximumFileBytes ||
+#ifdef _WIN32
+                (options.decisionFileBytes != 0U &&
+                    (options.decisionFileBytes < MinimumFileBytes || options.decisionFileBytes > MaximumFileBytes)) ||
+#else
+                options.decisionFileBytes != 0U ||
+#endif
                 !path_policy::safeDirectorySyntax(options.directory)) { failed_.store(true); return false; }
-            auto sink = std::make_unique<NativeSink>();
+            auto sink = std::make_unique<NativeSink>(nativeFlushes_);
             if (!sink->open(options)) { failed_.store(true); return false; }
             {
                 enqueue_.store(0U);
@@ -573,9 +732,13 @@ public:
             sink_.reset();
         } catch (...) { failed_.store(true); }
     }
-    void record(Event event, std::initializer_list<Value> values) noexcept
+    [[nodiscard]] std::uint64_t recordingGeneration() const noexcept
     {
-        const auto generation = publishedGeneration_.load();
+        return publishedGeneration_.load();
+    }
+    void record(Event event, std::span<const Value> values, std::uint64_t generation,
+        std::uint64_t utc, std::uint64_t monotonic) noexcept
+    {
         if (generation == 0U) return;
         // The object and cells have static lifetime. A stale caller may arrive
         // after stop/restart, but it cannot touch a new run's cells. Stop waits
@@ -583,16 +746,14 @@ public:
         // the ring. No shared_ptr allocation or hidden locking is involved.
         producers_.fetch_add(1U);
         struct ProducerExit {
-            std::atomic<std::uint64_t>& producers;
-            std::atomic<std::uint64_t>& wake;
+            Logger& logger;
             ~ProducerExit() {
-                producers.fetch_sub(1U);
-                wake.fetch_add(1U, std::memory_order_release);
-                wake.notify_one();
+                logger.producers_.fetch_sub(1U);
+                logger.wakeWriter();
             }
-        } producerExit{producers_, wakeGeneration_};
+        } producerExit{*this};
         if (generation != publishedGeneration_.load()) return;
-        if (eventName(event).empty() || values.size() > FieldCapacity) { drop(); return; }
+        if (eventName(event).empty() || values.size() > MaximumDiagnosticEventFields) { drop(); return; }
         std::bitset<FieldNames.size()> seen;
         for (const auto& value : values) {
             if (fieldName(value.field).empty()) { drop(); return; }
@@ -614,14 +775,14 @@ public:
             entry.count = static_cast<std::uint8_t>(values.size());
             std::size_t index = 0;
             for (const auto& value : values) entry.fields[index++] = value;
-            entry.utc = utcMilliseconds();
-            entry.monotonic = monotonicMilliseconds();
+            entry.utc = utc;
+            entry.monotonic = monotonic;
             cell.turn.store(position + 1U, std::memory_order_release);
             return;
         }
         drop();
     }
-    Status status() const noexcept { return {active_.load(), failed_.load(), dropped_.load()}; }
+    Status status() const noexcept { return {active_.load(), failed_.load(), dropped_.load(), nativeFlushes_.load()}; }
     RecentLogPage readRecent(const RecentLogCursor cursor, const std::size_t maximum) const noexcept
     {
         RecentLogPage result;
@@ -662,20 +823,34 @@ public:
         if (generation == 0U) return false;
         const auto target = enqueue_.load();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+#ifdef _WIN32
+        const auto persisted = flushed_.load(std::memory_order_acquire);
+        if (persisted < target) {
+            flushRequests_.fetch_add(1U);
+            wakeWriter();
+        }
+#endif
         while (flushed_.load(std::memory_order_acquire) < target) {
             if (publishedGeneration_.load() != generation || failed_.load() ||
                 std::chrono::steady_clock::now() >= deadline) return false;
             std::this_thread::yield();
         }
+#ifdef _WIN32
+        if (lastUnwritten_.load() > persisted) return false;
+#endif
         return publishedGeneration_.load() == generation && !failed_.load();
     }
 private:
     void wakeWriter() noexcept {
+#ifdef _WIN32
+        SetEvent(writerEvent_.get());
+#else
         wakeGeneration_.fetch_add(1U, std::memory_order_release);
         wakeGeneration_.notify_one();
+#endif
     }
     void drop() noexcept { dropped_.fetch_add(1U, std::memory_order_relaxed); wakeWriter(); }
-    bool writeEntry(const Entry& entry)
+    AppendResult writeEntry(const Entry& entry)
     {
         std::string line;
         line.reserve(1536U);
@@ -694,7 +869,8 @@ private:
             appendNumber(line, entry.fields[index].value);
         }
         line += "}}\n";
-        if (!sink_->append(line)) return false;
+        const auto result = sink_->append(line, entry.event);
+        if (result != AppendResult::Written) { --sequence_; return result; }
         // Observation failure never changes the existing sink/VPN result.
         try {
             const std::lock_guard lock(recentMutex_);
@@ -706,29 +882,51 @@ private:
             if (recentCount_ < RecentLogCapacity) ++recentCount_;
             else recentBegin_ = (recentBegin_ + 1U) % RecentLogCapacity;
         } catch (...) {}
-        return true;
+        return AppendResult::Written;
     }
-    bool writeDropMarker()
+    AppendResult writeDropMarker()
     {
         const auto total = dropped_.load();
-        if (total == reportedDropped_) return true;
+        if (total == reportedDropped_) return AppendResult::Written;
         Entry marker;
         marker.event = Event::LogsDropped;
         marker.count = 1U;
         marker.fields[0] = {Field::Count, total - reportedDropped_};
         marker.utc = utcMilliseconds();
         marker.monotonic = monotonicMilliseconds();
-        if (!writeEntry(marker)) return false;
-        reportedDropped_ = total;
-        return true;
+        const auto result = writeEntry(marker);
+        if (result == AppendResult::Written) reportedDropped_ = total;
+        return result;
     }
     void consume() noexcept
     {
         diagnosticWriter = true;
         struct WriterExit { ~WriterExit() { diagnosticWriter = false; } } writerExit;
+#ifdef _WIN32
+        struct DeferredDecision {
+            Entry entry;
+            std::uint64_t position;
+        };
+        // Allocate only if another handle actually obstructs decision rotation.
+        std::optional<std::deque<DeferredDecision>> pending;
+        const auto pendingCount = [&] { return pending ? pending->size() : 0U; };
+#endif
+        const auto fail = [&](bool lostEntry) {
+#ifdef _WIN32
+            dropped_.fetch_add(pendingCount());
+#endif
+            writerFailed(lostEntry);
+        };
         try {
+#ifdef _WIN32
+            auto flushAt = SinkClock::time_point::max();
+            auto seenFlushRequest = firstFlushRequest_;
+            std::uint64_t flushTarget = 0U;
+#endif
             for (;;) {
+#ifndef _WIN32
                 const auto observedWake = wakeGeneration_.load(std::memory_order_acquire);
+#endif
                 Entry entry;
                 bool hasEntry = false;
                 const auto position = dequeue_.load(std::memory_order_relaxed);
@@ -739,19 +937,84 @@ private:
                     dequeue_.store(position + 1U, std::memory_order_relaxed);
                     hasEntry = true;
                 }
-                if (hasEntry && !writeEntry(entry)) { writerFailed(true); return; }
+                if (hasEntry) {
+#ifdef _WIN32
+                    const bool decision = sink_->keepsDecision(entry.event);
+                    const auto result = decision && pendingCount() != 0U ? AppendResult::Retry : writeEntry(entry);
+                    if (result == AppendResult::Retry) {
+                        if (decision && pendingCount() < DeferredDecisionCapacity) {
+                            if (!pending) pending.emplace();
+                            pending->push_back({entry, position});
+                        } else {
+                            dropped_.fetch_add(1U);
+                            lastUnwritten_.store(position + 1U);
+                        }
+                    }
+#else
+                    const auto result = writeEntry(entry);
+#endif
+                    if (result == AppendResult::Failed) { fail(true); return; }
+                }
+                const bool drained = stopping_.load(std::memory_order_acquire) && producers_.load() == 0U &&
+                    dequeue_.load() == enqueue_.load();
+#ifndef _WIN32
                 if (hasEntry) flushed_.store(position + 1U, std::memory_order_release);
-                if (!writeDropMarker()) { writerFailed(false); return; }
+#else
+                const auto now = SinkClock::now();
+                if (!sink_->retryRotation(now)) { fail(false); return; }
+                while (pendingCount() != 0U && !sink_->decisionRotationBlocked()) {
+                    const auto result = writeEntry(pending->front().entry);
+                    if (result == AppendResult::Failed) { fail(false); return; }
+                    if (result == AppendResult::Retry) break;
+                    pending->pop_front();
+                }
+                if (drained && pendingCount() != 0U) {
+                    // Closing a logger must remain bounded even if a reader
+                    // never relinquishes the file. Report the unwritten tail.
+                    dropped_.fetch_add(pendingCount());
+                    lastUnwritten_.store((std::max)(lastUnwritten_.load(), pending->back().position + 1U));
+                    pending->clear();
+                }
+#endif
+                const auto marker = writeDropMarker();
+                if (marker == AppendResult::Failed) { fail(false); return; }
+#ifdef _WIN32
+                if (!sink_->traceDirty()) flushAt = SinkClock::time_point::max();
+                else if (flushAt == SinkClock::time_point::max()) flushAt = now + TraceFlushInterval;
+                const auto request = flushRequests_.load();
+                const bool newFlushRequest = request != seenFlushRequest;
+                if (newFlushRequest) {
+                    seenFlushRequest = request;
+                    flushTarget = enqueue_.load();
+                }
+                const auto written = pendingCount() == 0U ? dequeue_.load() : pending->front().position;
+                if (drained || newFlushRequest || now >= flushAt ||
+                    (flushTarget > flushed_.load() && written >= flushTarget)) {
+                    if (!sink_->flush()) { fail(false); return; }
+                    flushed_.store(written, std::memory_order_release);
+                    flushAt = SinkClock::time_point::max();
+                }
+                if (drained) return;
                 if (!hasEntry) {
-                    if (stopping_.load(std::memory_order_acquire) && producers_.load() == 0U &&
-                        dequeue_.load() == enqueue_.load() && dropped_.load() == reportedDropped_) return;
+                    const auto wakeAt = (std::min)(flushAt, sink_->retryAt());
+                    const auto wait = wakeAt == SinkClock::time_point::max() ? INFINITE :
+                        static_cast<DWORD>((std::max)(std::chrono::milliseconds(0),
+                            std::chrono::ceil<std::chrono::milliseconds>(wakeAt - SinkClock::now())).count());
+                    if (WaitForSingleObject(writerEvent_.get(), wait) == WAIT_FAILED) {
+                        fail(false); return;
+                    }
+                }
+#else
+                if (!hasEntry) {
+                    if (drained && dropped_.load() == reportedDropped_) return;
                     // No periodic idle wakeup. The generation changes before
                     // each notification, so publication/stop cannot be lost
                     // between observing the empty queue and going to sleep.
                     wakeGeneration_.wait(observedWake, std::memory_order_acquire);
                 }
+#endif
             }
-        } catch (...) { writerFailed(true); }
+        } catch (...) { fail(true); }
     }
     void writerFailed(bool lostEntry) noexcept
     {
@@ -770,13 +1033,19 @@ private:
     std::size_t recentBegin_{}, recentCount_{};
     std::uint64_t recentGeneration_{};
     Role recentRole_{Role::Client};
+#ifdef _WIN32
+    const Handle writerEvent_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    std::atomic<std::uint64_t> flushRequests_{0U}, lastUnwritten_{0U};
+    std::uint64_t firstFlushRequest_{0U};
+#else
     std::atomic<std::uint64_t> wakeGeneration_{0U};
+#endif
     std::array<Cell, QueueCapacity> queue_{};
     std::atomic<std::uint64_t> enqueue_{0}, dequeue_{0}, flushed_{0}, producers_{0}, publishedGeneration_{0};
     std::uint64_t generation_{0};
     std::atomic<bool> stopping_{false};
     std::atomic<bool> active_{false}, failed_{false};
-    std::atomic<std::uint64_t> dropped_{0};
+    std::atomic<std::uint64_t> dropped_{0}, nativeFlushes_{0U};
     std::thread worker_;
     std::unique_ptr<NativeSink> sink_;
     Role role_{Role::Client};
@@ -798,8 +1067,75 @@ std::string_view fieldName(Field field) noexcept
 }
 bool start(const Options& options) noexcept { return logger().start(options); }
 void stop() noexcept { logger().stop(); }
+namespace {
+
+void publishPhaseBatch() noexcept
+{
+    if (!loggerDestroyed.load()) {
+        for (std::size_t i = 0U; i < phaseBatch.count; ++i) {
+            const auto& phase = phaseBatch.entries[i];
+            const auto& entry = phase.entry;
+            logger().record(entry.event, std::span(entry.fields).first(entry.count),
+                phase.generation, entry.utc, entry.monotonic);
+        }
+    }
+    phaseBatch.count = 0U;
+}
+
+} // namespace
+
+DiagnosticPhaseBatch::DiagnosticPhaseBatch() noexcept
+    : ownsCapture_(!phaseBatch.active)
+{
+    if (ownsCapture_) {
+        phaseBatch.required = false;
+        phaseBatch.active = true;
+    }
+}
+
+bool DiagnosticPhaseBatch::required() const noexcept
+{
+    return ownsCapture_ && phaseBatch.required;
+}
+
+DiagnosticPhaseBatch::~DiagnosticPhaseBatch()
+{
+    if (!ownsCapture_) return;
+    phaseBatch.active = false;
+    if (keep_ || required()) publishPhaseBatch();
+    else phaseBatch.count = 0U;
+}
+
 void record(Event event, std::initializer_list<Value> values) noexcept
-{ if (!loggerDestroyed.load()) logger().record(event, values); }
+{
+    if (loggerDestroyed.load()) return;
+    auto& output = logger();
+    const auto generation = output.recordingGeneration();
+    if (generation == 0U) return;
+    const auto utc = utcMilliseconds();
+    const auto monotonic = monotonicMilliseconds();
+    if (phaseBatch.active && (event == Event::ConnectPhase || event == Event::AgentRequestSpan)) {
+        if (phaseBatch.count < phaseBatch.entries.size() && values.size() <= MaximumDiagnosticEventFields) {
+            auto& phase = phaseBatch.entries[phaseBatch.count++];
+            phase.generation = generation;
+            auto& entry = phase.entry;
+            entry.event = event;
+            entry.count = static_cast<std::uint8_t>(values.size());
+            std::copy(values.begin(), values.end(), entry.fields.begin());
+            entry.utc = utc;
+            entry.monotonic = monotonic;
+            return;
+        }
+        phaseBatch.active = false;
+        phaseBatch.required = true;
+        publishPhaseBatch();
+    }
+    if (phaseBatch.active && (event == Event::RuntimeFailure || event == Event::CleanupResult ||
+        event == Event::ProtectionRelease || event == Event::RouteWithdrawal ||
+        event == Event::SessionStateChanged || event == Event::ConnectionStateChanged))
+        phaseBatch.required = true;
+    output.record(event, values, generation, utc, monotonic);
+}
 bool flushForCrash() noexcept { return !loggerDestroyed.load() && logger().flushForCrash(); }
 Status status() noexcept { return logger().status(); }
 RecentLogPage readRecent(RecentLogCursor cursor, std::size_t maximum) noexcept

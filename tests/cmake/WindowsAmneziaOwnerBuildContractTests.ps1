@@ -206,24 +206,21 @@ $xrayEvidence=Get-TestFunction $provisionAst 'Test-DevourXrayBuildEvidence'
 Expect ($xrayEvidence.Extent.Text -ceq (Get-TestFunction $verifyAst 'Test-DevourXrayBuildEvidence').Extent.Text) 'Xray provisioner/verifier receipt validators drifted'
 . ([scriptblock]::Create($xrayEvidence.Extent.Text))
 $xrayReceipt=[pscustomobject][ordered]@{
-    contract='RXRY0004';sourceDirectory='third_party/xray-core';sourceTreeDigest='2704bc0ab7401b96f230586710b6dce0f6587287d7f49f8b87cb6cca1cfbe904';sourceTreeFiles=3730
-    signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD';authenticode='NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD'
-    goOpenPgpLinked=$null;ownerBuildCount=1;reproducibilityVerified=$false;symbolAudit='NOT_RUN_OWNER_CPU_LIMIT';ownerCpuLimitMax2=$true
-    buildPriority='Idle';buildParallelism=1;goBuildCache='REUSED_EXISTING_CACHE_NOT_CLEANED'
-    goArchive='go1.26.6.windows-amd64.zip';goArchiveBytes=74954710;goArchiveSha256='5b6c5b556525810463b5c897b50dc7a82d6a3dc0bfaf55d990a7e9f31d6b2318'
+    contract='RXRY0004';sourceDirectory='third_party/xray-core';sourceTreeDigest='bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3';sourceTreeFiles=3815
+    signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD';authenticode='NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD'
+    goOpenPgpLinked=$false;reproducibilityVerified=$true
+    dependencyAmneziawgGoVersion='v3.0.1';amneziawgGoSourceTreeFiles=79
+    amneziawgGoSourceTreeDigest='4a8a48648896df71c2200dbc8da1d29e08f543a5f7b3239071a7d7f911e7cded'
     configTransport='INHERITED_LENGTH_FRAMED_STDIN_PIPE';processContainment='JOB_OBJECT_MANAGED_STDIN_EOF_PNP_CLOSE';applicationRouting='XRAY_PROCESS_SPLIT_V1'
 }
-Expect (-not (Test-DevourXrayBuildEvidence $xrayReceipt)) 'Xray owner receipt accepted without explicit opt-in'
-Expect (Test-DevourXrayBuildEvidence $xrayReceipt -AllowOwnerSingleEngineBuild) 'Exact Xray owner receipt refused'
-foreach($entry in ([ordered]@{contract='RXRY0003';ownerBuildCount='1';goOpenPgpLinked=$false;reproducibilityVerified=$true;symbolAudit='VERIFIED';ownerCpuLimitMax2='True';buildPriority='High';applicationRouting='DRAFT';buildParallelism=2;goArchiveSha256=('0'*64);configTransport='INHERITED_ANONYMOUS_STDIN_PIPE';processContainment='JOB_OBJECT_KILL_ON_CLOSE'}).GetEnumerator()){
+Expect (Test-DevourXrayBuildEvidence $xrayReceipt) 'Exact Xray reproducible receipt refused'
+foreach($entry in ([ordered]@{contract='RXRY0003';sourceTreeFiles='3813';goOpenPgpLinked=$null;reproducibilityVerified=$false;dependencyAmneziawgGoVersion='v3.0.2';amneziawgGoSourceTreeFiles=78;amneziawgGoSourceTreeDigest=('0'*64);applicationRouting='DRAFT';configTransport='INHERITED_ANONYMOUS_STDIN_PIPE';processContainment='JOB_OBJECT_KILL_ON_CLOSE'}).GetEnumerator()){
     $fixture=$xrayReceipt.PSObject.Copy();$fixture.PSObject.Properties[$entry.Key].Value=$entry.Value
-    Expect (-not (Test-DevourXrayBuildEvidence $fixture -AllowOwnerSingleEngineBuild)) ('Xray receipt mutation accepted: '+$entry.Key)
+    Expect (-not (Test-DevourXrayBuildEvidence $fixture)) ('Xray receipt mutation accepted: '+$entry.Key)
 }
-$fixture=$xrayReceipt.PSObject.Copy();$fixture.signature='VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD';$fixture.authenticode='NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD';$fixture.goOpenPgpLinked=$false
-Expect (-not (Test-DevourXrayBuildEvidence $fixture -AllowOwnerSingleEngineBuild)) 'New Xray source borrowed an old reproducibility/symbol audit'
 $xrayBundle=(Get-TestFunction $provisionAst 'Test-XrayRealityBundle').Extent.Text
-Expect ($xrayBundle.Contains('Test-DevourXrayBuildEvidence -Manifest $manifest -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild') -and $xrayBundle.Contains('executableSha256 = $PinnedXraySha256') -and $xrayBundle.Contains("configTransport = 'INHERITED_LENGTH_FRAMED_STDIN_PIPE'")) 'Xray full bundle path lost receipt/output/control-transport gates'
-Write-Host 'PASS Xray RXRY0004 exact typed owner receipt, explicit opt-in, framed stdin and EOF-close contract reject stale or inflated evidence'
+Expect ($xrayBundle.Contains('Test-DevourXrayBuildEvidence -Manifest $manifest') -and $xrayBundle.Contains('executableSha256 = $PinnedXraySha256') -and $xrayBundle.Contains("configTransport = 'INHERITED_LENGTH_FRAMED_STDIN_PIPE'")) 'Xray full bundle path lost receipt/output/control-transport gates'
+Write-Host 'PASS Xray RXRY0004 reproducibility, AmneziaWG-Go digest and exact typed receipt'
 
 . ([scriptblock]::Create((Get-TestFunction $installAst 'Invoke-DevourInstall').Extent.Text))
 $script:packageReads=0

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "agent/linux/LinuxTrafficJournal.h"
+
 #include "agent/TypedProtocolConfigurations.h"
 #include "agent/linux/LinuxWireGuardRuntime.h"
 
@@ -50,6 +52,7 @@ public:
     [[nodiscard]] virtual bool abandon(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool disconnect(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool releaseProtection() noexcept { return false; }
+    [[nodiscard]] virtual bool reloadRecoveryJournal() noexcept { return journalHealthy(); }
     [[nodiscard]] virtual LinuxWireGuardNativeHealth health(
         const std::string& interfaceName,
         std::int64_t nowUnixSeconds,
@@ -80,6 +83,7 @@ public:
     [[nodiscard]] bool abandon(const std::string& interfaceName) override;
     [[nodiscard]] bool disconnect(const std::string& interfaceName) override;
     [[nodiscard]] bool releaseProtection() noexcept override;
+    [[nodiscard]] bool reloadRecoveryJournal() noexcept override;
     [[nodiscard]] LinuxWireGuardNativeHealth health(
         const std::string& interfaceName,
         std::int64_t nowUnixSeconds,
@@ -88,6 +92,8 @@ public:
     [[nodiscard]] bool recoveryRequired() const noexcept override;
     [[nodiscard]] std::vector<std::string>
     pendingInterfaces() const override;
+
+    [[nodiscard]] std::optional<LinuxJournalUnderlay> trafficJournalUnderlay() const noexcept;
 
 private:
     struct Leg {
@@ -106,6 +112,7 @@ private:
     [[nodiscard]] bool topologyExact(
         Leg& leg, bool bindListenPort = false) noexcept;
     [[nodiscard]] bool cleanup(Leg& leg) noexcept;
+    [[nodiscard]] bool reloadRecoveryJournalUnlocked() noexcept;
 
     std::shared_ptr<ILinuxAmneziaWireGuardDeviceApi> device_;
     std::shared_ptr<ILinuxNftablesLeakGuardApi> leakGuard_;

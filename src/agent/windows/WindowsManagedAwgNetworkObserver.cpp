@@ -77,6 +77,10 @@ WindowsWireGuardNetworkPlan windowsManagedAwgObservationPlan(
         result.dnsServers.clear();
     result.dnsServers = windowsManagedAwgCanonicalDnsServers(std::move(result.dnsServers));
     if (!ipv6FamilyProvenAbsent) return result;
+    if (result.routingBaseRouteCount) {
+        result.routingBaseRouteCount = static_cast<std::uint8_t>(std::ranges::count_if(result.baseRoutes(),
+            [](const auto& prefix) { return prefix.address.family == WireGuardAddressFamily::Ipv4; }));
+    }
     std::erase_if(result.interfaceAddresses, [](const auto& prefix) {
         return prefix.address.family == WireGuardAddressFamily::Ipv6;
     });
@@ -92,8 +96,18 @@ bool windowsManagedAwgAddressAllowed(const WindowsWireGuardNetworkPlan& plan,
     const WireGuardIpPrefix& address, const bool automaticLinkLocal) noexcept
 {
     if (std::find(plan.interfaceAddresses.begin(), plan.interfaceAddresses.end(), address) != plan.interfaceAddresses.end()) return true;
-    return automaticLinkLocal && address.address.family == WireGuardAddressFamily::Ipv6 && address.prefixLength == 64U &&
-        address.address.bytes[0] == 0xfeU && (address.address.bytes[1] & 0xc0U) == 0x80U;
+    return automaticLinkLocal && windowsAutomaticLinkLocalAddress(address, IpPrefixOriginWellKnown);
+}
+bool windowsAutomaticLinkLocalAddress(const WireGuardIpPrefix& address, const std::uint32_t prefixOrigin) noexcept
+{
+    if (prefixOrigin != IpPrefixOriginWellKnown) return false;
+    const auto& bytes = address.address.bytes;
+    if (address.address.family == WireGuardAddressFamily::Ipv4) {
+        return address.prefixLength == 16U && bytes[0] == 169U && bytes[1] == 254U &&
+            bytes[2] != 0U && bytes[2] != 255U;
+    }
+    return (address.prefixLength == 64U || address.prefixLength == 128U) &&
+        bytes[0] == 0xfeU && (bytes[1] & 0xc0U) == 0x80U;
 }
 WindowsManagedAwgRoutePrefixKind windowsManagedAwgRoutePrefixKind(
     const WindowsWireGuardNetworkPlan& plan, const WireGuardIpPrefix& prefix) noexcept
@@ -180,7 +194,9 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
         const bool probeStandby = expected.role == WindowsWireGuardNetworkPlanRole::ProbeStandby;
         if (!luid || expected.lanOnly || expected.endpointOnly ||
             expected.interfaceAddresses.size() > MaximumWireGuardInterfaceAddresses ||
-            expected.routes.size() > (expected.inverseMode ? MaximumWindowsInverseRoutes : MaximumWireGuardAllowedNetworks) ||
+            !windowsWireGuardRoutingRuleRoutesValid(expected) ||
+            expected.routes.size() > windowsWireGuardPayloadRouteLimit(
+                expected.inverseMode, false, expected.routingBaseRouteCount) ||
             expected.mtu == 0U) return failed(1U);
         GUID native{}; std::memcpy(&native, guid.data(), sizeof(native));
         NET_LUID observed{};
@@ -241,9 +257,10 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
         }
         const auto effectiveDns = windowsManagedAwgCanonicalDnsServers(dns->dnsServers);
         const auto profileDns = windowsManagedAwgCanonicalDnsServers(dns->profileDnsServers);
-        if (!probeStandby && (effectiveDns != observationPlan.dnsServers || profileDns != observationPlan.dnsServers)) {
-            const auto mismatch = (effectiveDns != observationPlan.dnsServers ? 1U : 0U) |
-                (profileDns != observationPlan.dnsServers ? 2U : 0U);
+        const auto& adapterDns = observationPlan.dnsServers;
+        const auto mismatch = (!std::ranges::equal(effectiveDns, adapterDns) ? 1U : 0U) |
+            (!std::ranges::equal(profileDns, adapterDns) ? 2U : 0U);
+        if (!probeStandby && mismatch) {
             return failed(11U, 0U, mismatch);
         }
         std::vector<std::string> facts;
@@ -315,7 +332,7 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
                     std::to_string(row.Metric) + ":" + std::to_string(row.Protocol));
             }
         }
-        for (const auto& server : observationPlan.dnsServers) {
+        for (const auto& server : adapterDns) {
             std::string identity = "dns:" + std::to_string(static_cast<unsigned>(server.family)) + ":";
             for (const auto byte : server.bytes) identity += std::to_string(byte) + ",";
             facts.push_back(std::move(identity));

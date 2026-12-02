@@ -52,6 +52,7 @@ enum class SpanPhase : std::uint64_t {
     WfpLayerItems, WfpFilterItems, WfpLayerEmptyPage, WfpLayerShortPage,
     WfpLayerFullPage, WfpFilterEmptyPage, WfpFilterShortPage,
     WfpFilterFullPage, WfpOwnedBlockCandidates,
+    ServiceProtectionPoll, LanDnsDiscovery,
 };
 
 using SpanClock = std::chrono::steady_clock;
@@ -67,6 +68,7 @@ struct RequestTrace {
     std::uint64_t correlationHigh{0U};
     std::uint64_t command{0U};
     SpanClock::time_point started{SpanClock::now()};
+    bool detail{true};
 };
 
 // Only canonical random request UUIDs are admitted, never arbitrary request text.
@@ -94,11 +96,27 @@ inline RequestTrace requestTrace(std::string_view uuid, std::uint64_t command,
 inline thread_local RequestTrace currentRequestTrace{};
 
 // A responsive caller starts before its transport creates the random request
-// UUID. Capture the first actual request on that worker, without sharing TLS
-// between threads or accepting request text into diagnostics.
+// UUID. Capture the first detailed request (or the first suppressed poll if
+// all requests are steady), without sharing TLS between threads.
 inline thread_local RequestTrace* requestTraceCapture = nullptr;
-// 0 unspecified, 1 optional Client API route capture, 2 first native proof.
+// 0 unspecified, 1 optional Client API route capture, 2 first native proof,
+// 3 restorative tunnel work.
+inline constexpr std::uint64_t RecoveryRequestPurpose = 3U;
 inline thread_local std::uint64_t currentRequestPurpose = 0U;
+inline thread_local auto currentRequestDeadline = (SpanClock::time_point::max)();
+class RequestDeadlineScope final {
+public:
+    explicit RequestDeadlineScope(const SpanClock::time_point deadline) noexcept
+        : previous_(currentRequestDeadline)
+    {
+        if (deadline < previous_) currentRequestDeadline = deadline;
+    }
+    ~RequestDeadlineScope() { currentRequestDeadline = previous_; }
+    RequestDeadlineScope(const RequestDeadlineScope&) = delete;
+    RequestDeadlineScope& operator=(const RequestDeadlineScope&) = delete;
+private:
+    SpanClock::time_point previous_;
+};
 class RequestPurposeScope final {
 public:
     explicit RequestPurposeScope(const std::uint64_t purpose) noexcept
@@ -119,10 +137,13 @@ public:
 private:
     RequestTrace* previous_;
 };
-inline void captureRequestTrace(const RequestTrace& trace) noexcept
+inline void captureRequestTrace(const RequestTrace& trace, bool detail = true) noexcept
 {
-    if (requestTraceCapture && requestTraceCapture->correlation == 0U &&
-        requestTraceCapture->correlationHigh == 0U) *requestTraceCapture = trace;
+    if (requestTraceCapture && ((!requestTraceCapture->correlation && !requestTraceCapture->correlationHigh) ||
+            (!requestTraceCapture->detail && detail))) {
+        *requestTraceCapture = trace;
+        requestTraceCapture->detail = detail;
+    }
 }
 
 class RequestTraceScope final {

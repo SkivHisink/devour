@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxOpenVpnRuntime.h"
+#include "agent/linux/LinuxOpenVpnLogReadiness.h"
 
 #include <algorithm>
 #include <array>
@@ -101,8 +102,8 @@ public:
         ++startCalls;
         sawPolicy = configuration.arguments ==
                 std::vector<std::string>{"--config", "/proc/self/fd/3"} &&
-            configuration.readyLogMarkers ==
-                std::vector<std::string>{"Initialization Sequence Completed"} &&
+            configuration.readyLogMarkers.empty() &&
+            configuration.readyLogFormat == LinuxUserspaceReadyLogFormat::OpenVpnMachineReadable &&
             configuration.readyImpliesAuthenticated;
         rendered.assign(
             secretConfiguration.bytes().begin(),
@@ -303,6 +304,8 @@ void lifecycleIsHostProtectedAndAuthenticated()
                 std::string::npos &&
             fixture.process->rendered.find("script-security 0\n") !=
                 std::string::npos &&
+            fixture.process->rendered.find("machine-readable-output\n") !=
+                std::string::npos &&
             fixture.process->rendered.find("dev-node") ==
                 std::string::npos &&
             fixture.process->rendered.find("route 203.0.113.19") ==
@@ -333,6 +336,32 @@ void lifecycleIsHostProtectedAndAuthenticated()
     expect(fixture.runtime.releaseProtection().succeeded() &&
                fixture.guard->removeCalls == 1 && fixture.journal->clearCalls == 1,
            "Linux OpenVPN explicit release did not reclaim retained protection");
+}
+
+void readinessRequiresAnExactCompleteEngineRecord()
+{
+    LinuxOpenVpnLogReadiness readiness;
+    constexpr std::string_view ready = "1786200000.000123 1 Initialization Sequence Completed";
+    for (const auto line : {
+             "1786200000.000123 1 VERIFY OK: depth=0, CN=Initialization Sequence Completed\n",
+             "1786200000.000123 1 Initialization Sequence Completed With Errors\n",
+             "1786200000.000123 1 Initialization Sequence Completed \n",
+             "1786200000.000123 2 Initialization Sequence Completed\n",
+             "1786200000.123 1 Initialization Sequence Completed\n",
+             "Initialization Sequence Completed\n"}) {
+        readiness.consumeChunk(line);
+        expect(!readiness.ready(), "non-readiness log record satisfied OpenVPN readiness");
+    }
+    readiness.consumeChunk(std::string(4096U, 'x'));
+    readiness.consumeChunk(ready);
+    readiness.consumeChunk("\n");
+    expect(!readiness.ready(), "overlong log record was reparsed as a valid suffix");
+
+    readiness.consumeChunk(ready.substr(0U, 31U));
+    readiness.consumeChunk(ready.substr(31U));
+    expect(!readiness.ready(), "unterminated log record satisfied OpenVPN readiness");
+    readiness.consumeChunk("\n");
+    expect(readiness.ready(), "exact OpenVPN record split across reads was rejected");
 }
 
 void tcpAndOwnedUnderlayAreBound()
@@ -366,6 +395,7 @@ int main()
         expect(
             isValidLinuxOpenVpnRuntimeConfiguration(runtimeConfiguration()),
             "valid Linux OpenVPN runtime configuration rejected");
+        readinessRequiresAnExactCompleteEngineRecord();
         lifecycleIsHostProtectedAndAuthenticated();
         tcpAndOwnedUnderlayAreBound();
     } catch (const std::exception& error) {

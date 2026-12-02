@@ -24,9 +24,6 @@ class SelfHostedInstallerController final : public QObject {
     Q_PROPERTY(bool remoteMayHaveChanged READ remoteMayHaveChanged NOTIFY changed)
     Q_PROPERTY(bool succeeded READ succeeded NOTIFY changed)
     Q_PROPERTY(int importedKeys READ importedKeys NOTIFY changed)
-    Q_PROPERTY(bool preparedWireGuardMode READ preparedWireGuardMode NOTIFY changed)
-    Q_PROPERTY(QString publicServerMetadata READ publicServerMetadata NOTIFY changed)
-    Q_PROPERTY(QString prerequisite READ prerequisite NOTIFY changed)
 public:
     explicit SelfHostedInstallerController(KeyPoolController& pool,
         SelfHostedRemoteFactory factory = {}, QObject* parent = nullptr);
@@ -40,14 +37,9 @@ public:
     bool remoteMayHaveChanged() const noexcept { return remoteMayHaveChanged_; }
     bool succeeded() const noexcept { return succeeded_; }
     int importedKeys() const noexcept { return importedKeys_; }
-    bool preparedWireGuardMode() const noexcept { return preparedWireGuardMode_; }
-    QString publicServerMetadata() const { return publicServerMetadata_; }
-    QString prerequisite() const { return prerequisite_; }
     Q_INVOKABLE bool start(const QString& ip, int sshPort, const QString& login,
         QString password, const QString& domain, bool vless, bool shadowsocks,
         bool vmess, bool trojan);
-    Q_INVOKABLE bool startPreparedWireGuard(const QString& ip, int sshPort,
-        const QString& login, QString password, bool enableDefaultIsolation);
     Q_INVOKABLE void confirmHostKey(bool accepted);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();
@@ -57,9 +49,6 @@ private:
     struct Work;
     void publishStage(const QString& stage);
     void finish(const std::shared_ptr<Work>& work);
-    bool startInternal(const QString& ip, int sshPort, const QString& login,
-        QString password, const QString& domain, bool vless, bool shadowsocks,
-        bool vmess, bool trojan, client::SelfHostedInstallMode mode, bool enableDefaultIsolation);
     KeyPoolController& pool_;
     SelfHostedRemoteFactory factory_;
     std::shared_ptr<Work> work_;
@@ -69,9 +58,6 @@ private:
     bool remoteMayHaveChanged_{false};
     bool succeeded_{false};
     int importedKeys_{0};
-    bool preparedWireGuardMode_{false};
-    QString publicServerMetadata_;
-    QString prerequisite_;
     QString fingerprint_;
     QString target_;
     QString stage_;

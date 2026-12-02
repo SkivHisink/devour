@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.5.0
+    VERSION 0.6.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -600,13 +600,13 @@ set(
     DEVOUR_LINUX_HYSTERIA_EXECUTABLE
     ""
     CACHE FILEPATH
-    "Pinned RHY2L002 Linux source-built Hysteria candidate"
+    "Pinned RHY2L004 Linux source-built Hysteria candidate"
 )
 set(
     DEVOUR_LINUX_HYSTERIA_MANIFEST
     ""
     CACHE FILEPATH
-    "Manifest emitted beside the RHY2L002 Hysteria candidate"
+    "Manifest emitted beside the RHY2L004 Hysteria candidate"
 )
 set(DEVOUR_LINUX_HYSTERIA_CONFIGURED 0)
 if((DEVOUR_LINUX_HYSTERIA_EXECUTABLE STREQUAL "" AND
@@ -614,7 +614,7 @@ if((DEVOUR_LINUX_HYSTERIA_EXECUTABLE STREQUAL "" AND
    (NOT DEVOUR_LINUX_HYSTERIA_EXECUTABLE STREQUAL "" AND
     DEVOUR_LINUX_HYSTERIA_MANIFEST STREQUAL ""))
     message(FATAL_ERROR
-        "Linux Hysteria executable and RHY2L002 manifest must be supplied together")
+        "Linux Hysteria executable and RHY2L004 manifest must be supplied together")
 endif()
 if(NOT DEVOUR_LINUX_HYSTERIA_EXECUTABLE STREQUAL "")
     if(NOT EXISTS "${DEVOUR_LINUX_HYSTERIA_MANIFEST}" OR
@@ -628,183 +628,33 @@ if(NOT DEVOUR_LINUX_HYSTERIA_EXECUTABLE STREQUAL "")
     if(NOT _devour_linux_hysteria_error STREQUAL "NOTFOUND")
         message(FATAL_ERROR "Invalid Linux Hysteria contract: ${_devour_linux_hysteria_error}")
     endif()
-    if(_devour_linux_hysteria_contract STREQUAL "RHY2L003")
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-           NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-            message(FATAL_ERROR "RHY2L003 has reviewed Linux AMD64 receipts only")
-        endif()
-        include(cmake/LinuxEngineReceipts.cmake)
-        devour_validate_linux_hysteria_reviewed_bundle(
-            "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}"
-            "${DEVOUR_LINUX_HYSTERIA_MANIFEST}" reviewed_hy2)
-        set(hy2_linux_expected_sha256 "${reviewed_hy2_EXPECTED_SHA256}")
-        set(hy2_linux_expected_bytes "${reviewed_hy2_EXPECTED_BYTES}")
-        set(DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE "${reviewed_hy2_SOURCE_ARCHIVE}")
-        set(DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH "${reviewed_hy2_DEPENDENCY_PATCH}")
-        set(DEVOUR_LINUX_HYSTERIA_LICENSE "${reviewed_hy2_LICENSE}")
-        set(DEVOUR_LINUX_HYSTERIA_PROVENANCE_FILES "${reviewed_hy2_PROVENANCE_FILES}")
-        set(DEVOUR_LINUX_HYSTERIA_CONFIGURED 1)
-    else()
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "The RHY2L002 candidate is Linux-only")
-        endif()
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-            set(hy2_linux_expected_architecture "amd64")
-            set(hy2_linux_expected_bytes
-                "${DEVOUR_HYSTERIA_LINUX_AMD64_BYTES}")
-            set(hy2_linux_expected_sha256
-                "${DEVOUR_HYSTERIA_LINUX_AMD64_SHA256}")
-            set(hy2_linux_expected_machine "3e00")
-        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-            set(hy2_linux_expected_architecture "arm64")
-            set(hy2_linux_expected_bytes
-                "${DEVOUR_HYSTERIA_LINUX_ARM64_BYTES}")
-            set(hy2_linux_expected_sha256
-                "${DEVOUR_HYSTERIA_LINUX_ARM64_SHA256}")
-            set(hy2_linux_expected_machine "b700")
-        else()
-            message(FATAL_ERROR
-                "RHY2L002 has no pinned artifact for ${CMAKE_SYSTEM_PROCESSOR}")
-        endif()
-        foreach(candidate_file IN ITEMS
-                DEVOUR_LINUX_HYSTERIA_EXECUTABLE
-                DEVOUR_LINUX_HYSTERIA_MANIFEST)
-            if(NOT EXISTS "${${candidate_file}}" OR
-               IS_DIRECTORY "${${candidate_file}}")
-                message(FATAL_ERROR
-                    "${candidate_file} is not a file: '${${candidate_file}}'")
-            endif()
-        endforeach()
-        get_filename_component(hy2_linux_candidate_name
-            "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}" NAME)
-        get_filename_component(hy2_linux_manifest_name
-            "${DEVOUR_LINUX_HYSTERIA_MANIFEST}" NAME)
-        get_filename_component(hy2_linux_candidate_directory
-            "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}" DIRECTORY)
-        if(NOT hy2_linux_candidate_name STREQUAL "hysteria" OR
-           NOT hy2_linux_manifest_name STREQUAL "hysteria.manifest.json")
-            message(FATAL_ERROR
-                "RHY2L002 candidate must use exact executable/manifest names")
-        endif()
-        set(DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE
-            "${hy2_linux_candidate_directory}/${DEVOUR_HYSTERIA_SOURCE_ARCHIVE}")
-        set(DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH
-            "${hy2_linux_candidate_directory}/${DEVOUR_HYSTERIA_DEPENDENCY_PATCH}")
-        set(DEVOUR_LINUX_HYSTERIA_LICENSE
-            "${hy2_linux_candidate_directory}/hysteria-license.md")
-        foreach(bundle_file IN ITEMS
-                DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE
-                DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH
-                DEVOUR_LINUX_HYSTERIA_LICENSE)
-            if(NOT EXISTS "${${bundle_file}}" OR
-               IS_DIRECTORY "${${bundle_file}}")
-                message(FATAL_ERROR
-                    "RHY2L002 bundle is missing '${${bundle_file}}'")
-            endif()
-        endforeach()
-        file(READ "${DEVOUR_LINUX_HYSTERIA_MANIFEST}"
-            hy2_linux_manifest_json)
-        foreach(candidate_field IN ITEMS
-                contract version tag sourceRepository sourceCommit sourceTree
-                sourceArchive sourceArchiveBytes sourceArchiveSha256
-                dependencyPatch dependencyPatchBytes dependencyPatchSha256
-                dependencyCompressVersion goVersion goImage goImageSha256
-                goOpenPgpLinked signature platform architecture executable
-                executableBytes executableSha256 license
-                licenseFile licenseBytes licenseSha256 configTransport
-                processContainment routingPolicy acceptance)
-            string(JSON hy2_linux_${candidate_field}
-                ERROR_VARIABLE hy2_linux_${candidate_field}_error
-                GET "${hy2_linux_manifest_json}" "${candidate_field}")
-            if(NOT hy2_linux_${candidate_field}_error STREQUAL "NOTFOUND")
-                message(FATAL_ERROR
-                    "Invalid RHY2L002 field '${candidate_field}': ${hy2_linux_${candidate_field}_error}")
-            endif()
-        endforeach()
-        if(NOT hy2_linux_contract STREQUAL "RHY2L002" OR
-           NOT hy2_linux_version STREQUAL DEVOUR_HYSTERIA_VERSION OR
-           NOT hy2_linux_tag STREQUAL DEVOUR_HYSTERIA_TAG OR
-           NOT hy2_linux_sourceRepository STREQUAL DEVOUR_HYSTERIA_REPOSITORY OR
-           NOT hy2_linux_sourceCommit STREQUAL DEVOUR_HYSTERIA_COMMIT OR
-           NOT hy2_linux_sourceTree STREQUAL DEVOUR_HYSTERIA_TREE OR
-           NOT hy2_linux_sourceArchive STREQUAL DEVOUR_HYSTERIA_SOURCE_ARCHIVE OR
-           NOT hy2_linux_sourceArchiveBytes EQUAL
-               DEVOUR_HYSTERIA_SOURCE_ARCHIVE_BYTES OR
-           NOT hy2_linux_sourceArchiveSha256 STREQUAL
-               DEVOUR_HYSTERIA_SOURCE_ARCHIVE_SHA256 OR
-           NOT hy2_linux_dependencyPatch STREQUAL
-               DEVOUR_HYSTERIA_DEPENDENCY_PATCH OR
-           NOT hy2_linux_dependencyPatchBytes EQUAL
-               DEVOUR_HYSTERIA_DEPENDENCY_PATCH_BYTES OR
-           NOT hy2_linux_dependencyPatchSha256 STREQUAL
-               DEVOUR_HYSTERIA_DEPENDENCY_PATCH_SHA256 OR
-           NOT hy2_linux_dependencyCompressVersion STREQUAL
-               DEVOUR_HYSTERIA_COMPRESS_VERSION OR
-           NOT hy2_linux_goVersion STREQUAL "go${DEVOUR_HYSTERIA_GO_VERSION}" OR
-           NOT hy2_linux_goImage STREQUAL DEVOUR_HYSTERIA_GO_IMAGE OR
-           NOT hy2_linux_goImageSha256 STREQUAL
-               DEVOUR_HYSTERIA_GO_IMAGE_SHA256 OR
-           hy2_linux_goOpenPgpLinked OR
-           NOT hy2_linux_signature STREQUAL
-               "SOURCE_OVERLAY_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD" OR
-           NOT hy2_linux_platform STREQUAL "linux" OR
-           NOT hy2_linux_architecture STREQUAL hy2_linux_expected_architecture OR
-           NOT hy2_linux_executable STREQUAL "hysteria" OR
-           NOT hy2_linux_executableBytes EQUAL hy2_linux_expected_bytes OR
-           NOT hy2_linux_executableSha256 STREQUAL hy2_linux_expected_sha256 OR
-           NOT hy2_linux_license STREQUAL "MIT" OR
-           NOT hy2_linux_licenseFile STREQUAL "hysteria-license.md" OR
-           NOT hy2_linux_licenseSha256 STREQUAL DEVOUR_HYSTERIA_LICENSE_SHA256 OR
-           NOT hy2_linux_configTransport STREQUAL "SEALED_MEMFD_PROC_FD_3" OR
-           NOT hy2_linux_processContainment STREQUAL
-                "SYSTEMD_CONTROL_GROUP_PDEATHSIG_PROCESS_GROUP" OR
-           NOT hy2_linux_routingPolicy STREQUAL
-               "MARKED_SOCKET_NETLINK_RESOLVED_NFTABLES" OR
-           NOT hy2_linux_acceptance STREQUAL
-               "ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED")
-            message(FATAL_ERROR
-                "RHY2L002 manifest does not match pinned Linux Hysteria")
-        endif()
-        file(SIZE "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}"
-            hy2_linux_actual_bytes)
-        file(SHA256 "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}"
-            hy2_linux_actual_sha256)
-        file(SIZE "${DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE}"
-            hy2_linux_source_actual_bytes)
-        file(SHA256 "${DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE}"
-            hy2_linux_source_actual_sha256)
-        file(SIZE "${DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH}"
-            hy2_linux_patch_actual_bytes)
-        file(SHA256 "${DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH}"
-            hy2_linux_patch_actual_sha256)
-        file(SIZE "${DEVOUR_LINUX_HYSTERIA_LICENSE}"
-            hy2_linux_license_actual_bytes)
-        file(SHA256 "${DEVOUR_LINUX_HYSTERIA_LICENSE}"
-            hy2_linux_license_actual_sha256)
-        file(READ "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}"
-            hy2_linux_elf_header LIMIT 20 HEX)
-        string(SUBSTRING "${hy2_linux_elf_header}" 0 12
-            hy2_linux_elf_identity)
-        string(SUBSTRING "${hy2_linux_elf_header}" 36 4
-            hy2_linux_elf_machine)
-        if(NOT hy2_linux_executableBytes EQUAL hy2_linux_actual_bytes OR
-           NOT hy2_linux_executableSha256 STREQUAL hy2_linux_actual_sha256 OR
-           NOT hy2_linux_sourceArchiveBytes EQUAL hy2_linux_source_actual_bytes OR
-           NOT hy2_linux_sourceArchiveSha256 STREQUAL
-               hy2_linux_source_actual_sha256 OR
-           NOT hy2_linux_dependencyPatchBytes EQUAL hy2_linux_patch_actual_bytes OR
-           NOT hy2_linux_dependencyPatchSha256 STREQUAL
-               hy2_linux_patch_actual_sha256 OR
-           NOT hy2_linux_licenseBytes EQUAL hy2_linux_license_actual_bytes OR
-           NOT hy2_linux_licenseBytes EQUAL DEVOUR_HYSTERIA_LICENSE_BYTES OR
-           NOT hy2_linux_licenseSha256 STREQUAL hy2_linux_license_actual_sha256 OR
-           NOT hy2_linux_elf_identity STREQUAL "7f454c460201" OR
-           NOT hy2_linux_elf_machine STREQUAL hy2_linux_expected_machine)
-            message(FATAL_ERROR
-                "RHY2L002 executable, source, patch, or ELF identity failed exact verification")
-        endif()
-        set(DEVOUR_LINUX_HYSTERIA_CONFIGURED 1)
+    # RHY2L002 validated its historical dependency patch against
+    # DEVOUR_HYSTERIA_DEPENDENCY_PATCH_SHA256. Both it and RHY2L003 predate
+    # agent-owned Linux routing and remain historical engine inputs.
+    if(NOT _devour_linux_hysteria_contract STREQUAL "RHY2L004")
+        message(FATAL_ERROR "Linux Hysteria requires an RHY2L004 bundle with agent-owned routing")
     endif()
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The RHY2L004 candidate is Linux-only")
+    endif()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        set(hy2_linux_expected_architecture "amd64")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        set(hy2_linux_expected_architecture "arm64")
+    else()
+        message(FATAL_ERROR "RHY2L004 has no pinned artifact for ${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    include(cmake/LinuxEngineReceipts.cmake)
+    devour_validate_linux_hysteria_reviewed_bundle(
+        "${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}"
+        "${DEVOUR_LINUX_HYSTERIA_MANIFEST}" reviewed_hy2 "${hy2_linux_expected_architecture}")
+    set(hy2_linux_expected_sha256 "${reviewed_hy2_EXPECTED_SHA256}")
+    set(hy2_linux_expected_bytes "${reviewed_hy2_EXPECTED_BYTES}")
+    set(DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE "${reviewed_hy2_SOURCE_ARCHIVE}")
+    set(DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH "${reviewed_hy2_DEPENDENCY_PATCH}")
+    set(DEVOUR_LINUX_HYSTERIA_LICENSE "${reviewed_hy2_LICENSE}")
+    set(DEVOUR_LINUX_HYSTERIA_PROVENANCE_FILES "${reviewed_hy2_PROVENANCE_FILES}")
+    set(DEVOUR_LINUX_HYSTERIA_CONFIGURED 1)
 endif()
 
 set(
@@ -879,7 +729,8 @@ if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "")
             goExecutableSha256 goModBytes goModSha256 goSumBytes goSumSha256
             dependencyGrpcVersion dependencyCryptoVersion
             dependencyNetVersion dependencyTextVersion
-            goOpenPgpLinked signature platform architecture
+            dependencyAmneziawgGoVersion amneziawgGoSourceTreeDigest amneziawgGoSourceTreeFiles
+            goOpenPgpLinked reproducibilityVerified signature platform architecture
             executable executableBytes
             executableSha256 authenticode wintunVersion wintun wintunBytes
             wintunSha256 wintunSignerThumbprint license licenseFile
@@ -894,40 +745,12 @@ if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "")
                 "Invalid RXRY0004 field '${candidate_field}': ${xray_candidate_${candidate_field}_error}")
         endif()
     endforeach()
-    # RXRY0004 currently has a single owner build receipt. The previous
-    # RXRY0003 reproducibility/symbol audit does not cover this new source.
-    if(NOT DEVOUR_WINDOWS_OWNER_SINGLE_ENGINE_BUILD)
-        message(FATAL_ERROR "Xray single owner build requires explicit DEVOUR_WINDOWS_OWNER_SINGLE_ENGINE_BUILD=ON")
-    endif()
-    string(JSON xray_openpgp_type TYPE "${xray_candidate_manifest_json}" goOpenPgpLinked)
-    if(NOT xray_openpgp_type STREQUAL "NULL")
-        message(FATAL_ERROR "Xray owner build must declare JSON null goOpenPgpLinked")
-    endif()
-    foreach(evidence IN ITEMS ownerBuildCount reproducibilityVerified symbolAudit ownerCpuLimitMax2 buildPriority buildParallelism goBuildCache goArchive goArchiveBytes goArchiveSha256)
-        string(JSON xray_evidence_${evidence} ERROR_VARIABLE xray_evidence_error GET "${xray_candidate_manifest_json}" "${evidence}")
-        if(NOT xray_evidence_error STREQUAL "NOTFOUND")
-            message(FATAL_ERROR "Xray owner build is missing ${evidence}")
+    foreach(evidence IN ITEMS goOpenPgpLinked reproducibilityVerified)
+        string(JSON xray_evidence_type TYPE "${xray_candidate_manifest_json}" ${evidence})
+        if(NOT xray_evidence_type STREQUAL "BOOLEAN")
+            message(FATAL_ERROR "RXRY0004 field '${evidence}' must be boolean")
         endif()
     endforeach()
-    foreach(number_field IN ITEMS ownerBuildCount buildParallelism goArchiveBytes)
-        string(JSON xray_${number_field}_type TYPE "${xray_candidate_manifest_json}" "${number_field}")
-        if(NOT xray_${number_field}_type STREQUAL "NUMBER")
-            message(FATAL_ERROR "Xray owner build ${number_field} must be numeric")
-        endif()
-    endforeach()
-    string(JSON xray_repro_type TYPE "${xray_candidate_manifest_json}" reproducibilityVerified)
-    string(JSON xray_cpu_type TYPE "${xray_candidate_manifest_json}" ownerCpuLimitMax2)
-    if(NOT xray_evidence_ownerBuildCount STREQUAL "1" OR NOT xray_evidence_buildParallelism STREQUAL "1" OR
-       NOT xray_repro_type STREQUAL "BOOLEAN" OR xray_evidence_reproducibilityVerified OR
-       NOT xray_cpu_type STREQUAL "BOOLEAN" OR NOT xray_evidence_ownerCpuLimitMax2 OR
-       NOT xray_evidence_symbolAudit STREQUAL "NOT_RUN_OWNER_CPU_LIMIT" OR
-       NOT xray_evidence_buildPriority STREQUAL "Idle" OR
-       NOT xray_evidence_goBuildCache STREQUAL "REUSED_EXISTING_CACHE_NOT_CLEANED" OR
-       NOT xray_evidence_goArchive STREQUAL DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE OR
-       NOT xray_evidence_goArchiveBytes STREQUAL DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE_BYTES OR
-       NOT xray_evidence_goArchiveSha256 STREQUAL DEVOUR_AMNEZIAWG_WINDOWS_GO_SHA256)
-        message(FATAL_ERROR "Xray owner build evidence is invalid")
-    endif()
     if(NOT xray_candidate_contract STREQUAL "RXRY0004" OR
        NOT xray_candidate_version STREQUAL DEVOUR_XRAY_VERSION OR
        NOT xray_candidate_tag STREQUAL DEVOUR_XRAY_TAG OR
@@ -963,16 +786,18 @@ if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "")
            DEVOUR_XRAY_WINDOWS_NET_VERSION OR
        NOT xray_candidate_dependencyTextVersion STREQUAL
            DEVOUR_XRAY_WINDOWS_TEXT_VERSION OR
-       xray_candidate_goOpenPgpLinked OR
-        NOT xray_candidate_signature STREQUAL
-            "VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_SINGLE_OWNER_BUILD" OR
+       NOT xray_candidate_dependencyAmneziawgGoVersion STREQUAL DEVOUR_XRAY_WINDOWS_AMNEZIAWG_GO_VERSION OR
+       NOT xray_candidate_amneziawgGoSourceTreeDigest STREQUAL DEVOUR_XRAY_WINDOWS_AMNEZIAWG_GO_TREE_DIGEST OR
+       NOT xray_candidate_amneziawgGoSourceTreeFiles EQUAL DEVOUR_XRAY_WINDOWS_AMNEZIAWG_GO_TREE_FILES OR
+       xray_candidate_goOpenPgpLinked OR NOT xray_candidate_reproducibilityVerified OR
+       NOT xray_candidate_signature STREQUAL
+           "VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD" OR
        NOT xray_candidate_platform STREQUAL "windows" OR
        NOT xray_candidate_architecture STREQUAL "amd64" OR
        NOT xray_candidate_executable STREQUAL "xray.exe" OR
        NOT xray_candidate_executableSha256 STREQUAL
            DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 OR
-        NOT xray_candidate_authenticode STREQUAL
-            "NOT_SIGNED_SINGLE_OWNER_SOURCE_BUILD" OR
+       NOT xray_candidate_authenticode STREQUAL "NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD" OR
        NOT xray_candidate_wintunVersion STREQUAL
            DEVOUR_AMNEZIAWG_WINDOWS_WINTUN_VERSION OR
        NOT xray_candidate_wintun STREQUAL "wintun.dll" OR
@@ -3078,11 +2903,9 @@ endif()
 # 0.4.7 + 0.1.0 -> 4070100; grows with both the core and Android UI version.
 math(EXPR DEVOUR_ANDROID_VERSION_CODE
     "(${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}) * 10000 + ${CMAKE_MATCH_1} * 1000 + ${CMAKE_MATCH_2} * 100 + ${CMAKE_MATCH_3}")
-if(ANDROID)
-    set(DEVOUR_DISPLAY_VERSION "${PROJECT_VERSION}-android-${DEVOUR_ANDROID_UI_VERSION}")
-else()
-    set(DEVOUR_DISPLAY_VERSION "${PROJECT_VERSION}")
-endif()
+# One version name on every platform. DEVOUR_ANDROID_UI_VERSION only feeds the
+# versionCode, so an interface-only Android rebuild still upgrades in place.
+set(DEVOUR_DISPLAY_VERSION "${PROJECT_VERSION}")
 configure_file(
     app/ApplicationVersion.h.in
     "${CMAKE_CURRENT_BINARY_DIR}/generated/app/ApplicationVersion.h"
@@ -3393,6 +3216,7 @@ add_library(
         src/profile/CatalogTrust.cpp
         src/profile/ManifestCache.cpp
         src/profile/ManifestParser.cpp
+        src/profile/ServerDescription.cpp
         src/profile/ManifestTrust.cpp
         src/profile/ManifestVersionAtomicStore.cpp
         src/profile/ManifestVersionRecordCodec.cpp
@@ -3417,10 +3241,17 @@ foreach(_devour_geodata_line IN LISTS _devour_geodata_sums)
 endforeach()
 
 if(WIN32)
+    file(SHA256 "${DEVOUR_GEODATA_DIR}/geoip.dat" _devour_geoip_sha256)
+    file(SHA256 "${DEVOUR_GEODATA_DIR}/geosite.dat" _devour_geosite_sha256)
+    target_compile_definitions(devour_core PRIVATE
+        DEVOUR_GEOIP_SHA256="${_devour_geoip_sha256}" DEVOUR_GEOSITE_SHA256="${_devour_geosite_sha256}")
     target_sources(
         devour_core
         PRIVATE
             src/agent/windows/WindowsNamedPipeAgent.cpp
+            src/agent/windows/WindowsTrafficJournalEtw.cpp
+            src/agent/windows/WindowsTrafficJournalObserver.cpp
+            src/agent/windows/WindowsTrafficJournalProcessor.cpp
             src/agent/windows/WindowsClientRuntimeTrust.cpp src/agent/windows/WindowsClientRuntimeTrust.h
             src/agent/windows/WindowsHysteria2Runtime.cpp
             src/agent/windows/WindowsHysteria2Runtime.h
@@ -3497,11 +3328,16 @@ if(WIN32)
             src/agent/windows/WindowsWireGuardIpHelperApi.cpp
             src/agent/windows/WindowsWireGuardNetworkJournal.cpp
             src/agent/windows/WindowsWireGuardWfpLeakGuard.cpp
+            src/agent/windows/WindowsSplitApplicationIdentity.cpp
             src/agent/windows/WindowsWireGuardNtAdapter.cpp
             src/agent/windows/WindowsWireGuardNetworkPolicy.cpp
+            src/agent/windows/WindowsWireGuardRoutingRules.cpp
             src/agent/windows/WindowsInverseDns.cpp
             src/agent/windows/WindowsInverseDns.h
             src/agent/windows/WindowsInverseDnsNative.cpp
+            src/agent/windows/WindowsLanDns.cpp
+            src/agent/windows/WindowsNativeDnsSupervisor.cpp
+            src/agent/windows/WindowsProfileDnsPolicy.cpp
             src/agent/windows/WindowsInversePolicyService.cpp
             src/agent/windows/WindowsXrayRoutingSnapshot.cpp
             src/agent/windows/WindowsApplicationDns.cpp
@@ -3526,7 +3362,13 @@ if(WIN32)
     )
 endif()
 if(WIN32)
-    target_link_libraries(devour_core PRIVATE netapi32 secur32 setupapi cfgmgr32 ole32 oleaut32 shell32 uuid wintrust crypt32)
+    target_link_libraries(devour_core PRIVATE netapi32 secur32 setupapi cfgmgr32 ole32 oleaut32 shell32 uuid wintrust crypt32 ws2_32)
+endif()
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(devour_core PRIVATE
+        src/agent/linux/LinuxTrafficJournalDecode.cpp
+        src/agent/linux/LinuxTrafficJournalObserver.cpp
+        src/agent/linux/LinuxTrafficJournalProcessor.cpp)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(
@@ -3538,12 +3380,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/agent/linux/LinuxRootSealedRecordStore.h
             src/agent/linux/LinuxNftablesLeakGuardApi.cpp
             src/agent/linux/LinuxNftablesLeakGuardApi.h
+            src/agent/linux/LinuxNftGuardRetirement.h
             src/agent/linux/LinuxAmneziaWireGuardDeviceApi.cpp
             src/agent/linux/LinuxAmneziaWireGuardDeviceApi.h
             src/agent/linux/LinuxUserspaceProcessApi.cpp
             src/agent/linux/LinuxUserspaceProcessApi.h
             src/agent/linux/LinuxTunnelInterfaceApi.cpp
             src/agent/linux/LinuxTunnelInterfaceApi.h
+            src/agent/linux/LinuxTrafficJournalNative.cpp
             src/agent/linux/LinuxUserspaceNftablesLeakGuardApi.cpp
             src/agent/linux/LinuxUserspaceNftablesLeakGuardApi.h
             src/agent/linux/LinuxRouteNetlinkApi.cpp
@@ -3978,14 +3822,18 @@ if(DEVOUR_BUILD_GUI OR DEVOUR_BUILD_CLIENT_RUNTIME)
                 src/agent/linux/QtLinuxPolkitAuthorityTransport.cpp
                 src/agent/linux/QtLinuxPrivilegedAgentHost.cpp
                 src/agent/linux/QtLinuxPrivilegedAgentHost.h
-                src/agent/linux/QtLinuxResolvedDnsApi.cpp
-                src/agent/linux/QtLinuxResolvedDnsApi.h
                 src/agent/linux/QtLinuxResolvedHostnameApi.cpp
                 src/agent/linux/QtLinuxResolvedHostnameApi.h
                 src/agent/linux/QtLinuxTunnelRouteApi.cpp
                 src/agent/linux/QtLinuxTunnelRouteApi.h
                 src/agent/linux/QtLinuxSystemBusAgentTransport.cpp
         )
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # DNS publication verifies Linux tunnel-link ownership via netlink.
+            target_sources(devour_linux_system_bus_transport PRIVATE
+                src/agent/linux/QtLinuxResolvedDnsApi.cpp
+                src/agent/linux/QtLinuxResolvedDnsApi.h)
+        endif()
         target_include_directories(
             devour_linux_system_bus_transport
             PUBLIC
@@ -4015,6 +3863,10 @@ if(DEVOUR_BUILD_GUI OR DEVOUR_BUILD_CLIENT_RUNTIME)
         qt_add_executable(
             devour_linux_privileged_agent
             src/agent/linux/LinuxPrivilegedAgentMain.cpp
+            src/agent/linux/LinuxNetworkRestore.cpp
+            src/agent/linux/LinuxNetworkRestore.h
+            src/agent/linux/QtLinuxNetworkRestoreHost.cpp
+            src/agent/linux/QtLinuxNetworkRestoreHost.h
         )
         set_target_properties(
             devour_linux_privileged_agent
@@ -4414,9 +4266,7 @@ if(DEVOUR_BUILD_GUI)
     qt_add_resources(devour_application devour_self_hosted_installer
         PREFIX "/devour/self-hosted"
         BASE "${CMAKE_SOURCE_DIR}/resources/self-hosted"
-        FILES "${CMAKE_SOURCE_DIR}/resources/self-hosted/install-xray.py"
-              "${CMAKE_SOURCE_DIR}/resources/self-hosted/enable-wireguard-lan.py"
-              "${CMAKE_SOURCE_DIR}/resources/self-hosted/local-network-bundle.json.gz")
+        FILES "${CMAKE_SOURCE_DIR}/resources/self-hosted/install-xray.py")
 
     target_include_directories(
         devour_application
@@ -4473,6 +4323,8 @@ if(DEVOUR_BUILD_GUI)
         App.qml
         components/AppButton.qml
         components/AppComboBox.qml
+        components/AppMenu.qml
+        components/AppMenuItem.qml
         components/ApplicationSplitDraftPanel.qml
         components/InverseSplitDraftPanel.qml
         components/AppDialog.qml
@@ -5031,6 +4883,16 @@ if(DEVOUR_BUILD_GUI)
                 "${CMAKE_CURRENT_BINARY_DIR}/app.devour.client.Agent1.service"
                 @ONLY
             )
+            configure_file(
+                linux/systemd/devour-network-restore.service.in
+                "${CMAKE_CURRENT_BINARY_DIR}/devour-network-restore.service"
+                @ONLY
+            )
+            configure_file(
+                linux/dbus/app.devour.client.NetworkRestore1.service.in
+                "${CMAKE_CURRENT_BINARY_DIR}/app.devour.client.NetworkRestore1.service"
+                @ONLY
+            )
             install(
                 TARGETS devour_linux_privileged_agent
                 RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}"
@@ -5130,6 +4992,7 @@ if(DEVOUR_BUILD_GUI)
             install(
                 FILES
                     "${CMAKE_CURRENT_BINARY_DIR}/devour-vpn-agent.service"
+                    "${CMAKE_CURRENT_BINARY_DIR}/devour-network-restore.service"
                 # systemd only reads <prefix>/lib/systemd/system; GNUInstallDirs'
                 # multiarch LIBDIR (lib/x86_64-linux-gnu on a fresh Debian/Ubuntu
                 # configure) would hide the unit from systemctl and the postinst.
@@ -5145,6 +5008,7 @@ if(DEVOUR_BUILD_GUI)
             install(
                 FILES
                     "${CMAKE_CURRENT_BINARY_DIR}/app.devour.client.Agent1.service"
+                    "${CMAKE_CURRENT_BINARY_DIR}/app.devour.client.NetworkRestore1.service"
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/system-services"
                 COMPONENT Runtime
             )
@@ -5315,11 +5179,13 @@ if(DEVOUR_BUILD_GUI)
                 "libxcb-image0, libxcb-keysyms1, libxcb-randr0, "
                 "libxcb-render0, libxcb-render-util0, libxcb-shape0, "
                 "libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libxcb-xkb1, "
-                "libxkbcommon0, libxkbcommon-x11-0, nftables, polkitd | policykit-1, "
+                "libxkbcommon0, libxkbcommon-x11-0, iproute2, nftables, polkitd | policykit-1, "
                 "gnome-keyring | keepassxc, "
                 "systemd, systemd-resolved | systemd (<< 250)")
+            configure_file(packaging/linux/deb/postinst "${CMAKE_CURRENT_BINARY_DIR}/deb/postinst" @ONLY)
             set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
-                "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/deb/postinst"
+                "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/deb/preinst"
+                "${CMAKE_CURRENT_BINARY_DIR}/deb/postinst"
                 "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/deb/prerm"
                 "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/deb/postrm")
             set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
@@ -5391,6 +5257,14 @@ if(DEVOUR_BUILD_TESTS)
     devour_enable_warnings(devour_windows_client_user_contract_tests)
     add_test(NAME windows-client-user-contract COMMAND devour_windows_client_user_contract_tests)
     if(WIN32)
+        add_executable(devour_windows_gui_process_hardening_tests
+            tests/unit/WindowsGuiProcessHardeningTests.cpp app/WindowsGuiProcessHardening.cpp)
+        target_include_directories(devour_windows_gui_process_hardening_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(devour_windows_gui_process_hardening_tests PRIVATE advapi32)
+        target_compile_features(devour_windows_gui_process_hardening_tests PRIVATE cxx_std_20)
+        set_target_properties(devour_windows_gui_process_hardening_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+        devour_enable_warnings(devour_windows_gui_process_hardening_tests)
+        add_test(NAME windows-gui-process-hardening COMMAND devour_windows_gui_process_hardening_tests)
         add_library(devour_msi_guard_fixture SHARED packaging/windows/DevourMsiGuard.cpp)
         target_compile_definitions(devour_msi_guard_fixture PRIVATE DEVOUR_MSI_GUARD_TEST=1)
         target_link_libraries(devour_msi_guard_fixture PRIVATE msi shell32 ole32 advapi32 bcrypt userenv wtsapi32 nlohmann_json::nlohmann_json)
@@ -5563,8 +5437,19 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-service-recovery-0423 COMMAND powershell.exe -NoProfile -File
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsServiceRecovery0423Tests.ps1"
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
-        add_test(NAME windows-individual-user-evidence COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsIndividualUserEvidenceTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+        # The installer PowerShell fixtures import the pinned helper DLL. A core
+        # (GUI-less) build has no other consumer of it, so build it for the tests.
+        if(TARGET devour_installer_native AND NOT TARGET devour_test_installer_native)
+            add_custom_target(devour_test_installer_native ALL)
+            add_dependencies(devour_test_installer_native devour_installer_native)
+        endif()
+        add_test(NAME windows-individual-user-evidence COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsIndividualUserEvidenceTests.ps1"
+            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_test(NAME install-diagnostics COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/InstallDiagnosticsTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+        # Reserve the CTest slots for the exhaustive property workers. This
+        # check visits the entire production origin graph and can take hours.
+        set_tests_properties(install-diagnostics PROPERTIES PROCESSORS 8 TIMEOUT 14400
+            ENVIRONMENT "DEVOUR_PRIMARY_PROPERTY_WORKERS=8")
         add_test(NAME windows-prepared-openvpn-receipt COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsPreparedOpenVpnReceiptTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME windows-xray-install-package COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsXrayInstallPackageTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME windows-hysteria2-install-package COMMAND powershell.exe -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsHysteria2InstallPackageTests.ps1" -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -5600,6 +5485,11 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-public-agent-image-access COMMAND powershell.exe -NoProfile
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsPublicAgentImageAccessTests.ps1"
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
+        # The native helper creates only the final path component of its scratch
+        # child, so the checkout-local TEMP parent must exist on a clean checkout.
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/out/diag/tmp")
+        set_tests_properties(windows-public-agent-image-access PROPERTIES
+            ENVIRONMENT "TEMP=${CMAKE_CURRENT_SOURCE_DIR}/out/diag/tmp;TMP=${CMAKE_CURRENT_SOURCE_DIR}/out/diag/tmp")
     endif()
 
     add_executable(devour_diagnostic_log_tests tests/unit/DiagnosticLogTests.cpp)
@@ -5764,6 +5654,7 @@ if(DEVOUR_BUILD_TESTS)
             COMMAND
                 "${CMAKE_COMMAND}"
                 "-DDEVOUR_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DDEVOUR_INSTALLER_NATIVE_DIRECTORY=${DEVOUR_INSTALLER_NATIVE_DIRECTORY}"
                 -P
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsMsiHandoffContractTests.cmake"
         )
@@ -6436,7 +6327,7 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME windows-optional-openvpn-diagnostics
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsOptionalOpenVpnDiagnosticsTests.ps1"
-                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+                -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}" -HelperDirectory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}")
         add_test(NAME windows-private-publication-retry
             COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsPrivatePublicationRetryTests.ps1"
@@ -6627,7 +6518,8 @@ if(DEVOUR_BUILD_TESTS)
             string(TOLOWER "${inverse_test}" inverse_test_suffix)
             add_executable(devour_windows_inverse_${inverse_test_suffix}_tests
                 tests/unit/WindowsInverse${inverse_test}Tests.cpp)
-            target_link_libraries(devour_windows_inverse_${inverse_test_suffix}_tests PRIVATE devour_core)
+            target_link_libraries(devour_windows_inverse_${inverse_test_suffix}_tests PRIVATE devour_core
+                nlohmann_json::nlohmann_json)
             target_compile_features(devour_windows_inverse_${inverse_test_suffix}_tests PRIVATE cxx_std_20)
             devour_enable_warnings(devour_windows_inverse_${inverse_test_suffix}_tests)
             add_test(NAME windows-inverse-${inverse_test_suffix}
@@ -7153,7 +7045,14 @@ if(DEVOUR_BUILD_TESTS)
         COMMAND devour_local_agent_wire_tests
     )
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(devour_linux_traffic_journal_tests tests/unit/LinuxTrafficJournalTests.cpp)
+        target_link_libraries(devour_linux_traffic_journal_tests PRIVATE devour_core)
+        devour_enable_warnings(devour_linux_traffic_journal_tests)
+        add_test(NAME linux-traffic-journal COMMAND devour_linux_traffic_journal_tests)
+    endif()
+
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(
             devour_linux_system_bus_agent_client_tests
             tests/unit/LinuxSystemBusAgentClientTests.cpp
@@ -7177,7 +7076,7 @@ if(DEVOUR_BUILD_TESTS)
         )
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(devour_linux_agent_identity_tests
             tests/unit/LinuxAgentIdentityTests.cpp)
         target_link_libraries(devour_linux_agent_identity_tests PRIVATE devour_core)
@@ -7278,7 +7177,7 @@ if(DEVOUR_BUILD_TESTS)
         )
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(
             devour_linux_privileged_agent_service_tests
             tests/unit/LinuxPrivilegedAgentServiceTests.cpp
@@ -7302,7 +7201,7 @@ if(DEVOUR_BUILD_TESTS)
         )
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(
             devour_linux_polkit_authorizer_tests
             tests/unit/LinuxPolkitAuthorizerTests.cpp
@@ -7375,7 +7274,7 @@ if(DEVOUR_BUILD_TESTS)
         )
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(
             devour_linux_vpn_adapter_composition_tests
             tests/unit/LinuxVpnAdapterCompositionTests.cpp
@@ -7393,6 +7292,11 @@ if(DEVOUR_BUILD_TESTS)
             NAME linux-vpn-adapter-composition
             COMMAND devour_linux_vpn_adapter_composition_tests
         )
+        if(TARGET Qt6::Core)
+            target_link_libraries(devour_linux_vpn_adapter_composition_tests PRIVATE Qt6::Core)
+            target_compile_definitions(devour_linux_vpn_adapter_composition_tests
+                PRIVATE DEVOUR_TEST_AGENT_PROCESS_RECOVERY=1)
+        endif()
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -7979,6 +7883,18 @@ if(DEVOUR_BUILD_TESTS)
         )
         devour_enable_warnings(devour_local_agent_test_server)
 
+        foreach(_journal_component IN ITEMS Etw Observer Processor)
+            string(TOLOWER "${_journal_component}" _journal_component_name)
+            set(_journal_test "devour_windows_traffic_journal_${_journal_component_name}_tests")
+            add_executable(${_journal_test} "tests/unit/WindowsTrafficJournal${_journal_component}Tests.cpp")
+            target_link_libraries(${_journal_test} PRIVATE devour_core)
+            target_compile_features(${_journal_test} PRIVATE cxx_std_20)
+            devour_enable_warnings(${_journal_test})
+            add_test(NAME "windows-traffic-journal-${_journal_component_name}" COMMAND ${_journal_test})
+        endforeach()
+        add_test(NAME windows-traffic-journal-etw-live COMMAND devour_windows_traffic_journal_etw_tests --live)
+        set_tests_properties(windows-traffic-journal-etw-live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
         add_executable(
             devour_windows_amnezia_wireguard_tunnel_library_tests
             tests/unit/WindowsAmneziaWireGuardTunnelLibraryTests.cpp
@@ -8465,6 +8381,8 @@ if(DEVOUR_BUILD_TESTS)
             PRIVATE
                 cxx_std_20
         )
+        target_compile_definitions(devour_windows_wireguard_network_policy_tests PRIVATE
+            DEVOUR_TEST_GEODATA_DIR="${DEVOUR_GEODATA_DIR}")
         devour_enable_warnings(
             devour_windows_wireguard_network_policy_tests
         )
@@ -8472,6 +8390,20 @@ if(DEVOUR_BUILD_TESTS)
             NAME windows-wireguard-network-policy
             COMMAND devour_windows_wireguard_network_policy_tests
         )
+
+        add_executable(devour_windows_wireguard_routing_rules_tests
+            tests/unit/WindowsWireGuardRoutingRulesTests.cpp)
+        target_link_libraries(devour_windows_wireguard_routing_rules_tests PRIVATE devour_core)
+        target_compile_features(devour_windows_wireguard_routing_rules_tests PRIVATE cxx_std_20)
+        devour_enable_warnings(devour_windows_wireguard_routing_rules_tests)
+        add_test(NAME windows-wireguard-routing-rules COMMAND devour_windows_wireguard_routing_rules_tests
+            "${DEVOUR_GEODATA_DIR}")
+
+        add_executable(devour_windows_profile_dns_policy_tests tests/unit/WindowsProfileDnsPolicyTests.cpp)
+        target_link_libraries(devour_windows_profile_dns_policy_tests PRIVATE devour_core)
+        target_compile_features(devour_windows_profile_dns_policy_tests PRIVATE cxx_std_20)
+        devour_enable_warnings(devour_windows_profile_dns_policy_tests)
+        add_test(NAME windows-profile-dns-policy COMMAND devour_windows_profile_dns_policy_tests)
 
         add_executable(
             devour_windows_wireguard_ip_helper_tests
@@ -8551,7 +8483,8 @@ if(DEVOUR_BUILD_TESTS)
         target_link_libraries(devour_dpapi_self_hosted_key_store_tests PRIVATE devour_core)
         target_compile_features(devour_dpapi_self_hosted_key_store_tests PRIVATE cxx_std_20)
         devour_enable_warnings(devour_dpapi_self_hosted_key_store_tests)
-        add_test(NAME dpapi-self-hosted-key-store COMMAND devour_dpapi_self_hosted_key_store_tests)
+        add_test(NAME dpapi-self-hosted-key-store COMMAND devour_dpapi_self_hosted_key_store_tests
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
         target_link_libraries(
             devour_dpapi_catalog_refresh_state_tests
@@ -8728,10 +8661,15 @@ if(DEVOUR_BUILD_TESTS)
         # The suite retains the full live lifecycle/receipt corpus and adds
         # own-network restage/lease tests with real bounded timer waits.
         set_tests_properties(key-pool-application-controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+        if(WIN32)
+            # The Windows suite also runs the native pipe and typed protection rows.
+            set_tests_properties(key-pool-application-controller PROPERTIES TIMEOUT 900)
+        endif()
         add_test(NAME protection-gui-lifecycle-model COMMAND devour_key_pool_application_controller_tests
             generatedProtectionGuiLifecycleSequences)
         set_tests_properties(protection-gui-lifecycle-model PROPERTIES
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DEVOUR_RUN_PROTECTION_GUI_MODEL=1" TIMEOUT 130)
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DEVOUR_RUN_PROTECTION_GUI_MODEL=1;QTEST_FUNCTION_TIMEOUT=650000"
+            TIMEOUT 660)
 
         qt_add_executable(devour_key_pool_qr_decoder_tests tests/qt/KeyPoolQrDecoderTests.cpp app/KeyPoolQrDecoder.cpp)
         set_target_properties(devour_key_pool_qr_decoder_tests PROPERTIES WIN32_EXECUTABLE FALSE)
@@ -8789,6 +8727,9 @@ if(DEVOUR_BUILD_TESTS)
         set_target_properties(devour_gui_instance_health_tests PROPERTIES WIN32_EXECUTABLE FALSE)
         target_include_directories(devour_gui_instance_health_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(devour_gui_instance_health_tests PRIVATE Qt6::Core Qt6::Network)
+        if(WIN32)
+            target_link_libraries(devour_gui_instance_health_tests PRIVATE devour_core)
+        endif()
         target_compile_features(devour_gui_instance_health_tests PRIVATE cxx_std_20)
         devour_enable_warnings(devour_gui_instance_health_tests)
         add_test(NAME gui-instance-health COMMAND devour_gui_instance_health_tests)
@@ -8807,6 +8748,20 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME split-tunnel-controller COMMAND devour_split_tunnel_controller_tests)
         set_tests_properties(split-tunnel-controller PROPERTIES TIMEOUT 20)
 
+        qt_add_executable(devour_traffic_journal_qt_tests
+            tests/qt/RoutingRulesControllerJournalTests.cpp
+            app/RoutingRulesController.cpp app/RoutingRulesController.h
+            app/InverseSplitDraft.cpp app/InverseSplitDraft.h
+            app/SplitTunnelController.cpp app/SplitTunnelController.h
+            app/ApplicationSplitDraft.cpp app/ApplicationSplitDraft.h)
+        set_target_properties(devour_traffic_journal_qt_tests PROPERTIES WIN32_EXECUTABLE FALSE)
+        target_include_directories(devour_traffic_journal_qt_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(devour_traffic_journal_qt_tests PRIVATE devour_core Qt6::Core Qt6::Network)
+        target_compile_features(devour_traffic_journal_qt_tests PRIVATE cxx_std_20)
+        devour_enable_warnings(devour_traffic_journal_qt_tests)
+        add_test(NAME traffic-journal-controller COMMAND devour_traffic_journal_qt_tests)
+        set_tests_properties(traffic-journal-controller PROPERTIES TIMEOUT 20)
+
         qt_add_executable(devour_inverse_split_draft_tests
             tests/qt/InverseSplitDraftTests.cpp
             app/InverseSplitDraft.cpp app/InverseSplitDraft.h)
@@ -8824,6 +8779,9 @@ if(DEVOUR_BUILD_TESTS)
         set_target_properties(devour_application_split_draft_tests PROPERTIES WIN32_EXECUTABLE FALSE)
         target_include_directories(devour_application_split_draft_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(devour_application_split_draft_tests PRIVATE Qt6::Core)
+        if(WIN32)
+            target_link_libraries(devour_application_split_draft_tests PRIVATE devour_core)
+        endif()
         target_compile_features(devour_application_split_draft_tests PRIVATE cxx_std_20)
         devour_enable_warnings(devour_application_split_draft_tests)
         add_test(NAME application-split-draft COMMAND devour_application_split_draft_tests)
@@ -8850,6 +8808,11 @@ if(DEVOUR_BUILD_TESTS)
             devour_enable_warnings(devour_diagnostic_cli_tests)
             add_test(NAME diagnostic-cli COMMAND devour_diagnostic_cli_tests)
             set_tests_properties(diagnostic-cli PROPERTIES TIMEOUT 600)
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                add_test(NAME linux-held-cli-admission
+                    COMMAND devour_diagnostic_cli_tests --probe-linux-held-admission)
+                set_tests_properties(linux-held-cli-admission PROPERTIES TIMEOUT 20)
+            endif()
         endif()
 
         qt_add_executable(

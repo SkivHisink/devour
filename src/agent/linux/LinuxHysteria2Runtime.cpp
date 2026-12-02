@@ -27,7 +27,7 @@ namespace {
         .configurationFileExtension = ".yaml",
         .readyLogMarkers = {
             "connected to server",
-            "TUN listening",
+            "Devour Linux TUN ready",
         },
         .startupTimeout = configuration.startupTimeout,
         .readyImpliesAuthenticated = true,
@@ -88,6 +88,14 @@ VpnInstanceResult LinuxHysteria2Runtime::start(
         std::move(yamlConfiguration));
 }
 
+VpnInstanceResult LinuxHysteria2Runtime::startConfigured(
+    const std::string_view candidateId, Hysteria2Configuration configuration)
+{
+    return runtime_->start(candidateId, configuration.endpoint.address,
+        LinuxUserspaceEndpointTransport::Udp, configuration.mtu,
+        renderHysteria2ClientYaml(configuration), 0U, configuration.excludeLan);
+}
+
 VpnAdapterResult LinuxHysteria2Runtime::stop(
     const VpnInstanceHandle handle) noexcept
 {
@@ -125,6 +133,12 @@ std::optional<std::uint64_t> LinuxHysteria2Runtime::interfaceLuid(
     const VpnInstanceHandle handle) const noexcept
 {
     return runtime_->interfaceIndex(handle);
+}
+
+std::optional<LinuxJournalUnderlay> LinuxHysteria2Runtime::trafficJournalUnderlay(
+    const VpnInstanceHandle handle) const noexcept
+{
+    return runtime_->trafficJournalUnderlay(handle);
 }
 
 VpnAdapterHealth LinuxHysteria2Runtime::health(

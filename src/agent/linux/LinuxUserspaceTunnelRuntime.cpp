@@ -111,14 +111,22 @@ bool isValidLinuxUserspaceProcessConfiguration(
     const LinuxUserspaceProcessConfiguration& configuration) noexcept
 {
     try {
+        switch (configuration.readyLogFormat) {
+        case LinuxUserspaceReadyLogFormat::Marker:
+            if (configuration.readyLogMarkers.empty() || configuration.readyLogMarkers.size() > 8U) return false;
+            break;
+        case LinuxUserspaceReadyLogFormat::OpenVpnMachineReadable:
+            if (!configuration.readyLogMarkers.empty()) return false;
+            break;
+        default:
+            return false;
+        }
         if (!canonicalLinuxExecutablePath(configuration.executablePath) ||
             !lowerAsciiHex(configuration.expectedSha256) ||
             configuration.arguments.empty() ||
             configuration.arguments.size() > 16U ||
             (!configuration.configurationFileExtension.empty() &&
              configuration.configurationFileExtension != ".yaml") ||
-            configuration.readyLogMarkers.empty() ||
-            configuration.readyLogMarkers.size() > 8U ||
             configuration.startupTimeout < std::chrono::seconds(1) ||
             configuration.startupTimeout > std::chrono::minutes(2) ||
             (!configuration.authenticatedLogMessage.empty() &&
@@ -213,6 +221,7 @@ LinuxUserspaceTunnelRuntime::LinuxUserspaceTunnelRuntime(
     , journal_(std::move(journal))
     , network_(std::move(network))
 {
+    processConfiguration_.ownedTunnelInterface = planTemplate_.interfaceName;
     if (!process_ || !leakGuard_ || !interfaceApi_ || !journal_ ||
         !isCanonicalLinuxUserspaceGuardId(planTemplate_.guardId) ||
         !isCanonicalLinuxTunnelInterfaceName(
@@ -224,33 +233,30 @@ LinuxUserspaceTunnelRuntime::LinuxUserspaceTunnelRuntime(
             "invalid Linux userspace tunnel runtime composition");
     }
 
-    LinuxUserspaceRuntimeJournalLoad loaded;
+    loadJournalLocked();
+}
+
+void LinuxUserspaceTunnelRuntime::loadJournalLocked() noexcept
+{
     try {
-        loaded = journal_->load();
-    } catch (...) {
-        return;
-    }
-    if (loaded.error == LinuxUserspaceRuntimeJournalError::NotFound) {
-        journalHealthy_ = true;
-        return;
-    }
-    if (!loaded.loaded() || loaded.records.size() > 4U) {
-        return;
-    }
-    for (auto& record : loaded.records) {
-        if (!isValidLinuxUserspaceRuntimeJournalRecord(record) ||
-            record.plan.guardId != planTemplate_.guardId ||
-            record.plan.interfaceName != planTemplate_.interfaceName ||
-            std::ranges::any_of(
-                recovered_, [&](const auto& existing) {
-                    return existing.plan.guardId == record.plan.guardId;
-                })) {
-            recovered_.clear();
+        auto loaded = journal_->load();
+        if (loaded.error == LinuxUserspaceRuntimeJournalError::NotFound) {
+            journalHealthy_ = true;
             return;
         }
-        recovered_.push_back(std::move(record));
+        if (!loaded.loaded() || loaded.records.size() > 4U) return;
+        for (auto& record : loaded.records) {
+            if (!isValidLinuxUserspaceRuntimeJournalRecord(record) || record.plan.guardId != planTemplate_.guardId ||
+                record.plan.interfaceName != planTemplate_.interfaceName || !recovered_.empty()) {
+                recovered_.clear();
+                return;
+            }
+            recovered_.push_back(std::move(record));
+        }
+        journalHealthy_ = true;
+    } catch (...) {
+        recovered_.clear();
     }
-    journalHealthy_ = true;
 }
 
 LinuxUserspaceTunnelRuntime::~LinuxUserspaceTunnelRuntime()
@@ -269,10 +275,11 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     const LinuxUserspaceEndpointTransport transport,
     const std::uint16_t mtu,
     profile::SecretBytes secretConfiguration,
-    const std::uint32_t directMark)
+    const std::uint32_t directMark,
+    const bool excludeLan)
 {
     std::scoped_lock lock(mutex_);
-    if (!journalHealthy_ || !recovered_.empty() ||
+    if (!journalHealthy_ || journalWritePending_ || !recovered_.empty() ||
         nextHandle_ == InvalidVpnInstanceHandle) {
         return {.error = VpnAdapterError::BackendUnavailable};
     }
@@ -291,6 +298,7 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     plan.transport = transport;
     plan.mtu = mtu;
     plan.directMark = directMark;
+    plan.excludeLan = excludeLan;
     if (!isValidLinuxUserspaceTunnelPlan(plan)) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
@@ -299,8 +307,16 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         .phase = LinuxUserspaceRuntimePhase::Prepared,
         .plan = plan,
     };
+    const auto failedStart = [&](const VpnAdapterError error, const std::uint64_t processToken = 0U) {
+        if (cleanupPlan(plan, processToken, candidate)) return VpnInstanceResult{.error = error};
+        recovered_.push_back(record);
+        return VpnInstanceResult{.error = VpnAdapterError::CleanupFailure};
+    };
     if (!persist(record)) {
-        return {.error = VpnAdapterError::NetworkGuardFailure};
+        // The write can fail after publication. Preserve the exact plan so
+        // recovery can reconcile the journal and any retained predecessor guard.
+        recovered_.push_back(record);
+        return {.error = VpnAdapterError::CleanupFailure};
     }
     if (!leakGuard_->install(plan)) {
         // The journal must survive an uncertain/failed atomic handover. It is
@@ -310,9 +326,7 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     }
     record.phase = LinuxUserspaceRuntimePhase::GuardInstalled;
     if (!persist(record)) {
-        const bool cleaned = cleanupPlan(plan, 0U, candidate);
-        return {.error = cleaned ? VpnAdapterError::NetworkGuardFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::NetworkGuardFailure);
     }
 
     std::optional<LinuxUserspaceProcessStart> started;
@@ -322,15 +336,11 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     } catch (...) {
     }
     if (!started || !started->started()) {
-        const bool cleaned = cleanupPlan(plan, 0U, candidate);
-        return {.error = cleaned ? VpnAdapterError::AdapterCreationFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::AdapterCreationFailure);
     }
     record.phase = LinuxUserspaceRuntimePhase::ProcessStarted;
     if (!persist(record)) {
-        const bool cleaned = cleanupPlan(plan, started->token, candidate);
-        return {.error = cleaned ? VpnAdapterError::ConfigurationFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::ConfigurationFailure, started->token);
     }
 
     if (network_) {
@@ -340,16 +350,12 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         } catch (...) {
         }
         if (!configured) {
-            const bool cleaned = cleanupPlan(plan, started->token, candidate);
-            return {.error = cleaned ? VpnAdapterError::NetworkCommitFailure
-                                     : VpnAdapterError::CleanupFailure};
+            return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
         }
     }
     record.phase = LinuxUserspaceRuntimePhase::NetworkConfigured;
     if (!persist(record)) {
-        const bool cleaned = cleanupPlan(plan, started->token, candidate);
-        return {.error = cleaned ? VpnAdapterError::NetworkCommitFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
     }
 
     const auto interface = interfaceApi_->observe(plan.interfaceName);
@@ -358,15 +364,11 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         interface->mtu != plan.mtu || !processHealth.alive ||
         !processHealth.ready || !leakGuard_->observe(plan) ||
         (network_ && !network_->observe(plan))) {
-        const bool cleaned = cleanupPlan(plan, started->token, candidate);
-        return {.error = cleaned ? VpnAdapterError::ObservationFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::ObservationFailure, started->token);
     }
     record.phase = LinuxUserspaceRuntimePhase::Verified;
     if (!persist(record)) {
-        const bool cleaned = cleanupPlan(plan, started->token, candidate);
-        return {.error = cleaned ? VpnAdapterError::NetworkCommitFailure
-                                 : VpnAdapterError::CleanupFailure};
+        return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
     }
 
     const VpnInstanceHandle handle = nextHandle_++;
@@ -438,6 +440,18 @@ std::optional<std::uint64_t> LinuxUserspaceTunnelRuntime::interfaceIndex(
         : std::nullopt;
 }
 
+std::optional<LinuxJournalUnderlay> LinuxUserspaceTunnelRuntime::trafficJournalUnderlay(
+    const VpnInstanceHandle handle) const noexcept
+{
+    std::scoped_lock lock(mutex_);
+    if (!active_ || active_->descriptor.handle != handle || active_->cleanupRequired) return std::nullopt;
+    const auto pid = process_->trafficJournalProcess();
+    if (pid == 0U) return std::nullopt;
+    const auto& plan = active_->plan;
+    return LinuxJournalUnderlay{plan.endpoint, plan.directMark, pid,
+        plan.transport == LinuxUserspaceEndpointTransport::Tcp};
+}
+
 VpnAdapterHealth LinuxUserspaceTunnelRuntime::health(
     const VpnInstanceHandle handle) noexcept
 {
@@ -491,7 +505,7 @@ VpnAdapterHealth LinuxUserspaceTunnelRuntime::health(
 bool LinuxUserspaceTunnelRuntime::journalHealthy() const noexcept
 {
     std::scoped_lock lock(mutex_);
-    return journalHealthy_;
+    return journalHealthy_ && !journalWritePending_;
 }
 
 bool LinuxUserspaceTunnelRuntime::recoveryRequired() const noexcept
@@ -510,9 +524,7 @@ bool LinuxUserspaceTunnelRuntime::persist(
             LinuxUserspaceRuntimeJournalError::None;
     } catch (...) {
     }
-    if (!persisted) {
-        journalHealthy_ = false;
-    }
+    journalWritePending_ = !persisted;
     return persisted;
 }
 
@@ -523,7 +535,7 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
 {
     bool protectedOutput = false;
     try {
-        protectedOutput = leakGuard_->observe(plan) || leakGuard_->install(plan);
+        protectedOutput = leakGuard_->observe(plan) || leakGuard_->repair(plan);
     } catch (...) {
     }
     if (!protectedOutput) {
@@ -541,9 +553,8 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
     try {
         // The barrier has been verified above. Revoke the engine before a
         // potentially blocking resolved/route cleanup can delay its stop.
-        if (processToken != 0U) {
-            succeeded = process_->stop(processToken) && succeeded;
-        }
+        const bool stopped = processToken != 0U ? process_->stop(processToken) : process_->stopAll();
+        if (!stopped) return false;
         if (network_) {
             succeeded = network_->remove(plan) && succeeded;
         }
@@ -551,8 +562,7 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
         if (succeeded) {
             LinuxUserspaceRuntimeJournalRecord retained{
                 candidateId, LinuxUserspaceRuntimePhase::ProtectedIdle, plan};
-            succeeded = journal_->save(retained) ==
-                LinuxUserspaceRuntimeJournalError::None;
+            succeeded = persist(retained);
             if (succeeded) {
                 std::erase_if(retainedGuards_, [&](const auto& value) {
                     return value.plan.guardId == plan.guardId;
@@ -562,9 +572,6 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
         }
     } catch (...) {
         succeeded = false;
-    }
-    if (!succeeded) {
-        journalHealthy_ = false;
     }
     return succeeded;
 }
@@ -585,6 +592,7 @@ VpnAdapterResult LinuxUserspaceTunnelRuntime::stopLocked() noexcept
 
 bool LinuxUserspaceTunnelRuntime::recoverLocked() noexcept
 {
+    if (!journalHealthy_) loadJournalLocked();
     if (!journalHealthy_) {
         return false;
     }
@@ -592,12 +600,12 @@ bool LinuxUserspaceTunnelRuntime::recoverLocked() noexcept
     try {
         for (const auto& record : recovered_) {
             if (!leakGuard_->observe(record.plan) &&
-                !leakGuard_->install(record.plan)) {
+                !leakGuard_->repair(record.plan)) {
                 static_cast<void>(process_->quiesceAll());
                 return false;
             }
         }
-        succeeded = process_->stopAll();
+        if (recovered_.empty()) return process_->stopAll();
         for (const auto& record : recovered_) {
             succeeded = cleanupPlan(record.plan, 0U, record.candidateId) && succeeded;
         }

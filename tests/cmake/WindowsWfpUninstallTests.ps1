@@ -48,6 +48,7 @@ function Reset-Fixture {
     $script:deleteFailure = ''; $script:fileExists = $true; $script:engineFileExists=$true; $script:reparsePath = ''
     $script:nativeExit = 0; $global:LASTEXITCODE = 0
     $script:rollbackFailure = $false; $script:installedAgentProductVersion = '0.3.46.0'
+    $script:nrptFailure = $false; $script:nrptRequests = 0
     $script:markerPresent=$true
     $script:recoveryFailure = ''
     $script:enumerations = 0; $script:stuckProcessOnEnumeration = 0
@@ -82,6 +83,13 @@ function Remove-DevourCanonicalUninstallFile {param($Path)
 }
 function Remove-DevourOwnedSignInValues {}
 function Remove-DevourUninstalledRecoveryRecords {}
+function Get-DevourUninstallServiceRegistration {
+    param([string]$Name)
+    Assert-True ($Name -in @($ServiceName,$AmneziaWireGuardServiceName,$AmneziaWireGuardReserveServiceName)) 'Unexpected SCM registration probe.'
+    if($Name -ceq $script:deleteFailure){return 5}
+    if($script:services.ContainsKey($Name)){return 0}
+    return 1060
+}
 function Wait-DevourPendingNativeCommands {}
 function Save-DevourUninstalledOpenVpnOwnership {$script:adapterDebt=$true}
 function Read-DevourUninstalledOpenVpnOwnership {return ,([ordered]@{})}
@@ -167,10 +175,14 @@ function Invoke-InstalledStandbyCleanup { param([string] $Root, [switch] $ForUni
     $script:operations += 'prepare-rollback'
     if ($script:rollbackFailure) { throw 'Test-only rollback cleanup failure.' }
 }
-function Invoke-OwnedWfpCleanup { param([switch]$LegacyNamespace)
+function Invoke-OwnedWfpCleanup { param([switch]$LegacyNamespace,[switch]$IncludeNrpt)
     Assert-True (@($script:services.Values | Where-Object Status -ne 'Stopped').Count -eq 0) 'WFP cleanup raced a service.'
     $script:operations += $(if($LegacyNamespace){'legacy-wfp'}else{'wfp'})
     if ($script:cleanupFailure) { throw 'Test-only WFP cleanup failure.' }
+    if ($IncludeNrpt) {
+        $script:nrptRequests++
+        if ($script:nrptFailure) { throw 'Test-only NRPT cleanup failure.' }
+    }
 }
 function Invoke-DevourFailedInstallSafetyCleanup {param($Failure)
     Stop-DevourServicesAndWait -Root $InstallRoot
@@ -187,7 +199,7 @@ function Invoke-DevourBoundedCommand {param($Executable,$Arguments,$TimeoutSecon
         Assert-True ($Arguments.Count -ge 2) 'Bounded SCM execution omitted fixed arguments'
         $output=@(& sc.exe @Arguments)
     }elseif($Executable -ceq $CleanupAgentExecutable -and $TimeoutSeconds -eq 30 -and
-        $Arguments.Count -eq 1 -and $Arguments[0] -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy')){
+        $Arguments.Count -eq 1 -and $Arguments[0] -cin @('--remove-owned-wfp-policy','--remove-legacy-owned-wfp-policy','--remove-owned-network-policy')){
         # Late rollback runs the real independent cleanup wrapper. Keep its
         # exact protected candidate/command proof, but never execute a file.
         $script:operations += 'native-independent-cleanup'
@@ -240,6 +252,7 @@ $cases = [ordered]@{
         Invoke-Uninstall
         Assert-True (($script:operations -join '|') -ceq
             "processes|disable:$ServiceName|stop:$ServiceName|wait:$ServiceName|processes|stop:$AmneziaWireGuardServiceName|wait:$AmneziaWireGuardServiceName|exit-wait:0|processes|prepare-rollback|wfp|adapters|files|delete:$AmneziaWireGuardServiceName|delete:$ServiceName|registry") 'Unsafe uninstall sequence: capture/stop barrier, guards, owned adapters/files, SCM, then registry authority must remain ordered.'
+        Assert-True ($script:nrptRequests -eq 1 -and $Script:uninstallDebt.state -ceq 'COMPLETE' -and -not $Script:uninstallDebt.nrpt_pending) 'Uninstall did not require positive owned NRPT proof.'
     }
     'helper started while the agent stopped is captured and awaited' = {
         $script:stuckProcessOnEnumeration = 2
@@ -271,6 +284,7 @@ $cases = [ordered]@{
         $script:rollbackFailure = $true
         Invoke-Uninstall
         Assert-True (-not $script:registryExists -and $script:services.Count -eq 0 -and 'legacy-wfp' -in $script:operations -and 'wfp' -notin $script:operations) 'Failed journal parser stranded owned guard.'
+        Assert-True ($Script:uninstallDebt.state -ceq 'PENDING' -and $Script:uninstallDebt.network_pending -and -not $Script:uninstallDebt.nrpt_pending) 'Independent guard cleanup incorrectly certified the journaled network cleanup.'
     }
     'existing markerless namespace refuses before service mutation' = {
         $script:markerPresent=$false
@@ -291,6 +305,11 @@ $cases = [ordered]@{
         }
         Assert-True $caught 'Ambiguous cleanup double fault was accepted'
         Assert-True ($script:registryExists -and $script:services.Count -eq 2 -and 'legacy-wfp' -in $script:operations -and 'adapters' -notin $script:operations) 'Ambiguous guard removal lost retry records'
+    }
+    'owned NRPT failure is visible before irreversible uninstall' = {
+        $script:nrptFailure = $true
+        Assert-Rejected { Invoke-Uninstall } 'NRPT cleanup failure'
+        Assert-True ($script:nrptRequests -eq 2 -and $script:registryExists -and $script:services.Count -eq 2 -and 'adapters' -notin $script:operations) 'NRPT failure allowed payload or ownership deletion.'
     }
     'cleanup failure retains ownership and can be retried' = {
         $script:cleanupFailure = $true
@@ -362,6 +381,11 @@ $script:expectedCleanupArgument='--remove-legacy-owned-wfp-policy'
 Invoke-WfpCleanupAgentCommand -Executable TEST-ONLY-agent -LegacyNamespace
 $script:nativeExit = 19
 Assert-Rejected { Invoke-WfpCleanupAgentCommand -Executable TEST-ONLY-agent -LegacyNamespace } 'exit 19'
+$script:expectedCleanupArgument='--remove-owned-network-policy'
+$script:nativeExit=0
+Invoke-WfpCleanupAgentCommand -Executable TEST-ONLY-agent -IncludeNrpt
+$script:nativeExit=30
+Assert-Rejected { Invoke-WfpCleanupAgentCommand -Executable TEST-ONLY-agent -IncludeNrpt } 'network policy \(WFP and NRPT\) cleanup failed \(exit 30\)'
 Write-Host 'PASS native cleanup errors are propagated'
 . $definitions['Invoke-InstalledProtectionUninstallCommand']
 function TEST-ONLY-protection-agent { param([string] $Argument)
@@ -474,6 +498,8 @@ Assert-True $legacyDefinition.Success 'Independent recovery definition boundary 
 $legacyRaw=$legacyDefinition.Value
 $legacyExecutableLines=($legacyRaw -split '\r?\n'|Where-Object {-not $_.TrimStart().StartsWith('//')}) -join "`n"
 Assert-True ($legacyRaw.Contains('processHasElevatedAdminOrSystemToken()') -and $legacyRaw.Contains('serviceIsStoppedOrAbsent') -and $legacyRaw.Contains('removeWindowsWfpOwnedPolicy(nativeApi)') -and $legacyExecutableLines -notmatch 'loadConfiguration\(|\.load\(|readFile\(') 'Independent recovery lost live-only ownership boundary'
+Assert-True ($agentText -match '(?s)int removeOwnedNetworkPolicyFromCommandLine\(\).*?removeLegacyOwnedWfpPolicyFromCommandLine\(\).*?cleanupOwnedNrpt\(\).*?return nrpt \? 0 : 30;') 'Independent native cleanup can report success with owned NRPT still installed.'
+Assert-True ($agentText -match '(?s)bool cleanupOwnedNrpt\(\).*?WindowsProfileDnsPolicy::cleanup\(\).*?WindowsInverseDnsService::cleanupOwnedRules\(\)') 'Maintenance must remove both profile and inverse NRPT ownership families.'
 Write-Host 'PASS independent current-agent cleanup has no old filesystem authority'
 [xml] $wix = Get-Content -LiteralPath (Join-Path $SourceDirectory 'packaging/windows/devour-desktop-shortcut.wxs')
 $namespaces = New-Object Xml.XmlNamespaceManager($wix.NameTable)
@@ -502,7 +528,11 @@ Assert-True ($provisionSource -match "(?s)ParameterSetName = 'PrepareRollbackSta
 Assert-True ($removeAction.Return -ceq 'ignore' -and $removeAction.Impersonate -ceq 'no') 'MSI can request rollback after irreversible cleanup.'
 Assert-True ($removeAction.BinaryRef -ceq 'DevourMsiGuardBinary' -and $removeAction.DllEntry -ceq 'DevourRemoveInstallerService' -and $removeAction.Execute -ceq 'commit' -and $removeCommand.Value -ceq '[DevourInstallAttempt]') 'MSI uninstall did not enter its protected commit guard with only the attempt identity.'
 $guardSource=[IO.File]::ReadAllText((Join-Path $SourceDirectory 'packaging/windows/DevourMsiGuard.cpp'))
-Assert-True ($guardSource.Contains('L"-CleanupAgentExecutable"') -and $guardSource.Contains('L"--remove-legacy-owned-wfp-policy"') -and $guardSource.Contains('DevourRemoveInstallerService(MSIHANDLE h)')) 'Native uninstall guard lost explicit current-package cleanup binding and independent owned-policy fallback.'
+Assert-True ($guardSource.Contains('L"-CleanupAgentExecutable"') -and $guardSource.Contains('L"--remove-owned-network-policy"') -and $guardSource.Contains('DevourRemoveInstallerService(MSIHANDLE h)')) 'Native uninstall guard lost explicit current-package cleanup binding and independent owned-policy fallback.'
+$checkedPrepare = $wix.SelectSingleNode('//w:CustomAction[@Id="DevourPrepareUninstallTransaction"]', $namespaces)
+Assert-True ($checkedPrepare.Return -ceq 'check' -and $guardSource -match '(?s)void prepareUninstallServices\(.*?--remove-owned-network-policy.*?ReleaseOwnedNetworkBeforePayloadRemoval.*?saveUninstallPhase\(transaction,"Stopped"\)') 'Native checked uninstall must fail before payload removal when the WFP/NRPT sweep fails.'
+Assert-True ($guardSource -match '(?s)void removeServicesNative\(.*?--remove-owned-network-policy.*?--prepare-protection-uninstall.*?--remove-owned-network-policy.*?irreversible=true') 'PowerShell-free uninstall must prove WFP and NRPT cleanup before irreversible service removal.'
+Assert-True ($guardSource -match '(?s)void rollbackUninstallServices\(.*?allStopped.*?ReleaseOwnedNetworkBeforeUninstallRollback.*?ChangeServiceConfigW') 'Uninstall rollback must retry the owned network policy proof before restoring stopped services.'
 Write-Host 'PASS MSI propagates rollback-state cleanup and full cleanup failure'
 $provisionText = Get-Content -LiteralPath (Join-Path $SourceDirectory 'scripts/provision-agent.ps1') -Raw
 Assert-True ($provisionText.Contains('Set-AgentServiceRecovery -Name $ServiceName')) 'Installer did not invoke checked recovery configuration.'

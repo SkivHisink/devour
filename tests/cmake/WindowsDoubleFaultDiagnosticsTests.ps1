@@ -1,10 +1,11 @@
 ﻿# Production completion/resume/receipt writer/scratch remover; synthetic state.
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param([Parameter(Mandatory)][string]$SourceDirectory,[string]$BinaryDirectory=(Join-Path $SourceDirectory 'out/build/desktop-windows-release'))
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 . (Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1')
+. (Join-Path $SourceDirectory 'tests/helpers/InstallDiagnosticsTranscript.ps1')
 # Use the exact already-built helper; never run a source-tree loader,
 # compile C#, or access installed services, registry or WFP.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
+$fixtureHelper=Join-Path $BinaryDirectory 'installer-native'
 $fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 if(-not $fixturePin.Success){throw 'Built fixture loader has no immutable assembly pin'}
@@ -20,7 +21,7 @@ function Invoke-DevourTransientIoRetry {param([scriptblock]$Action,[int]$Timeout
 function Check-R11([bool]$ok,[string]$why){if(-not $ok){throw $why}}
 $errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $SourceDirectory 'scripts/provision-agent.ps1'),[ref]$null,[ref]$errors)
 Check-R11 ($errors.Count -eq 0) 'Production parse'
-foreach($name in @('Initialize-DevourPrivilegedPathNative','Write-DevourPrivateBytes','Write-DevourPreparedReceipt','Get-DevourPreparedPath','Get-DevourPreflightPath','Remove-DevourPreflightScratch','Invoke-DevourPreflightAttempt','Invoke-DevourCutoverStage','Complete-DevourPreparedRelocation','Resume-DevourPreparedRelocation','Test-OpenVpnBundle')){
+foreach($name in @('Initialize-DevourPrivilegedPathNative','Write-DevourPrivateBytes','Write-DevourPreparedReceipt','Get-DevourPreparedPath','Get-DevourPreflightPath','Remove-DevourPreflightScratch','Invoke-DevourPreflightAttempt','Invoke-DevourCutoverStage','Complete-DevourPreparedRelocation','Resume-DevourPreparedRelocation','Test-OpenVpnBundle','New-DevourRestrictedRegistryKey')){
  $n=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$false)
  Check-R11 ($null -ne $n) $name;. ([scriptblock]::Create($n.Extent.Text))
 }
@@ -129,42 +130,7 @@ foreach($node in $fixtureLogAst.FindAll({param($n)$n -is [Management.Automation.
     }
 }
 Check-R11 ([DevourDiagnosticFixtureLog]::Root -ceq $InstallRoot -and $fixtureLogFunctions -gt 0) 'Projection drift'
-$decoder=Join-Path $SourceDirectory 'out/build/desktop-windows-release/devour_windows_msi_guard_boundary_tests.exe'
-function Get-R11TranscriptPrimaryLine([string]$Text,[string]$Expected,[string]$Code,[int]$Reason,[string]$BootstrapCode,[string]$ImmutableDetails){
- $lines=@([regex]::Split($Text.TrimEnd(), '\r?\n'))
- $bootstrap=$Code -ceq 'RB_PREFLIGHT_BOOTSTRAP'
- $count=if($bootstrap){3}else{1}
- Check-R11 ($lines.Count -eq $count -and $Text.TrimEnd() -cmatch '^[\x20-\x7E\r\n]+$') 'Diagnostic transcript count/ASCII differs'
- Check-R11 ($lines[0] -ceq $Expected -and $Expected -cmatch '^[\x20-\x7E]+$') 'Final ASCII line differs'
- if($bootstrap){
-  # The production bootstrap contract appends two fixed records after the
-  # unchanged primary line. Require their exact order and immutable cause.
-  Check-R11 ($lines[1] -ceq ('RB_BOOT_FAILURE reason='+$Reason+'; code='+$BootstrapCode)) 'Bootstrap stdout reason/code differs'
-  Check-R11 ([Text.Encoding]::UTF8.GetByteCount($ImmutableDetails) -le 2048 -and
-      [Text.Encoding]::UTF8.GetByteCount($lines[2]) -le 4096 -and $lines[2].StartsWith('RB_INSTALL_DETAIL1 ',[StringComparison]::Ordinal)) 'Bootstrap detail missing or unbounded'
-  $first=$ImmutableDetails|ConvertFrom-Json -ErrorAction Stop
-  $expectedDetail=[ordered]@{}
-  foreach($field in @('step','exception_type','message','source_file','native_operation','native_command')){
-   if($first.PSObject.Properties[$field]){
-    Check-R11 ($first.$field -is [string] -and $first.$field.Length -le 384) 'Fixture first-detail string exceeds the documented output projection'
-    $expectedDetail[$field]=$first.$field
-   }
-  }
-  foreach($field in @('hresult','source_line','native_error','native_exit_code')){
-   if($first.PSObject.Properties[$field]){
-    Check-R11 ($first.$field -is [ValueType]) 'Fixture first-detail number lost its type'
-    $expectedDetail[$field]=[long]$first.$field
-   }
-  }
-  foreach($field in @('step','exception_type','message','source_file','hresult','source_line')){
-   Check-R11 ($expectedDetail.Contains($field)) 'Immutable bootstrap detail omitted a required cause field'
-  }
-  # Canonical JSON equality rejects altered, missing and extra detail fields;
-  # comparing the original snapshot also rejects a secondary fault's cause.
-  Check-R11 ($lines[2] -ceq ('RB_INSTALL_DETAIL1 '+($expectedDetail|ConvertTo-Json -Depth 2 -Compress))) 'Bootstrap stdout detail differs from the immutable first cause'
- }
- return $lines[0]
-}
+$decoder=Join-Path $BinaryDirectory 'devour_windows_msi_guard_boundary_tests.exe'
 $script:transcriptMutationChecks=$false
 function Assert-R11TranscriptMutations([string]$Text,[string]$Expected,[string]$Code,[int]$Reason,[string]$BootstrapCode,[string]$ImmutableDetails){
  $lines=@([regex]::Split($Text.TrimEnd(), '\r?\n'))
@@ -189,7 +155,7 @@ function Assert-R11TranscriptMutations([string]$Text,[string]$Expected,[string]$
  }
  foreach($changed in $mutations){
   $refused=$false
-  try{[void](Get-R11TranscriptPrimaryLine $changed $Expected $Code $Reason $BootstrapCode $ImmutableDetails)}catch{$refused=$true}
+  try{[void](Get-DevourTestPrimaryTranscriptLine $changed $Expected $Code $Reason $BootstrapCode $ImmutableDetails)}catch{$refused=$true}
   Check-R11 $refused 'Bootstrap transcript accepted an altered/missing/extra/reordered cause record'
  }
  Check-R11 ($mutations.Count -eq 12) 'Bootstrap transcript mutation coverage changed'
@@ -203,7 +169,7 @@ function Check-Reporting($ErrorRecord,[string]$Code,[int]$Reason,[string[]]$Resu
  try{[Console]::SetOut($writer);Write-DevourStableInstallFailure $ErrorRecord $id}finally{[Console]::SetOut($old)}
  $expected=$Code+': '+$failure.Message+$(if($Reason){' ['+$failure.BootstrapCode+']'}else{''})
  $details=$ErrorRecord.Exception.Data['DevourFailureDetailsV1']
- $primaryLine=Get-R11TranscriptPrimaryLine $writer.ToString() $expected $Code $Reason $failure.BootstrapCode $details
+ $primaryLine=Get-DevourTestPrimaryTranscriptLine $writer.ToString() $expected $Code $Reason $failure.BootstrapCode $details
  Check-R11 ($primaryLine -ceq $expected -and $expected -cmatch '^[\x20-\x7E]+$') 'Final ASCII line differs'
  if($Code -ceq 'RB_PREFLIGHT_BOOTSTRAP' -and -not$script:transcriptMutationChecks){
   Assert-R11TranscriptMutations $writer.ToString() $expected $Code $Reason $failure.BootstrapCode $details
@@ -272,5 +238,37 @@ $installer=Join-Path $InstallRoot $PinnedOpenVpnInstallerName;$manifest=Join-Pat
 $InstallAttemptId=Start-DevourInstallAttempt ([Guid]::NewGuid().ToString('D'));Write-DevourPendingInstallAttempt $InstallAttemptId
 try {Invoke-DevourCutoverStage 'RB_OPENVPN_CANDIDATE' {Test-OpenVpnBundle $installer $manifest};throw 'TEST accepted'}catch{$actual=$_}
 Check-Reporting $actual 'RB_OPENVPN_CANDIDATE' 0 @()
+# Run the registry creation and readback control flow with a fake key. The
+# fixture never opens HKLM. The readback mock returns a genuine ACL descriptor
+# with the wrong owner so the production descriptor comparison raises the primary.
+function Open-DevourMachineRegistry {
+ $machine=[pscustomobject]@{}
+ Add-Member -InputObject $machine -MemberType ScriptMethod -Name CreateSubKey -Value {
+  Check-R11 ($args[0] -ceq 'SOFTWARE\Devour\VpnAgent' -and $args[1] -eq [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree) 'Unexpected registry key creation'
+  $key=[pscustomobject]@{Security=$args[2]}
+  Add-Member -InputObject $key -MemberType ScriptMethod -Name GetAccessControl -Value {
+   $readback=[Security.AccessControl.RegistrySecurity]::new()
+   $readback.SetSecurityDescriptorSddlForm('O:SYG:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)')
+   return $readback
+  }
+  Add-Member -InputObject $key -MemberType ScriptMethod -Name Dispose -Value {
+   $script:registryDisposeCalls++
+   throw 'synthetic registry Dispose failure'
+  }
+  return $key
+ }
+ return $machine
+}
+function Assert-DevourPartialRegistryAcl {param([Security.AccessControl.RegistrySecurity]$Acl)}
+$script:registryDisposeCalls=0
+$InstallAttemptId=Start-DevourInstallAttempt ([Guid]::NewGuid().ToString('D'));Write-DevourPendingInstallAttempt $InstallAttemptId
+try {
+ Invoke-DevourCutoverStage 'RB_CUTOVER_REGISTRY' {New-DevourRestrictedRegistryKey -Path 'HKLM:\SOFTWARE\Devour\VpnAgent'}
+ throw 'TEST accepted'
+}catch{$actual=$_}
+Check-R11 ($script:registryDisposeCalls -eq 1) 'The restricted key finalizer did not run exactly once'
+$registryOrigin=Get-DevourPrimaryOrigin $actual
+Check-R11 ($registryOrigin.Message -ceq 'Restricted registry creation owner/DACL readback refused') 'Registry finalizer replaced the primary ACL readback error'
+Check-Reporting $actual 'RB_CUTOVER_REGISTRY' 0 @('FinalizerFailed')
 Check-R11 $script:transcriptMutationChecks 'Bootstrap transcript negative controls were not executed'
 Write-Output 'R11 combined faults: real atomic writer rename failure + production scratch refusal, all reporting sinks PASS. No SCM/WFP/registry/installed paths.'

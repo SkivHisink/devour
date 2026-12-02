@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QMetaMethod>
 #include <QMetaProperty>
 #include <QRegularExpression>
@@ -97,12 +98,20 @@ unsigned childParity(QObject* actual,const char* header) {
     expect(actual->metaObject()->propertyCount()-QObject::staticMetaObject.propertyCount()==int(count),"remote child invented/dropped a current property");return count;
 }
 void compareValues(RemoteSession& f) {
-    const auto& expected=ApplicationController::staticMetaObject;unsigned values=0,privateFields=0;
+    const auto& expected=ApplicationController::staticMetaObject;unsigned values=0,privateFields=0,localFields=0;
     for(int i=expected.propertyOffset();i<expected.propertyCount();++i) {
         const auto property=expected.property(i);if(property.metaType()==QMetaType::fromType<QObject*>())continue;
         if(QByteArray(property.name())=="clientProfileImportRequest") {
             expect(!f.remote->propertyAvailable(property.name()) && f.remote->metadataUnavailableReason(property.name())=="protected_output_required",
                 "raw offline request document entered metadata");++privateFields;continue;
+        }
+        if (QByteArray(property.name()) == "openVpnLanProfileCaAndServerEkuOnly" ||
+            QByteArray(property.name()) == "openVpnLanProfileInspecting") {
+            expect(!f.remote->propertyAvailable(property.name()) && !f.remote->property(property.name()).toBool() &&
+                f.remote->metadataUnavailableReason(property.name()) == QStringLiteral("local_file_inspection_required"),
+                "local file inspection acquired a remote metadata value");
+            ++localFields;
+            continue;
         }
         if(!f.remote->propertyAvailable(property.name()))std::cerr<<"unavailable scalar "<<property.name()<<'\n';
         expect(f.remote->propertyAvailable(property.name()),"current scalar was silently omitted");
@@ -110,7 +119,7 @@ void compareValues(RemoteSession& f) {
         if(local!=remote)std::cerr<<"value mismatch "<<property.name()<<" local="<<local.toString().toStdString()<<" remote="<<remote.toString().toStdString()<<'\n';
         expect(local==remote,"current root scalar/list/map value parity failed");++values;
     }
-    expect(values==101U && privateFields==1U,"root value coverage changed without contract review");
+    expect(values==109U && privateFields==1U && localFields==2U,"root value coverage changed without contract review");
     const auto compare=[&](QObject* local,QObject* remote) {
         expect(local && remote,"required current child source is absent");
         const auto* meta=local->metaObject();
@@ -139,7 +148,7 @@ void propertyParity() {
         expect(remote.metaType()==property.metaType() && remote.isWritable()==property.isWritable() && remote.isConstant()==property.isConstant() &&
             remote.notifySignal().name()==property.notifySignal().name(),"remote root property type/writability/CONSTANT/NOTIFY differs");++count;
     }
-    expect(count==112U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
+    expect(count==122U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
     unsigned children=0;
     const auto check=[&](QObject* model,const char* file){children+=childParity(model,file);};
     check(f.remote->keyPool(),"KeyPoolController.h");
@@ -148,7 +157,7 @@ void propertyParity() {
     check(f.remote->localNetworkController(),"LocalNetworkController.h");check(f.remote->subscriptionController(),"ClientSubscriptionController.h");
     check(f.remote->diagnosticsController(),"DiagnosticsController.h");check(f.remote->protectionController(),"ProtectionController.h");
     check(f.remote->updateController(),"ClientUpdateController.h");check(f.remote->updateDiscoveryController(),"ClientUpdateDiscoveryController.h");
-    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==133U,"child property count differs");
+    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==130U,"child property count differs");
     f.open();compareValues(f);
     expect(f.remote->submit("connect",{},"parity-start"),"property parity Start refused");f.pump();compareValues(f);
     f.remote->stop();f.pump();compareValues(f);
@@ -163,6 +172,17 @@ void propertyParity() {
     expect(localOrder==remoteOrder && remoteOrder==QStringList{"presentation","route","connection"},"forwarded connection signal order differs");
     // Strict nested metadata and lossless optional types; injected private fields are never forwarded.
     auto raw=captureRuntimePresentation(*f.runtime.controller);auto models=raw.value("models").toObject();
+    auto properties=raw.value("properties").toObject();
+    properties.insert("standbyErrorCode",QStringLiteral("observation_failure"));
+    properties.insert("standbyProofKind",QStringLiteral("bound_udp_dns"));
+    properties.insert("standbyProofAgeMilliseconds",175.0);
+    properties.insert("nameRulesDnsState",static_cast<int>(ClientOrchestrator::NameRulesDnsState::PausedDnsUnavailable));
+    const QJsonObject description{{"en", "Google via EU"}, {"ru", "Google via Moscow"}};
+    properties.insert("entryServers", QJsonArray{QJsonObject{
+        {"code", "fixture"}, {"descriptionTranslations", description}}});
+    properties.insert("exits", QJsonObject{{"options", QJsonArray{QJsonObject{
+        {"code", "fixture"}, {"descriptionTranslations", description}}}}});
+    raw.insert("properties",properties);
     models.insert("localNetworkController",QJsonObject{{"available",false},{"invite","synthetic-bearer"},{"private_key","synthetic-secret"}});
     models.insert("devicesController",QJsonObject{{"devices",QJsonArray{QJsonObject{{"id","public-id"},{"name","Public name"},{"private_key","synthetic-secret"}}}}});
     models.insert("protectionController",QJsonObject{{"generationValue",QJsonObject{{"$uint64","18446744073709551615"}}}});
@@ -173,9 +193,39 @@ void propertyParity() {
     expect(!bytes.contains("synthetic-bearer") && !bytes.contains("synthetic-secret") && !bytes.contains("private_key"),"private nested data escaped projection allowlist");
     expect(runtimePresentationModel(checked,"protectionController").value("generationValue").toULongLong()==std::numeric_limits<qulonglong>::max(),"uint64 metadata lost precision");
     expect(runtimePresentationModel(checked,"diagnosticsController").value("retentionUntil").metaType()==QMetaType::fromType<QDateTime>(),"date metadata lost QVariant type");
+    expect(runtimePresentationProperties(localizeRuntimePresentation(checked)).value("standbyErrorCode").toString()==
+        QStringLiteral("observation_failure"),"standby error code changed in the remote presentation");
+    const auto projected = runtimePresentationProperties(checked);
+    expect(projected.value("standbyProofKind").toString()==QStringLiteral("bound_udp_dns") &&
+        projected.value("standbyProofAgeMilliseconds").toDouble()==175.0,
+        "reserve proof kind and age were lost across presentation projection");
+    expect(runtimePresentationProperties(checked).value("nameRulesDnsState").toInt()==
+        static_cast<int>(ClientOrchestrator::NameRulesDnsState::PausedDnsUnavailable),"DNS pause state lost across presentation projection");
+    const auto descriptionTexts = [&](const QLocale& locale) {
+        const QLocale previous;
+        QLocale::setDefault(locale);
+        const auto values = runtimePresentationProperties(localizeRuntimePresentation(checked));
+        QLocale::setDefault(previous);
+        return QStringList{
+            values.value("entryServers").toList().value(0).toMap().value("description").toString(),
+            values.value("exits").toMap().value("options").toList().value(0).toMap().value("description").toString()};
+    };
+    expect(descriptionTexts(QLocale("ru")) == QStringList{"Google via Moscow", "Google via Moscow"} &&
+        descriptionTexts(QLocale("fr")) == QStringList{"Google via EU", "Google via EU"},
+        "frontend locale or English fallback lost across the remote presentation");
+    auto invalidDns = raw;
+    auto invalidProperties = properties;
+    invalidProperties.insert("nameRulesDnsState",4);
+    invalidDns.insert("properties",invalidProperties);
+    expect(!redactRuntimePresentation(invalidDns,&checked),"an unknown DNS state entered the presentation");
+    auto invalidKind = raw;
+    invalidProperties = properties;
+    invalidProperties.insert("standbyProofKind",QStringLiteral("unknown"));
+    invalidKind.insert("properties",invalidProperties);
+    expect(!redactRuntimePresentation(invalidKind,&checked),"an unknown standby proof kind entered the presentation");
     models.insert("devicesController",QJsonObject{{"busy","not-a-bool"}});raw.insert("models",models);
     expect(!redactRuntimePresentation(raw,&checked),"wrong typed presentation was partially accepted");
-    std::cout<<"CHECK 112 root / 133 child Q_PROPERTY; 101 public root values + explicit protected request; nested rows/date/uint/privacy and signal order\n";
+    std::cout<<"CHECK "<<count<<" root / "<<children<<" child Q_PROPERTY; public values, protected request, nested rows/date/uint/privacy and signal order\n";
 }
 void remoteActions() {
     {

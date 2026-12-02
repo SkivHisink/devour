@@ -106,7 +106,7 @@ struct LockedRoot {
         status.st_nlink == 1 && (status.st_mode & 0777U) == 0600U;
 }
 
-[[nodiscard]] std::optional<LockedRoot> acquireRoot()
+[[nodiscard]] std::optional<LockedRoot> acquireRoot(const bool waitForLock = true)
 {
     if (geteuid() != 0U) {
         return std::nullopt;
@@ -131,7 +131,8 @@ struct LockedRoot {
         !privateFile(lockStatus)) {
         return std::nullopt;
     }
-    while (flock(lock.get(), LOCK_EX) != 0) {
+    const int lockMode = waitForLock ? LOCK_EX : LOCK_EX | LOCK_NB;
+    while (flock(lock.get(), lockMode) != 0) {
         if (errno != EINTR) {
             return std::nullopt;
         }
@@ -342,7 +343,7 @@ bool isCanonicalLinuxRootJournalName(
 }
 
 LinuxRootJournalRecordLoad LinuxRootJournalStore::load(
-    const std::string& name) const
+    const std::string& name, const bool waitForLock) const
 {
     if (!isCanonicalLinuxRootJournalName(name)) {
         return {
@@ -350,7 +351,7 @@ LinuxRootJournalRecordLoad LinuxRootJournalStore::load(
             .error = LinuxRootJournalStoreError::InvalidName,
         };
     }
-    auto root = acquireRoot();
+    auto root = acquireRoot(waitForLock);
     if (!root) {
         return {
             .record = {},
@@ -372,7 +373,7 @@ LinuxRootJournalRecordLoad LinuxRootJournalStore::load(
 
 LinuxRootJournalStoreError LinuxRootJournalStore::save(
     const std::string& name,
-    const std::span<const std::uint8_t> sealedRecord) const
+    const std::span<const std::uint8_t> sealedRecord, const bool waitForLock) const
 {
     if (!isCanonicalLinuxRootJournalName(name)) {
         return LinuxRootJournalStoreError::InvalidName;
@@ -380,7 +381,7 @@ LinuxRootJournalStoreError LinuxRootJournalStore::save(
     if (!validSealedRecord(sealedRecord)) {
         return LinuxRootJournalStoreError::InvalidRecord;
     }
-    auto root = acquireRoot();
+    auto root = acquireRoot(waitForLock);
     if (!root) {
         return LinuxRootJournalStoreError::AccessDenied;
     }
@@ -388,12 +389,12 @@ LinuxRootJournalStoreError LinuxRootJournalStore::save(
 }
 
 LinuxRootJournalStoreError LinuxRootJournalStore::remove(
-    const std::string& name) const
+    const std::string& name, const bool waitForLock) const
 {
     if (!isCanonicalLinuxRootJournalName(name)) {
         return LinuxRootJournalStoreError::InvalidName;
     }
-    auto root = acquireRoot();
+    auto root = acquireRoot(waitForLock);
     if (!root) {
         return LinuxRootJournalStoreError::AccessDenied;
     }
@@ -410,9 +411,9 @@ LinuxRootJournalStoreError LinuxRootJournalStore::remove(
         : LinuxRootJournalStoreError::StorageFailure;
 }
 
-LinuxRootJournalKeyLoad LinuxRootJournalStore::loadOrCreateKey() const
+LinuxRootJournalKeyLoad LinuxRootJournalStore::loadOrCreateKey(const bool waitForLock) const
 {
-    auto root = acquireRoot();
+    auto root = acquireRoot(waitForLock);
     if (!root) {
         return {
             .key = profile::SecretBytes{},

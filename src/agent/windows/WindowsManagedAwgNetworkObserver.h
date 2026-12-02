@@ -16,6 +16,8 @@ namespace devour::agent {
 // Pure projections: unexpected manual rows are never accepted as helper state.
 [[nodiscard]] bool windowsManagedAwgAddressAllowed(const WindowsWireGuardNetworkPlan&,
     const WireGuardIpPrefix&, bool automaticLinkLocal) noexcept;
+[[nodiscard]] bool windowsAutomaticLinkLocalAddress(
+    const WireGuardIpPrefix&, std::uint32_t prefixOrigin) noexcept;
 // Fixed numeric diagnostic categories; never expose a route address.
 enum class WindowsManagedAwgRoutePrefixKind : std::uint8_t {
     Unknown, Ipv4Multicast, Ipv4LimitedBroadcast, Ipv6Multicast,

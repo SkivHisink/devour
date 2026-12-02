@@ -3,9 +3,11 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsChildHandleList.h"
 #include "agent/Hysteria2ClientConfig.h"
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include "agent/windows/WindowsUserspaceConfigPipeIo.h"
 #include "agent/windows/WindowsUserspaceEngineExit.h"
@@ -180,19 +182,6 @@ private:
         return std::nullopt;
     }
     return pipe;
-}
-
-[[nodiscard]] bool configureKillJob(const HANDLE job, const bool killOnClose = true) noexcept
-{
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION information{};
-    information.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
-        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    if (killOnClose) information.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    information.BasicLimitInformation.ActiveProcessLimit = 1U;
-    return SetInformationJobObject(
-               job, JobObjectExtendedLimitInformation,
-               &information, sizeof(information)) != FALSE;
 }
 
 [[nodiscard]] bool connectAndWriteConfiguration(
@@ -622,7 +611,7 @@ bool detail::windowsHysteria2OwnsTunTcpForwarders(const std::uint32_t childProce
 
 bool detail::allowWindowsHysteria2ManagedChildToFinish(void* const job) noexcept
 {
-    return job && configureKillJob(static_cast<HANDLE>(job), false);
+    return job && configureWindowsEngineJob(job, false);
 }
 
 bool detail::stopWindowsHysteria2ProcessGracefully(
@@ -828,6 +817,7 @@ struct WindowsSystemHysteria2ProcessApi::State {
         const WindowsUserspaceSlotIdentity* slotIdentity{nullptr};
         bool exitReported{false};
         UniqueHandle process;
+        WindowsTrafficJournalOwnedProcess journalProcess;
         UniqueHandle job;
         UniqueHandle logRead;
         UniqueHandle stopInput;
@@ -939,6 +929,7 @@ struct WindowsSystemHysteria2ProcessApi::State {
             // Lines in order: a loss and the reconnect after it must be seen
             // in the order they were logged.
             WindowsHysteria2LogLines lines;
+            WindowsUserspaceLogBackoff backoff;
             std::array<char, 1024U> buffer{};
             while (!token.stop_requested()) {
                 // A pending natural shutdown must not make ProcessRecord's
@@ -946,7 +937,7 @@ struct WindowsSystemHysteria2ProcessApi::State {
                 DWORD available = 0U;
                 if (!PeekNamedPipe(record->logRead.get(), nullptr, 0U, nullptr, &available, nullptr)) break;
                 if (available == 0U) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    std::this_thread::sleep_for(backoff.idle());
                     continue;
                 }
                 DWORD read = 0U;
@@ -955,6 +946,7 @@ struct WindowsSystemHysteria2ProcessApi::State {
                               nullptr) || read == 0U) {
                     break;
                 }
+                backoff.received();
                 lines.feed(std::string_view(buffer.data(), read),
                     [record](const std::string_view line) {
                         observeLogLine(*record, line);
@@ -987,6 +979,7 @@ struct WindowsSystemHysteria2ProcessApi::State {
         }
         // Failed termination retains the exact process/job authority and the
         // log thread for a later cleanup attempt; no PID-based rediscovery.
+        record.journalProcess.reset();
         record.job.reset();
         record.process.reset();
         record.stopInput.reset();
@@ -1240,7 +1233,7 @@ WindowsSystemHysteria2ProcessApi::start(
         recordHysteriaStartFailure(12U, GetLastError());
         return std::nullopt;
     }
-    if (!configureKillJob(job.get())) {
+    if (!configureWindowsEngineJob(job.get())) {
         recordHysteriaStartFailure(13U, GetLastError());
         return std::nullopt;
     }
@@ -1298,13 +1291,22 @@ WindowsSystemHysteria2ProcessApi::start(
     const DWORD creationFlags =
         CREATE_NO_WINDOW | CREATE_SUSPENDED |
         CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    if (!CreateProcessW(
-            configuration.executablePath.c_str(),
-            mutableCommand.data(), nullptr, nullptr, TRUE,
-            creationFlags, nullptr,
-            configuration.executablePath.parent_path().c_str(),
-            &startup.StartupInfo, &processInformation)) {
-        recordHysteriaStartFailure(15U, GetLastError());
+    const auto trustedPath = holdWindowsProtectedPath(configuration.executablePath, false);
+    const auto image = trustedPath ? holdWindowsVerifiedImage(configuration.executablePath,
+        configuration.expectedSha256) : nullptr;
+    if (!image) {
+        recordHysteriaStartFailure(3U, ERROR_INVALID_DATA);
+        return std::nullopt;
+    }
+    if (state_->connectCancelled.load() || std::chrono::steady_clock::now() >= deadline) {
+        recordHysteriaStartFailure(state_->connectCancelled.load() ? 32U : 20U,
+            state_->connectCancelled.load() ? ERROR_CANCELLED : WAIT_TIMEOUT);
+        return std::nullopt;
+    }
+    const auto launchError = createRestrictedWindowsEngineProcess(WindowsEnginePrivileges::WintunDeviceInstallation,
+        configuration.executablePath, mutableCommand.data(), creationFlags, &startup.StartupInfo, &processInformation);
+    if (launchError != ERROR_SUCCESS) {
+        recordHysteriaStartFailure(15U, launchError);
         return std::nullopt;
     }
     UniqueHandle process(processInformation.hProcess);
@@ -1336,6 +1338,7 @@ WindowsSystemHysteria2ProcessApi::start(
     }
     record->resumedAt = std::chrono::steady_clock::now();
     record->dataPathDeadlineTicks.store((record->resumedAt + std::chrono::seconds(38)).time_since_epoch().count());
+    record->journalProcess.attach(record->processId);
     if (ResumeThread(primaryThread.get()) == static_cast<DWORD>(-1)) {
         recordHysteriaStartFailure(17U, GetLastError());
         if (!State::terminate(*record)) state_->active = std::move(record);
@@ -1753,6 +1756,7 @@ VpnInstanceResult WindowsHysteria2Runtime::startManaged(
                 return fail(VpnAdapterError::NetworkCommitFailure);
             }
             role_ = Role::Active;
+            if (reserveProbe_) reserveProbe_->setActive();
         }
         if (!managedNetworkHealthy()) return fail(VpnAdapterError::ObservationFailure);
         return {.handle = handle};
@@ -1799,8 +1803,16 @@ VpnAdapterResult WindowsHysteria2Runtime::armStandbyReadiness(
             context.selection.candidateId != active_->candidateId) {
             return {.error = VpnAdapterError::InvalidConfiguration};
         }
+        if (context.refreshStandbyProof) {
+            auto expected = context;
+            expected.refreshStandbyProof = false;
+            if (role_ != Role::Standby || !probeRequest_ || probeRequest_->context != expected)
+                return {.error = VpnAdapterError::InvalidConfiguration};
+            reserveProbe_->refresh();
+            return {};
+        }
         WindowsUserspaceReserveProbeRequest request{context, slotEpoch_, processWitness_, proxy_,
-            ProtocolEngineKind::Hysteria2, configuration_.slot};
+            ProtocolEngineKind::Hysteria2, configuration_.slot, role_ == Role::Standby};
         if (!reserveProbe_->arm(request)) {
             probeRequest_.reset();
             return {.error = VpnAdapterError::ObservationFailure};
@@ -1827,6 +1839,7 @@ VpnAdapterResult WindowsHysteria2Runtime::promoteStandby(const VpnInstanceHandle
             return {.error = VpnAdapterError::NetworkCommitFailure};
         }
         role_ = Role::Active;
+        if (reserveProbe_) reserveProbe_->setActive();
         if (!managedNetworkHealthy() || !nativeEntryHealthy()) {
             return {.error = VpnAdapterError::ObservationFailure};
         }
@@ -1947,11 +1960,18 @@ VpnAdapterHealth WindowsHysteria2Runtime::healthLocked() noexcept
         .dnsHealthy = healthyProof && native.alive && witnessAlive && guarded,
         .egressProbeHealthy = healthyProof && native.alive && witnessAlive && guarded,
         .probeFresh = healthyProof && probe.sequence != 0U && native.alive && witnessAlive && guarded,
+        .probeAgeMilliseconds = windowsProbeAgeMilliseconds(
+            healthyProof ? probe.observedAt : probe.lastProofAt, proofNow),
+        .lastProofError = probe.lastProofError,
+        .proofKind = probe.lastProofAt != decltype(probe.lastProofAt){}
+            ? EgressProofKind::Https : EgressProofKind::None,
         .actualExitRegion = healthyProof ? probe.actualExitRegion : std::string{},
         .confirmedEgressFailure = role_ == Role::Active && freshProof &&
             probe.ready && !probe.hardFailure && consecutiveProbeFailures_ >= 2U &&
             native.alive && native.authenticated && witnessAlive && guarded,
         .entryLiveness = native.authenticated ? EntryLiveness::Alive : EntryLiveness::Dead,
+        .entryProbeUnanswered = freshProof && probe.confirmedUnanswered &&
+            proofNow - probe.observedAt <= std::chrono::seconds(10),
     };
 }
 

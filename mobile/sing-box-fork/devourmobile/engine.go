@@ -51,6 +51,7 @@ func Start(
 		return nil, errInvalidConfiguration
 	}
 	platform := &mobilePlatform{
+		hysteria2:             engineKind == EngineHysteria2,
 		tunFileDescriptor:     tunFileDescriptor,
 		underNetworkExtension: underNetworkExtension,
 		protect:               protect,
@@ -76,7 +77,9 @@ func Start(
 	if err != nil {
 		return nil, err
 	}
-	instance.Router().AppendTracker(&routingTracker{router: instance.Router(), labels: labels})
+	if engineKind == EngineXrayReality || wrapHysteriaTun == nil {
+		instance.Router().AppendTracker(&routingTracker{router: instance.Router(), labels: labels})
+	}
 	if err = instance.Start(); err != nil {
 		_ = instance.Close()
 		return nil, err
@@ -220,10 +223,15 @@ func buildOptions(
 }
 
 type mobilePlatform struct {
+	hysteria2             bool
 	tunFileDescriptor     int
 	underNetworkExtension bool
 	protect               SocketProtector
 }
+
+// The combined Android build supplies the gVisor packet observer. Other
+// mobile builds keep the original native TUN.
+var wrapHysteriaTun func(tun.Tun) tun.Tun
 
 // staticDefaultInterfaceMonitor satisfies sing-box's mandatory platform
 // monitor boundary. Android socket routing is owned by protectAndBind on the
@@ -302,6 +310,9 @@ func (p *mobilePlatform) OpenInterface(
 	if err != nil {
 		_ = unix.Close(duplicate)
 		return nil, err
+	}
+	if p.hysteria2 && wrapHysteriaTun != nil {
+		created = wrapHysteriaTun(created)
 	}
 	return created, nil
 }

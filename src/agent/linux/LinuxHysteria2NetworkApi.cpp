@@ -37,8 +37,8 @@ bool LinuxHysteria2NetworkApi::apply(const LinuxUserspaceTunnelPlan& plan)
     if (!isValidLinuxHysteria2NetworkPlan(plan)) {
         return false;
     }
-    // The runtime owns rollback under its output barrier. Do not withdraw
-    // engine-owned routes here while the engine is still running.
+    // The runtime owns rollback under its output barrier and retires the
+    // acknowledged host-route receipts during cleanup.
     // Fixed step numbers only (stderr reaches the agent journal).
     const auto failed = [](const unsigned step) {
         std::fprintf(stderr, "Devour Hysteria network apply failed: step=%u\n", step);
@@ -48,7 +48,7 @@ bool LinuxHysteria2NetworkApi::apply(const LinuxUserspaceTunnelPlan& plan)
         if (!routes_->apply(plan)) return failed(1U);
         if (!routes_->observe(plan)) return failed(2U);
         if (!dns_->apply(plan)) return failed(3U);
-        // DNS mutation must not mask a disappearing/replaced dynamic route.
+        // DNS mutation must not mask a disappearing or replaced policy route.
         if (!routes_->observe(plan)) return failed(4U);
         if (!dns_->observe(plan)) return failed(5U);
         return true;

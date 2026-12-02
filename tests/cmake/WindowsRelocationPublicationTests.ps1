@@ -1,16 +1,18 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$SourceDirectory)
+param(
+    [Parameter(Mandatory)][string]$SourceDirectory,
+    [Parameter(Mandatory)][string]$HelperDirectory
+)
 . (Join-Path $SourceDirectory 'scripts/windows/devour-install-diagnostics.ps1')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 try {
 $script:fixtureScenario='initial dependency and receipt construction'
 # Load only the exact already-built unit helper. The inert package DLL below
 # remains receipt input and is never loaded or treated as native authority.
-$fixtureHelper=Join-Path $SourceDirectory 'out/build/desktop-windows-release/installer-native'
-$fixtureLoader=Join-Path $fixtureHelper 'devour-installer-native.ps1'
+$fixtureLoader=Join-Path $HelperDirectory 'devour-installer-native.ps1'
 $fixturePin=[regex]::Match([IO.File]::ReadAllText($fixtureLoader),"DevourInstallerNativeExpectedSha256='([a-f0-9]{64})'")
 if(-not $fixturePin.Success){throw 'Built fixture loader has no immutable assembly pin'}
-$fixtureNativeBytes=[IO.File]::ReadAllBytes((Join-Path $fixtureHelper 'DevourInstallerNative.dll'))
+$fixtureNativeBytes=[IO.File]::ReadAllBytes((Join-Path $HelperDirectory 'DevourInstallerNative.dll'))
 $fixtureSha=[Security.Cryptography.SHA256]::Create()
 try{$fixtureHash=[BitConverter]::ToString($fixtureSha.ComputeHash($fixtureNativeBytes)).Replace('-','').ToLowerInvariant()}finally{$fixtureSha.Dispose()}
 if($fixtureHash -cne $fixturePin.Groups[1].Value){throw 'Built fixture helper differs from its exact loader pin'}
@@ -406,6 +408,7 @@ function Save-DevourUninstalledOpenVpnOwnership {$script:trace+='adapter-debt-sa
 function Remove-OpenVpnAdapters {$script:trace+='adapter-cleanup'}
 function Wait-DevourPendingNativeCommands {$script:trace+='native-owners-drained'}
 function Remove-DevourUninstalledRecoveryRecords {$script:trace+='recovery-record-cleanup'}
+function Get-DevourUninstallServiceRegistration {param([string]$Name);if($script:services.ContainsKey($Name)){return 0};return 1060}
 function Remove-Item {param([Alias('Path')][string]$LiteralPath,[switch]$Recurse,[switch]$Force,[string]$ErrorAction)
     if($LiteralPath -ceq $RegistryPath){$script:state=@{};return}
     Expect (-not $Recurse -and $LiteralPath.StartsWith($InstallRoot+'\')) 'Deletion escaped canonical temporary root'
@@ -423,8 +426,8 @@ foreach($property in @('XrayExecutablePath','Hysteria2ExecutablePath','IdentityD
     Invoke-Uninstall
     $debtPath=Join-Path $script:FixtureProgramFiles 'DevourInstallLogs/NativeOperations/uninstall-cleanup-debt-v1.json'
     $uninstallDebt=[IO.File]::ReadAllText($debtPath)|ConvertFrom-Json
-    Expect ($uninstallDebt.magic -ceq 'RBUNINSTALLDEBT1' -and $uninstallDebt.state -ceq 'PENDING' -and $uninstallDebt.files_pending -and $uninstallDebt.attempt -ceq $InstallAttemptId) 'Ambiguous uninstall lost its fixed pending cleanup debt'
-    Expect ($script:trace -contains 'exact-owned-wfp-cleanup' -and $script:trace -contains 'legacy-firewall-cleanup' -and $script:services.Count -eq 0 -and $script:state.ContainsKey('ClientUsersPolicyV1') -and $script:state.ClientUsersPolicyV1 -ceq $policy.PolicyText) 'Ambiguous deletion erased records or stranded guard'
+    Expect ($uninstallDebt.magic -ceq 'RBUNINSTALLDEBT1' -and $uninstallDebt.state -ceq 'PENDING' -and $uninstallDebt.files_pending -and $uninstallDebt.recovery_pending -and $uninstallDebt.registry_remaining -and $uninstallDebt.attempt -ceq $InstallAttemptId) 'Ambiguous uninstall lost its fixed pending cleanup debt'
+    Expect ($script:trace -contains 'exact-owned-wfp-cleanup' -and $script:trace -contains 'legacy-firewall-cleanup' -and $script:trace -notcontains 'recovery-record-cleanup' -and $script:services.Count -eq 0 -and $script:state.ContainsKey('ClientUsersPolicyV1') -and $script:state.ClientUsersPolicyV1 -ceq $policy.PolicyText) 'Ambiguous deletion erased records or stranded guard'
 }
 Write-Output "Actual durable receipt/resume/publisher: $count fault boundaries PASS; REAL .45/.46, exact in-place stopped helper repair, policy retention, canonical deletion and input refusals PASS"
 }catch {

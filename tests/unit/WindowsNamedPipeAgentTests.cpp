@@ -3,6 +3,7 @@
 #include "client/XrayShareLink.h"
 #include "agent/StageProfileJournal.h"
 #include "agent/ProfileValidityProof.h"
+#include "agent/windows/WindowsAgentBootstrap.h"
 #include "agent/windows/WindowsDpapiAgentEncryptionIdentityStore.h"
 #include "agent/windows/WindowsNamedPipeAgent.h"
 #include "agent/windows/WindowsNamedPipeRequestQueue.h"
@@ -15,6 +16,8 @@
 #include "agent/windows/WindowsWireGuardStandbyJournal.h"
 #include "agent/windows/WindowsProtectionCoordinator.h"
 #include "agent/windows/WindowsOwnerCleanupWake.h"
+#include "agent/windows/WindowsTrafficJournalEtw.h"
+#include "agent/windows/WindowsTrafficJournalObserver.h"
 #include "client/ClientRuntime.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "profile/SecretBytes.h"
@@ -28,6 +31,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <aclapi.h>
 
 #include <chrono>
 #include <algorithm>
@@ -145,6 +149,14 @@ void commandBudgetsCoverLegalNativeWorkWithoutExtendingReads()
         boundedLocalAgentDeadline(Clock::time_point::max() - 1ms, 100ms) == Clock::time_point::max() &&
         boundedLocalAgentDeadline(admitted, -1ms) == admitted,
         "absolute admission budget renews or overflows at a clock boundary");
+    {
+        const LocalAgentResponseDeadlineScope response(deadline);
+        expect(localAgentResponseWait(2s, admitted + 65ms) == 35ms &&
+            localAgentResponseWait(2s, admitted + 100ms) == 0ms,
+            "service native wait extended the remaining response deadline");
+    }
+    expect(localAgentResponseWait(2s, admitted) == 2s,
+        "an absent response scope changed independent native cleanup");
 }
 
 void ownerCleanupWakeKeepsRequestsBeforeAndDuringTheTimerWait()
@@ -511,7 +523,8 @@ private:
     const std::uint8_t marker = 1U,
     const std::uint64_t manifestVersion = 42U,
     const bool validProtocolConfiguration = true,
-    const std::optional<devour::agent::AgentProfileValidity> validity = std::nullopt)
+    const std::optional<devour::agent::AgentProfileValidity> validity = std::nullopt,
+    const bool includeAmneziaWg = false)
 {
     StageProfileRequest request{
         .profileId =
@@ -531,16 +544,25 @@ private:
         "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         2U,
         identity));
+    if (includeAmneziaWg) request.candidates.back().protocol = "amneziawg";
     for (std::size_t index = 0U;
          index < request.candidates.size();
          ++index) {
         const std::uint8_t plaintextMarker =
             index == 0U ? marker : 2U;
-        const SecretBytes plaintext =
+        SecretBytes plaintext =
             validProtocolConfiguration
             ? wireGuardPlaintext(plaintextMarker)
             : SecretBytes(std::vector<std::uint8_t>{
                   plaintextMarker, 0x02U, 0x03U, 0x04U});
+        if (request.candidates[index].protocol == "amneziawg") {
+            using Json = nlohmann::json;
+            const auto bytes = plaintext.bytes();
+            plaintext = SecretBytes(Json::to_cbor(Json::array({
+                2U, Json::binary({bytes.begin(), bytes.end()}),
+                Json::array({4U, 40U, 70U, 0U, 0U, 0U, 0U, 101U, 102U, 103U, 104U}),
+            })));
+        }
         auto sealed =
             devour::agent::sealCredentialEnvelope(
                 identity,
@@ -2796,6 +2818,7 @@ void ownerStopBypassesHeldPolicyWorker(const bool holdReconnectObservation,
     std::atomic<bool> dnsClean{true};
     WindowsOwnerCleanupWake cleanupWake;
     coordinatorConfig.connectionDnsCleanupComplete = [&] { return dnsClean.load(); };
+    coordinatorConfig.disarmConnectionDns = [&] { return dnsClean.load(); };
     coordinatorConfig.ownerReleaseCleanupRequested = [&] { cleanupWake.request(); };
     auto coordinator = std::make_shared<WindowsProtectionCoordinator>(store, native, coordinatorConfig);
     expect(coordinator->initialize().error == ProtectionError::None, "mode/Stop pipe coordinator initialization failed");
@@ -2844,7 +2867,7 @@ void ownerStopBypassesHeldPolicyWorker(const bool holdReconnectObservation,
     std::jthread dnsRetirement([&](const std::stop_token stop) {
         cleanupWake.wait(stop, 3s);
         if (delayedDns && !stuckDns && !stop.stop_requested()) {
-            std::this_thread::sleep_for(200ms);
+            std::this_thread::sleep_for(450ms);
             dnsClean = true;
         }
     });
@@ -2861,17 +2884,17 @@ void ownerStopBypassesHeldPolicyWorker(const bool holdReconnectObservation,
     native.finishObservation = true;
     finish.set_value(); busy.get(); (void)changing.get(); modeThread.join(); ownerThread.join();
     dnsRetirement.request_stop(); dnsRetirement.join();
-    (void)coordinator->tick();
+    const auto cleanup = coordinator->tick();
     std::cout << "owner Stop behind busy policy worker reconnect=" << holdReconnectObservation << " pipe latency ms=" <<
         std::chrono::duration_cast<std::chrono::milliseconds>(latency).count() << '\n';
     const bool confirmed = stopped.available && stopped.phase == ProtectionPhase::IdleOpen &&
         stopped.observed == ProtectionObservation::Open &&
         (stopped.error == ProtectionError::None || stopped.error == ProtectionError::DurableWriteRequired);
-    const bool refusedPendingDns = stopped.available && stopped.phase == ProtectionPhase::RecoveryProtected &&
-        stopped.error == ProtectionError::CleanupRequired;
+    const bool pendingDns = stopped.available && stopped.phase == ProtectionPhase::RecoveryProtected &&
+        stopped.error == ProtectionError::DurableWriteRequired && cleanup.error == ProtectionError::CleanupRequired;
     expect(ownerServed && modeServed && modeWaiting && openedWhileBothHeld && latency < 1500ms &&
-        status.available && (stuckDns ? refusedPendingDns : confirmed) && !native.selectiveBlock &&
-        (!delayedDns || stuckDns || (dnsClean && latency >= 200ms)),
+        status.available && (stuckDns ? pendingDns : confirmed) && !native.selectiveBlock &&
+        (!delayedDns || stuckDns || (dnsClean && latency >= 450ms)),
         "held policy worker observation/mode occupied owner Status/Stop or Stop exceeded 1500 ms");
 }
 
@@ -3176,6 +3199,88 @@ void pipeOpenTimeConsumesTheSameAbsoluteRequestBudget()
     serving.join();
     expect(status.error == LocalAgentError::Unavailable && served == WindowsNamedPipeServerResult::IoFailure,
         "opening the pipe renewed the request deadline before native dispatch/response");
+}
+
+void coldTeardownAndSerialAdmissionLeaveTimeForReplacementConnect()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    namespace diag = devour::diagnostics;
+    using Queue = detail::WindowsNamedPipeRequestQueue;
+    Queue queue;
+    std::vector<unsigned> order;
+    std::future<void> maintenance;
+    std::optional<Queue::Reservation> owner;
+    owner.emplace(queue, Queue::Clock::now() + 4s, false);
+    const auto queueCall = [&](const unsigned number, const bool recovery) {
+        return std::async(std::launch::async, [&, number, recovery] {
+            Queue::Reservation reservation(queue, Queue::Clock::now() + 4s, false, {}, recovery);
+            expect(reservation.admitted(), "queued call lost its deadline in the test");
+            order.push_back(number);
+        });
+    };
+    const auto waitUntilQueued = [&](const std::size_t count) {
+        const auto until = Queue::Clock::now() + 2s;
+        while (queue.pending() < count && Queue::Clock::now() < until) std::this_thread::yield();
+        return queue.pending() == count;
+    };
+    maintenance = queueCall(0U, false);
+    const bool maintenanceQueued = waitUntilQueued(1U);
+    auto replacement = queueCall(1U, true);
+    const bool bothQueued = waitUntilQueued(2U);
+    owner.reset();
+    replacement.get();
+    maintenance.get();
+    expect(maintenanceQueued && bothQueued && order == std::vector<unsigned>{1U, 0U},
+        "replacement Connect entered the ordinary pipe behind queued maintenance");
+
+    struct BoundCleanup final : IProtectionControl {
+        std::atomic<std::int64_t> cleanupBudgetMs{-1};
+        std::atomic<unsigned> connects{0U};
+        protection::Generation captureGeneration() const noexcept override { return {}; }
+        LocalAgentWireResponse handle(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest& request,
+            const protection::Generation&, const std::function<LocalAgentWireResponse()>&) override
+        {
+            if (request.command == LocalAgentCommand::DisconnectSession) {
+                cleanupBudgetMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    localAgentResponseDeadline - std::chrono::steady_clock::now()).count();
+                std::this_thread::sleep_until(localAgentResponseDeadline + 10ms);
+                return {.requestId = request.context.requestId, .session = LocalAgentSessionResult{}};
+            }
+            if (request.command == LocalAgentCommand::ConnectSession) ++connects;
+            return {.requestId = request.context.requestId,
+                .session = LocalAgentSessionResult{.state = LocalAgentConnectionState::Connected,
+                    .selection = request.sessionSelection}};
+        }
+    };
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    const auto native = std::make_shared<BoundCleanup>();
+    WindowsNamedPipeAgentServer server({.pipeName = pipeName, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash,
+        .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes},
+        .acceptTimeout = 3s, .requestTimeout = 1s, .protectionControl = native});
+    expect(server.prepareListener(), "could not prime the recovery pipe fixture");
+    std::jthread serving([&] { (void)server.serveOne(); (void)server.serveOne(); });
+    WindowsNamedPipeAgentClient client({.pipeName = pipeName, .expectedServerSid = identity.sid,
+        .expectedServerImageSha256 = identity.clientHash, .connectTimeout = 2s});
+    const auto started = diag::SpanClock::now();
+    {
+        const diag::RequestDeadlineScope deadline(started + 700ms);
+        const diag::RequestDeadlineScope laterRead(started + 2s);
+        expect(client.disconnectSession("disconnect-session:44444444-4444-4444-8444-444444444444").error ==
+            LocalAgentError::Unavailable, "a lost cleanup response was treated as confirmed");
+    }
+    const auto elapsed = diag::SpanClock::now() - started;
+    const diag::RequestPurposeScope purpose(diag::RecoveryRequestPurpose);
+    const auto connected = client.connectSession({.profileId = "22222222-2222-4222-8222-222222222222",
+        .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 14U,
+        .candidateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+        "connect-session:55555555-5555-4555-8555-555555555555");
+    expect(native->cleanupBudgetMs > 0 && native->cleanupBudgetMs <= 700 && elapsed < 2s &&
+            connected.succeeded() && native->connects == 1U,
+        "bounded cleanup renewed its outer deadline or prevented native replacement dispatch");
 }
 
 void oldOwnedClockFailureRecoversThroughFreshAuthenticatedProof()
@@ -3501,7 +3606,10 @@ void lanPipeIsIndependentAndAcknowledgesOnlyItsSession()
     ChildProcess server(L"lan", pipeName, identity.sid, identity.clientHash, 12U, temporary.path());
     auto agent = client(pipeName, identity, identity.serverHash);
     const auto caps = agent.capabilities();
-    expect(caps.available && caps.supportedProtocols.empty() && !caps.sessionCommandsAvailable &&
+    expect(caps.available, "LAN capability exchange failed: admission=" +
+        std::string(devour::agent::localAgentErrorCode(caps.admissionError)) +
+        " transport=" + std::to_string(static_cast<unsigned>(agent.lastError())));
+    expect(caps.supportedProtocols.empty() && !caps.sessionCommandsAvailable &&
         !caps.healthCommandAvailable && !caps.profileBootId, "LAN lane advertised primary capability or issuance proof");
     expect(agent.openVpnLanStatus().available, "LAN status capability unavailable");
     const auto connected = agent.connectOpenVpnLan(syntheticLanRequest(),
@@ -3540,6 +3648,34 @@ void lanPipeIsIndependentAndAcknowledgesOnlyItsSession()
     expect(agent.releaseProtection("release-protection:55555555-5555-4555-8555-555555555555").error == LocalAgentError::CapabilityUnavailable,
         "LAN lane released primary protection");
     expect(server.wait() == 0U, "LAN helper observed wrong ACK ownership or primary storage mutation");
+}
+
+void unconfiguredLanStatusUsesAuthenticatedIsolatedLane()
+{
+    using namespace devour::agent;
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName() + L"-lan";
+    WindowsNamedPipeAgentServer server({.pipeName = pipeName, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash,
+        .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes},
+        .acceptTimeout = std::chrono::seconds{5}, .openVpnLanCommandsOnly = true});
+    auto served = WindowsNamedPipeServerResult::TimedOut;
+    std::jthread serving([&] { served = server.serveOne(); });
+    auto agent = client(pipeName, identity, identity.clientHash);
+    const auto status = agent.openVpnLanStatus();
+    serving.join();
+    expect(served == WindowsNamedPipeServerResult::Served && status.error == LocalAgentError::CapabilityUnavailable &&
+        !status.available && !status.connected && !status.protectionRetained,
+        "unconfigured LAN lane did not give an authenticated unavailable status");
+
+    auto missing = WindowsNamedPipeAgentClient({.pipeName = uniquePipeName() + L"-lan",
+        .expectedServerSid = identity.sid, .expectedServerImageSha256 = identity.clientHash});
+    const auto started = std::chrono::steady_clock::now();
+    const auto missingStatus = missing.openVpnLanStatus();
+    expect(missingStatus.error == LocalAgentError::Unavailable &&
+        std::chrono::steady_clock::now() - started < std::chrono::seconds{2},
+        "missing service waited for the default pipe timeout or looked like a known unconfigured session");
 }
 
 void lanAcknowledgementFailureRetainsGuardAndAbandonsOnlyLan()
@@ -3595,7 +3731,7 @@ UniqueHandle authenticatedRawPipe(const std::wstring& pipeName)
     HANDLE raw = INVALID_HANDLE_VALUE;
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
     while (raw == INVALID_HANDLE_VALUE && std::chrono::steady_clock::now() < until) {
-        raw = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0U, nullptr, OPEN_EXISTING,
+        raw = CreateFileW(pipeName.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U, nullptr, OPEN_EXISTING,
             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (raw == INVALID_HANDLE_VALUE) std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
@@ -3692,9 +3828,14 @@ void ownerStopMarkerReplyRequiresNegotiationOnRealPipe()
         protection::Generation generation = [] {
             protection::Generation value; value.machineSessionId.fill(7U); value.value = 42U; return value;
         }();
+        bool cleanupPending{false};
         ProtectionSnapshot status() const
         {
             auto stopped = generation; stopped.value = 39U;
+            if (cleanupPending) return {.available = true, .phase = protection::ProtectionPhase::RecoveryProtected,
+                .generation = generation, .observed = ProtectionObservation::Open,
+                .error = protection::ProtectionError::DurableWriteRequired, .lastOwnerStop = generation,
+                .ownerStopCleanup = OwnerStopCleanup::Retrying};
             return {.available = true, .generation = generation, .observed = ProtectionObservation::Open,
                 .error = protection::ProtectionError::None, .lastOwnerStop = stopped};
         }
@@ -3705,8 +3846,12 @@ void ownerStopMarkerReplyRequiresNegotiationOnRealPipe()
         LocalAgentWireResponse handle(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest& request,
             const protection::Generation&, const std::function<LocalAgentWireResponse()>&) override
         {
+            if (request.command == LocalAgentCommand::ReleaseOwnedProtection &&
+                request.context.idempotencyKey == "owner-stop:77777777-7777-4777-8777-777777777777")
+                cleanupPending = true;
             auto result = status();
-            if (request.command == LocalAgentCommand::ReleaseOwnedProtection) result.normalRequestReleased = true;
+            if (request.command == LocalAgentCommand::ReleaseOwnedProtection && !cleanupPending)
+                result.normalRequestReleased = true;
             return {.requestId = request.context.requestId, .protection = result};
         }
     };
@@ -3716,7 +3861,7 @@ void ownerStopMarkerReplyRequiresNegotiationOnRealPipe()
         .allowedClientImageSha256 = identity.clientHash,
         .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
             .maximumRequestBytes = MaximumAgentRequestBytes}, .acceptTimeout = 750ms, .protectionControl = control});
-    std::array<WindowsNamedPipeServerResult, 7U> served{};
+    std::array<WindowsNamedPipeServerResult, 8U> served{};
     std::exception_ptr serverError;
     std::jthread serving([&] { try { for (auto& result : served) result = server.serveOne(); }
         catch (...) { serverError = std::current_exception(); } });
@@ -3753,11 +3898,14 @@ void ownerStopMarkerReplyRequiresNegotiationOnRealPipe()
     exchange(encodeProtectionReconnectStatusRequest(requestContext(), reconnect), 13U, false);
     exchange(encodeProtectionMutationRequest(requestContext("owner-stop:66666666-6666-4666-8666-666666666666"),
         ProtectionOperation::Release, {.expected = control->generation}), 12U, false);
+    exchange(encodeProtectionMutationRequest(requestContext("owner-stop:77777777-7777-4777-8777-777777777777"),
+        ProtectionOperation::Release, {.expected = control->generation}), 11U, false);
     auto nativeClient = client(pipeName, identity, identity.clientHash);
     const auto modern = nativeClient.protectionStatus();
     serving.join(); if (serverError) std::rethrow_exception(serverError);
     expect(std::ranges::all_of(served, [](const auto result) { return result == WindowsNamedPipeServerResult::Served; }) &&
-        modern.available && modern.lastOwnerStop == control->status().lastOwnerStop,
+        modern.available && modern.lastOwnerStop == control->status().lastOwnerStop &&
+        modern.ownerStopCleanup == OwnerStopCleanup::Retrying,
         "production status client did not opt in to the watermark");
 
     WindowsNamedPipeAgentServer ownerServer({.pipeName = pipeName + L"-protection", .allowedClientSid = identity.sid,
@@ -3772,7 +3920,7 @@ void ownerStopMarkerReplyRequiresNegotiationOnRealPipe()
     const auto ownerStatus = nativeClient.protectionStatusForOwnerRelease();
     ownerServing.join(); if (ownerError) std::rethrow_exception(ownerError);
     expect(ownerServed == WindowsNamedPipeServerResult::Served && ownerStatus.available &&
-        ownerStatus.lastOwnerStop == modern.lastOwnerStop,
+        ownerStatus.lastOwnerStop == modern.lastOwnerStop && ownerStatus.ownerStopCleanup == OwnerStopCleanup::Retrying,
         "production owner-release status client did not opt in to the watermark");
 }
 
@@ -4039,20 +4187,36 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
                 return LocalAgentError::Rejected;
             owner = actor.principalKey();
             return LocalAgentError::None;
-        }, .protectionControl = control, .sharedEncryptionIdentity = material};
+        }, .enableLiveRoutingRules = true, .protectionControl = control, .sharedEncryptionIdentity = material};
     WindowsNamedPipeAgentServer server(std::move(configuration));
+    const auto live = exchange(server, name, encodeLiveRoutingRulesCapabilitiesRequest(context()));
+    expect(live.error == LocalAgentError::None && live.liveRoutingRulesCapabilities == true &&
+        callbacks == 0U && control->dispatches == 0U, "live routing capability query entered policy mutation");
     const auto staged = stageRequest(material->identity);
     const auto stageResult = exchange(server, name, encodeStageProfileRequest(context(stageProfileIdempotencyKey(staged)), staged));
     expect(stageResult.error == LocalAgentError::None, "inverse admission trusted stage fixture failed");
+    const LocalAgentSessionSelection selected{.profileId = "22222222-2222-4222-8222-222222222222",
+        .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 42U,
+        .candidateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"};
+    auto transportRestricted = SplitTunnelPolicy{.routingRulesEnabled = true, .routingRules = {{
+        .action = RoutingRuleAction::Direct, .ips = {"203.0.113.9"}, .network = RoutingRuleNetwork::Tcp}}};
+    const auto beforeRefusal = control->dispatches;
+    const auto invalidConnect = exchange(server, name, encodeConnectSessionRequest(
+        context("connect-session:44444444-4444-4444-8444-444444444444"), selected, transportRestricted));
+    transportRestricted.routingRules.front().action = RoutingRuleAction::Proxy;
+    transportRestricted.routingRules.front().network = RoutingRuleNetwork::Udp;
+    const auto invalidStandby = exchange(server, name, encodePrepareStandbyRequest(
+        context("prepare-standby:44444444-4444-4444-8444-444444444444"), selected, transportRestricted));
+    expect(invalidConnect.error == LocalAgentError::RoutingRuleNetworkUnsupported &&
+        invalidStandby.error == LocalAgentError::RoutingRuleNetworkUnsupported && control->dispatches == beforeRefusal &&
+        callbacks == 0U && store->snapshot() == SplitTunnelPolicy{},
+        "unsupported WireGuard transport restriction did not preserve policy and return a typed IPC error");
     const auto admitted = exchange(server, name, encodeSetSplitTunnelPolicyRequest(context(), included));
     expect(admitted.error == LocalAgentError::None && callbacks == 1U && lastExplicit && store->snapshot() == included &&
         owner != AuthenticatedDiagnosticActor::OwnerKey{}, "owner inverse update did not apply before policy binding");
     refuse = true;
     const SplitTunnelPolicy replacement{.mode = SplitTunnelMode::Include, .domains = {"other.example"}};
     const auto rejectedSet = exchange(server, name, encodeSetSplitTunnelPolicyRequest(context(), replacement));
-    const LocalAgentSessionSelection selected{.profileId = "22222222-2222-4222-8222-222222222222",
-        .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 42U,
-        .candidateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"};
     const auto rejectedConnect = exchange(server, name, encodeConnectSessionRequest(
         context("connect-session:44444444-4444-4444-8444-444444444444"), selected, replacement));
     expect(rejectedSet.error == LocalAgentError::Rejected && rejectedConnect.error == LocalAgentError::Rejected &&
@@ -4143,7 +4307,7 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
     WindowsNamedPipeServerConfiguration applicationConfiguration{.pipeName = applicationName, .allowedClientSid = identity.sid,
         .allowedClientImageSha256 = identity.clientHash,
         .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
-            .maximumRequestBytes = MaximumAgentRequestBytes, .supportedProtocols = {"wg_adaptive"}},
+            .maximumRequestBytes = MaximumAgentRequestBytes, .supportedProtocols = {"wg_adaptive", "amneziawg"}},
         .stageJournal = journal, .acceptTimeout = 2s, .splitTunnelPolicy = applicationStore,
         .enableInverseSplitTunnel = true, .inverseSplitTunnelReady = [] { return true; },
         .applyInverseSplitPolicy = [&](const auto&, const auto& policy, const bool explicitUpdate) {
@@ -4153,7 +4317,7 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
         }, .enableApplicationSplitTunnel = true, .applicationSplitTunnelReady = [&] { return applicationReady; },
         .protectionControl = applicationControl, .sharedEncryptionIdentity = material};
     WindowsNamedPipeAgentServer applicationServer(std::move(applicationConfiguration));
-    const auto appStaged = stageRequest(material->identity, 1U, 43U);
+    const auto appStaged = stageRequest(material->identity, 1U, 43U, true, std::nullopt, true);
     expect(exchange(applicationServer, applicationName,
         encodeStageProfileRequest(context(stageProfileIdempotencyKey(appStaged)), appStaged)).error == LocalAgentError::None,
         "application admission failed trusted stage");
@@ -4168,20 +4332,102 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
     expect(legacyAppRelease.error == LocalAgentError::Rejected && legacyAppConnect.error == LocalAgentError::Rejected &&
         applicationStore->snapshot() == applicationPolicy && applicationCalls == 2U,
         "old explicit or implicit Off released retained application guard");
-    for (const bool standby : {false, true}) {
-        const auto refused = exchange(applicationServer, applicationName, standby ? encodePrepareStandbyRequest(
-            context("prepare-standby:44444444-4444-4444-8444-444444444444"), applicationSelection, applicationPolicy)
-            : encodeConnectSessionRequest(context("connect-session:44444444-4444-4444-8444-444444444444"),
-                applicationSelection, applicationPolicy));
-        expect(refused.error == LocalAgentError::CapabilityUnavailable && applicationCalls == 2U,
-            "inline application policy reached unsupported WireGuard admission");
+    auto selectedApplicationPolicy = applicationPolicy;
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        if (mode != selectedApplicationPolicy.applicationsMode) {
+            selectedApplicationPolicy.mode = mode;
+            selectedApplicationPolicy.applicationsMode = mode;
+            expect(exchange(applicationServer, applicationName,
+                encodeSetSplitTunnelPolicyRequest(context(), selectedApplicationPolicy, true)).error == LocalAgentError::None,
+                "explicit inverse application policy was refused");
+        }
+        const auto callsBefore = applicationCalls;
+        const auto dispatchesBefore = applicationControl->dispatches;
+        for (const auto& candidate : appStaged.candidates) {
+            applicationSelection.candidateId = candidate.id;
+            for (const bool standby : {false, true}) {
+                const auto refused = exchange(applicationServer, applicationName, standby ? encodePrepareStandbyRequest(
+                    context("prepare-standby:44444444-4444-4444-8444-444444444444"), applicationSelection, selectedApplicationPolicy)
+                    : encodeConnectSessionRequest(context("connect-session:44444444-4444-4444-8444-444444444444"),
+                        applicationSelection, selectedApplicationPolicy));
+                const auto expectedError = candidate.protocol == "amneziawg"
+                    ? LocalAgentError::ApplicationSplitAmneziaWireGuardUnsupported : LocalAgentError::CapabilityUnavailable;
+                expect(refused.error == expectedError &&
+                    applicationCalls == callsBefore && applicationControl->dispatches == dispatchesBefore &&
+                    applicationStore->snapshot() == selectedApplicationPolicy,
+                    "application policy reached protection dispatch for " + candidate.protocol);
+            }
+        }
+    }
+    for (const auto& candidate : appStaged.candidates) {
+        applicationSelection.candidateId = candidate.id;
+        const auto dispatchesBefore = applicationControl->dispatches;
+        const auto siteControl = exchange(applicationServer, applicationName, encodePrepareStandbyRequest(
+            context("prepare-standby:44444444-4444-4444-8444-444444444444"), applicationSelection, included));
+        // A valid native site policy reaches admission, where the existing
+        // connection policy rejects the mismatch without starting a reserve.
+        expect(siteControl.error == LocalAgentError::Rejected && applicationControl->dispatches == dispatchesBefore + 1U &&
+            applicationStore->snapshot() == selectedApplicationPolicy, "staged native protocol did not reach site policy admission");
     }
     applicationReady = false;
     expect(exchange(applicationServer, applicationName, encodeApplicationSplitTunnelCapabilitiesRequest(context()))
         .applicationSplitTunnelCapabilities == false, "unhealthy application service advertised enforcement");
     const auto appReleased = exchange(applicationServer, applicationName, encodeSetSplitTunnelPolicyRequest(context(), {}, true));
-    expect(appReleased.error == LocalAgentError::None && applicationStore->snapshot() == SplitTunnelPolicy{} && applicationCalls == 3U,
+    expect(appReleased.error == LocalAgentError::None && applicationStore->snapshot() == SplitTunnelPolicy{} && applicationCalls == 4U,
         "explicit modern owner Off repair was blocked by unhealthy application readiness");
+
+    const auto wgName = uniquePipeName();
+    auto wgControl = std::make_shared<AdmittedControl>();
+    auto wgStore = std::make_shared<SplitTunnelPolicyStore>();
+    WindowsNamedPipeAgentServer wgServer({.pipeName = wgName, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash,
+        .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes, .supportedProtocols = {"wg_adaptive", "amneziawg", "xray_client"}},
+        .stageJournal = journal, .acceptTimeout = 2s, .splitTunnelPolicy = wgStore,
+        .enableInverseSplitTunnel = true, .inverseSplitTunnelReady = [] { return true; },
+        .applyInverseSplitPolicy = [](const auto&, const auto&, bool) { return LocalAgentError::None; },
+        .enableApplicationSplitTunnel = true, .enableWireGuardApplicationSplitTunnel = true,
+        .applicationSplitTunnelReady = [] { return true; }, .protectionControl = wgControl, .sharedEncryptionIdentity = material});
+    const auto wgCapabilities = exchange(wgServer, wgName, encodeApplicationSplitTunnelCapabilitiesRequest(context(), true));
+    const auto legacyCapabilities = exchange(wgServer, wgName, encodeApplicationSplitTunnelCapabilitiesRequest(context()));
+    expect(wgCapabilities.applicationSplitTunnelCapabilities == true && wgCapabilities.applicationSplitTunnelProtocols ==
+            std::optional{std::vector<std::string>{"wg_adaptive", "xray_client"}} &&
+        legacyCapabilities.applicationSplitTunnelCapabilities == true && !legacyCapabilities.applicationSplitTunnelProtocols,
+        "modern WireGuard capability lost per-protocol or legacy wire compatibility");
+    const auto wgStaged = stageRequest(material->identity, 1U, 44U, true, std::nullopt, true);
+    expect(exchange(wgServer, wgName, encodeStageProfileRequest(context(stageProfileIdempotencyKey(wgStaged)), wgStaged))
+        .error == LocalAgentError::None, "WireGuard application composition failed trusted stage");
+    applicationSelection.manifestVersion = wgStaged.manifestVersion;
+    for (const auto& candidate : wgStaged.candidates) {
+        applicationSelection.candidateId = candidate.id;
+        const auto before = wgControl->dispatches;
+        const auto response = exchange(wgServer, wgName, encodeConnectSessionRequest(
+            context("connect-session:44444444-4444-4444-8444-444444444444"), applicationSelection, applicationPolicy));
+        if (candidate.protocol == "wg_adaptive") {
+            expect(wgControl->dispatches == before + 1U && wgStore->snapshot() == applicationPolicy,
+                "advertised WireGuard application policy did not reach authenticated connection binding");
+        } else {
+            expect(response.error == LocalAgentError::ApplicationSplitAmneziaWireGuardUnsupported &&
+                wgControl->dispatches == before, "AWG app-policy refusal reached protection dispatch");
+        }
+    }
+
+    const auto captureName = uniquePipeName();
+    WindowsNamedPipeAgentServer captureServer({.pipeName = captureName, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash,
+        .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes,
+            .supportedProtocols = {"wg_adaptive", "amneziawg", "hy2_adaptive", "hysteria2", "openvpn"}},
+        .stageJournal = journal, .acceptTimeout = 2s, .splitTunnelPolicy = wgStore,
+        .enableInverseSplitTunnel = true, .inverseSplitTunnelReady = [] { return true; },
+        .applyInverseSplitPolicy = [](const auto&, const auto&, bool) { return LocalAgentError::None; },
+        .enableApplicationSplitTunnel = true, .enableWireGuardApplicationSplitTunnel = true,
+        .enableHysteria2Capture = true, .enableAmneziaWireGuardApplicationSplitTunnel = true,
+        .applicationSplitTunnelReady = [] { return true; }, .protectionControl = wgControl, .sharedEncryptionIdentity = material});
+    const auto captureCapabilities = exchange(captureServer, captureName, encodeApplicationSplitTunnelCapabilitiesRequest(context(), true));
+    expect(captureCapabilities.applicationSplitTunnelCapabilities == true && captureCapabilities.applicationSplitTunnelProtocols ==
+        std::optional{std::vector<std::string>{"wg_adaptive", "amneziawg", "hy2_adaptive", "hysteria2"}},
+        "the agent failed to advertise the pinned capture engines and their canonical codes");
 
     bool oldApplicationServed = false;
     std::jthread oldApplicationThread([&] {
@@ -4539,7 +4785,7 @@ void missingOrMismatchedLanAcknowledgementAbandonsDedicatedConnect()
             HANDLE opened = INVALID_HANDLE_VALUE;
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{5};
             while (opened == INVALID_HANDLE_VALUE && std::chrono::steady_clock::now() < until) {
-                opened = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0U, nullptr,
+                opened = CreateFileW(pipeName.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U, nullptr,
                     OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
                 if (opened == INVALID_HANDLE_VALUE) std::this_thread::sleep_for(std::chrono::milliseconds{10});
             }
@@ -4619,7 +4865,9 @@ void coldStandbyPolicyRefusesOldClientBeforePolicyOrCoordinatorAdmission()
     unsigned workers = 0U, policyWrites = 0U, capabilityReads = 0U;
     auto session = std::make_shared<WindowsWireGuardSession>(material, stage, journal, adapter, probe,
         nullptr, nullptr, nullptr, std::function<bool()>{}, WindowsTunnelRouteReader{}, standby,
-        [&](std::function<void()>) { ++workers; });
+        [&](std::function<void()>) { ++workers; }, std::shared_ptr<IWindowsDiagnosticSteadyClock>{},
+        WindowsForeignVpnRouteChecker{}, std::shared_ptr<IWindowsTunnelHealthProbe>{},
+        std::function<std::chrono::steady_clock::time_point()>{}, WindowsWarmStandbyPolicy::ColdFailover);
     auto control = std::make_shared<CountingControl>();
     auto policy = std::make_shared<SplitTunnelPolicyStore>();
     const SplitTunnelPolicy retained{.mode = SplitTunnelMode::Exclude, .domains = {"example.org"}};
@@ -4809,7 +5057,7 @@ void recoveredSessionStatusRequiresExactAcknowledgementBeforeReplacement()
             HANDLE opened = INVALID_HANDLE_VALUE;
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{5};
             while (opened == INVALID_HANDLE_VALUE && std::chrono::steady_clock::now() < until) {
-                opened = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0U, nullptr,
+                opened = CreateFileW(pipeName.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U, nullptr,
                     OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
                 if (opened == INVALID_HANDLE_VALUE) std::this_thread::sleep_for(std::chrono::milliseconds{10});
             }
@@ -4888,7 +5136,7 @@ void unknownExtensionCloseStillAllowsBaseCapabilities()
                std::chrono::steady_clock::now() < until) {
             opened = CreateFileW(
                 pipeName.c_str(),
-                GENERIC_READ | GENERIC_WRITE,
+                FILE_GENERIC_READ | FILE_WRITE_DATA,
                 0U,
                 nullptr,
                 OPEN_EXISTING,
@@ -5143,21 +5391,33 @@ void inverseOnlyLegacyReleaseAndModernUnreadyRepairUseNegotiatedShapes()
 void optionalEgressProofNegotiatesAndFallsBackWithoutChangingLegacyPayloads()
 {
     using namespace devour::agent;
-    for (const bool supported : {true, false}) {
+    namespace diagnostics = devour::diagnostics;
+    TemporaryDirectory temporary;
+    struct StopDiagnostics { ~StopDiagnostics() { diagnostics::stop(); } } stopDiagnostics;
+    const auto directory = temporary.path() / "diagnostics";
+    expect(diagnostics::start({.directory = directory, .role = diagnostics::Role::Client}),
+        "standby client diagnostic sink did not start");
+    using Details = LocalAgentStandbyProofDetails;
+    for (const auto accepted : {Details::Kind, Details::Diagnostics, Details::None}) {
+        const bool supported = accepted != Details::None;
         const auto identity = testIdentity();
         const auto pipeName = uniquePipeName();
         std::vector<LocalAgentCommand> commands;
+        std::vector<Details> requestedDetails;
+        bool requestedNameRulesDnsState = false;
         LocalAgentHealthSnapshot sample{.selection = {
             .profileId = "22222222-2222-4222-8222-222222222222",
             .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 42U,
             .candidateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
             .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true,
             .dnsHealthy = true, .egressProbeHealthy = true, .rxBytes = 12U, .txBytes = 14U,
-            .probeFresh = true, .actualExitRegion = "dk"};
+            .probeFresh = true, .probeAgeMilliseconds = 175U, .proofKind = EgressProofKind::BoundUdpDns,
+            .actualExitRegion = "dk"};
         std::exception_ptr serverError;
         std::jthread serving([&] {
             try {
-                for (unsigned index = 0U; index < 4U; ++index) serveMalformedPayloadResponse(pipeName,
+                const unsigned count = accepted == Details::Diagnostics ? 6U : 4U;
+                for (unsigned index = 0U; index < count; ++index) serveMalformedPayloadResponse(pipeName,
                     LocalAgentError::None, false, 0U, [&](const LocalAgentWireRequest& request) {
                         commands.push_back(request.command);
                         LocalAgentWireResponse response{.requestId = request.context.requestId};
@@ -5171,30 +5431,93 @@ void optionalEgressProofNegotiatesAndFallsBackWithoutChangingLegacyPayloads()
                         } else if (request.command == LocalAgentCommand::CounterHealth || request.command == LocalAgentCommand::EgressHealth) {
                             response.counterHealth = LocalAgentHealthResult{.snapshot = sample};
                             response.includeEgressProof = supported;
+                            requestedNameRulesDnsState = request.includeNameRulesDnsState;
+                            if (request.includeNameRulesDnsState) {
+                                response.includeNameRulesDnsState = true;
+                                response.counterHealth->snapshot->nameRulesDnsState = LocalAgentNameRulesDnsState::PausedDnsUnavailable;
+                            }
                         } else {
-                            response.standbyHealth = LocalAgentStandbyHealthResult{.reserveHealth = sample};
+                            requestedDetails.push_back(request.standbyProofDetails);
+                            if (request.standbyProofDetails > accepted) {
+                                response.error = LocalAgentError::InvalidRequest;
+                                return response;
+                            }
+                            response.standbyHealth = LocalAgentStandbyHealthResult{
+                                .status = {.state = LocalAgentStandbyState::Ready,
+                                    .reserve = LocalAgentTunnelIdentity{sample.selection, 1U, 2U}},
+                                .reserveHealth = sample};
+                            if (accepted == Details::Kind) response.standbyHealth->reserveHealth->actualExitRegion.clear();
                             response.includeEgressProof = supported;
+                            response.standbyProofDetails = request.standbyProofDetails;
                         }
                         return response;
                     });
             } catch (...) { serverError = std::current_exception(); }
         });
         WindowsNamedPipeAgentClient agent({.pipeName = pipeName, .expectedServerSid = identity.sid,
-            .expectedServerImageSha256 = identity.clientHash, .enableEgressProof = true});
+            .expectedServerImageSha256 = identity.clientHash, .enableEgressProof = true, .enableNameRulesDnsState = true});
         const auto capabilities = agent.capabilities();
         const auto active = agent.counterHealth();
         const auto standby = agent.standbyHealth();
+        if (accepted == Details::Diagnostics) {
+            const auto cached = agent.standbyHealth();
+            expect(cached.reserveHealth == standby.reserveHealth, "cached v4 request changed reserve health");
+        }
         serving.join();
         if (serverError) std::rethrow_exception(serverError);
         expect(capabilities.available && capabilities.egressProofAvailable == supported && active.snapshot && standby.reserveHealth,
             "optional proof negotiation prevented normal capabilities/health");
-        expect(commands == std::vector<LocalAgentCommand>{LocalAgentCommand::Capabilities, LocalAgentCommand::EgressProofCapabilities,
+        std::vector<LocalAgentCommand> expectedCommands{LocalAgentCommand::Capabilities, LocalAgentCommand::EgressProofCapabilities,
             supported ? LocalAgentCommand::EgressHealth : LocalAgentCommand::CounterHealth,
-            supported ? LocalAgentCommand::StandbyHealthProof : LocalAgentCommand::StandbyHealth}, "proof feature used wrong wire commands");
+            supported ? LocalAgentCommand::StandbyHealthProof : LocalAgentCommand::StandbyHealth};
+        if (accepted == Details::Diagnostics)
+            expectedCommands.insert(expectedCommands.end(), 2U, LocalAgentCommand::StandbyHealthProof);
+        expect(commands == expectedCommands, "proof feature used wrong wire commands");
+        const auto expectedDetails = accepted == Details::Diagnostics
+            ? std::vector{Details::Kind, Details::Diagnostics, Details::Diagnostics} : std::vector{accepted};
+        expect(requestedDetails == expectedDetails, "proof request did not fall back to and cache v4");
         expect(active.snapshot->actualExitRegion == (supported ? "dk" : "") &&
-            standby.reserveHealth->probeFresh == supported && standby.reserveHealth->actualExitRegion == (supported ? "dk" : ""),
+            standby.reserveHealth->probeFresh == supported &&
+            standby.reserveHealth->actualExitRegion == (accepted == Details::Diagnostics ? "dk" : ""),
             "proof metadata was lost after negotiation or fabricated for legacy service");
+        expect(standby.reserveHealth->proofKind == (accepted == Details::Kind
+                ? EgressProofKind::BoundUdpDns : EgressProofKind::None) &&
+            standby.reserveHealth->probeAgeMilliseconds == (supported ? sample.probeAgeMilliseconds : std::nullopt),
+            "proof kind or age did not survive negotiated IPC");
+        expect(requestedNameRulesDnsState == supported && active.snapshot->nameRulesDnsState ==
+            (supported ? LocalAgentNameRulesDnsState::PausedDnsUnavailable : LocalAgentNameRulesDnsState::Unavailable) &&
+            standby.reserveHealth->nameRulesDnsState == LocalAgentNameRulesDnsState::Unavailable,
+            "active DNS state negotiation affected legacy or reserve health");
     }
+    diagnostics::stop();
+    std::ifstream input(directory / "diagnostic-current.jsonl", std::ios::binary);
+    expect(static_cast<bool>(input), "standby client diagnostics file missing");
+    std::vector<unsigned> phases;
+    std::uint64_t candidateFingerprint = 0U;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto record = nlohmann::json::parse(line);
+        if (record.at("event") != "standby_transition") continue;
+        const auto& fields = record.at("fields");
+        const auto phase = fields.at("standby_phase").get<unsigned>();
+        const bool proof = phase == static_cast<unsigned>(diagnostics::StandbyPhase::Proof);
+        // The refused v5 request is also logged before the v4 fallback.
+        if (fields.at("agent_error") == static_cast<unsigned>(LocalAgentError::InvalidRequest)) continue;
+        phases.push_back(phase);
+        const auto fingerprint = fields.at("candidate_fingerprint").get<std::uint64_t>();
+        if (candidateFingerprint == 0U) candidateFingerprint = fingerprint;
+        expect(fingerprint != 0U && fingerprint == candidateFingerprint &&
+            line.find("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") == std::string::npos &&
+            fields.at("standby_reason") == static_cast<unsigned>(proof
+                ? diagnostics::StandbyReason::ProofAvailable : diagnostics::StandbyReason::Ready) &&
+            fields.at("standby_error_code") == 0U && fields.at("native_authenticated") == 1U &&
+            fields.at("probe_age_milliseconds") == (proof ? 175U : UINT32_MAX) &&
+            fields.at("proof_kind") == (phases.size() == 1U ? 2U : 0U),
+            "standby diagnostic lost candidate correlation or typed proof outcome");
+    }
+    expect(phases == std::vector<unsigned>{static_cast<unsigned>(diagnostics::StandbyPhase::Proof),
+            static_cast<unsigned>(diagnostics::StandbyPhase::Proof),
+            static_cast<unsigned>(diagnostics::StandbyPhase::Health)}, "standby client diagnostic emitted wrong phases");
 }
 
 void capabilitiesPreserveTypedAdmissionCauseAndRecover()
@@ -5608,6 +5931,103 @@ void requestTimingSeparatesIdleAcceptAndCorrelatesClient()
     expect(end.at("monotonic_ms") >= begin.at("monotonic_ms"), "client call timing reversed");
 }
 
+void steadyCapabilitiesAndReconnectPollsKeepOnlyChangedDetail()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    namespace diag = devour::diagnostics;
+    TemporaryDirectory temporary;
+    const auto directory = temporary.path() / "diagnostics";
+    struct StopDiagnostics { ~StopDiagnostics() { diag::stop(); } } stopDiagnostics;
+    expect(diag::start({.directory = directory}), "poll diagnostic sink did not start");
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    struct ProtectionRead final : IProtectionControl {
+        protection::Generation captureGeneration() const noexcept override { return {}; }
+        LocalAgentWireResponse handle(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest&,
+            const protection::Generation&, const std::function<LocalAgentWireResponse()>& dispatch) override
+        { return dispatch(); }
+        ProtectionSnapshot reconnectStatus(const AuthenticatedDiagnosticActor&, const protection::Generation& epoch) override
+        {
+            return {.available = true, .generation = epoch, .observed = ProtectionObservation::Open,
+                .error = protection::ProtectionError::None, .reconnectEpoch = epoch};
+        }
+    };
+    struct IdleEtw final : IWindowsTrafficJournalEtw {
+        std::uint32_t cleanupStale() noexcept override { return 0U; }
+        std::uint32_t start(WindowsTrafficJournalEtwSink, void*) noexcept override { return ERROR_NOT_READY; }
+        void stop() noexcept override {}
+        std::uint32_t failure() const noexcept override { return 0U; }
+        std::uint64_t dropped() const noexcept override { return 0U; }
+    };
+    TrafficJournal journal;
+    auto observer = std::make_shared<WindowsTrafficJournalObserver>(journal, std::make_unique<IdleEtw>(),
+        [] { return WindowsTrafficJournalBindingObservation{}; },
+        [](const auto&) { return WindowsTrafficJournalAccess::Idle; });
+    const auto configuration = [&] {
+        return WindowsNamedPipeServerConfiguration{.pipeName = pipeName, .allowedClientSid = identity.sid,
+            .allowedClientImageSha256 = identity.clientHash, .capabilities = {.available = true,
+                .protocolVersion = LocalAgentProtocolVersion, .maximumRequestBytes = MaximumAgentRequestBytes},
+            .acceptTimeout = 2s};
+    };
+    auto ordinaryOptions = configuration();
+    ordinaryOptions.protectionControl = std::make_shared<ProtectionRead>();
+    ordinaryOptions.trafficJournal = observer;
+    WindowsNamedPipeAgentServer ordinary(std::move(ordinaryOptions));
+    auto options = configuration();
+    options.pipeName += L"-protection-mode";
+    options.protectionModeCommandsOnly = true;
+    options.protectionControl = std::make_shared<ProtectionRead>();
+    WindowsNamedPipeAgentServer mode(std::move(options));
+    auto agent = client(pipeName, identity, identity.clientHash);
+    protection::Generation epoch;
+    epoch.machineSessionId.fill(1U);
+    epoch.value = 42U;
+    for (unsigned index = 0U; index < 4U; ++index) {
+        std::jthread serveCapabilities([&] { (void)ordinary.serveOne(); });
+        expect(agent.capabilities().available, "capability poll did not complete");
+        serveCapabilities.join();
+        if (index == 3U) ++epoch.value;
+        std::jthread serveMode([&] { (void)mode.serveOne(); });
+        expect(agent.protectionStatusForReconnect(epoch).generation == epoch, "reconnect poll did not complete");
+        serveMode.join();
+    }
+    for (unsigned index = 0U; index < 5U; ++index) {
+        std::jthread serveJournal([&] { (void)ordinary.serveOne(); });
+        const auto snapshot = static_cast<ILocalAgentClient&>(agent).trafficJournal({.setEnabled = index < 4U});
+        expect(snapshot && snapshot->enabled == (index < 4U), "journal renew or explicit disable failed");
+        serveJournal.join();
+    }
+    diag::record(diag::Event::RouteSwitchDecision, {{diag::Field::SwitchDecision, 1U}});
+    diag::stop();
+    expect(!diag::status().writeFailed && diag::status().dropped == 0U, "poll fixture lost diagnostic records");
+    std::ifstream input(directory / "diagnostic-current.jsonl", std::ios::binary);
+    std::array<unsigned, 4U> capabilities{}, reconnect{}, journalPolls{};
+    unsigned decisions = 0U;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto entry = nlohmann::json::parse(line);
+        const auto& fields = entry.at("fields");
+        const auto& event = entry.at("event");
+        if (event == "route_switch_decision") ++decisions;
+        if (!fields.contains("command")) continue;
+        const auto command = fields.at("command").get<unsigned>();
+        if (command != 0U && command != 40U && command != 41U) continue;
+        auto& counts = command == 0U ? capabilities : command == 40U ? reconnect : journalPolls;
+        if (event == "agent_call_begin") ++counts[0];
+        if (event == "agent_call_end") ++counts[1];
+        if (event == "agent_request_result") ++counts[2];
+        if (event == "agent_request_span") ++counts[3];
+    }
+    expect(capabilities[0] == 1U && capabilities[1] == 1U && capabilities[2] == 1U && capabilities[3] > 0U,
+        "unchanged capability polls retained repeated traces or lost the initial trace");
+    expect(reconnect[0] == 2U && reconnect[1] == 2U && reconnect[2] == 2U && reconnect[3] > 0U,
+        "reconnect polls retained repeated traces or lost a changed epoch");
+    expect(journalPolls[0] == 2U && journalPolls[1] == 2U && journalPolls[2] == 2U && journalPolls[3] > 0U,
+        "journal lease renewals retained repeated traces or lost explicit opt-out detail");
+    expect(decisions == 1U, "poll suppression lost the failover decision");
+}
+
 void pendingFirstHealthPrecedesOptionalRequestsWithBoundedFairness()
 {
     using Queue = devour::agent::detail::WindowsNamedPipeRequestQueue;
@@ -5813,6 +6233,114 @@ void diagnosticInputGuardsReturnWithoutOpeningPipe()
     }
 }
 
+void namedPipeKeepsListenerAcrossAcceptAndTimeout()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    const auto identity = testIdentity();
+    constexpr auto systemSid = L"S-1-5-18";
+    const auto pipeExit = windowsBootstrapServiceExit(WindowsBootstrapReason::Pipe);
+    expect(detail::windowsAgentPipeBindFailed(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, pipeExit) &&
+        !detail::windowsAgentPipeBindFailed(SERVICE_RUNNING, ERROR_SERVICE_SPECIFIC_ERROR, pipeExit) &&
+        !detail::windowsAgentPipeBindFailed(SERVICE_STOPPED, NO_ERROR, pipeExit) &&
+        !detail::windowsAgentPipeBindFailed(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR,
+            windowsBootstrapServiceExit(WindowsBootstrapReason::RuntimeRecovery)),
+        "SCM status confused a pipe startup refusal with a different service state");
+    expect(!detail::isInstalledWindowsAgentPipe(LR"(\\.\pipe\Devour.test)", systemSid) &&
+        !detail::isInstalledWindowsAgentPipe(LR"(\\.\pipe\Devour.VpnAgent.v1)", L"S-1-5-19"),
+        "SCM status lookup escaped the pinned product endpoint");
+    const auto clientGrantCount = [](const HANDLE pipe) {
+        PACL dacl{};
+        PSECURITY_DESCRIPTOR descriptor{};
+        const auto status = GetSecurityInfo(pipe, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &dacl, nullptr, &descriptor);
+        const std::unique_ptr<void, decltype(&LocalFree)> heldDescriptor(descriptor, &LocalFree);
+        expect(status == ERROR_SUCCESS && dacl && dacl->AceCount > 0U, "test pipe DACL was unavailable");
+        for (DWORD index = 1U; index < dacl->AceCount; ++index) {
+            void* clientAce{};
+            expect(GetAce(dacl, index, &clientAce) &&
+                static_cast<ACCESS_ALLOWED_ACE*>(clientAce)->Mask == (FILE_GENERIC_READ | FILE_WRITE_DATA),
+                "client grant includes rights beyond ordinary stream access");
+        }
+        return dacl->AceCount - 1U;
+    };
+    for (const std::wstring_view lane : {L"", L"-lan", L"-protection", L"-protection-mode", L"-cancel"}) {
+        expect(detail::isInstalledWindowsAgentPipe(LR"(\\.\pipe\Devour.VpnAgent.v1)" + std::wstring(lane), systemSid),
+            "one published lane missed SCM startup failure classification");
+        const auto pipeName = uniquePipeName() + std::wstring(lane);
+        const auto configuration = [&] {
+            return WindowsNamedPipeServerConfiguration{
+                .pipeName = pipeName, .allowedClientSid = identity.sid, .allowedClientImageSha256 = identity.clientHash,
+                .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+                    .maximumRequestBytes = MaximumAgentRequestBytes}, .acceptTimeout = 100ms, .requestTimeout = 2s};
+        };
+        WindowsNamedPipeAgentServer server(configuration());
+        expect(server.prepareListener(), "failed to prime fixture listener");
+        WindowsNamedPipeAgentServer secondOwner(configuration());
+        expect(!secondOwner.prepareListener() && secondOwner.listenerError() == ERROR_ACCESS_DENIED,
+            "a second owner claimed an existing endpoint or the startup error was ambiguous");
+        expect(server.serveOne() == WindowsNamedPipeServerResult::TimedOut, "fixture did not reach accept timeout");
+        expect(WaitNamedPipeW(pipeName.c_str(), 0U), "accept timeout removed the listening instance");
+        auto wrongPin = client(pipeName, identity, differentHash(identity.clientHash));
+        const auto invalid = wrongPin.capabilities();
+        expect(!invalid.available && invalid.admissionError == LocalAgentError::AuthenticationRequired &&
+            wrongPin.lastError() == WindowsNamedPipeClientError::ServerIdentityRejected,
+            "invalid peer was confused with an unavailable endpoint");
+        (void)server.serveOne();
+
+        WindowsNamedPipeServerResult served{};
+        auto pipe = UniqueHandle(CreateFileW(pipeName.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U,
+            nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+        expect(pipe.get() != INVALID_HANDLE_VALUE, "test client could not open the listener");
+        expect(clientGrantCount(pipe.get()) == 1U, "test pipe did not retain its client grant");
+
+        std::jthread serving([&] { served = server.serveOne(); });
+        LocalAgentNonce nonce{};
+        nonce.fill(0x73U);
+        rawFrameWrite(pipe.get(), encodeClientHello(nonce));
+        expect(decodeServerHello(rawFrameRead(pipe.get())).decoded(), "fixture handshake did not reach the server");
+        expect(WaitNamedPipeW(pipeName.c_str(), 0U), "connected client consumed the last listening instance");
+        pipe = UniqueHandle{};
+        serving.join();
+        expect(served == WindowsNamedPipeServerResult::InvalidRequest && WaitNamedPipeW(pipeName.c_str(), 0U),
+            "closing the current connection removed the replacement listener");
+    }
+
+    TemporaryDirectory temporary;
+    const auto name = uniquePipeName();
+    const std::string sid(identity.sid.begin(), identity.sid.end());
+    const std::string addedSid = "S-1-5-21-111-222-333-1002";
+    bool addClient = false;
+    auto scopes = std::make_shared<WindowsClientUserScopeRouter>(temporary.path(), [&] {
+        return WindowsClientUserPolicy{.allowedSids = addClient ? std::vector{sid, addedSid} : std::vector{sid},
+            .knownSids = {sid, addedSid}, .legacySid = sid, .epoch = addClient ? 2U : 1U};
+    }, [](const WindowsClientUserPolicy&, const std::string&) { return nullptr; });
+    WindowsNamedPipeAgentServer server({.pipeName = name, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash, .capabilities = {.available = true,
+            .protocolVersion = LocalAgentProtocolVersion, .maximumRequestBytes = MaximumAgentRequestBytes},
+        .acceptTimeout = 100ms, .userScopes = std::move(scopes)});
+    expect(server.prepareListener(), "failed to prime the enrollment-policy fixture");
+    addClient = true;
+    expect(server.serveOne() == WindowsNamedPipeServerResult::TimedOut, "policy fixture did not reach accept timeout");
+    expect(WaitNamedPipeW(name.c_str(), 0U) && server.prepareListener(),
+        "live endpoint was unavailable before its next accept");
+    const UniqueHandle pipe(CreateFileW(name.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U,
+        nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+    expect(pipe.get() != INVALID_HANDLE_VALUE && clientGrantCount(pipe.get()) == 2U,
+        "live endpoint did not publish the updated enrollment ACL");
+}
+
+void namedPipeCallerRequiresMediumIntegrity()
+{
+    using namespace devour::agent;
+    const auto identity = testIdentity();
+    expect(captureAuthenticatedDiagnosticActor(GetCurrentProcessId(), identity.sid, identity.clientHash, 1U).has_value(),
+        "normal-integrity fixture did not pass pinned caller admission");
+    ChildProcess low(L"integrity-client-low", uniquePipeName(), identity.sid, identity.clientHash, 0U, L".", true);
+    const auto result = low.wait();
+    expect(result == 0U, "low-integrity caller fixture exit " + std::to_string(result) + " (94 admitted, 95 cached)");
+}
+
 void configurationRejectsRemoteOrUnpinnedPipe()
 {
     const TestIdentity identity = testIdentity();
@@ -5878,6 +6406,46 @@ void configurationRejectsRemoteOrUnpinnedPipe()
 
 int main(const int argc, char* argv[])
 {
+    if (argc == 7 && std::string_view(argv[1]) == "integrity-client-low") {
+        using devour::agent::captureAuthenticatedDiagnosticActor;
+        const std::string allowedSid(argv[3]);
+        const std::wstring expectedSid(allowedSid.begin(), allowedSid.end());
+        const auto admitted = captureAuthenticatedDiagnosticActor(GetCurrentProcessId(), expectedSid, argv[4], 1U);
+        if (!admitted) return 90;
+        HANDLE rawToken{};
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &rawToken)) return 91;
+        UniqueHandle token(rawToken);
+        SID_IDENTIFIER_AUTHORITY mandatoryAuthority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+        PSID sid{};
+        if (!AllocateAndInitializeSid(&mandatoryAuthority, 1, SECURITY_MANDATORY_LOW_RID,
+                0U, 0U, 0U, 0U, 0U, 0U, 0U, &sid)) return 92;
+        const std::unique_ptr<void, decltype(&FreeSid)> heldSid(sid, &FreeSid);
+        TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
+        if (!SetTokenInformation(token.get(), TokenIntegrityLevel, &label,
+                static_cast<DWORD>(sizeof(label)) + GetLengthSid(sid))) return 93;
+        if (captureAuthenticatedDiagnosticActor(GetCurrentProcessId(), expectedSid, argv[4], 1U)) return 94;
+        return admitted->alive() ? 95 : 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--stop-marker-only") {
+        try {
+            ownerStopMarkerReplyRequiresNegotiationOnRealPipe();
+        } catch (const std::exception& error) {
+            std::cerr << "[FAIL] owner Stop marker negotiation: " << error.what() << '\n';
+            return 1;
+        }
+        std::cout << "[PASS] owner Stop marker negotiation\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--pipe-boundary-only") {
+        unsigned passed = 0U;
+        for (const auto& [name, test] : std::array<std::pair<const char*, void(*)()>, 2U>{{
+            {"pipe listener continuity and client rights", namedPipeKeepsListenerAcrossAcceptAndTimeout},
+            {"pipe caller minimum integrity", namedPipeCallerRequiresMediumIntegrity}}}) {
+            try { test(); ++passed; std::cout << "[PASS] " << name << '\n'; }
+            catch (const std::exception& error) { std::cerr << "[FAIL] " << name << ": " << error.what() << '\n'; }
+        }
+        return passed == 2U ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--protection-update-dispatch-only") {
         // Offline supplemental selector; full CTest registration is unchanged.
         const std::array<std::pair<const char*, void(*)()>, 3U> offline{{
@@ -5903,6 +6471,8 @@ int main(const int argc, char* argv[])
     const std::vector<
         std::pair<std::string, std::function<void()>>>
         tests{
+            {"pipe listener continuity and client rights", namedPipeKeepsListenerAcrossAcceptAndTimeout},
+            {"pipe caller minimum integrity", namedPipeCallerRequiresMediumIntegrity},
             {"cleanup/read skips update I/O", cleanupAndReadsNeverInvokeUpdateAdmission},
             {"held update I/O cannot delay Stop", heldUpdateAdmissionCannotDelayOwnerCleanup},
             {"mutations and actor/owner checks retained", updateAdmissionStillGuardsMutationsAndActorOwnership},
@@ -5937,6 +6507,7 @@ int main(const int argc, char* argv[])
             {"owner Release compatibility with old protection lane refusal", ownerReleaseFallsBackAfterOldServiceLaneRefusal},
             {"command39 capability refusal differs from lost reply", protectedDisconnectCapabilityRefusalDiffersFromLostReply},
             {"pipe open consumes the original absolute budget", pipeOpenTimeConsumesTheSameAbsoluteRequestBudget},
+            {"cold teardown and serial admission leave time for replacement Connect", coldTeardownAndSerialAdmissionLeaveTimeForReplacementConnect},
             {"old own clock failure repairs through fresh authenticated proof", oldOwnedClockFailureRecoversThroughFreshAuthenticatedProof},
             {"post-prepare stage failures are terminal and retain signed version floor",
                 postPrepareFailuresAreTerminalAndRetainSignedVersionFloor},
@@ -5950,6 +6521,7 @@ int main(const int argc, char* argv[])
                 delayedIoCancellationHasFixedAdmissionAndReapsOnlyTerminalOperations},
             {"diagnostic IDs reject before any IPC", diagnosticInputGuardsReturnWithoutOpeningPipe},
             {"correlated request timing excludes idle accept and retains fast reads", requestTimingSeparatesIdleAcceptAndCorrelatesClient},
+            {"steady capability and reconnect polls retain change detail", steadyCapabilitiesAndReconnectPollsKeepOnlyChangedDetail},
             {"primed listener and first proof priority retain fresh environment fence",
                 primedListenerAndFirstProofPriorityRetainFreshEnvironmentFence},
             {"pending first health precedes optional requests with bounded fairness",
@@ -5962,6 +6534,7 @@ int main(const int argc, char* argv[])
                 queuedPredicateExceptionCannotLeaveDanglingAdmission},
             {"protection-only admission denials stay typed failures", protectionOnlyAdmissionDenialsRemainFailuresAcrossLegacySessionIpc},
             {"LAN dedicated authenticated lane", lanPipeIsIndependentAndAcknowledgesOnlyItsSession},
+            {"LAN authenticated unconfigured status and missing lane", unconfiguredLanStatusUsesAuthenticatedIsolatedLane},
             {"LAN durable ACK failure ownership", lanAcknowledgementFailureRetainsGuardAndAbandonsOnlyLan},
             {"LAN lost and mismatched ACK ownership", missingOrMismatchedLanAcknowledgementAbandonsDedicatedConnect},
             {"LAN primary configuration isolation", lanLaneRejectsPrimaryOwnedConfiguration},

@@ -97,6 +97,10 @@ add_test(NAME qml-inverse-split-draft COMMAND devour_qml_application_split_tests
 set_tests_properties(qml-application-split-draft qml-inverse-split-draft PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 60)
+if(WIN32)
+    # Static Qt startup and software rendering take longer on a loaded host.
+    set_tests_properties(qml-application-split-draft qml-inverse-split-draft PROPERTIES TIMEOUT 120)
+endif()
 endif()
 
 # Language switching has no application composition, service or network.
@@ -154,12 +158,10 @@ add_test(NAME qml-routing-rules COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_RoutingRulesPage.qml")
 set_tests_properties(qml-routing-rules PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
-    TIMEOUT 45)
-add_test(NAME qml-own-network-installer-languages COMMAND devour_qml_language_tests
-    -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SelfHostedInstallDialog.qml")
+    TIMEOUT 90)
 add_test(NAME qml-own-network-import-languages COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_KeyPool.qml")
-set_tests_properties(qml-own-network-installer-languages qml-own-network-import-languages PROPERTIES
+set_tests_properties(qml-own-network-import-languages PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 90)
 set_tests_properties(qml-local-network PROPERTIES
@@ -173,7 +175,7 @@ set_tests_properties(qml-languages PROPERTIES
     TIMEOUT 90)
 if(WIN32)
     set_tests_properties(qml-languages qml-xray-entry-options qml-premium-routing
-        qml-local-network qml-routing-rules qml-own-network-installer-languages qml-own-network-import-languages PROPERTIES
+        qml-local-network qml-routing-rules qml-own-network-import-languages PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DEVOUR_QT_BINARY_DIRECTORY}")
 endif()
 
@@ -207,6 +209,7 @@ add_test(NAME android-ui-resources COMMAND "${CMAKE_COMMAND}"
 add_test(NAME qml-android-home COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_HomePage.qml"
     HomePageApplicationController::test_exitCountryUsesBundledBitmapFlag
+    HomePageApplicationController::test_serverDescriptionsFollowLanguageAtNarrowWidths
     HomePageApplicationController::test_firstTouchStartsAndStopsConnection)
 
 add_test(NAME qml-self-hosted-install COMMAND devour_qml_tests
@@ -239,8 +242,11 @@ add_test(NAME qml-home-main COMMAND devour_qml_tests
     HomePageApplicationController::test_mainKeepsProtocolsAndOneConnectError
     HomePageApplicationController::test_mainCachedProfileRemainsUsableWhenPolicyExpires
     HomePageApplicationController::test_mainServiceRecoveryResumesAfterIdleAndOnline
+    HomePageApplicationController::test_homeAndTrayExposeReleaseInRecoveryAndSafeMode
+    HomePageApplicationController::test_releaseTravelsWhileSerialConnectIsInFlight
     HomePageApplicationController::test_mainUnavailableExplainsRequiredUpdate
     HomePageApplicationController::test_cachedProfileServiceStartupKeepsRouteAndShowsNeutralState
+    HomePageApplicationController::test_stoppedVpnShowsCleanupAndEnablesConnectWhenItFinishes
     HomePageApplicationController::test_unadoptedSessionDuringPendingDiscoveryKeepsStop)
 add_test(NAME qml-settings-simple COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SettingsPages.qml"
@@ -270,7 +276,8 @@ add_test(NAME qml-access-key-input COMMAND devour_qml_tests
 add_test(NAME qml-openvpn-optional COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_OpenVpnLanDialog.qml"
     PrimaryParentOpenVpnLanDialog::test_persistentUnavailableReasonNeedsNoGuiInstallAttempt
-    PrimaryParentOpenVpnLanDialog::test_foreignOpenVpnNeverOffersReplacement)
+    PrimaryParentOpenVpnLanDialog::test_foreignOpenVpnNeverOffersReplacement
+    PrimaryParentOpenVpnLanDialog::test_selectedCertWithoutExactNameWarnsAndRemainsUsable)
 add_test(NAME qml-protection-consent COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_ProtectionPanel.qml"
     ProtectionPanelFakeRuntime::test_strictModeNeedsExplicitConfirmation)

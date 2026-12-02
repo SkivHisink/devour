@@ -491,6 +491,23 @@ public:
         } catch (...) { return false; }
     }
     std::uint32_t chainTrustErrors() noexcept override { return chain_ ? chain_->TrustStatus.dwErrorStatus : UINT32_MAX; }
+    std::optional<bool> chainsToPublicRoot() noexcept override {
+        constexpr DWORD unavailable = CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION;
+        if (!chain_ || (chainTrustErrors() & ~unavailable) != 0U || chain_->cChain != 1U ||
+            !chain_->rgpChain[0]->cElement) return {};
+        const auto* chain = chain_->rgpChain[0];
+        const auto* root = chain->rgpElement[chain->cElement - 1U]->pCertContext;
+        const auto publicRoots = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0U, 0U,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, L"AuthRoot");
+        if (!publicRoots) return {};
+        const auto match = CertFindCertificateInStore(publicRoots, X509_ASN_ENCODING, 0U,
+            CERT_FIND_EXISTING, root, nullptr);
+        const bool publicRoot = match && match->cbCertEncoded == root->cbCertEncoded &&
+            std::memcmp(match->pbCertEncoded, root->pbCertEncoded, root->cbCertEncoded) == 0;
+        if (match) CertFreeCertificateContext(match);
+        CertCloseStore(publicRoots, 0U);
+        return publicRoot;
+    }
     bool verifySsl(std::string_view hostname, std::uint32_t authType, std::uint32_t policyFlags, std::uint32_t ignoreFlags, std::uint32_t& error) noexcept override {
         try {
             if (!chain_) return false;
@@ -542,7 +559,7 @@ private:
     PCCERT_CONTEXT peer_; PCCERT_CHAIN_CONTEXT chain_{nullptr};
 };
 
-enum class CertificateValidationPolicy { StrictDiagnostic, TunnelHealthProbe, OperatorEgressProbe };
+enum class CertificateValidationPolicy { StrictDiagnostic, TunnelHealthProbe, StandbyHealthProbe, OperatorEgressProbe };
 
 class SystemTls final : public IWindowsDiagnosticTlsContext {
 public:
@@ -551,37 +568,69 @@ public:
         std::optional<std::array<std::uint8_t,32>> leafPin = {})
         : hostname_(host), wideHost_(host.begin(),host.end()), certificatePolicy_(certificatePolicy), leafPin_(std::move(leafPin)) {
         SecInvalidateHandle(&credentials_); SecInvalidateHandle(&contextHandle_);
-        SCHANNEL_CRED policy{}; policy.dwVersion = SCHANNEL_CRED_VERSION;
+        SCHANNEL_CRED policy{};
+        policy.dwVersion = SCHANNEL_CRED_VERSION;
         policy.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
-        policy.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION|SCH_CRED_NO_DEFAULT_CREDS|SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE|SCH_USE_STRONG_CRYPTO;
+        policy.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS |
+            SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE | SCH_USE_STRONG_CRYPTO;
         TimeStamp expiry{};
-        credential_ = AcquireCredentialsHandleW(nullptr,const_cast<wchar_t*>(UNISP_NAME_W),SECPKG_CRED_OUTBOUND,nullptr,&policy,nullptr,nullptr,&credentials_,&expiry) == SEC_E_OK;
+        credential_ = AcquireCredentialsHandleW(nullptr, const_cast<wchar_t*>(UNISP_NAME_W),
+            SECPKG_CRED_OUTBOUND, nullptr, &policy, nullptr, nullptr, &credentials_, &expiry) == SEC_E_OK;
     }
     ~SystemTls() override { if (context_) DeleteSecurityContext(&contextHandle_); if (credential_) FreeCredentialsHandle(&credentials_); }
     bool ready() const noexcept { return credential_; }
     WindowsDiagnosticTlsTransfer handshake(std::span<const std::uint8_t> input, std::vector<std::uint8_t>& output) noexcept override {
         try {
-            output.assign(BufferLimit,0); std::array<SecBuffer,2> incoming{{{static_cast<unsigned long>(input.size()),SECBUFFER_TOKEN,const_cast<std::uint8_t*>(input.data())},{0,SECBUFFER_EMPTY,nullptr}}};
+            output.clear();
+            std::array<SecBuffer,2> incoming{{{static_cast<unsigned long>(input.size()),SECBUFFER_TOKEN,const_cast<std::uint8_t*>(input.data())},{0,SECBUFFER_EMPTY,nullptr}}};
             SecBufferDesc inputDesc{SECBUFFER_VERSION,2,incoming.data()};
-            SecBuffer token{static_cast<unsigned long>(output.size()),SECBUFFER_TOKEN,output.data()}; SecBufferDesc outputDesc{SECBUFFER_VERSION,1,&token};
+            std::array<SecBuffer, 2U> outgoing{{{0, SECBUFFER_TOKEN, nullptr}, {0, SECBUFFER_ALERT, nullptr}}};
+            struct ContextBuffers {
+                std::array<SecBuffer, 2U>& values;
+                ~ContextBuffers() {
+                    if (values[0].pvBuffer) FreeContextBuffer(values[0].pvBuffer);
+                    if (values[1].pvBuffer && values[1].pvBuffer != values[0].pvBuffer)
+                        FreeContextBuffer(values[1].pvBuffer);
+                }
+            } contextBuffers{outgoing};
+            SecBufferDesc outputDesc{SECBUFFER_VERSION, 2U, outgoing.data()};
             ULONG attributes = 0; TimeStamp expiry{};
             const auto status = InitializeSecurityContextW(&credentials_,context_ ? &contextHandle_ : nullptr,wideHost_.data(),
-                ISC_REQ_CONFIDENTIALITY|ISC_REQ_INTEGRITY|ISC_REQ_REPLAY_DETECT|ISC_REQ_SEQUENCE_DETECT|ISC_REQ_STREAM|ISC_REQ_MANUAL_CRED_VALIDATION|ISC_REQ_USE_SUPPLIED_CREDS,
+                ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY | ISC_REQ_REPLAY_DETECT |
+                ISC_REQ_SEQUENCE_DETECT | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION,
                 0,SECURITY_NATIVE_DREP,input.empty() ? nullptr : &inputDesc,0,&contextHandle_,&outputDesc,&attributes,&expiry);
             if (SecIsValidHandle(&contextHandle_)) context_ = true;
-            if (token.cbBuffer > BufferLimit || token.pvBuffer != output.data()) { output.clear(); return {}; }
-            output.resize(token.cbBuffer);
+            if (status == SEC_E_INCOMPLETE_MESSAGE) return {Tls::NeedInput,0};
+            if (status != SEC_I_CONTINUE_NEEDED && status != SEC_E_OK)
+                return {Tls::Failed, 0U, static_cast<std::uint32_t>(status)};
+            const auto& token = outgoing[0];
+            // A complete client handshake may have no output token.
+            if (token.cbBuffer > BufferLimit || (token.cbBuffer && !token.pvBuffer))
+                return {Tls::Failed, 0U, ERROR_INVALID_DATA};
             std::size_t consumed = input.size();
-            for (const auto& item : incoming) if (item.BufferType == SECBUFFER_EXTRA) { if (item.cbBuffer > input.size()) return {}; consumed -= item.cbBuffer; }
-            if (status == SEC_E_INCOMPLETE_MESSAGE) { output.clear(); return {Tls::NeedInput,0}; }
+            for (const auto& item : incoming) if (item.BufferType == SECBUFFER_EXTRA) {
+                if (item.cbBuffer > consumed) return {Tls::Failed, 0U, ERROR_INVALID_DATA};
+                consumed -= item.cbBuffer;
+            }
+            if (token.cbBuffer) {
+                const auto* begin = static_cast<const std::uint8_t*>(token.pvBuffer);
+                output.assign(begin, begin + token.cbBuffer);
+            }
             if (status == SEC_I_CONTINUE_NEEDED) return {Tls::Continue,consumed};
-            if (status != SEC_E_OK) { output.clear(); return {}; }
             const ULONG required = ISC_RET_CONFIDENTIALITY|ISC_RET_INTEGRITY|ISC_RET_STREAM;
-            if ((attributes & required) != required) return {};
+            if ((attributes & required) != required) {
+                output.clear();
+                return {Tls::Failed, 0U, ERROR_ACCESS_DENIED};
+            }
             SecPkgContext_ConnectionInfo info{};
-            if (QueryContextAttributesW(&contextHandle_,SECPKG_ATTR_CONNECTION_INFO,&info) != SEC_E_OK || info.dwProtocol != SP_PROT_TLS1_2_CLIENT || info.dwCipherStrength < 128 ||
+            const auto connection = QueryContextAttributesW(&contextHandle_, SECPKG_ATTR_CONNECTION_INFO, &info);
+            if (connection != SEC_E_OK || info.dwProtocol != SP_PROT_TLS1_2_CLIENT || info.dwCipherStrength < 128 ||
                 QueryContextAttributesW(&contextHandle_,SECPKG_ATTR_STREAM_SIZES,&sizes_) != SEC_E_OK ||
-                static_cast<std::uint64_t>(sizes_.cbHeader) + sizes_.cbTrailer > BufferLimit || !sizes_.cbMaximumMessage) return {};
+                static_cast<std::uint64_t>(sizes_.cbHeader) + sizes_.cbTrailer > BufferLimit || !sizes_.cbMaximumMessage) {
+                output.clear();
+                return {Tls::Failed, 0U, connection != SEC_E_OK ? static_cast<std::uint32_t>(connection)
+                    : static_cast<std::uint32_t>(SEC_E_ALGORITHM_MISMATCH)};
+            }
             complete_ = true; return {Tls::Complete,consumed};
         } catch (...) { output.clear(); return {}; }
     }
@@ -592,12 +641,35 @@ public:
             if (QueryContextAttributesW(&contextHandle_,SECPKG_ATTR_REMOTE_CERT_CONTEXT,&peer) != SEC_E_OK || !peer) return false;
             struct PeerOwner { PCCERT_CONTEXT value; ~PeerOwner() { CertFreeCertificateContext(value); } } peerOwner{peer};
             SystemCertificateValidation validation(peer);
+            if (certificatePolicy_ == CertificateValidationPolicy::StandbyHealthProbe) {
+                standbyPeer_ = classifyWindowsStandbyTlsPeer(validation, endpoint);
+                validated_ = standbyPeer_ == WindowsStandbyTlsPeer::Public;
+                return validated_;
+            }
             validated_ = certificatePolicy_ == CertificateValidationPolicy::OperatorEgressProbe
                 ? windowsOperatorEgressProbeValidateServerCertificate(validation,endpoint,leafPin_)
                 : certificatePolicy_ == CertificateValidationPolicy::TunnelHealthProbe
                 ? windowsTunnelProbeValidateServerCertificate(validation,endpoint)
                 : windowsDiagnosticValidateServerCertificate(validation,endpoint);
             return validated_;
+        } catch (...) { return false; }
+    }
+    bool peerIntercepted() noexcept override {
+        try {
+            if (certificatePolicy_ != CertificateValidationPolicy::StandbyHealthProbe) return false;
+            if (!standbyPeer_ && context_) {
+                // Schannel can expose the peer on some handshake failures.
+                // A socket error or missing certificate cannot identify a CA.
+                const WindowsDiagnosticApprovedEndpoint endpoint{
+                    .asciiHost = hostname_, .originFormPath = "/", .policyEpoch = 1U};
+                PCCERT_CONTEXT peer = nullptr;
+                if (QueryContextAttributesW(&contextHandle_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &peer) == SEC_E_OK && peer) {
+                    struct PeerOwner { PCCERT_CONTEXT value; ~PeerOwner() { CertFreeCertificateContext(value); } } owner{peer};
+                    SystemCertificateValidation validation(peer);
+                    standbyPeer_ = classifyWindowsStandbyTlsPeer(validation, endpoint);
+                }
+            }
+            return standbyPeer_ == WindowsStandbyTlsPeer::Intercepted;
         } catch (...) { return false; }
     }
     bool encrypt(std::span<const std::uint8_t> input, std::vector<std::uint8_t>& output) noexcept override {
@@ -639,6 +711,7 @@ private:
     std::string hostname_; std::wstring wideHost_; CredHandle credentials_{}; CtxtHandle contextHandle_{}; SecPkgContext_StreamSizes sizes_{};
     CertificateValidationPolicy certificatePolicy_;
     std::optional<std::array<std::uint8_t,32>> leafPin_;
+    std::optional<WindowsStandbyTlsPeer> standbyPeer_;
     bool credential_{false}, context_{false}, complete_{false}, validated_{false};
 };
 
@@ -710,9 +783,18 @@ bool windowsTunnelProbeValidateServerCertificate(IWindowsDiagnosticCertificateVa
     } catch (...) { return false; }
 }
 
-std::unique_ptr<IWindowsDiagnosticTlsContext> makeWindowsTunnelProbeSystemTls(const std::string& host) noexcept {
+WindowsStandbyTlsPeer classifyWindowsStandbyTlsPeer(IWindowsDiagnosticCertificateValidationApi& api,
+    const WindowsDiagnosticApprovedEndpoint& endpoint) noexcept {
+    const bool validOrigin = windowsTunnelProbeValidateServerCertificate(api, endpoint);
+    const auto publicRoot = api.chainsToPublicRoot();
+    if (publicRoot == false) return WindowsStandbyTlsPeer::Intercepted;
+    return validOrigin && publicRoot == true ? WindowsStandbyTlsPeer::Public : WindowsStandbyTlsPeer::Rejected;
+}
+
+std::unique_ptr<IWindowsDiagnosticTlsContext> makeWindowsTunnelProbeSystemTls(const std::string& host, const bool standby) noexcept {
     try {
-        auto context = std::make_unique<SystemTls>(host,CertificateValidationPolicy::TunnelHealthProbe);
+        auto context = std::make_unique<SystemTls>(host, standby ?
+            CertificateValidationPolicy::StandbyHealthProbe : CertificateValidationPolicy::TunnelHealthProbe);
         if (!context->ready()) return {};
         return context;
     } catch (...) { return {}; }
@@ -840,7 +922,9 @@ struct WindowsDiagnosticNativeOperations::Implementation {
         return {};
     }
 
-    std::vector<std::string> dns(Call& call, const WindowsDiagnosticBoundNetwork& network, const WindowsDiagnosticApprovedEndpoint& endpoint, bool egress) {
+    std::vector<std::string> dns(Call& call, const WindowsDiagnosticBoundNetwork& network,
+        const WindowsDiagnosticApprovedEndpoint& endpoint, bool egress,
+        std::span<const std::string_view> expectedAnswers = {}) {
         for (const auto& resolver : network.approvedTunnelDns) {
             const auto target = parseIp(resolver); if (egress && !publicResolver(*target,network)) continue;
             for (const auto& source : network.preferredLocalAddresses) {
@@ -880,6 +964,9 @@ struct WindowsDiagnosticNativeOperations::Implementation {
                     }
                     if (!addresses.empty()) break;
                 }
+                if (!expectedAnswers.empty() && std::ranges::any_of(addresses, [&](const auto& address) {
+                        return std::ranges::find(expectedAnswers, address) == expectedAnswers.end();
+                    })) continue;
                 if (!addresses.empty() && call.allowed() && socket->boundInterfaceIs(network.interfaceIndex) && socket->localAddressIs(source) && socket->peerIs(resolver,53) &&
                     platform->routeMatches(network.interfaceLuid,network.interfaceIndex,source,resolver) && call.allowed()) return addresses;
             }
@@ -918,6 +1005,26 @@ WindowsDiagnosticNativeVerdict WindowsDiagnosticNativeOperations::proveUdpEgress
         const auto found=owner->dns(call,network,endpoint,true);
         return call.finish(found.empty() ? (call.anyPacket ? Outcome::Failed : Outcome::Skipped) : Outcome::Passed,
             found.empty() ? (call.anyPacket ? Reason::DnsUnanswered : call.unavailable) : Reason::None,found.empty() ? Evidence::None : Evidence::BoundEgress);
+    } catch (...) { return {}; }
+}
+
+WindowsDiagnosticNativeVerdict WindowsDiagnosticNativeOperations::proveStandbyUdpEgress(
+    const WindowsDiagnosticBoundNetwork& network, const WindowsDiagnosticBudget& budget) noexcept {
+    try {
+        const auto owner = implementation_;
+        if (!owner->platform || !owner->clock || !capabilities().boundUdpEgress) return {};
+        Implementation::Call call(*owner, budget);
+        // The advertised Google Public DNS addresses corroborate the answer.
+        // Only the profile's off-link public resolvers are queried.
+        const WindowsDiagnosticApprovedEndpoint endpoint{
+            .asciiHost = "dns.google", .originFormPath = "/", .policyEpoch = 1U};
+        constexpr std::array<std::string_view, 2U> expected{"8.8.8.8", "8.8.4.4"};
+        if (network.tunnelPrefixes.empty() || !call.admit(network, endpoint))
+            return call.finish(Outcome::Skipped, Reason::BindingUnproven);
+        const auto found = owner->dns(call, network, endpoint, true, expected);
+        if (found.empty()) return call.finish(call.anyPacket ? Outcome::Failed : Outcome::Skipped,
+            call.anyPacket ? Reason::DnsUnanswered : call.unavailable);
+        return call.finish(Outcome::Passed, Reason::None, Evidence::BoundEgress);
     } catch (...) { return {}; }
 }
 

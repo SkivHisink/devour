@@ -37,6 +37,15 @@ public:
         return epoch != 0U && epoch_ == epoch && owner_ == principal;
     }
 
+    // Empty before any connection admission; otherwise tests this exact owner.
+    [[nodiscard]] std::optional<bool> connectionOwnership(
+        const std::array<std::uint8_t, 32U>& principal, const std::uint64_t epoch) const
+    {
+        const std::lock_guard lock(mutex_);
+        if (epoch_ == 0U) return std::nullopt;
+        return epoch_ == epoch && owner_ == principal;
+    }
+
     [[nodiscard]] bool matchesConnection(const SplitTunnelPolicy& policy,
         const std::array<std::uint8_t, 32U>& principal, const std::uint64_t epoch) const
     {
@@ -48,6 +57,12 @@ public:
     {
         const std::lock_guard lock(mutex_);
         return policy_;
+    }
+
+    [[nodiscard]] std::pair<SplitTunnelMode, bool> captureRoutingModes() const
+    {
+        const std::lock_guard lock(mutex_);
+        return {policy_.applicationsMode, policy_.routingRulesEnabled};
     }
 
 private:

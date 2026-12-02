@@ -532,7 +532,7 @@ bool windowsProtectionNormalTerminalRelease(const protection::JournalRecord& rec
         record.phase != ProtectionPhase::IdleOpen ||
         isZeroDigest(record.owner.principalDigest) || isZeroDigest(record.owner.logonDigest) ||
         record.owner.authorizationEpoch == 0U || record.pendingTransition || record.pendingStage ||
-        record.legacyUnmanagedSession || record.pause || record.resumeSelection || record.recoveryDeadlineElapsedMs)
+        record.legacyUnmanagedSession || record.pause || record.recoveryDeadlineElapsedMs)
         return false;
     bool exactTerminalReceipt = false;
     for (std::size_t index = 0U; index < record.idempotencyReceiptCount; ++index) {

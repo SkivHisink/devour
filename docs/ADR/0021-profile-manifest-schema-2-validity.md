@@ -166,8 +166,13 @@ Lower version/epoch, schema downgrade after a nonzero epoch, and same-version
 changed epoch/digest are rejected. Authorized lifecycle reset is the explicit
 boundary for discarding enrollment history.
 
-Windows protected stage journals retain the signed request, anchor,
-checkpoint and terminal failure. Linux's root-owned sealed profile-validity
+Windows protected stage journals retain the staged request, validity anchor,
+checkpoint and terminal failure. The SYSTEM-owned journal also retains a
+bounded set of retired managed profile IDs (stored as digests), versions and
+epochs. Switching the active profile, device enrollment or local key source
+cannot discard a profile's floor. A retired profile needs a newer version to
+return because its old validity anchor is no longer available. Linux's
+root-owned sealed profile-validity
 store retains version, epoch, stage digest, signed validity, clock state and
 tombstone. Mobile stage and native service/provider records use
 platform-protected atomic add/CAS storage to retain anchors and terminal

@@ -1,6 +1,7 @@
 #include "agent/linux/LinuxAmneziaWireGuardDeviceApi.h"
 
 #include "agent/linux/LinuxAmneziaWireGuardUapi.h"
+#include "agent/linux/LinuxTunnelInterfaceApi.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -26,7 +27,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -34,7 +34,7 @@ namespace devour::agent {
 namespace {
 
 constexpr std::size_t MaximumUapiResponseBytes = 64U * 1024U;
-constexpr std::string_view UapiDirectory = "/var/run/amneziawg";
+constexpr char UapiDirectory[] = "/var/run/amneziawg";
 
 class FileDescriptor final {
 public:
@@ -71,6 +71,7 @@ private:
         .readyLogMarkers = {"UAPI listener started"},
         .startupTimeout = configuration.startupTimeout,
         .readyImpliesAuthenticated = false,
+        .ownedTunnelInterface = configuration.interfaceName,
     };
 }
 
@@ -79,21 +80,17 @@ private:
     return std::string(UapiDirectory) + "/" + interfaceName + ".sock";
 }
 
-[[nodiscard]] bool safeRootOwnedDirectory(
-    const std::string_view path) noexcept
-{
-    struct stat state {};
-    const std::string value(path);
-    return lstat(value.c_str(), &state) == 0 && S_ISDIR(state.st_mode) &&
-        state.st_uid == 0U && (state.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-}
+using UapiSocketIdentity = std::pair<dev_t, ino_t>;
 
-[[nodiscard]] bool safeRootOwnedSocket(const std::string& path) noexcept
+[[nodiscard]] std::optional<UapiSocketIdentity> rootOwnedSocketIdentity(const std::string& path) noexcept
 {
+    struct stat directory {};
     struct stat state {};
-    return safeRootOwnedDirectory(UapiDirectory) &&
-        lstat(path.c_str(), &state) == 0 && S_ISSOCK(state.st_mode) &&
-        state.st_uid == 0U && (state.st_mode & 077U) == 0U;
+    if (lstat(UapiDirectory, &directory) != 0 || !S_ISDIR(directory.st_mode) ||
+        directory.st_uid != 0U || (directory.st_mode & (S_IWGRP | S_IWOTH)) != 0U ||
+        lstat(path.c_str(), &state) != 0 ||
+        !S_ISSOCK(state.st_mode) || state.st_uid != 0U || (state.st_mode & 077U) != 0U) return std::nullopt;
+    return UapiSocketIdentity(state.st_dev, state.st_ino);
 }
 
 [[nodiscard]] timeval timeoutValue(
@@ -113,10 +110,11 @@ private:
 [[nodiscard]] std::optional<profile::SecretBytes> exchange(
     const std::string& path,
     const std::chrono::milliseconds timeout,
+    const std::uint32_t expectedProcess,
     const profile::SecretBytes& request) noexcept
 {
     try {
-        if (!safeRootOwnedSocket(path) || request.size() == 0U ||
+        if (expectedProcess == 0U || !rootOwnedSocketIdentity(path) || request.size() == 0U ||
             request.size() > MaximumTypedProtocolConfigurationBytes ||
             path.size() >= sizeof(sockaddr_un::sun_path)) {
             return std::nullopt;
@@ -142,6 +140,11 @@ private:
                     addressLength) != 0) {
             return std::nullopt;
         }
+        ucred peer{};
+        socklen_t peerSize = sizeof(peer);
+        if (getsockopt(descriptor.get(), SOL_SOCKET, SO_PEERCRED, &peer, &peerSize) != 0 ||
+            peerSize != sizeof(peer) || peer.uid != 0U || peer.pid <= 0 ||
+            static_cast<std::uint32_t>(peer.pid) != expectedProcess) return std::nullopt;
 
         std::size_t offset = 0U;
         while (offset < request.size()) {
@@ -176,6 +179,13 @@ private:
     } catch (...) {
         return std::nullopt;
     }
+}
+
+[[nodiscard]] const profile::SecretBytes& uapiReadRequest()
+{
+    static const profile::SecretBytes request(
+        std::vector<std::uint8_t>{'g', 'e', 't', '=', '1', '\n', '\n'});
+    return request;
 }
 
 [[nodiscard]] bool successfulSetResponse(
@@ -475,6 +485,11 @@ public:
             if_nametoindex(interfaceName.c_str()) != 0U) {
             return false;
         }
+        const std::string path = socketPath(interfaceName);
+        struct stat socketState {};
+        // The engine can replace a stale socket during UAPI startup. Do not
+        // launch it if that pathname already exists with unknown ownership.
+        if (lstat(path.c_str(), &socketState) == 0 || errno != ENOENT) return false;
         static constexpr std::string_view ControllerSentinel =
             "devour-amneziawg-controller-v1";
         std::vector<std::uint8_t> sentinel(
@@ -482,15 +497,20 @@ public:
         auto started = process_->start(
             processConfiguration(configuration_),
             profile::SecretBytes(std::move(sentinel)));
-        if (!started || !started->started() ||
-            if_nametoindex(interfaceName.c_str()) == 0U ||
-            !safeRootOwnedSocket(socketPath(interfaceName))) {
+        const auto owned = findLinuxOwnedTunnelLink(interfaceName);
+        const auto socketIdentity = rootOwnedSocketIdentity(path);
+        if (!started || !started->started() || !owned ||
+            !socketIdentity || !exchange(path, configuration_.uapiTimeout,
+                process_->trafficJournalProcess(), uapiReadRequest()) ||
+            rootOwnedSocketIdentity(path) != socketIdentity) {
             if (started && started->started()) {
                 (void)process_->stop(started->token);
             }
             return false;
         }
         token_ = started->token;
+        socketIdentity_ = socketIdentity;
+        linkIdentity_ = owned;
         return true;
     }
 
@@ -509,6 +529,7 @@ public:
                 configuration, resolvedEndpoint, firewallMark);
             const auto response = exchange(
                 socketPath(interfaceName), configuration_.uapiTimeout,
+                process_->trafficJournalProcess(),
                 request);
             return response && successfulSetResponse(*response);
         } catch (...) {
@@ -523,10 +544,9 @@ public:
         if (!live(interfaceName)) {
             return std::nullopt;
         }
-        static const profile::SecretBytes Request(
-            std::vector<std::uint8_t>{'g', 'e', 't', '=', '1', '\n', '\n'});
         const auto response = exchange(
-            socketPath(interfaceName), configuration_.uapiTimeout, Request);
+            socketPath(interfaceName), configuration_.uapiTimeout,
+            process_->trafficJournalProcess(), uapiReadRequest());
         return response ? parseLinuxAmneziaWireGuardUapiSnapshot(
                               interfaceName, *response)
                         : std::nullopt;
@@ -538,15 +558,21 @@ public:
         if (interfaceName != configuration_.interfaceName) {
             return false;
         }
-        if (if_nametoindex(interfaceName.c_str()) == 0U) {
-            return true;
-        }
+        const auto links = inspectLinuxTunnelLinks(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        if (!links) return false;
+        const auto link = std::ranges::find(*links, interfaceName, &LinuxOwnedLink::name);
+        if (link == links->end()) return true;
+        if (!hasLinuxTunnelLinkReceipt(*link)) return true; // Removal reports the preserved link.
+        // Recovery can have an owned persistent TUN with no live engine.
+        // removeInterface retires any pending child before deleting the link.
+        if (!token_) return true;
         if (!live(interfaceName)) {
             return false;
         }
         const auto request = renderLinuxAmneziaWireGuardUapiClear();
         const auto response = exchange(
-            socketPath(interfaceName), configuration_.uapiTimeout, request);
+            socketPath(interfaceName), configuration_.uapiTimeout,
+            process_->trafficJournalProcess(), request);
         return response && successfulSetResponse(*response);
     }
 
@@ -556,38 +582,34 @@ public:
         if (interfaceName != configuration_.interfaceName) {
             return false;
         }
-        if (token_) {
-            if (!process_->stop(*token_)) {
-                return false;
-            }
-            token_.reset();
-        }
+        const bool stopped = token_ ? process_->stop(*token_) : process_->stopAll();
+        if (!stopped) return false;
+        token_.reset();
+        linkIdentity_.reset();
         const auto deadline = std::chrono::steady_clock::now() +
             configuration_.uapiTimeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (if_nametoindex(interfaceName.c_str()) == 0U) {
-                const std::string path = socketPath(interfaceName);
-                struct stat state {};
-                if (lstat(path.c_str(), &state) != 0 && errno == ENOENT) {
-                    return true;
-                }
-                if (safeRootOwnedSocket(path) && unlink(path.c_str()) == 0) {
-                    return true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const bool removed = removeLinuxOwnedTunnelLink(interfaceName, deadline);
+        const std::string path = socketPath(interfaceName);
+        struct stat state {};
+        if (lstat(path.c_str(), &state) != 0 && errno == ENOENT) {
+            socketIdentity_.reset();
+            return removed;
         }
-        return false;
+        if (!socketIdentity_ || rootOwnedSocketIdentity(path) != socketIdentity_ ||
+            unlink(path.c_str()) != 0) return false;
+        socketIdentity_.reset();
+        return removed;
     }
 
 private:
     [[nodiscard]] bool live(const std::string& interfaceName) const noexcept
     {
         if (interfaceName != configuration_.interfaceName || !token_ ||
-            if_nametoindex(interfaceName.c_str()) == 0U ||
-            !safeRootOwnedSocket(socketPath(interfaceName))) {
+            !linkIdentity_ || findLinuxOwnedTunnelLink(interfaceName) != linkIdentity_ || !socketIdentity_) {
             return false;
         }
+        const std::string path = socketPath(interfaceName);
+        if (rootOwnedSocketIdentity(path) != socketIdentity_) return false;
         const auto health = process_->health(*token_);
         return health.alive && health.ready;
     }
@@ -595,6 +617,8 @@ private:
     LinuxAmneziaWireGuardDeviceApiConfiguration configuration_;
     std::shared_ptr<ILinuxUserspaceProcessApi> process_;
     std::optional<std::uint64_t> token_;
+    std::optional<UapiSocketIdentity> socketIdentity_;
+    std::optional<LinuxOwnedLink> linkIdentity_;
     mutable std::mutex mutex_;
 };
 

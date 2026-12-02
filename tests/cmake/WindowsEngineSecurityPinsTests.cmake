@@ -112,8 +112,8 @@ foreach(source provision_source verifier_source)
 endforeach()
 message(STATUS "PASS Windows Hysteria overlay isolated from Linux")
 
-expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES "35804672")
-expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "d50cab6c9e5f610a87f2d8ef06f083c9c8608062b94e2de9b0af6ae1095a0dbd")
+expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES "36254720")
+expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35")
 expect_material("packaging/xray-v26.3.27-security/windows/go.mod"
     DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_BYTES DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_SHA256)
 expect_material("packaging/xray-v26.3.27-security/windows/go.sum"
@@ -400,7 +400,7 @@ expect_order("${coordinator_body}" "Provisioner upgrade"
     "\n$script:LiveTransaction = $null\n$previousServices = if($DeferTransactionCommit){$Script:MsiTransaction.PreviousServices}else{Get-DevourServiceState}\n"
     "\nif($DeferTransactionCommit){$null=Start-LiveTransaction -Root $InstallRoot}"
     "\ntry {\n    if($EnableOpenVpn){$Script:SharedOpenVpnCutoverEntered=$true}\n    # The stop phase is under recovery control"
-    "\n    if(-not $Script:NamespacePlan.LegacyPending){\n        if($Script:PreparedPackageUpgrade){Assert-DevourPreparedPackageUpgradeReady}\n        Stop-DevourServicesAndWait -Root $InstallRoot\n        $null = Start-LiveTransaction -Root $InstallRoot\n        Backup-DevourProtectionSnapshot\n        if($Script:PreparedPackageUpgrade){\n            Invoke-DevourPreparedPackageUpgradeCleanup -Executable $agentSource -ExpectedSha256 $agentHash\n        }elseif ($previousServices.AgentExisted) {\n            Invoke-InstalledStandbyCleanup -Root $InstallRoot\n        }\n    }elseif($EnableOpenVpn){"
+    "\n    if(-not $Script:NamespacePlan.LegacyPending){\n        if($Script:PreparedPackageUpgrade){Assert-DevourPreparedPackageUpgradeReady}\n        if($previousServices.AgentExisted){Invoke-DevourCaptureReplacementSession}\n        Stop-DevourServicesAndWait -Root $InstallRoot\n        $null = Start-LiveTransaction -Root $InstallRoot\n        Backup-DevourProtectionSnapshot\n        if($Script:PreparedPackageUpgrade){\n            Invoke-DevourPreparedPackageUpgradeCleanup -Executable $agentSource -ExpectedSha256 $agentHash\n        }elseif ($previousServices.AgentExisted) {\n            Invoke-InstalledStandbyCleanup -Root $InstallRoot\n        }\n    }elseif($EnableOpenVpn){"
     "\n        $postStop=Invoke-DevourOptionalOpenVpnAction -Stage 'PostStopRuntime' -Action {Invoke-DevourOpenVpnPostStopStage -Plan $openVpnPlan}"
     "\n    $library = Install-WireGuardDll"
     "\n        $optional=Invoke-DevourOptionalEngineAction -Component AmneziaWG -Stage Publication -Action {\n            Install-AmneziaWireGuardTunnel"
@@ -478,8 +478,10 @@ expect_order("${start_body}" "Production agent start and immutable primary"
 provision_function(Start-DevourServiceAndWait bounded_start_body)
 expect_order("${bounded_start_body}" "Bounded native service start"
     "Get-Service -Name $Name -ErrorAction Stop"
-    "$service.Start();$service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(30))"
-    "$service.Refresh()"
+    "if([string]$service.Status -ceq 'StartPending'){Wait-DevourServiceStartSettled $service}"
+    "$service.Start()"
+    "$service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(105))"
+    "\n    $service.Refresh()"
     "Agent did not reach Running within its service start deadline")
 provision_function(Invoke-DevourProvisioningCoordinator coordinator_body)
 require_text("${coordinator_body}" "Actual production forward branch"
@@ -570,12 +572,13 @@ expect_order("${stop_sequence}" "Service stop barrier"
     "foreach($name in $serviceNames){"
     "Stop-DevourServiceAndWait -Name $name"
     "$owned=@(Get-ServiceProcesses -Root $Root -ServiceNames @($name))"
-    "Wait-InstallRootProcessesExit -Processes $owned -TimeoutSeconds 1"
+    "Wait-InstallRootProcessesExit -Processes $owned -TimeoutSeconds 30"
+    "$service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(5))"
     "if($name -ceq $ServiceName){"
     "$second=@(Get-InstallRootProcesses -Root $Root -ServiceNames $serviceNames)"
     "Wait-InstallRootProcessesExit -Processes ($initial+$second) -TimeoutSeconds 30"
     "$remaining=@(Get-InstallRootProcesses -Root $Root -ServiceNames $serviceNames)"
-    "if(@($remaining|Where-Object {-not$_.HasExited}).Count){throw 'Owned Devour processes remain live; no binary was replaced'}")
+    "if(@($remaining|Where-Object {-not$_.HasExited}).Count){throw (New-DevourInstallException -Code 'RB_CUTOVER_STOP'")
 provision_function(Assert-DevourOwnedServiceRegistration stop_ownership_body)
 require_text("${stop_ownership_body}" "Stop barrier exact service ownership proof"
     "@(@($ServiceName,''),@($AmneziaWireGuardServiceName,' --amneziawg-tunnel-helper'),@($AmneziaWireGuardReserveServiceName,' --amneziawg-tunnel-reserve-helper'))"
@@ -632,19 +635,34 @@ string(SUBSTRING "${uninstall_function}" 0 ${normal_uninstall_start} legacy_unin
 string(SUBSTRING "${uninstall_function}" ${normal_uninstall_start} -1 normal_uninstall)
 expect_order("${legacy_uninstall}" "Independent legacy uninstall"
     "Stop-DevourServicesAndWait -Root $Script:NamespacePlan.LegacyRoot"
-    "Invoke-OwnedWfpCleanup -LegacyNamespace" "Invoke-DevourScCommand delete $name" "Remove-Item -LiteralPath $RegistryPath")
+    "Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt"
+    "if($reserveCleanupRequired){throw"
+    "Invoke-DevourCommittedUninstallCleanup -Services $legacyServices -DeletionFiles @() -Legacy")
 if(legacy_uninstall MATCHES "Invoke-InstalledStandbyCleanup|Get-ItemProperty|Copy-Item|Set-Acl")
     message(FATAL_ERROR "Legacy uninstall imported old filesystem authority")
 endif()
 expect_order("${normal_uninstall}" "Normal protected uninstall"
     "Stop-DevourServicesAndWait -Root $InstallRoot" "Invoke-DevourUninstallProtectionCleanup"
     "Invoke-InstalledStandbyCleanup -Root $InstallRoot -ForUninstall"
-    "\n        Invoke-OwnedWfpCleanup -RecoverableProbe"
-    "\n    } { Invoke-OwnedWfpCleanup -LegacyNamespace -RecoverableProbe } -RetainPendingCleanup:$reserveCleanupRequired"
-    "Remove-OpenVpnAdapters" "Invoke-DevourScCommand delete $stoppedService.Name")
+    "\n        Invoke-OwnedWfpCleanup -IncludeNrpt -RecoverableProbe"
+    "\n    } { Invoke-OwnedWfpCleanup -LegacyNamespace -IncludeNrpt -RecoverableProbe } -RetainPendingCleanup:$reserveCleanupRequired"
+    "Remove-OpenVpnAdapters"
+    "Wait-DevourPendingNativeCommands"
+    "Invoke-DevourCommittedUninstallCleanup -Services @($awgService,$awgReserveService,$agentService) -DeletionFiles $deletionFiles -DeletionRefused:$deletionRefused")
 require_text("${normal_uninstall}" "Reserve cleanup retains retry authority"
-    "-RetainPendingCleanup:$reserveCleanupRequired"
-    "foreach ($stoppedService in @($awgService, $awgReserveService, $agentService))")
+    "-RetainPendingCleanup:$reserveCleanupRequired")
+provision_function(Invoke-DevourCommittedUninstallCleanup committed_uninstall)
+expect_order("${committed_uninstall}" "Committed uninstall proves absence before retiring the maintenance image"
+    "Write-DevourPrivateBytes $path"
+    "foreach($stoppedService in $Services)"
+    "Invoke-DevourScCommand delete $name"
+    "Get-DevourUninstallServiceRegistration $name"
+    "if($status -eq 1060){break}"
+    "$debt.services_remaining=$remaining.ToArray()"
+    "Remove-Item -LiteralPath $RegistryPath"
+    "$remaining.Count -eq 0"
+    "if($complete)"
+    "Remove-DevourCanonicalUninstallFile $deferredAgentFile")
 provision_function(Remove-DevourStoppedLegacyHelper remove_helpers_body)
 require_text("${remove_helpers_body}" "Both fixed AWG helpers repaired before publication"
     "@(@($AmneziaWireGuardServiceName,' --amneziawg-tunnel-helper'),@($AmneziaWireGuardReserveServiceName,' --amneziawg-tunnel-reserve-helper'))"

@@ -10,7 +10,9 @@ foreach(name IN LISTS DEVOUR_LINUX_DEB_SYSTEM_DEPENDENCIES)
     endif()
 endforeach()
 if(DEFINED DEVOUR_DEB_DEPENDENCY_NEGATIVE)
-    if(DEVOUR_DEB_DEPENDENCY_NEGATIVE STREQUAL missing-nftables)
+    if(DEVOUR_DEB_DEPENDENCY_NEGATIVE STREQUAL missing-iproute2)
+        string(REPLACE ", iproute2" "" valid "${valid}")
+    elseif(DEVOUR_DEB_DEPENDENCY_NEGATIVE STREQUAL missing-nftables)
         string(REPLACE ", nftables" "" valid "${valid}")
     elseif(DEVOUR_DEB_DEPENDENCY_NEGATIVE STREQUAL optional-nftables)
         string(REPLACE ", nftables" ", nftables | bash" valid "${valid}")
@@ -35,7 +37,7 @@ if(DEFINED DEVOUR_DEB_DEPENDENCY_NEGATIVE)
     message(FATAL_ERROR "Dependency negative control unexpectedly returned")
 endif()
 devour_validate_linux_deb_dependencies("${valid}")
-foreach(control IN ITEMS missing-nftables optional-nftables weak-resolver
+foreach(control IN ITEMS missing-iproute2 missing-nftables optional-nftables weak-resolver
         missing-secret-service-provider optional-secret-service-provider no-glibc-floor
         raised-glibc-floor distro-tls distro-font)
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DDEVOUR_SOURCE_DIR=${DEVOUR_SOURCE_DIR}"
@@ -45,4 +47,4 @@ foreach(control IN ITEMS missing-nftables optional-nftables weak-resolver
         message(FATAL_ERROR "Dependency refusal control ${control} failed: ${output} ${error}")
     endif()
 endforeach()
-message(STATUS "Linux DEB dependency validation and nine mutation controls PASS")
+message(STATUS "Linux DEB dependency validation and ten mutation controls PASS")

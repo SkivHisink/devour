@@ -16,7 +16,8 @@ namespace {
         .expectedSha256 = configuration.expectedSha256,
         .arguments = {"--config", "/proc/self/fd/3"},
         .configurationFileExtension = {},
-        .readyLogMarkers = {"Initialization Sequence Completed"},
+        .readyLogMarkers = {},
+        .readyLogFormat = LinuxUserspaceReadyLogFormat::OpenVpnMachineReadable,
         .startupTimeout = configuration.startupTimeout,
         .readyImpliesAuthenticated = true,
     };
@@ -141,6 +142,12 @@ std::optional<std::uint64_t> LinuxOpenVpnRuntime::interfaceLuid(
     const VpnInstanceHandle handle) const noexcept
 {
     return runtime_->interfaceIndex(handle);
+}
+
+std::optional<LinuxJournalUnderlay> LinuxOpenVpnRuntime::trafficJournalUnderlay(
+    const VpnInstanceHandle handle) const noexcept
+{
+    return runtime_->trafficJournalUnderlay(handle);
 }
 
 VpnAdapterHealth LinuxOpenVpnRuntime::health(

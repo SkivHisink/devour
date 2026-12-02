@@ -96,6 +96,11 @@ public:
 
     Q_INVOKABLE void setApplicationProtocol(const QString& protocol) { controller_->setApplicationProtocol(protocol); }
 
+    Q_INVOKABLE QString missingExecutable() const
+    {
+        return devour::app::ApplicationSplitDraft::canonicalExecutable(directory_.filePath(QStringLiteral("missing.exe")));
+    }
+
     Q_INVOKABLE bool resetAll() { return controller_->reset(); }
     Q_INVOKABLE bool clearDrafts() { return controller_->clearDrafts(); }
     Q_INVOKABLE bool inversePolicyMatches(const QStringList& domains, const int ipv4, const int ipv6) const

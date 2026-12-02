@@ -62,6 +62,7 @@ public:
     [[nodiscard]] QString mode() const;
     [[nodiscard]] QString phase() const;
     [[nodiscard]] bool protectedObserved() const noexcept;
+    [[nodiscard]] bool offlineBlockingObserved() const noexcept;
     [[nodiscard]] devour::agent::ProtectionObservation currentObservation() const noexcept
     { return hasSnapshot_ ? snapshot_.observed : devour::agent::ProtectionObservation::Unknown; }
     [[nodiscard]] int remainingPauseSeconds() const noexcept;
@@ -88,6 +89,9 @@ public:
     // mutations without sending another service operation.
     [[nodiscard]] bool adoptExplicitOwnerRelease(devour::agent::ProtectionSnapshot snapshot, quint64 contextGeneration);
     void statusReplyFailed(quint64 contextGeneration, quint64 requestSequence);
+    // Linux can expose the recovery action without claiming an observed
+    // protection state from an unavailable VPN service.
+    void setExternalRecoveryRequired(bool required);
 
     Q_INVOKABLE bool refreshStatus();
     Q_INVOKABLE bool requestMode(bool strict);
@@ -133,6 +137,7 @@ private:
     bool connectAllowed_{false};
     bool pausePolicyAllowed_{false};
     bool strictPolicyAllowed_{false};
+    bool externalRecoveryRequired_{false};
     devour::agent::ProtectionSnapshot snapshot_{};
     bool hasSnapshot_{false};
     bool statusRefreshFailed_{false};

@@ -21,6 +21,7 @@ inline constexpr std::uint64_t NormalUnreadyWindowMilliseconds = 45'000U;
 inline constexpr std::uint64_t RecoveryAttemptMilliseconds = 120'000U;
 inline constexpr std::uint64_t CrashWindowMilliseconds = 600'000U;
 inline constexpr std::uint8_t SafeModeFailureThreshold = 3U;
+inline constexpr std::uint64_t SafeModeRetryMilliseconds = 29'000U;
 // Owner replacement intent uses this receipt marker for schema 3 compatibility.
 // Normal additionally requires its one finite recoveryDeadlineElapsedMs window;
 // only Strict may retain blocking without an automatic deadline.
@@ -333,6 +334,7 @@ struct Decision {
 [[nodiscard]] ProtectionMode effectiveProtectionMode(const JournalRecord&) noexcept;
 [[nodiscard]] bool validProtectionJournalRecord(const JournalRecord&) noexcept;
 [[nodiscard]] bool retainsReconnectProtection(const JournalRecord&) noexcept;
+void recordInterruptedProtectionStart(JournalRecord&, const ClockSample&) noexcept;
 // Request identity outlives the bounded duplicate-response cache. Every
 // insertion path must retain the newest command-39 retained/released epoch.
 [[nodiscard]] bool protectionReceiptCarriesLatestRequestEpoch(const JournalRecord&, const IdempotencyReceipt&) noexcept;

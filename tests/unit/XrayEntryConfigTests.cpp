@@ -357,8 +357,8 @@ void deviceRoutingRulesRenderOrderedFirstMatchWithJournalTags()
     const SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Direct,
         .routingRules = {
             {.action = RoutingRuleAction::Proxy, .domains = {"geosite:ru-blocked", "regexp:^x\\\"y$"},
-             .ips = {"geoip:ru-blocked"}},
-            {.action = RoutingRuleAction::Block, .domains = {"domain:creatives.afp.ai"}},
+             .ips = {"geoip:ru-blocked"}, .network = RoutingRuleNetwork::Tcp},
+            {.action = RoutingRuleAction::Block, .domains = {"domain:creatives.afp.ai"}, .network = RoutingRuleNetwork::Udp},
             {.action = RoutingRuleAction::Direct, .ips = {"10.0.0.0/8"}}}};
     const auto rendered = renderXrayRealityClientJsonForPlatform(
         entry(XrayEntryProtocol::VlessReality), "rbxr0", "eth0", 5390337U, &rules);
@@ -379,14 +379,15 @@ void deviceRoutingRulesRenderOrderedFirstMatchWithJournalTags()
     expect(list[0].at("ruleTag") == "dns" && list[0].at("port") == "53" && list[0].at("outboundTag") == "devour-reality",
            "DNS is not pinned to the entry first");
     expect(list[1].at("ruleTag") == "u1" && list[1].at("domain") == Json{"geosite:ru-blocked", "regexp:^x\\\"y$"} &&
-               list[1].at("outboundTag") == "devour-reality" &&
-               list[2].at("ruleTag") == "u1" && list[2].at("ip") == Json{"geoip:ru-blocked"},
+               list[1].at("outboundTag") == "devour-reality" && list[1].at("network") == "tcp" &&
+               list[2].at("ruleTag") == "u1" && list[2].at("ip") == Json{"geoip:ru-blocked"} &&
+               list[2].at("network") == "tcp",
            "first rule lost its matchers, escaping or OR semantics");
-    expect(list[3].at("ruleTag") == "u2" && list[3].at("outboundTag") == "devour-block" &&
-               list[4].at("ruleTag") == "u3" && list[4].at("outboundTag") == "devour-direct",
+    expect(list[3].at("ruleTag") == "u2" && list[3].at("outboundTag") == "devour-block" && list[3].at("network") == "udp" &&
+               list[4].at("ruleTag") == "u3" && list[4].at("outboundTag") == "devour-direct" && !list[4].contains("network"),
            "rule order or actions changed");
     expect(list[5].at("ruleTag") == "final" && list[5].at("outboundTag") == "devour-direct" &&
-               !list[5].contains("domain") && !list[5].contains("ip"),
+               !list[5].contains("domain") && !list[5].contains("ip") && !list[5].contains("network"),
            "final action is not the last catch-all");
     for (const auto& rule : list)
         expect(rule.at("inboundTag") == Json{"devour-tun"}, "a rules-mode rule escaped the TUN inbound");
@@ -766,11 +767,13 @@ void applicationRulesUseExactPathsAndKeepSiteOrProgramSelection()
                 "C:/AgentState/inverse-sites/xray-routing-v1.json", 17U);
             const auto json = Json::parse(rendered.bytes().begin(), rendered.bytes().end());
             const auto& outbounds = json.at("outbounds");
-            expect(outbounds.size() == 2U && outbounds[1] == Json{
+            expect(outbounds.size() == 3U && outbounds[1] == Json{
                        {"tag", "devour-direct"}, {"protocol", "freedom"},
                        {"settings", {{"domainStrategy", "ForceIP"}}},
                        {"streamSettings", {{"sockopt", {{"interface", "devour-luid/17/Ethernet 2"}}}}}},
                    "application direct sockets did not bind the verified physical interface");
+            expect(outbounds[2] == Json{{"tag", "devour-block"}, {"protocol", "blackhole"}, {"settings", Json::object()}},
+                   "managed application capture did not prepare the outbound required for live Block rules");
             expect(outbounds[0].at("streamSettings").at("sockopt").at("interface") ==
                        "devour-luid/17/Ethernet 2",
                    "application entry sockets lost the same anchored physical identity as direct sockets");
@@ -913,6 +916,171 @@ void managedEngineDnsAlwaysUsesNumericResolverThroughProxyInEverySplitMode()
         }
     }
 }
+
+void wireGuardUsesTheFixedWindowsRoutingPipeline()
+{
+    WireGuardConfiguration configuration;
+    configuration.interfaceConfiguration.privateKey = SecretBytes(std::vector<std::uint8_t>(32U, 0x11U));
+    configuration.interfaceConfiguration.addresses = {
+        {.address = {.bytes = {10U, 66U, 0U, 2U}}, .prefixLength = 24U},
+        {.address = {.family = WireGuardAddressFamily::Ipv6, .bytes = {0xfdU, 0x66U, 0U, 0U,
+            0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 2U}}, .prefixLength = 64U},
+    };
+    configuration.interfaceConfiguration.dnsServers = {{.bytes = {10U, 66U, 0U, 53U}}};
+    configuration.interfaceConfiguration.mtu = 1380U;
+    configuration.peer.publicKey.fill(0x22U);
+    configuration.peer.presharedKey.emplace(std::vector<std::uint8_t>(32U, 0x33U));
+    configuration.peer.endpoint = {
+        .address = {.family = WireGuardAddressFamily::Ipv6, .bytes = {0x20U, 1U, 0x0dU, 0xb8U,
+            0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 9U}}, .port = 51820U};
+    configuration.peer.allowedNetworks = {
+        {.address = {.bytes = {10U, 66U, 0U, 0U}}, .prefixLength = 24U},
+        {},
+        {.address = {.family = WireGuardAddressFamily::Ipv6}, .prefixLength = 0U},
+    };
+    configuration.peer.persistentKeepaliveSeconds = 25U;
+    configuration.peer.reserved = std::array<std::uint8_t, 3U>{0U, 125U, 255U};
+    const std::string username(32U, 'a');
+    const std::vector<std::uint8_t> password(64U, 'b');
+    const WindowsUserspaceProxyRenderView proxy{32123U, username, password};
+    constexpr std::string_view Snapshot = "C:/AgentState/inverse-sites/xray-routing-v1.json";
+    const auto& slot = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Reserve);
+    const Json goldenOutbound = Json::parse(R"({
+        "tag": "devour-reality",
+        "protocol": "wireguard",
+        "settings": {
+            "noKernelTun": true,
+            "secretKey": "ERERERERERERERERERERERERERERERERERERERERERE",
+            "address": ["10.66.0.2", "fd66:0:0:0:0:0:0:2"],
+            "mtu": 1380,
+            "reserved": [0,125,255],
+            "peers": [{
+                "publicKey": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+                "preSharedKey": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+                "endpoint": "[2001:db8:0:0:0:0:0:9]:51820",
+                "keepAlive": 25,
+                "allowedIPs": ["10.66.0.0/24", "0.0.0.0/0", "0:0:0:0:0:0:0:0/0"]
+            }]
+        },
+        "streamSettings": {"sockopt": {"interface": "devour-luid/17/Ethernet 2"}},
+        "mux": {"enabled": false}
+    })");
+    const auto renderWireGuard = [&](const SplitTunnelPolicy& policy, const std::uint64_t luid = 17U) {
+        const auto rendered = renderWindowsManagedXrayRealityClientJson(
+            configuration, slot, "Ethernet 2", proxy, &policy, Snapshot, luid);
+        return Json::parse(rendered.bytes().begin(), rendered.bytes().end());
+    };
+    const auto legacyRouting = [&](const SplitTunnelPolicy& policy) {
+        const auto rendered = renderWindowsManagedXrayRealityClientJson(
+            entry(XrayEntryProtocol::VlessReality), slot, "Ethernet 2", proxy, &policy, Snapshot, 17U);
+        return Json::parse(rendered.bytes().begin(), rendered.bytes().end());
+    };
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        const SplitTunnelPolicy policy{
+            .mode = mode, .applicationsMode = mode, .executables = {"C:\\Programs\\Selected.exe"},
+        };
+        const auto json = renderWireGuard(policy);
+        const auto baseline = legacyRouting(policy);
+        expect(json.at("outbounds").at(0) == goldenOutbound, "signed WireGuard outbound differs from golden JSON");
+        expect(json.at("outbounds").at(1) == baseline.at("outbounds").at(1) &&
+               json.at("routing") == baseline.at("routing") &&
+               json.at("inbounds").at(0).at("settings").at("name").get<std::string_view>() == slot.tunName &&
+               json.at("inbounds").at(0).at("settings").at("MTU") == 1380U,
+               "WireGuard changed the exact executable, proxy, Freedom or private probe routing");
+        expect(json.at("dns").at("servers").at(0).at("address") == "10.66.0.53",
+               "WireGuard did not use the signed tunnel resolver");
+        try {
+            static_cast<void>(renderWireGuard(policy, 0U));
+            expect(false, "WireGuard rendered with an unpinned physical interface");
+        } catch (const std::invalid_argument&) {}
+    }
+
+    const SplitTunnelPolicy emptyExclusions{.mode = SplitTunnelMode::Exclude,
+        .applicationsMode = SplitTunnelMode::Exclude};
+    const auto emptyRules = renderWireGuard(emptyExclusions).at("routing").at("rules");
+    expect(emptyRules.size() == 2U && emptyRules.at(0).at("outboundTag") == "devour-reality",
+           "an empty executable exclusion set emitted a catch-all Freedom rule");
+
+    configuration.peer.reserved.reset();
+    configuration.peer.presharedKey.reset();
+    configuration.peer.endpoint.address = {.bytes = {198U, 51U, 100U, 9U}};
+    const SplitTunnelPolicy rules{
+        .routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Direct,
+        .routingRules = {
+            {.action = RoutingRuleAction::Block, .domains = {"domain:blocked.example"}},
+            {.action = RoutingRuleAction::Proxy, .ips = {"10.66.0.0/24"}},
+        },
+    };
+    const auto json = renderWireGuard(rules);
+    const auto& settings = json.at("outbounds").at(0).at("settings");
+    expect(!settings.contains("reserved") && !settings.at("peers").at(0).contains("preSharedKey") &&
+           settings.at("peers").at(0).at("endpoint") == "198.51.100.9:51820" &&
+           json.at("routing") == legacyRouting(rules).at("routing") &&
+           json.at("outbounds").at(2).at("protocol") == "blackhole",
+           "ordinary WireGuard introduced absent optional fields or changed device Routing rules");
+
+    AmneziaWireGuardConfiguration amnezia{.wireGuard = std::move(configuration), .obfuscation = {
+        .version = AmneziaWireGuardConfigurationVersionV2, .junkPacketCount = 4U,
+        .junkPacketMinimumSize = 64U, .junkPacketMaximumSize = 100U, .initiationPadding = 16U,
+        .responsePadding = 24U, .cookiePadding = 8U, .dataPadding = 12U,
+        .messageHeaders = {101U, 102U, 103U, 104U}}};
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        const SplitTunnelPolicy apps{.mode = mode, .applicationsMode = mode, .executables = {"C:\\Programs\\Selected.exe"}};
+        const auto rendered = renderWindowsManagedXrayRealityClientJson(amnezia, slot, "Ethernet 2", proxy, &apps, Snapshot, 17U);
+        const auto config = Json::parse(rendered.bytes().begin(), rendered.bytes().end());
+        auto expected = json.at("outbounds").at(0);
+        expected["settings"]["amneziaObfuscation"] = {4, 64, 100, 16, 24, 8, 12, 101, 102, 103, 104};
+        expect(config.at("outbounds").at(0) == expected && config.at("routing") == legacyRouting(apps).at("routing"),
+            "AmneziaWG capture lost signed fields or changed process routing");
+    }
+}
+
+void hysteria2UsesOrderedRulesAndProcessRouting()
+{
+    Hysteria2Configuration configuration{.endpoint = {.address = {.address = {.bytes = {192, 0, 2, 8}}, .port = 443U}},
+        .user = "fixture", .password = fixturePassword(R"(auth"\value)"), .serverName = "example.test",
+        .tlsMode = Hysteria2TlsMode::PinnedSelfSigned, .certificateSha256 = std::array<std::uint8_t, 32U>{},
+        .mtu = 1500U, .serviceIssued = true};
+    configuration.certificateSha256->fill(0xabU);
+    const auto& slot = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Primary);
+    const std::string user(32U, 'a');
+    const std::vector<std::uint8_t> pass(64U, 'b');
+    const WindowsUserspaceProxyRenderView proxy{32123U, user, pass};
+    constexpr auto Snapshot = "C:/AgentState/inverse-sites/xray-routing-v1.json";
+    const auto render = [&](const auto& entry, const SplitTunnelPolicy& policy) {
+        const auto bytes = renderWindowsManagedXrayRealityClientJson(entry, slot, "Ethernet", proxy, &policy, Snapshot, 42U);
+        return Json::parse(bytes.bytes().begin(), bytes.bytes().end());
+    };
+    auto golden = Json::parse(R"({
+        "tag":"devour-reality", "protocol":"hysteria", "settings":{"version":2,"address":"192.0.2.8","port":443},
+        "streamSettings":{"network":"hysteria", "security":"tls", "tlsSettings":{"serverName":"example.test"},
+            "hysteriaSettings":{"version":2,"auth":"fixture:auth\"\\value","devourDeferSni":true,
+                "devourLeafPinSha256":"abababababababababababababababababababababababababababababababab"},
+            "finalmask":{"quicParams":{"keepAlivePeriod":10}}, "sockopt":{"interface":"devour-luid/42/Ethernet"}},
+        "mux":{"enabled":false}
+    })");
+    const SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Direct,
+        .routingRules = {{.action = RoutingRuleAction::Block, .domains = {"domain:blocked.example"}},
+            {.action = RoutingRuleAction::Direct, .domains = {"geosite:cn"}, .network = RoutingRuleNetwork::Tcp},
+            {.action = RoutingRuleAction::Proxy, .ips = {"geoip:us"}, .network = RoutingRuleNetwork::Udp}}};
+    for (const auto& policy : {rules, SplitTunnelPolicy{.mode = SplitTunnelMode::Exclude,
+            .applicationsMode = SplitTunnelMode::Exclude, .executables = {"C:\\Programs\\Selected.exe"}},
+        SplitTunnelPolicy{.mode = SplitTunnelMode::Include, .applicationsMode = SplitTunnelMode::Include,
+            .executables = {"C:\\Programs\\Selected.exe"}}}) {
+        const auto config = render(configuration, policy);
+        expect(config.at("outbounds").at(0) == golden &&
+            config.at("routing") == render(entry(XrayEntryProtocol::VlessReality), policy).at("routing"),
+            "Hysteria 2 changed the signed outbound or capture routing semantics");
+        expect(config.at("inbounds").at(0).at("settings").at("MTU") == 1500U, "Hysteria 2 signed MTU changed");
+    }
+    configuration.serviceIssued = false;
+    configuration.rawAuth = true;
+    configuration.user.clear();
+    golden["streamSettings"]["hysteriaSettings"].erase("devourDeferSni");
+    golden["streamSettings"]["hysteriaSettings"]["auth"] = R"(auth"\value)";
+    expect(render(configuration, rules).at("outbounds").at(0) == golden,
+        "imported Hysteria 2 auth or SNI changed");
+}
 #endif
 
 } // namespace
@@ -937,6 +1105,18 @@ int main()
     inverseApplicationsRequireSnapshotAndMaximumPathsFitTheEngineFrame();
     privateProbeListenerAndSlotIdentityRemainFixed();
     managedEngineDnsAlwaysUsesNumericResolverThroughProxyInEverySplitMode();
+    try {
+        wireGuardUsesTheFixedWindowsRoutingPipeline();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: WireGuard/AmneziaWG client JSON: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
+    try {
+        hysteria2UsesOrderedRulesAndProcessRouting();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: Hysteria 2 client JSON: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
 #endif
     std::cout << "PASS: fixed Xray entry rendering, Shadowsocks and verified VLESS boundaries\n";
     return EXIT_SUCCESS;

@@ -39,35 +39,39 @@ LinuxAmneziaWireGuardRuntime::LinuxAmneziaWireGuardRuntime(
         throw std::invalid_argument(
             "Linux AmneziaWG runtime requires every dependency");
     }
-    LinuxWireGuardRuntimeJournalLoad loaded;
+    static_cast<void>(reloadRecoveryJournalUnlocked());
+}
+
+bool LinuxAmneziaWireGuardRuntime::reloadRecoveryJournal() noexcept
+{
+    std::scoped_lock lock(mutex_);
+    return reloadRecoveryJournalUnlocked();
+}
+
+bool LinuxAmneziaWireGuardRuntime::reloadRecoveryJournalUnlocked() noexcept
+{
+    journalHealthy_ = false;
+    auto records = readLinuxWireGuardRecoveryJournal(*journal_, LinuxAmneziaWireGuardInterfaceName);
+    if (!records) return false;
     try {
-        loaded = journal_->load();
-    } catch (...) {
-        return;
-    }
-    if (loaded.error == LinuxWireGuardRuntimeJournalError::NotFound) {
-        journalHealthy_ = true;
-        return;
-    }
-    if (!loaded.loaded() ||
-        loaded.records.size() > MaximumWireGuardTunnelLegs) {
-        return;
-    }
-    for (auto& record : loaded.records) {
-        if (!isValidLinuxWireGuardRuntimeJournalRecord(record) ||
-            record.plan.interfaceName !=
-                LinuxAmneziaWireGuardInterfaceName ||
-            std::ranges::any_of(legs_, [&](const Leg& leg) {
-                return leg.record.plan.interfaceName ==
-                        record.plan.interfaceName ||
-                    leg.record.sessionId == record.sessionId;
-            })) {
-            legs_.clear();
-            return;
+        auto pending = legs_;
+        for (auto& record : *records) {
+            const auto existing = std::ranges::find_if(pending, [&](const Leg& leg) {
+                return leg.record.plan.interfaceName == record.plan.interfaceName;
+            });
+            if (existing != pending.end()) {
+                if (existing->record.sessionId != record.sessionId ||
+                    existing->record.plan != record.plan) return false;
+            } else if (std::ranges::find(retainedGuards_, record) == retainedGuards_.end()) {
+                pending.push_back({.record = std::move(record), .recovered = true});
+            }
         }
-        legs_.push_back({.record = std::move(record), .recovered = true});
+        legs_ = std::move(pending);
+        journalHealthy_ = true;
+        return true;
+    } catch (...) {
+        return false;
     }
-    journalHealthy_ = true;
 }
 
 bool LinuxAmneziaWireGuardRuntime::prepare(
@@ -205,6 +209,17 @@ bool LinuxAmneziaWireGuardRuntime::disconnect(
             return candidate.record.plan.interfaceName == interfaceName;
         }));
     return true;
+}
+
+std::optional<LinuxJournalUnderlay> LinuxAmneziaWireGuardRuntime::trafficJournalUnderlay() const noexcept
+{
+    std::scoped_lock lock(mutex_);
+    if (!journalHealthy_ || legs_.size() != 1U) return std::nullopt;
+    const auto& leg = legs_.front();
+    if (leg.recovered || leg.cleanupRequired || leg.record.phase != LinuxWireGuardRuntimePhase::Committed)
+        return std::nullopt;
+    const auto& plan = leg.record.plan;
+    return LinuxJournalUnderlay{.endpoint = plan.endpoint, .mark = plan.firewallMark};
 }
 
 LinuxWireGuardNativeHealth LinuxAmneziaWireGuardRuntime::health(
@@ -380,18 +395,23 @@ bool LinuxAmneziaWireGuardRuntime::cleanup(Leg& leg) noexcept
     bool protectedOutput = false;
     try {
         protectedOutput = leakGuard_->observe(leg.record.plan) ||
-            leakGuard_->install(leg.record.plan);
+            leakGuard_->repair(leg.record.plan);
     } catch (...) {
     }
-    if (!protectedOutput) {
+    if (!protectedOutput && !leg.recovered) {
         // Stop authenticated transport without withdrawing the blackholed
         // interface/routes when native protection itself cannot be restored.
+        bool configurationCleared = false;
         try {
-            static_cast<void>(device_->clearConfiguration(leg.record.plan.interfaceName));
+            configurationCleared = device_->clearConfiguration(leg.record.plan.interfaceName);
         } catch (...) {
         }
+        std::fprintf(stderr, "Devour Linux AmneziaWG guard repair failed: active_cleanup_pending configuration_cleared=%d\n",
+            configurationCleared ? 1 : 0);
         return false;
     }
+    if (!protectedOutput)
+        std::fprintf(stderr, "Devour Linux AmneziaWG guard repair failed: retiring recovered native state\n");
     bool succeeded = true;
     try {
         succeeded = device_->clearConfiguration(
@@ -433,7 +453,7 @@ bool LinuxAmneziaWireGuardRuntime::releaseProtection() noexcept
 {
     try {
         std::scoped_lock lock(mutex_);
-        if (!journalHealthy_ || !legs_.empty()) {
+        if (!reloadRecoveryJournalUnlocked() || !legs_.empty()) {
             return false;
         }
         for (auto iterator = retainedGuards_.begin(); iterator != retainedGuards_.end();) {

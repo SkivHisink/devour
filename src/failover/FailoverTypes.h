@@ -1,10 +1,13 @@
 #pragma once
 
+#include "agent/EgressProofKind.h"
+#include "agent/NameRulesDnsState.h"
 #include "traffic/TrafficCounterIdentity.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace devour::failover {
@@ -105,6 +108,7 @@ struct FailoverPolicy {
     std::uint64_t postOnlineRxStallMinTxDelta{256U};
     std::chrono::seconds postOnlineRxStallMaxSampleGap{5};
     std::chrono::seconds postOnlineRxStallMaxDemandGap{10};
+    bool preemptToPrimary{false};
 };
 
 struct HealthSnapshot {
@@ -132,8 +136,11 @@ struct HealthSnapshot {
     bool peerStatisticsAvailable{true};
     // 0 unknown, 1 missing, 2 fresh, 3 stale, 4 future native timestamp.
     std::uint8_t handshakeAgeBucket{0U};
-    // A fresh, interface-bound successful DNS/HTTPS observation for this path.
+    // A fresh, bound successful egress proof for this path.
     bool probeFresh{false};
+    std::optional<std::uint32_t> probeAgeMilliseconds;
+    std::uint32_t lastProofError{0U};
+    agent::EgressProofKind proofKind{agent::EgressProofKind::None};
     // A fixed native category, never an engine's stderr or configuration.
     // Consumers must allowlist categories before presenting a reason.
     std::string errorCode;
@@ -186,6 +193,8 @@ struct HealthSnapshot {
     // An actually completed failed diagnostic, distinct from missing or stale
     // proof. Internal controller state only; the IPC layout is unchanged.
     bool egressCheckFailed{false};
+    // Resolver policy state is informational and independent of tunnel health.
+    agent::LocalAgentNameRulesDnsState nameRulesDnsState{agent::LocalAgentNameRulesDnsState::Unavailable};
 };
 
 [[nodiscard]] const char* connectionStateName(ConnectionState state) noexcept;

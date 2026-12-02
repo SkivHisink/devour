@@ -34,6 +34,9 @@ type routingInfo struct {
 }
 
 func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
+	if conf.AmneziaObfuscation != nil {
+		return nil, errors.New("AmneziaWG settings require an outbound")
+	}
 	v := core.MustFromContext(ctx)
 
 	endpoints, hasIPv4, hasIPv6, err := parseEndpoints(conf)
@@ -61,7 +64,7 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		return nil, err
 	}
 
-	if err = tun.BuildDevice(createIPCRequest(conf), server.bindServer); err != nil {
+	if err = tun.BuildDevice(createIPCRequest(conf), server.bindServer, false); err != nil {
 		_ = tun.Close()
 		return nil, err
 	}

@@ -35,6 +35,7 @@ foreach(required IN ITEMS
         "dev-type tun\\n"
         "mark 51803\\n"
         "disable-dco\\n"
+        "machine-readable-output\\n"
         "route-nopull\\n"
         "script-security 0\\n")
     require_contains("${renderer_source}" "${required}"
@@ -55,7 +56,7 @@ read_required("src/agent/linux/LinuxOpenVpnRuntime.cpp" runtime_source)
 foreach(required IN ITEMS
         "--config"
         "/proc/self/fd/3"
-        "Initialization Sequence Completed"
+        "LinuxUserspaceReadyLogFormat::OpenVpnMachineReadable"
         "readyImpliesAuthenticated = true"
         "renderOpenVpnClientConfigurationForPlatform"
         "OpenVpnClientPlatform::Linux"
@@ -67,6 +68,10 @@ foreach(required IN ITEMS
 endforeach()
 require_not_contains("${runtime_source}" "std::system" "shell execution")
 require_not_contains("${runtime_source}" "popen(" "popen execution")
+
+read_required("src/agent/linux/LinuxUserspaceProcessApi.cpp" process_source)
+require_contains("${process_source}" "openVpnReadiness.consumeChunk(chunk)"
+    "framed OpenVPN readiness in the native log reader")
 
 read_required("src/agent/linux/LinuxPrivilegedAgentMain.cpp" main_source)
 foreach(required IN ITEMS
@@ -124,7 +129,8 @@ endforeach()
 
 read_required("linux/systemd/devour-vpn-agent.service.in" systemd_unit)
 foreach(required IN ITEMS
-        "KillMode=control-group"
+        "KillMode=mixed"
+        "SendSIGKILL=yes"
         "DeviceAllow=/dev/net/tun rw"
         "CapabilityBoundingSet=CAP_NET_ADMIN"
         "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6")

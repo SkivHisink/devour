@@ -1,5 +1,7 @@
 #include "agent/LocalAgentWire.h"
+#include "agent/BoundedCborArray.h"
 #include "agent/ProtocolDescriptor.h"
+#include "agent/TrafficJournalWirePayload.h"
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -29,6 +31,10 @@ constexpr std::uint64_t
     WireMessageResponseAcknowledgementReceipt = 6U;
 constexpr std::size_t MaximumRequestIdBytes = 36U;
 constexpr std::size_t MaximumIdempotencyKeyBytes = 128U;
+// Connect/Prepare can nest frame, payload, policy, routing extension, rule
+// list, rule and matcher list. The widest frame is the v2 journal response.
+constexpr std::size_t MaximumFrameArrayDepth = 7U;
+constexpr std::size_t MaximumFrameItems = 5U + MaximumTrafficJournalPayloadItems;
 constexpr std::string_view OpenVpnLanStatusTag = "openvpn_lan_status_v1";
 constexpr std::string_view StandbyCapabilitiesTag =
     "standby_capabilities_v1";
@@ -42,7 +48,15 @@ constexpr std::string_view DiagnosticJobTag = "diagnostic_job_v1";
 constexpr std::string_view CounterHealthTag = "counter_health_v1";
 constexpr std::string_view CounterHealthLivenessTag = "counter_health_v2";
 constexpr std::string_view CounterHealthEgressTag = "counter_health_v3";
+constexpr std::string_view CounterHealthNameRulesDnsTag = "counter_health_v4";
+constexpr std::string_view NameRulesDnsRequestTag = "name_rules_dns_v1";
 constexpr std::string_view StandbyHealthProofTag = "standby_health_v2";
+constexpr std::string_view StandbyHealthAgeTag = "standby_health_v3";
+constexpr std::string_view StandbyHealthErrorTag = "standby_health_v4";
+constexpr std::string_view StandbyHealthKindTag = "standby_health_v5";
+constexpr std::string_view StandbyProofAgeRequestTag = "standby_proof_age_v1";
+constexpr std::string_view StandbyProofErrorRequestTag = "standby_proof_diagnostics_v1";
+constexpr std::string_view StandbyProofKindRequestTag = "standby_proof_diagnostics_v2";
 
 // The raw inline LAN profile exists only on the pinned local transport. Wipe
 // the parser/encoder's temporary copy on every return, including rejection.
@@ -59,8 +73,8 @@ struct LanProfileJsonWiper {
 
 [[nodiscard]] Json parseFrame(const LocalAgentWireBytes& frame)
 {
-    if (frame.empty() ||
-        frame.size() > MaximumAgentRequestBytes) {
+    if (frame.size() > MaximumAgentRequestBytes ||
+        !hasBoundedCborArray<MaximumFrameArrayDepth>(frame, MaximumFrameItems)) {
         return Json(Json::value_t::discarded);
     }
     return Json::from_cbor(frame, true, false);
@@ -494,7 +508,7 @@ decodeError(const Json& value)
     if (!readUnsigned(
             value,
             static_cast<std::uint64_t>(
-                LocalAgentError::SplitPolicyRecoveryRequired),
+                LocalAgentError::RoutingRulesRollbackFailed),
             code)) {
         return std::nullopt;
     }
@@ -663,12 +677,15 @@ decodeError(const Json& value)
     }
     if (policy.applicationsMode != SplitTunnelMode::Off)
         result.push_back(Json::array({"applications_v1", static_cast<std::uint64_t>(policy.applicationsMode), policy.executables}));
-    // Rules mode rides on a legacy Off shape; an old decoder refuses the extra
-    // element instead of connecting without the user's rules.
+    // A legacy decoder refuses unsupported policy combinations instead of
+    // connecting without the user's rules or application selectors.
     if (policy.routingRulesEnabled) {
         Json rules = Json::array();
-        for (const auto& rule : policy.routingRules)
-            rules.push_back(Json::array({static_cast<std::uint64_t>(rule.action), rule.domains, rule.ips}));
+        for (const auto& rule : policy.routingRules) {
+            auto encoded = Json::array({static_cast<std::uint64_t>(rule.action), rule.domains, rule.ips});
+            if (rule.network != RoutingRuleNetwork::Any) encoded.push_back(static_cast<std::uint64_t>(rule.network));
+            rules.push_back(std::move(encoded));
+        }
         result.push_back(Json::array({"routing_rules_v1", static_cast<std::uint64_t>(policy.routingFinal), std::move(rules)}));
     }
     return result;
@@ -684,11 +701,15 @@ decodeError(const Json& value)
     policy.routingFinal = static_cast<RoutingRuleAction>(final);
     for (const auto& encoded : extension[2]) {
         std::uint64_t action = 0U;
-        if (!isExactArray(encoded, 3U) ||
+        std::uint64_t network = static_cast<std::uint64_t>(RoutingRuleNetwork::Any);
+        if ((!isExactArray(encoded, 3U) && !isExactArray(encoded, 4U)) ||
             !readUnsigned(encoded[0], static_cast<std::uint64_t>(RoutingRuleAction::Block), action) ||
             !encoded[1].is_array() || !encoded[2].is_array() ||
-            encoded[1].size() + encoded[2].size() > MaximumRoutingRuleMatchers) return false;
-        RoutingRule rule{.action = static_cast<RoutingRuleAction>(action)};
+            encoded[1].size() + encoded[2].size() > MaximumRoutingRuleMatchers ||
+            (encoded.size() == 4U &&
+                !readUnsigned(encoded[3], static_cast<std::uint64_t>(RoutingRuleNetwork::Udp), network))) return false;
+        RoutingRule rule{.action = static_cast<RoutingRuleAction>(action),
+            .network = static_cast<RoutingRuleNetwork>(network)};
         for (const auto& matcher : encoded[1]) {
             std::string decoded;
             if (!readString(matcher, 1U, MaximumRoutingMatcherBytes, decoded)) return false;
@@ -711,7 +732,8 @@ decodeError(const Json& value)
         !readUnsigned(value[0], static_cast<std::uint64_t>(SplitTunnelMode::Include), mode) ||
         !value[1].is_array() || value[1].size() > MaximumSplitTunnelPrefixes) return false;
     const bool domainExtension = mode == static_cast<std::uint64_t>(SplitTunnelMode::Include) ||
-        (mode == static_cast<std::uint64_t>(SplitTunnelMode::Exclude) && value.size() >= 4U);
+        (mode == static_cast<std::uint64_t>(SplitTunnelMode::Exclude) && value.size() >= 4U &&
+            value[2].is_array() && (value[2].empty() || !value[2][0].is_string()));
     const std::size_t legacySize = domainExtension ? 4U : 2U;
     // Up to two tagged extensions follow: applications_v1, then routing_rules_v1.
     if (value.size() < legacySize || value.size() > legacySize + 2U) return false;
@@ -967,17 +989,23 @@ decodeError(const Json& value)
 }
 
 [[nodiscard]] Json encodeCounterHealthResult(
-    const LocalAgentHealthResult& result, const bool includeEgressProof = false)
+    const LocalAgentHealthResult& result, const bool includeEgressProof = false,
+    const bool includeNameRulesDnsState = false)
 {
     const auto identity = result.snapshot.has_value()
         ? result.snapshot->counterIdentity
         : traffic::TrafficCounterIdentity{};
     if (includeEgressProof && result.snapshot) {
-        return Json::array({CounterHealthEgressTag, encodeHealthResult(result, true),
+        auto payload = Json::array({includeNameRulesDnsState ? CounterHealthNameRulesDnsTag : CounterHealthEgressTag,
+            encodeHealthResult(result, true),
             encodeTrafficCounterIdentity(identity),
             Json::array({result.snapshot->peerStatisticsAvailable,
                 result.snapshot->handshakeAgeBucket, result.snapshot->probeFresh}),
             result.snapshot->actualExitRegion});
+        if (includeNameRulesDnsState) {
+            payload.push_back(static_cast<std::uint8_t>(result.snapshot->nameRulesDnsState));
+        }
+        return payload;
     }
     if (result.snapshot && (!result.snapshot->peerStatisticsAvailable ||
             result.snapshot->handshakeAgeBucket != 0U || result.snapshot->probeFresh)) {
@@ -999,10 +1027,13 @@ decodeError(const Json& value)
 
 [[nodiscard]] bool decodeCounterHealthResult(
     const Json& value,
-    LocalAgentHealthResult& result)
+    LocalAgentHealthResult& result,
+    const bool allowNameRulesDnsState = false)
 {
-    const bool withEgress = isExactArray(value, 5U) && value[0].is_string() &&
-        value[0].get_ref<const std::string&>() == CounterHealthEgressTag;
+    const bool withNameRulesDns = allowNameRulesDnsState && isExactArray(value, 6U) && value[0].is_string() &&
+        value[0].get_ref<const std::string&>() == CounterHealthNameRulesDnsTag;
+    const bool withEgress = withNameRulesDns || (isExactArray(value, 5U) && value[0].is_string() &&
+        value[0].get_ref<const std::string&>() == CounterHealthEgressTag);
     const bool withLiveness = withEgress || (isExactArray(value, 4U) && value[0].is_string() &&
         value[0].get_ref<const std::string&>() == CounterHealthLivenessTag);
     if ((!withLiveness && !isExactArray(value, 3U)) ||
@@ -1041,6 +1072,13 @@ decodeError(const Json& value)
             (!snapshot.actualExitRegion.empty() && (snapshot.actualExitRegion.size() != 2U ||
                 !std::ranges::all_of(snapshot.actualExitRegion, [](const char c) { return c >= 'a' && c <= 'z'; }) || !snapshot.probeFresh ||
                 !snapshot.dnsHealthy || !snapshot.egressProbeHealthy))) return false;
+    }
+    if (withNameRulesDns) {
+        std::uint64_t state = 0U;
+        if (!readUnsigned(value[5], static_cast<std::uint8_t>(LocalAgentNameRulesDnsState::ProtectedDnsUnavailable), state)) {
+            return false;
+        }
+        result.snapshot->nameRulesDnsState = static_cast<LocalAgentNameRulesDnsState>(state);
     }
     return true;
 }
@@ -1389,22 +1427,38 @@ decodeError(const Json& value)
 }
 
 [[nodiscard]] Json encodeStandbyHealthResult(
-    const LocalAgentStandbyHealthResult& result, const bool includeEgressProof = false)
+    const LocalAgentStandbyHealthResult& result, const bool includeEgressProof,
+    const LocalAgentStandbyProofDetails details)
 {
+    using Details = LocalAgentStandbyProofDetails;
     Json health = nullptr;
     if (result.reserveHealth.has_value()) {
         LocalAgentHealthResult nested{
             .snapshot = result.reserveHealth,
         };
-        health = includeEgressProof ? encodeCounterHealthResult(nested, true) : encodeHealthResult(nested);
+        health = (includeEgressProof || details != Details::None)
+            ? encodeCounterHealthResult(nested, true) : encodeHealthResult(nested);
     }
-    return Json::array({
-        includeEgressProof ? StandbyHealthProofTag : StandbyHealthTag,
+    auto value = Json::array({
+        details == Details::Kind ? StandbyHealthKindTag :
+            details == Details::Diagnostics ? StandbyHealthErrorTag :
+            details == Details::Age ? StandbyHealthAgeTag :
+            includeEgressProof ? StandbyHealthProofTag : StandbyHealthTag,
         static_cast<std::uint64_t>(result.sessionError),
         result.adapterErrorCode,
         encodeStandbyStatus(result.status),
         std::move(health),
     });
+    if (details != Details::None) {
+        value.push_back(result.reserveHealth && result.reserveHealth->probeAgeMilliseconds
+            ? Json(*result.reserveHealth->probeAgeMilliseconds) : Json(nullptr));
+    }
+    if (details == Details::Diagnostics || details == Details::Kind)
+        value.push_back(result.reserveHealth ? result.reserveHealth->lastProofError : 0U);
+    if (details == Details::Kind)
+        value.push_back(static_cast<std::uint64_t>(result.reserveHealth
+            ? result.reserveHealth->proofKind : EgressProofKind::None));
+    return value;
 }
 
 [[nodiscard]] bool decodeStandbyHealthResult(
@@ -1412,9 +1466,15 @@ decodeError(const Json& value)
     LocalAgentStandbyHealthResult& result)
 {
     std::uint64_t sessionError = 0U;
-    if (!isExactArray(value, 5U) ||
+    const bool withKind = isExactArray(value, 8U) && value[0].is_string() &&
+        value[0].get_ref<const std::string&>() == StandbyHealthKindTag;
+    const bool withError = withKind || (isExactArray(value, 7U) && value[0].is_string() &&
+        value[0].get_ref<const std::string&>() == StandbyHealthErrorTag);
+    const bool withAge = withError || (isExactArray(value, 6U) && value[0].is_string() &&
+        value[0].get_ref<const std::string&>() == StandbyHealthAgeTag);
+    if ((!withAge && !isExactArray(value, 5U)) ||
         !value[0].is_string() ||
-        (value[0].get_ref<const std::string&>() != StandbyHealthTag &&
+        (!withAge && value[0].get_ref<const std::string&>() != StandbyHealthTag &&
          value[0].get_ref<const std::string&>() != StandbyHealthProofTag) ||
         !readUnsigned(
             value[1],
@@ -1431,12 +1491,30 @@ decodeError(const Json& value)
         static_cast<LocalAgentSessionError>(sessionError);
     if (!value[4].is_null()) {
         LocalAgentHealthResult nested;
-        const bool proof = value[0].get_ref<const std::string&>() == StandbyHealthProofTag;
+        const bool proof = withAge || value[0].get_ref<const std::string&>() == StandbyHealthProofTag;
         if (!(proof ? decodeCounterHealthResult(value[4], nested) : decodeHealthResult(value[4], nested)) ||
             !nested.snapshot.has_value()) {
             return false;
         }
         result.reserveHealth = std::move(nested.snapshot);
+    }
+    if (withAge && !value[5].is_null()) {
+        std::uint64_t age = 0U;
+        if (!result.reserveHealth || !readUnsigned(value[5], UINT32_MAX, age)) return false;
+        result.reserveHealth->probeAgeMilliseconds = static_cast<std::uint32_t>(age);
+    }
+    if (withError) {
+        std::uint64_t proofError = 0U;
+        if (!readUnsigned(value[6], UINT32_MAX, proofError) || (proofError && !result.reserveHealth))
+            return false;
+        if (result.reserveHealth) result.reserveHealth->lastProofError = static_cast<std::uint32_t>(proofError);
+    }
+    if (withKind) {
+        std::uint64_t kind = 0U;
+        if (!readUnsigned(value[7], static_cast<std::uint64_t>(EgressProofKind::BoundUdpDns), kind) ||
+            (kind != 0U && (!result.reserveHealth || !result.reserveHealth->probeAgeMilliseconds)))
+            return false;
+        if (result.reserveHealth) result.reserveHealth->proofKind = static_cast<EgressProofKind>(kind);
     }
     if (result.sessionError == LocalAgentSessionError::None) {
         return result.adapterErrorCode.empty();
@@ -1665,20 +1743,23 @@ decodeError(const Json& value)
     // Status without an owner-Stop watermark retains its legacy shape. The
     // watermark follows the optional reconnect receipt, using a null receipt
     // placeholder when these independent authorities are reported separately.
-    if (snapshot.normalRequestReleased || snapshot.reconnectEpoch || snapshot.lastOwnerStop || snapshot.explicitStartAuthority)
+    const bool stopCleanup = snapshot.ownerStopCleanup != OwnerStopCleanup::None;
+    if (snapshot.normalRequestReleased || snapshot.reconnectEpoch || snapshot.lastOwnerStop || snapshot.explicitStartAuthority || stopCleanup)
         encoded.push_back(snapshot.normalRequestReleased);
     if (snapshot.reconnectEpoch || snapshot.lastOwnerStop || snapshot.explicitStartAuthority)
         encoded.push_back(snapshot.reconnectEpoch ? encodeProtectionGeneration(*snapshot.reconnectEpoch) : Json(nullptr));
     if (snapshot.lastOwnerStop || snapshot.explicitStartAuthority)
         encoded.push_back(snapshot.lastOwnerStop ? encodeProtectionGeneration(*snapshot.lastOwnerStop) : Json(nullptr));
-    if (snapshot.explicitStartAuthority) encoded.push_back(encodeProtectionGeneration(*snapshot.explicitStartAuthority));
+    if (snapshot.explicitStartAuthority || stopCleanup)
+        encoded.push_back(snapshot.explicitStartAuthority ? encodeProtectionGeneration(*snapshot.explicitStartAuthority) : Json(nullptr));
+    if (stopCleanup) encoded.push_back(static_cast<std::uint64_t>(snapshot.ownerStopCleanup));
     return encoded;
 }
 
 [[nodiscard]] bool decodeProtectionSnapshot(const Json& value, ProtectionSnapshot& snapshot)
 {
     std::uint64_t mode{}, phase{}, observed{}, remaining{}, error{};
-    if ((!isExactArray(value, 11U) && !isExactArray(value, 12U) && !isExactArray(value, 13U) && !isExactArray(value, 14U) && !isExactArray(value, 15U)) || !value[0].is_string() || value[0] != "protection_status_v2" ||
+    if (!value.is_array() || value.size() < 11U || value.size() > 16U || !value[0].is_string() || value[0] != "protection_status_v2" ||
         (value.size() >= 12U && !value[11].is_boolean()) ||
         !value[1].is_boolean() || !value[8].is_boolean() || !value[9].is_boolean() ||
         !readUnsigned(value[2], static_cast<std::uint64_t>(protection::ProtectionMode::NoBlocking), mode) || !readUnsigned(value[3], 10U, phase) ||
@@ -1706,10 +1787,16 @@ decodeError(const Json& value)
         if (!decodeProtectionGeneration(value[13], stop)) return false;
         snapshot.lastOwnerStop = stop;
     }
-    if (value.size() == 15U) {
+    if (value.size() >= 15U && (value.size() == 15U || !value[14].is_null())) {
         protection::Generation authority;
         if (!decodeProtectionGeneration(value[14], authority)) return false;
         snapshot.explicitStartAuthority = authority;
+    }
+    if (value.size() == 16U) {
+        std::uint64_t cleanup{};
+        if (!readUnsigned(value[15], static_cast<std::uint64_t>(OwnerStopCleanup::EmergencySweepFailed), cleanup) || cleanup == 0U)
+            return false;
+        snapshot.ownerStopCleanup = static_cast<OwnerStopCleanup>(cleanup);
     }
     return validProtectionSnapshot(snapshot);
 }
@@ -1967,10 +2054,23 @@ LocalAgentWireBytes encodeSplitTunnelCapabilitiesRequest(const LocalAgentRequest
         static_cast<std::uint64_t>(LocalAgentCommand::SplitTunnelCapabilities), encodeContext(context), nullptr}));
 }
 
-LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(const LocalAgentRequestContext& context)
+LocalAgentWireBytes encodeLiveRoutingRulesCapabilitiesRequest(const LocalAgentRequestContext& context)
 {
     return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
-        static_cast<std::uint64_t>(LocalAgentCommand::ApplicationSplitTunnelCapabilities), encodeContext(context), nullptr}));
+        static_cast<std::uint64_t>(LocalAgentCommand::LiveRoutingRulesCapabilities), encodeContext(context), nullptr}));
+}
+
+LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(const LocalAgentRequestContext& context)
+{
+    return encodeApplicationSplitTunnelCapabilitiesRequest(context, false);
+}
+
+LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(
+    const LocalAgentRequestContext& context, const bool includeProtocols)
+{
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::ApplicationSplitTunnelCapabilities), encodeContext(context),
+        includeProtocols ? Json::array({"application_split_protocols_v1"}) : Json(nullptr)}));
 }
 
 LocalAgentWireBytes encodeTrafficJournalRequest(const LocalAgentRequestContext& context, const TrafficJournalQuery& query)
@@ -2024,6 +2124,26 @@ LocalAgentWireBytes encodeEgressProofRequest(
         command != LocalAgentCommand::StandbyHealthProof) throw std::invalid_argument("invalid proof command");
     return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
         static_cast<std::uint64_t>(command), encodeContext(context), nullptr}));
+}
+
+LocalAgentWireBytes encodeEgressHealthWithNameRulesDnsRequest(const LocalAgentRequestContext& context)
+{
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::EgressHealth), encodeContext(context),
+        Json::array({NameRulesDnsRequestTag})}));
+}
+
+LocalAgentWireBytes encodeStandbyProofRequest(
+    const LocalAgentRequestContext& context, const LocalAgentTunnelIdentity* refreshIdentity,
+    const LocalAgentStandbyProofDetails details)
+{
+    using Details = LocalAgentStandbyProofDetails;
+    if (details == Details::None) return encodeEgressProofRequest(context, LocalAgentCommand::StandbyHealthProof);
+    const auto tag = details == Details::Kind ? StandbyProofKindRequestTag :
+        details == Details::Diagnostics ? StandbyProofErrorRequestTag : StandbyProofAgeRequestTag;
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::StandbyHealthProof), encodeContext(context),
+        Json::array({tag, refreshIdentity ? encodeTunnelIdentity(*refreshIdentity) : Json(nullptr)})}));
 }
 
 LocalAgentWireBytes encodeConnectOpenVpnLanRequest(
@@ -2267,7 +2387,7 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
         !readUnsigned(
             value[2],
             static_cast<std::uint64_t>(
-                LocalAgentCommand::TrafficJournal),
+                LocalAgentCommand::LiveRoutingRulesCapabilities),
             command)) {
         return {};
     }
@@ -2295,9 +2415,7 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
         request.command == LocalAgentCommand::CounterHealth ||
         request.command == LocalAgentCommand::EgressProofCapabilities ||
         request.command == LocalAgentCommand::SplitTunnelCapabilities ||
-        request.command == LocalAgentCommand::ApplicationSplitTunnelCapabilities ||
-        request.command == LocalAgentCommand::EgressHealth ||
-        request.command == LocalAgentCommand::StandbyHealthProof ||
+        request.command == LocalAgentCommand::LiveRoutingRulesCapabilities ||
         request.command == LocalAgentCommand::GetTunnelRoute ||
         request.command == LocalAgentCommand::OpenVpnLanStatus ||
         request.command ==
@@ -2308,6 +2426,35 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
         if (!value[4].is_null() ||
             !request.context.idempotencyKey.empty()) {
             return {};
+        }
+    } else if (request.command == LocalAgentCommand::EgressHealth) {
+        if (!request.context.idempotencyKey.empty()) return {};
+        if (!value[4].is_null()) {
+            if (!isExactArray(value[4], 1U) || !value[4][0].is_string() ||
+                value[4][0].get_ref<const std::string&>() != NameRulesDnsRequestTag) return {};
+            request.includeNameRulesDnsState = true;
+        }
+    } else if (request.command == LocalAgentCommand::StandbyHealthProof) {
+        if (!request.context.idempotencyKey.empty()) return {};
+        if (!value[4].is_null()) {
+            using Details = LocalAgentStandbyProofDetails;
+            if (!isExactArray(value[4], 2U) || !value[4][0].is_string()) return {};
+            const auto& tag = value[4][0].get_ref<const std::string&>();
+            if (tag == StandbyProofKindRequestTag) request.standbyProofDetails = Details::Kind;
+            else if (tag == StandbyProofErrorRequestTag) request.standbyProofDetails = Details::Diagnostics;
+            else if (tag == StandbyProofAgeRequestTag) request.standbyProofDetails = Details::Age;
+            else return {};
+            if (!value[4][1].is_null()) {
+                LocalAgentTunnelIdentity reserve;
+                if (!decodeTunnelIdentity(value[4][1], reserve, true)) return {};
+                request.reserveIdentity = std::move(reserve);
+            }
+        }
+    } else if (request.command == LocalAgentCommand::ApplicationSplitTunnelCapabilities) {
+        if (!request.context.idempotencyKey.empty()) return {};
+        if (!value[4].is_null()) {
+            if (!isExactArray(value[4], 1U) || value[4][0] != "application_split_protocols_v1") return {};
+            request.includeApplicationSplitTunnelProtocols = true;
         }
     } else if (request.command == LocalAgentCommand::ProtectionStatus) {
         if (!request.context.idempotencyKey.empty()) return {};
@@ -2494,14 +2641,19 @@ LocalAgentWireBytes encodeLocalAgentResponse(
     const LocalAgentWireResponse& response)
 {
     Json payload = nullptr;
+    if (response.liveRoutingRulesCapabilities && (response.error != LocalAgentError::None || response.capabilities ||
+        response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
+        response.openVpnLanStatus || response.extensionCapabilities || response.standby || response.standbyHealth ||
+        response.promotion || response.diagnosticCapabilities || response.diagnosticJob || response.protection ||
+        response.updatePrepare || response.egressProofCapabilities || response.inverseSplitTunnelCapabilities ||
+        response.applicationSplitTunnelCapabilities || response.trafficJournal))
+        throw std::invalid_argument("conflicting live routing rules capability response payload");
     if (response.trafficJournal && (response.error != LocalAgentError::None || response.capabilities ||
         response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
         response.openVpnLanStatus || response.extensionCapabilities || response.standby || response.standbyHealth ||
         response.promotion || response.diagnosticCapabilities || response.diagnosticJob || response.protection ||
         response.updatePrepare || response.egressProofCapabilities || response.inverseSplitTunnelCapabilities ||
-        response.applicationSplitTunnelCapabilities ||
-        response.trafficJournal->entries.size() > MaximumTrafficJournalResponseEntries ||
-        !std::ranges::all_of(response.trafficJournal->entries, isValidTrafficJournalEntry)))
+        response.applicationSplitTunnelCapabilities))
         throw std::invalid_argument("conflicting traffic journal response payload");
     if (response.applicationSplitTunnelCapabilities && (response.error != LocalAgentError::None || response.capabilities ||
         response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
@@ -2547,7 +2699,8 @@ LocalAgentWireBytes encodeLocalAgentResponse(
     } else if (response.health.has_value()) {
         payload = encodeHealthResult(*response.health);
     } else if (response.counterHealth.has_value()) {
-        payload = encodeCounterHealthResult(*response.counterHealth, response.includeEgressProof);
+        payload = encodeCounterHealthResult(*response.counterHealth, response.includeEgressProof,
+            response.includeNameRulesDnsState);
     } else if (response.tunnelRoute.has_value()) {
         payload = encodeTunnelRoute(*response.tunnelRoute);
     } else if (response.openVpnLanStatus.has_value()) {
@@ -2563,7 +2716,8 @@ LocalAgentWireBytes encodeLocalAgentResponse(
         payload = encodeStandbyResult(*response.standby);
     } else if (response.standbyHealth.has_value()) {
         payload =
-            encodeStandbyHealthResult(*response.standbyHealth, response.includeEgressProof);
+            encodeStandbyHealthResult(*response.standbyHealth, response.includeEgressProof,
+                response.standbyProofDetails);
     } else if (response.promotion.has_value()) {
         payload = encodePromotionResult(*response.promotion);
     } else if (response.diagnosticCapabilities) {
@@ -2573,16 +2727,14 @@ LocalAgentWireBytes encodeLocalAgentResponse(
     } else if (response.protection) {
         payload = encodeProtectionSnapshot(*response.protection);
     } else if (response.trafficJournal) {
-        Json entries = Json::array();
-        for (const auto& entry : response.trafficJournal->entries)
-            entries.push_back(Json::array({entry.sequence, static_cast<std::uint64_t>(entry.unixMilliseconds), entry.network,
-                entry.destination, entry.domain, entry.rule, entry.outbound}));
-        payload = Json::array({"traffic_journal_v1", response.trafficJournal->enabled,
-            response.trafficJournal->nextSequence, std::move(entries)});
+        payload = encodeTrafficJournalPayload(*response.trafficJournal);
     } else if (response.applicationSplitTunnelCapabilities) {
         payload = Json::array({"application_split_capabilities_v1", *response.applicationSplitTunnelCapabilities});
+        if (response.applicationSplitTunnelProtocols) payload.push_back(*response.applicationSplitTunnelProtocols);
     } else if (response.inverseSplitTunnelCapabilities) {
         payload = Json::array({"inverse_split_capabilities_v1", *response.inverseSplitTunnelCapabilities});
+    } else if (response.liveRoutingRulesCapabilities) {
+        payload = Json::array({"live_routing_rules_capabilities_v1", *response.liveRoutingRulesCapabilities});
     } else if (response.egressProofCapabilities) {
         payload = Json::array({"egress_proof_capabilities_v1", *response.egressProofCapabilities});
     }
@@ -2642,38 +2794,36 @@ decodeLocalAgentResponse(const LocalAgentWireBytes& frame)
         if (response.error != LocalAgentError::None) {
             return {};
         }
-        if (isExactArray(value[4], 4U) && value[4][0].is_string() && value[4][0] == "traffic_journal_v1") {
-            TrafficJournalSnapshot journal;
-            if (!value[4][1].is_boolean() ||
-                !readUnsigned(value[4][2], (std::numeric_limits<std::uint64_t>::max)(), journal.nextSequence) ||
-                !value[4][3].is_array() || value[4][3].size() > MaximumTrafficJournalResponseEntries) return {};
-            journal.enabled = value[4][1].get<bool>();
-            for (const auto& encoded : value[4][3]) {
-                TrafficJournalEntry entry;
-                std::uint64_t milliseconds = 0U;
-                if (!isExactArray(encoded, 7U) ||
-                    !readUnsigned(encoded[0], (std::numeric_limits<std::uint64_t>::max)(), entry.sequence) ||
-                    !readUnsigned(encoded[1], static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()), milliseconds) ||
-                    !readString(encoded[2], 3U, 3U, entry.network) ||
-                    !readString(encoded[3], 1U, MaximumTrafficJournalFieldBytes, entry.destination) ||
-                    !readString(encoded[4], 0U, MaximumTrafficJournalFieldBytes, entry.domain) ||
-                    !readString(encoded[5], 1U, MaximumTrafficJournalFieldBytes, entry.rule) ||
-                    !readString(encoded[6], 1U, 6U, entry.outbound)) return {};
-                entry.unixMilliseconds = static_cast<std::int64_t>(milliseconds);
-                if (!isValidTrafficJournalEntry(entry)) return {};
-                journal.entries.push_back(std::move(entry));
-            }
-            response.trafficJournal = std::move(journal);
+        if (value[4].is_array() && !value[4].empty() && value[4][0].is_string() &&
+            (value[4][0].get_ref<const std::string&>() == TrafficJournalV1Tag ||
+             value[4][0].get_ref<const std::string&>() == TrafficJournalV2Tag)) {
+            response.trafficJournal = decodeTrafficJournalPayload(value[4]);
+            if (!response.trafficJournal) return {};
+        } else if (isExactArray(value[4], 2U) && value[4][0] == "live_routing_rules_capabilities_v1") {
+            if (!value[4][1].is_boolean()) return {};
+            response.liveRoutingRulesCapabilities = value[4][1].get<bool>();
         } else if (isExactArray(value[4], 2U) && value[4][0].is_string() && value[4][0] == "egress_proof_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.egressProofCapabilities = value[4][1].get<bool>();
-        } else if (isExactArray(value[4], 2U) && value[4][0].is_string() && value[4][0] == "application_split_capabilities_v1") {
+        } else if ((isExactArray(value[4], 2U) || isExactArray(value[4], 3U)) &&
+            value[4][0] == "application_split_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.applicationSplitTunnelCapabilities = value[4][1].get<bool>();
+            if (value[4].size() == 3U) {
+                if (!value[4][2].is_array() || value[4][2].size() > protocolDescriptors().size()) return {};
+                auto& protocols = response.applicationSplitTunnelProtocols.emplace();
+                for (const auto& protocolValue : value[4][2]) {
+                    if (!protocolValue.is_string()) return {};
+                    const auto& protocol = protocolValue.get_ref<const std::string&>();
+                    if (!applicationSplitTunnelProtocolSupported(protocol, true) ||
+                        std::ranges::find(protocols, protocol) != protocols.end()) return {};
+                    protocols.push_back(protocol);
+                }
+            }
         } else if (isExactArray(value[4], 2U) && value[4][0].is_string() && value[4][0] == "inverse_split_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.inverseSplitTunnelCapabilities = value[4][1].get<bool>();
-        } else if ((isExactArray(value[4], 11U) || isExactArray(value[4], 12U) || isExactArray(value[4], 13U) || isExactArray(value[4], 14U) || isExactArray(value[4], 15U)) &&
+        } else if (value[4].is_array() && !value[4].empty() &&
             value[4][0].is_string() && value[4][0] == "protection_status_v2") {
             ProtectionSnapshot snapshot;
             if (!decodeProtectionSnapshot(value[4], snapshot)) return {};
@@ -2738,10 +2888,14 @@ decodeLocalAgentResponse(const LocalAgentWireBytes& frame)
                 return {};
             }
             response.standby.emplace(std::move(standby));
-        } else if (isExactArray(value[4], 5U) &&
+        } else if ((isExactArray(value[4], 5U) || isExactArray(value[4], 6U) ||
+                    isExactArray(value[4], 7U) || isExactArray(value[4], 8U)) &&
             value[4][0].is_string() &&
             (value[4][0].get_ref<const std::string&>() == StandbyHealthTag ||
-             value[4][0].get_ref<const std::string&>() == StandbyHealthProofTag)) {
+             value[4][0].get_ref<const std::string&>() == StandbyHealthProofTag ||
+             value[4][0].get_ref<const std::string&>() == StandbyHealthAgeTag ||
+             value[4][0].get_ref<const std::string&>() == StandbyHealthErrorTag ||
+             value[4][0].get_ref<const std::string&>() == StandbyHealthKindTag)) {
             LocalAgentStandbyHealthResult health;
             if (!decodeStandbyHealthResult(value[4], health)) {
                 return {};
@@ -2756,13 +2910,14 @@ decodeLocalAgentResponse(const LocalAgentWireBytes& frame)
                 return {};
             }
             response.promotion.emplace(std::move(promotion));
-        } else if ((isExactArray(value[4], 3U) || isExactArray(value[4], 4U) || isExactArray(value[4], 5U)) &&
+        } else if (value[4].is_array() && value[4].size() >= 3U && value[4].size() <= 6U &&
             value[4][0].is_string() &&
             (value[4][0].get_ref<const std::string&>() == CounterHealthTag ||
              value[4][0].get_ref<const std::string&>() == CounterHealthLivenessTag ||
-             value[4][0].get_ref<const std::string&>() == CounterHealthEgressTag)) {
+             value[4][0].get_ref<const std::string&>() == CounterHealthEgressTag ||
+             value[4][0].get_ref<const std::string&>() == CounterHealthNameRulesDnsTag)) {
             LocalAgentHealthResult health;
-            if (!decodeCounterHealthResult(value[4], health)) {
+            if (!decodeCounterHealthResult(value[4], health, true)) {
                 return {};
             }
             response.counterHealth.emplace(std::move(health));

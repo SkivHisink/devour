@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,6 +42,9 @@ constexpr std::array<std::uint8_t, 8> RecordMagic{
 constexpr std::array<std::uint8_t, 8> LocalSourceRecordMagic{
     'R', 'B', 'S', 'J', '0', '0', '0', '4',
 };
+constexpr std::array<std::uint8_t, 8> ProfileHistoryMagic{
+    'R', 'B', 'S', 'J', '0', '0', '0', '5',
+};
 constexpr std::array<std::uint8_t, 8> SameBootRecordMagic{
     'R', 'B', 'S', 'J', '0', '0', '0', '2',
 };
@@ -50,10 +54,26 @@ constexpr std::array<std::uint8_t, 8> LegacyRecordMagic{
 constexpr std::size_t MaximumRootPathCharacters = 240U;
 constexpr std::uintmax_t MaximumRecordBytes =
     MaximumAgentRequestBytes + 4096U;
-constexpr std::uintmax_t MaximumJournalBytes =
+constexpr std::uintmax_t MaximumSourceJournalBytes =
     2U * MaximumRecordBytes + 64U;
 constexpr std::size_t ChecksumBytes = 32U;
 constexpr std::size_t MaximumBootIdBytes = 64U;
+constexpr std::size_t MaximumRetiredProfiles = 64U;
+constexpr std::size_t ProfileHistoryRowBytes = 32U + 2U * sizeof(std::uint64_t);
+constexpr std::uintmax_t MaximumJournalBytes = MaximumSourceJournalBytes +
+    ProfileHistoryMagic.size() + 8U + MaximumRetiredProfiles * ProfileHistoryRowBytes + ChecksumBytes;
+
+struct ProfileFloor {
+    std::uint64_t version{};
+    std::uint64_t epoch{};
+};
+
+using ProfileHistory = std::map<LocalAgentPayloadDigest, ProfileFloor>;
+
+[[nodiscard]] ProfileFloor profileFloor(const StageProfileRequest& request) noexcept
+{
+    return {request.manifestVersion, request.validity ? request.validity->epoch : 0U};
+}
 
 [[nodiscard]] bool validAnchor(const ProfileValidityClockSample& anchor)
 {
@@ -787,17 +807,51 @@ serializeRecord(const StageProfileJournalRecord& record)
     };
 }
 
-// Only a local-source journal uses this wrapper. Its managed rollback floor is
-// committed atomically with the active local stage, including the original
-// accepted validity anchor and terminal observations. Managed-only files keep
-// their existing byte grammar, including read-only retired legacy evidence.
+// The outer record keeps the high-water marks of displaced managed profiles.
+// The inner local-source record retains the full current managed floor because
+// reselecting it must reuse the original validity anchor and terminal state.
 [[nodiscard]] StageProfileJournalLoad parseJournal(
-    const std::span<const std::uint8_t> bytes,
+    std::span<const std::uint8_t> bytes,
     std::vector<std::uint8_t>* managedFloor,
-    std::vector<std::uint8_t>* activeRecord)
+    std::vector<std::uint8_t>* activeRecord,
+    ProfileHistory* history)
 {
     if (managedFloor) managedFloor->clear();
     if (activeRecord) activeRecord->clear();
+    if (history) history->clear();
+    if (bytes.size() >= ProfileHistoryMagic.size() &&
+        std::ranges::equal(ProfileHistoryMagic, bytes.first(ProfileHistoryMagic.size()))) {
+        if (bytes.size() < ProfileHistoryMagic.size() + 8U + ChecksumBytes ||
+            bytes.size() > MaximumJournalBytes)
+            return {.error = StageProfileJournalError::InvalidRecord};
+        const auto content = bytes.first(bytes.size() - ChecksumBytes);
+        const auto checksum = profile::sha256(std::string_view(
+            reinterpret_cast<const char*>(content.data()), content.size()));
+        if (!checksum || CRYPTO_memcmp(checksum->data(), bytes.last(ChecksumBytes).data(), ChecksumBytes) != 0)
+            return {.error = StageProfileJournalError::InvalidRecord};
+
+        std::size_t offset = ProfileHistoryMagic.size();
+        std::uint32_t sourceBytes = 0U;
+        std::uint32_t count = 0U;
+        if (!readU32(content, offset, sourceBytes) || !readU32(content, offset, count) ||
+            sourceBytes == 0U || sourceBytes > MaximumSourceJournalBytes ||
+            count == 0U || count > MaximumRetiredProfiles ||
+            content.size() - offset != sourceBytes + count * ProfileHistoryRowBytes)
+            return {.error = StageProfileJournalError::InvalidRecord};
+        bytes = content.subspan(offset, sourceBytes);
+        offset += sourceBytes;
+        ProfileHistory parsed;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            LocalAgentPayloadDigest key{};
+            std::ranges::copy(content.subspan(offset, key.size()), key.begin());
+            offset += key.size();
+            ProfileFloor floor;
+            if (!readU64(content, offset, floor.version) || !readU64(content, offset, floor.epoch) ||
+                floor.version == 0U || !parsed.emplace(key, floor).second)
+                return {.error = StageProfileJournalError::InvalidRecord};
+        }
+        if (history) *history = std::move(parsed);
+    }
     if (bytes.size() < LocalSourceRecordMagic.size() ||
         !std::ranges::equal(LocalSourceRecordMagic, bytes.first(LocalSourceRecordMagic.size()))) {
         auto parsed = parseRecord(bytes);
@@ -807,7 +861,7 @@ serializeRecord(const StageProfileJournalRecord& record)
         return parsed;
     }
     constexpr auto headerBytes = LocalSourceRecordMagic.size() + 8U;
-    if (bytes.size() < headerBytes + ChecksumBytes || bytes.size() > MaximumJournalBytes)
+    if (bytes.size() < headerBytes + ChecksumBytes || bytes.size() > MaximumSourceJournalBytes)
         return {.error = StageProfileJournalError::InvalidRecord};
     const auto content = bytes.first(bytes.size() - ChecksumBytes);
     const auto checksum = profile::sha256(std::string_view(
@@ -840,7 +894,8 @@ serializeRecord(const StageProfileJournalRecord& record)
 [[nodiscard]] StageProfileJournalLoad loadFromPath(
     const std::filesystem::path& path, const bool readOnly = false,
     std::vector<std::uint8_t>* managedFloor = nullptr,
-    std::vector<std::uint8_t>* activeRecord = nullptr)
+    std::vector<std::uint8_t>* activeRecord = nullptr,
+    ProfileHistory* history = nullptr)
 {
     const bool machine=windowsMachinePrivateStateRequired(path);
     const auto parent = machine ? holdWindowsProtectedPath(path.parent_path(), true) : std::shared_ptr<void>{};
@@ -885,7 +940,7 @@ serializeRecord(const StageProfileJournalRecord& record)
                 StageProfileJournalError::StorageFailure,
         };
     }
-    auto parsed = parseJournal(bytes, managedFloor, activeRecord);
+    auto parsed = parseJournal(bytes, managedFloor, activeRecord, history);
     if (parsed.loaded() && !readOnly && (machine ? !recoverWindowsInheritedPrivateHandle(handle.get(), false, true) : !applyProtectedDacl(path,false)))
         return {.error = StageProfileJournalError::StorageFailure};
     return parsed;
@@ -894,25 +949,28 @@ serializeRecord(const StageProfileJournalRecord& record)
 [[nodiscard]] StageProfileJournalError saveToPath(
     const std::filesystem::path& path,
     const StageProfileJournalRecord& record,
-    const std::vector<std::uint8_t>* explicitManagedFloor = nullptr)
+    const std::vector<std::uint8_t>* explicitManagedFloor = nullptr,
+    const ProfileHistory* explicitHistory = nullptr)
 {
     auto bytes = serializeRecord(record);
     if (!bytes.has_value()) {
         return StageProfileJournalError::InvalidRecord;
     }
-    if (record.request.localKeySource) {
-        std::vector<std::uint8_t> floor;
-        if (explicitManagedFloor) {
-            floor = *explicitManagedFloor;
-        } else {
-            std::vector<std::uint8_t> active;
-            const auto previous = loadFromPath(path, false, &floor, &active);
-            if (previous.loaded()) {
-                if (!previous.record->request.localKeySource) floor = std::move(active);
-            } else if (previous.error != StageProfileJournalError::NotFound) {
-                return previous.error;
-            }
+    std::vector<std::uint8_t> previousFloor;
+    ProfileHistory previousHistory;
+    const bool preserveManaged = record.request.localKeySource && !explicitManagedFloor;
+    if (!explicitHistory || preserveManaged) {
+        std::vector<std::uint8_t> active;
+        const auto previous = loadFromPath(path, false,
+            preserveManaged ? &previousFloor : nullptr, preserveManaged ? &active : nullptr, &previousHistory);
+        if (previous.loaded()) {
+            if (preserveManaged && !previous.record->request.localKeySource) previousFloor = std::move(active);
+        } else if (previous.error != StageProfileJournalError::NotFound) {
+            return previous.error;
         }
+    }
+    if (record.request.localKeySource) {
+        const auto& floor = explicitManagedFloor ? *explicitManagedFloor : previousFloor;
         if (!floor.empty()) {
             const auto checked = parseRecord(floor);
             if (!checked.loaded() || checked.record->request.localKeySource)
@@ -923,6 +981,24 @@ serializeRecord(const StageProfileJournalRecord& record)
         appendU32(wrapped, static_cast<std::uint32_t>(floor.size()));
         wrapped.insert(wrapped.end(), bytes->begin(), bytes->end());
         wrapped.insert(wrapped.end(), floor.begin(), floor.end());
+        const auto checksum = profile::sha256(std::string_view(
+            reinterpret_cast<const char*>(wrapped.data()), wrapped.size()));
+        if (!checksum) return StageProfileJournalError::StorageFailure;
+        wrapped.insert(wrapped.end(), checksum->begin(), checksum->end());
+        bytes = std::move(wrapped);
+    }
+    const auto& history = explicitHistory ? *explicitHistory : previousHistory;
+    if (!history.empty()) {
+        if (history.size() > MaximumRetiredProfiles) return StageProfileJournalError::StorageFailure;
+        std::vector<std::uint8_t> wrapped(ProfileHistoryMagic.begin(), ProfileHistoryMagic.end());
+        appendU32(wrapped, static_cast<std::uint32_t>(bytes->size()));
+        appendU32(wrapped, static_cast<std::uint32_t>(history.size()));
+        wrapped.insert(wrapped.end(), bytes->begin(), bytes->end());
+        for (const auto& [key, floor] : history) {
+            wrapped.insert(wrapped.end(), key.begin(), key.end());
+            appendU64(wrapped, floor.version);
+            appendU64(wrapped, floor.epoch);
+        }
         const auto checksum = profile::sha256(std::string_view(
             reinterpret_cast<const char*>(wrapped.data()), wrapped.size()));
         if (!checksum) return StageProfileJournalError::StorageFailure;
@@ -1019,7 +1095,10 @@ StageProfileJournalError WindowsStageProfileJournal::importLegacyFrom(
         JournalLock lock(rootDirectory_);
         if (!lock.locked()) return StageProfileJournalError::StorageFailure;
         WindowsStageProfileJournal original(originalRoot, validityClock_);
-        const auto source = original.loadReadOnly();
+        ProfileHistory sourceHistory;
+        std::vector<std::uint8_t> sourceManagedFloor;
+        const auto source = loadFromPath(original.journalPath(), true,
+            &sourceManagedFloor, nullptr, &sourceHistory);
         if (source.error == StageProfileJournalError::NotFound) return StageProfileJournalError::None;
         if (!source.loaded()) return source.error;
         const auto current = loadFromPath(journalPath());
@@ -1036,7 +1115,7 @@ StageProfileJournalError WindowsStageProfileJournal::importLegacyFrom(
             return StageProfileJournalError::None; // retain the higher scoped floor and terminal flags
         }
         if (current.error != StageProfileJournalError::NotFound) return current.error;
-        const auto saved = saveToPath(journalPath(), *source.record);
+        const auto saved = saveToPath(journalPath(), *source.record, &sourceManagedFloor, &sourceHistory);
         if (saved != StageProfileJournalError::None) return saved;
         const auto checked = loadFromPath(journalPath());
         return checked.loaded() && checked.record->payloadDigest == source.record->payloadDigest &&
@@ -1068,7 +1147,8 @@ StageProfileJournalError WindowsStageProfileJournal::prepare(
             return StageProfileJournalError::StorageFailure;
         }
         std::vector<std::uint8_t> managedFloor;
-        auto existing = loadFromPath(journalPath(), false, &managedFloor);
+        ProfileHistory history;
+        auto existing = loadFromPath(journalPath(), false, &managedFloor, nullptr, &history);
         const auto replayMatches = [&](const StageProfileJournalRecord& record) {
             return record.idempotencyKey == idempotencyKey &&
                 sameStageProfileAuthority(record.request, request) &&
@@ -1169,17 +1249,10 @@ StageProfileJournalError WindowsStageProfileJournal::prepare(
                     return StageProfileJournalError::Conflict;
                 }
             }
-            if (existing.record->request.profileId ==
-                    request.profileId &&
-                existing.record->request.deviceId ==
-                    request.deviceId) {
-                const auto& previous = existing.record->request;
-                const auto previousEpoch = previous.validity.has_value()
-                    ? previous.validity->epoch : 0U;
-                const auto nextEpoch = request.validity.has_value()
-                    ? request.validity->epoch : 0U;
-                if (request.manifestVersion <= previous.manifestVersion ||
-                    nextEpoch < previousEpoch) {
+            if (existing.record->request.profileId == request.profileId) {
+                const auto previous = profileFloor(existing.record->request);
+                const auto next = profileFloor(request);
+                if (next.version <= previous.version || next.epoch < previous.epoch) {
                     return StageProfileJournalError::Conflict;
                 }
             }
@@ -1192,6 +1265,26 @@ StageProfileJournalError WindowsStageProfileJournal::prepare(
         if (lease.begin(request.validity) != LocalAgentSessionError::None ||
             lease.checkNewConnection() != LocalAgentSessionError::None) {
             return StageProfileJournalError::InvalidRecord;
+        }
+        if (!request.localKeySource) {
+            // The manifest authority keys version and epoch by profile ID,
+            // including across device enrollment and active source changes.
+            const auto nextKey = profile::sha256(request.profileId);
+            if (!nextKey) return StageProfileJournalError::StorageFailure;
+            if (const auto retired = history.find(*nextKey); retired != history.end()) {
+                const auto next = profileFloor(request);
+                if (next.version <= retired->second.version || next.epoch < retired->second.epoch)
+                    return StageProfileJournalError::Conflict;
+                history.erase(retired);
+            }
+            if (existing.loaded() && existing.record->request.profileId != request.profileId) {
+                const auto& previous = existing.record->request;
+                const auto previousKey = profile::sha256(previous.profileId);
+                if (!previousKey || history.size() >= MaximumRetiredProfiles)
+                    return StageProfileJournalError::StorageFailure;
+                if (!history.emplace(*previousKey, profileFloor(previous)).second)
+                    return StageProfileJournalError::InvalidRecord;
+            }
         }
         const StageProfileJournalRecord prepared{
             .phase = StageProfileJournalPhase::Prepared,
@@ -1212,7 +1305,7 @@ StageProfileJournalError WindowsStageProfileJournal::prepare(
                 }(),
             .validityAnchor = lease.anchor(),
         };
-        return saveToPath(journalPath(), prepared);
+        return saveToPath(journalPath(), prepared, nullptr, &history);
     } catch (const std::invalid_argument&) {
         return StageProfileJournalError::InvalidRecord;
     } catch (...) {

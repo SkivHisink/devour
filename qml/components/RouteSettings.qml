@@ -283,6 +283,24 @@ QtObject {
         return qsTr("Automatic exit point")
     }
 
+    // Seconds since the current exit switch started; the service may take up
+    // to two minutes while it moves the key on every server.
+    readonly property int exitSwitchElapsed: applicationController
+        && applicationController.exitSwitchElapsedSeconds !== undefined
+        ? applicationController.exitSwitchElapsedSeconds : 0
+    readonly property string exitSwitchBusyText: exitSwitchElapsed > 0
+        ? qsTr("Switching the exit point... %1 s").arg(exitSwitchElapsed)
+        : qsTr("Switching the exit point...")
+    // The settled reason of a failed switch, in words the user can act on.
+    readonly property string exitSwitchFailureText: {
+        const error = deviceExits.error ? String(deviceExits.error) : ""
+        if (error === "request_in_progress") {
+            return qsTr("The service was still switching the exit point when "
+                        + "the wait ended. Check the exit again in a minute.")
+        }
+        return qsTr("The exit point could not be switched. Try again.")
+    }
+
     // Status line of the exit choice, shared by the route sheet and the
     // Connection page.
     readonly property string exitStatusText: {
@@ -292,10 +310,10 @@ QtObject {
                 return qsTr("Automatic - set by your plan")
             }
             if (deviceExits.busy) {
-                return qsTr("Switching the exit point...")
+                return exitSwitchBusyText
             }
             if (deviceExits.error && deviceExits.error.length > 0) {
-                return qsTr("The exit point could not be switched. Try again.")
+                return exitSwitchFailureText
             }
             return qsTr("Where your traffic leaves the VPN. "
                         + "Switching keeps the connection up.")

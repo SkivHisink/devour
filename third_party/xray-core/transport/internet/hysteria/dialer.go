@@ -117,7 +117,7 @@ type client struct {
 	pktConn        net.PacketConn
 	conn           *quic.Conn
 	config         *Config
-	tlsConfig      *go_tls.Config
+	tls            clientTLS
 	socketConfig   *internet.SocketConfig
 	udpmaskManager *finalmask.UdpmaskManager
 	quicParams     *internet.QuicParams
@@ -154,7 +154,10 @@ func (c *client) dial() error {
 	if status == StatusInactive {
 		c.close()
 	}
+	return c.tls.connect(c.connect)
+}
 
+func (c *client) connect(tlsConfig *go_tls.Config) error {
 	quicParams := c.quicParams
 	if quicParams == nil {
 		quicParams = &internet.QuicParams{}
@@ -251,7 +254,7 @@ func (c *client) dial() error {
 
 	var quicConn *quic.Conn
 	rt := &http3.Transport{
-		TLSClientConfig: c.tlsConfig,
+		TLSClientConfig: tlsConfig,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, _ string, tlsCfg *go_tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			qc, err := quic.DialEarly(ctx, pktConn, remote, tlsCfg, cfg)
@@ -420,8 +423,13 @@ func (c *client) udphopDialer(addr *net.UDPAddr) (net.PacketConn, error) {
 	return pktConn, nil
 }
 
+type clientKey struct {
+	address string
+	stream  *internet.MemoryStreamConfig
+}
+
 type clientManager struct {
-	m     map[string]*client
+	m     map[clientKey]*client
 	mutex sync.Mutex
 }
 
@@ -443,23 +451,29 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	}
 
 	requireDatagram := hyCtx.RequireDatagramFromContext(ctx)
-	addr := dest.NetAddr()
+	key := clientKey{address: dest.NetAddr(), stream: streamSettings}
 	config := streamSettings.ProtocolSettings.(*Config)
 
 	manger.mutex.Lock()
-	c, ok := manger.m[addr]
+	c, ok := manger.m[key]
 	if !ok {
+		clientTLS, err := configureClientTLS(tlsConfig.GetTLSConfig(), config, dest.Address)
+		if err != nil {
+			manger.mutex.Unlock()
+			return nil, err
+		}
 		dest.Network = net.Network_UDP
 		c = &client{
 			ctx:            ctx,
 			dest:           dest,
 			config:         config,
-			tlsConfig:      tlsConfig.GetTLSConfig(),
+			tls:            clientTLS,
 			socketConfig:   streamSettings.SocketSettings,
 			udpmaskManager: streamSettings.UdpmaskManager,
 			quicParams:     streamSettings.QuicParams,
 		}
-		manger.m[addr] = c
+		// Never reuse another outbound's TLS identity or credentials.
+		manger.m[key] = c
 	}
 	c.setCtx(ctx)
 	manger.mutex.Unlock()
@@ -472,7 +486,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 func init() {
 	manger = &clientManager{
-		m: make(map[string]*client),
+		m: make(map[clientKey]*client),
 	}
 	(&task.Periodic{
 		Interval: 30 * time.Second,

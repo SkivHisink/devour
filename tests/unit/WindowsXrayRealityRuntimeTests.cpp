@@ -12,6 +12,7 @@
 #include "agent/windows/WindowsProcessIdentity.h"
 #include "agent/windows/WindowsUserspaceEngineExit.h"
 #include "agent/windows/WindowsUserspaceLogLines.h"
+#include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include <cfgmgr32.h>
 #include <cfg.h>
@@ -252,9 +253,9 @@ public:
     bool suspendActive(const std::uint64_t luid) noexcept override
     {
         events_.push_back("suspend");
-        if (!suspendSucceeds || !states.contains(luid) || states[luid] != 1U) return false;
-        states[luid] = 2U;
-        return true;
+        if (!states.contains(luid) || states[luid] != 1U) return false;
+        if (suspendSucceeds || partialSuspension) states[luid] = 2U;
+        return suspendSucceeds;
     }
     bool resumeActive(const std::uint64_t luid, const WireGuardConfiguration& configuration) override
     {
@@ -264,6 +265,14 @@ public:
         states[luid] = 1U;
         return true;
     }
+    VpnAdapterResult updateUserspaceCaptureRoutes(const std::uint64_t luid,
+        const std::vector<WireGuardIpPrefix>& selected) noexcept override
+    {
+        if (!states.contains(luid) || states[luid] != 1U) return {.error = VpnAdapterError::ObservationFailure};
+        captureRoutes[luid] = selected;
+        return {};
+    }
+    std::map<std::uint64_t, std::vector<WireGuardIpPrefix>> captureRoutes;
 
     bool prepare(const std::uint64_t luid,
                  const WireGuardConfiguration& configuration) override
@@ -286,10 +295,10 @@ public:
         events_.push_back("commit");
         return commitSucceeds;
     }
-    bool observe(const std::uint64_t,
+    bool observe(const std::uint64_t luid,
                  const WireGuardConfiguration&) override
     {
-        return observeHealthy;
+        return observeHealthy && states.contains(luid) && states[luid] == 1U;
     }
     bool observeCurrent(const std::uint64_t luid) override
     {
@@ -297,6 +306,7 @@ public:
         return observeHealthy && std::ranges::find(pending, luid) != pending.end();
     }
     std::function<void()> afterPromote;
+    bool partialSuspension{false};
     bool rollback(const std::uint64_t luid) noexcept override
     {
         events_.push_back("rollback");
@@ -438,6 +448,9 @@ public:
         WindowsXrayUnderlay{17U, "Ethernet 2"}};
     WireGuardIpAddress observedEndpoint;
     std::size_t excludedCount{0U};
+    std::vector<WireGuardIpPrefix> localPrefixes;
+    std::vector<WireGuardIpPrefix> lanPrefixes(std::uint64_t,
+        std::span<const std::array<std::uint8_t, 16U>>) noexcept override { return localPrefixes; }
 private:
     std::vector<std::string>& events_;
 };
@@ -458,7 +471,20 @@ public:
         held = true; // failure may have published an obligation
         return armSucceeds;
     }
+    bool armUdp(const std::filesystem::path& path, const std::string_view hash,
+        const WireGuardEndpoint& peer, const std::uint64_t luid,
+        const SplitTunnelMode mode) noexcept override
+    {
+        events_.push_back(mode == SplitTunnelMode::Off ? "wg-endpoint-only" : "wg-direct");
+        if (failDirectArm && mode != SplitTunnelMode::Off) return false;
+        return arm(path, hash, peer, luid, mode);
+    }
     bool observe() noexcept override { return held && observeSucceeds; }
+    bool setLanRoutingBlocks(std::uint64_t, const std::span<const WindowsRoutingRuleBlock> blocks) noexcept override
+    {
+        lanBlocks.assign(blocks.begin(), blocks.end());
+        return true;
+    }
     bool remove() noexcept override
     {
         events_.push_back("permit-");
@@ -466,18 +492,28 @@ public:
         held = false;
         return true;
     }
-    bool armSucceeds{true}, observeSucceeds{true}, removeSucceeds{true}, held{false};
+    bool armSucceeds{true}, observeSucceeds{true}, removeSucceeds{true}, held{false}, failDirectArm{false};
     std::filesystem::path executable;
     std::string expectedHash;
     WireGuardEndpoint endpoint;
     std::uint64_t underlayLuid{0U};
     SplitTunnelMode directMode{SplitTunnelMode::Off};
+    std::vector<WindowsRoutingRuleBlock> lanBlocks;
 private:
     std::vector<std::string>& events_;
 };
 
 class FakeProcess final : public IWindowsXrayProcessApi {
 public:
+    bool supportsLiveRoutingRules() const noexcept override { return liveRouting; }
+    WindowsXrayRoutingUpdate replaceRoutingRules(const std::uint64_t token,
+        const std::span<const std::uint8_t> json) noexcept override
+    {
+        if (!active || token != 77U) return WindowsXrayRoutingUpdate::Rejected;
+        const auto result = std::exchange(nextRoutingResult, WindowsXrayRoutingUpdate::Applied);
+        if (result != WindowsXrayRoutingUpdate::Rejected) appliedRouting.assign(json.begin(), json.end());
+        return result;
+    }
     bool asynchronousRetirement() const noexcept override { return retireAsynchronously; }
     bool stopCleanupPending() const noexcept override { return static_cast<bool>(deferredCleanup); }
     VpnAdapterError stopCleanupError() const noexcept override
@@ -557,6 +593,9 @@ public:
     }
 
     bool failStart{false};
+    bool liveRouting{false};
+    WindowsXrayRoutingUpdate nextRoutingResult{WindowsXrayRoutingUpdate::Applied};
+    std::string appliedRouting;
     bool connectCancelled{false};
     VpnAdapterError preflightError{VpnAdapterError::None};
     VpnAdapterError startError{VpnAdapterError::EngineStartFailure};
@@ -1198,6 +1237,17 @@ void childExitReasonSurvivesStartupAndHealthFailure()
         "an unexpected active Xray exit did not carry its fixed failure category");
 }
 
+void quietEngineLogsBackOffAndResetWhenDataArrives()
+{
+    using namespace std::chrono_literals;
+    WindowsUserspaceLogBackoff backoff;
+    const std::array expected{25ms, 50ms, 100ms, 200ms, 200ms};
+    for (const auto delay : expected)
+        expect(backoff.idle() == delay, "quiet engine log delay did not back off within bounds");
+    backoff.received();
+    expect(backoff.idle() == 25ms, "engine log activity did not restore the fast read cadence");
+}
+
 void fatalEngineMessagesAreBoundedAndRedacted()
 {
     using Category = WindowsXrayFatalCategory;
@@ -1266,12 +1316,19 @@ void recoveryCanReleaseAVanishedUserspaceTun()
 struct PoolFixture : Fixture {
     std::shared_ptr<FakeProcess> reserveProcess = std::make_shared<FakeProcess>(events);
     std::shared_ptr<FakeProbe> reserveProbe = std::make_shared<FakeProbe>();
+    std::shared_ptr<FakeEndpointPermit> reservePermit = std::make_shared<FakeEndpointPermit>(events);
     std::shared_ptr<WindowsXrayRealityRuntime> primary;
     std::shared_ptr<WindowsXrayRealityRuntime> reserve;
     std::unique_ptr<WindowsXrayRealityRuntimePool> pool;
 
-    PoolFixture()
+    explicit PoolFixture(const SplitTunnelMode applicationsMode = SplitTunnelMode::Off)
     {
+        if (applicationsMode != SplitTunnelMode::Off) {
+            bundle.configuration.splitTunnel = std::make_shared<SplitTunnelPolicyStore>();
+            bundle.configuration.splitTunnel->set({.mode = applicationsMode,
+                .applicationsMode = applicationsMode, .executables = {"C:\\Programs\\Selected.exe"}});
+            bundle.configuration.routingSnapshotPath = bundle.directory / "inverse-sites" / "xray-routing-v1.json";
+        }
         const auto& slot = windowsUserspaceSlotIdentity(
             ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Reserve);
         bundle.configuration.excludedAdapterGuids.push_back(slot.adapterGuid);
@@ -1284,7 +1341,7 @@ struct PoolFixture : Fixture {
         reserveProcess->witness->value.processId = 1002U;
         primary = runtime();
         reserve = std::make_shared<WindowsXrayRealityRuntime>(
-            std::move(reserveConfiguration), guard, policy, resolver, underlay, reserveProcess, reserveProbe);
+            std::move(reserveConfiguration), guard, policy, resolver, underlay, reserveProcess, reserveProbe, reservePermit);
         pool = std::make_unique<WindowsXrayRealityRuntimePool>(primary, reserve);
     }
 };
@@ -2498,6 +2555,238 @@ void poolKeepsNativeAndIndependentReserveEvidenceSeparate()
            "freed fixed slot could not host replacement or reused old readiness proof");
 }
 
+WireGuardConfiguration wireGuardXrayConfiguration(const std::uint8_t endpointLastOctet)
+{
+    WireGuardConfiguration result;
+    result.interfaceConfiguration.privateKey = SecretBytes(std::vector<std::uint8_t>(32U, 11U));
+    result.interfaceConfiguration.addresses = {{.address = {.bytes = {10U, 23U, 0U, 3U}}, .prefixLength = 32U}};
+    result.interfaceConfiguration.dnsServers = {{.bytes = {9U, 9U, 9U, 9U}}};
+    result.interfaceConfiguration.mtu = 1420U;
+    result.peer.publicKey.fill(22U);
+    result.peer.endpoint = {.address = {.bytes = {198U, 51U, 100U, endpointLastOctet}}, .port = 51820U};
+    result.peer.allowedNetworks = {{.prefixLength = 0U}};
+    result.peer.persistentKeepaliveSeconds = 25U;
+    return result;
+}
+
+void liveRulesKeepEachExactXrayChildAndUpdateItsReserve()
+{
+    for (unsigned transport = 0U; transport < 6U; ++transport) {
+        PoolFixture fixture(transport == 4U ? SplitTunnelMode::Include : SplitTunnelMode::Off);
+        fixture.process->liveRouting = true;
+        fixture.reserveProcess->liveRouting = true;
+        fixture.underlay->localPrefixes = {{.address = {.bytes = {198U, 18U, 0U, 0U}}, .prefixLength = 24U}};
+        auto& pool = *fixture.pool;
+        const auto start = [&](const bool standby) {
+            const std::string_view id = standby ? "reserve" : "active";
+            const std::uint8_t octet = standby ? 20U : 10U;
+            if (transport == 4U) return standby ? pool.startWireGuardStandby(id, wireGuardXrayConfiguration(octet))
+                                                : pool.startWireGuard(id, wireGuardXrayConfiguration(octet));
+            if (transport == 5U) return pool.startHysteria2(id,
+                {.endpoint = {.address = {.address = {.bytes = {198U, 51U, 100U, octet}}, .port = 443U}},
+                 .user = "fixture", .password = SecretBytes(std::vector<std::uint8_t>{'a'}),
+                 .serverName = "example.test", .mtu = 1500U, .excludeLan = true}, standby);
+            auto entry = transport == 0U ? xrayConfiguration()
+                : transport == 1U ? plainVmessConfiguration()
+                : transport == 2U ? tlsEntryConfiguration(XrayEntryProtocol::Trojan) : shadowsocksConfiguration();
+            entry.endpoint.address.address.bytes[3] = octet;
+            entry.excludeLan = true;
+            return standby ? pool.startStandby(id, std::move(entry)) : pool.start(id, std::move(entry));
+        };
+        const auto active = start(false), reserve = start(true);
+        expect(active.created() && reserve.created(), "live-rules fixture could not establish both children");
+        const auto off = fixture.bundle.configuration.splitTunnel
+            ? fixture.bundle.configuration.splitTunnel->snapshot() : SplitTunnelPolicy{};
+        auto next = off;
+        next.routingRulesEnabled = true;
+        const RoutingRule lanBlock{.action = RoutingRuleAction::Block, .ips = {"192.168.77.66"},
+            .network = RoutingRuleNetwork::Tcp};
+        const RoutingRule lanDirect{.action = RoutingRuleAction::Direct, .ips = {"192.168.77.0/24"}};
+        next.routingRules = {lanBlock, lanDirect};
+        const std::vector<WindowsRoutingRuleBlock> expectedBlock{
+            {{.address = {.bytes = {192U, 168U, 77U, 66U}}, .prefixLength = 32U}, RoutingRuleNetwork::Tcp}};
+        const auto enabled = pool.applyRoutingRules(next);
+        expect(enabled.succeeded() && fixture.process->appliedRouting == fixture.reserveProcess->appliedRouting &&
+            fixture.permit->lanBlocks == expectedBlock && fixture.reservePermit->lanBlocks.empty(),
+            "LAN block was not installed for the exact active underlay after reserve projection");
+        const auto enabledJson = fixture.process->appliedRouting;
+        expect(enabledJson.find("\"network\":\"tcp\"") != std::string::npos &&
+            enabledJson.find("\"ruleTag\":\"u1\"") < enabledJson.find("\"ruleTag\":\"u2\"") &&
+            (transport == 4U || (enabledJson.find("\"ruleTag\":\"lan\"") < enabledJson.find("\"ruleTag\":\"final\"") &&
+                enabledJson.find("198.18.0.0/24") != std::string::npos &&
+                enabledJson.find("169.254.0.0/16") != std::string::npos)),
+            "router lost the ordered IP and transport rules, or the LAN fallback");
+
+        std::ranges::reverse(next.routingRules);
+        fixture.process->nextRoutingResult = WindowsXrayRoutingUpdate::Uncertain;
+        expect(!pool.applyRoutingRules(next).succeeded() && fixture.process->appliedRouting == enabledJson &&
+            fixture.reserveProcess->appliedRouting == enabledJson && fixture.permit->lanBlocks == expectedBlock,
+            "uncertain engine reply failed to restore the exact two-child rule state");
+        expect(!pool.applyRoutingRules(next, [] { return false; }).succeeded() &&
+            fixture.process->appliedRouting == enabledJson && fixture.reserveProcess->appliedRouting == enabledJson &&
+            fixture.permit->lanBlocks == expectedBlock, "failed policy publication did not restore the prior LAN block");
+        expect(pool.applyRoutingRules(next).succeeded() && fixture.permit->lanBlocks.empty(),
+            "earlier explicit Direct did not override the reordered LAN Block");
+        next.routingRules.erase(next.routingRules.begin() + 1);
+        expect(pool.applyRoutingRules(next).succeeded() &&
+            fixture.process->appliedRouting.find("192.168.77.66") == std::string::npos,
+            "deleting a rule did not remove it from the running router");
+        next.routingRules.insert(next.routingRules.begin(),
+            {.action = RoutingRuleAction::Proxy, .ips = {"192.168.77.77"}});
+        const std::vector<WireGuardIpPrefix> expectedCapture{
+            {.address = {.bytes = {192U, 168U, 77U, 77U}}, .prefixLength = 32U}};
+        expect(pool.applyRoutingRules(next).succeeded() &&
+            fixture.policy->captureRoutes[91U] == expectedCapture &&
+            !fixture.policy->captureRoutes.contains(92U),
+            "explicit LAN Proxy failed to outrank the physical subnet on the active capture only");
+        expect(pool.applyRoutingRules(off).succeeded() &&
+            fixture.policy->captureRoutes[91U].empty() &&
+            fixture.process->appliedRouting.find("\"ruleTag\":\"final\"") == std::string::npos &&
+            (transport != 4U || fixture.process->appliedRouting.find("Selected.exe") != std::string::npos),
+            "disable did not restore the original full tunnel or application router");
+        next.routingRules = {lanBlock};
+        expect(pool.applyRoutingRules(next).succeeded() && fixture.permit->lanBlocks == expectedBlock &&
+            pool.interfaceLuid(active.handle) == 91U && pool.interfaceLuid(reserve.handle) == 92U &&
+            std::ranges::find(fixture.guard->active, 91U) != fixture.guard->active.end() &&
+            fixture.process->active && fixture.reserveProcess->active &&
+            fixture.policy->payloadCommits == 1U && std::ranges::count(fixture.events, "process-start") == 2,
+            "on/off/on touched the exact Xray children or payload routes");
+        expect(pool.armStandbyReadiness(reserve.handle, probeContext("reserve")).succeeded(),
+            "live rules invalidated the reserve's owned private probe");
+        fixture.reserveProbe->healthy = true;
+        expect(pool.suspendActive(active.handle).succeeded() && pool.promoteStandby(reserve.handle).succeeded() &&
+            fixture.reservePermit->lanBlocks == expectedBlock && fixture.permit->lanBlocks.empty() &&
+            fixture.reserveProcess->appliedRouting == fixture.process->appliedRouting,
+            "promotion failed to transfer already-installed routing rules and exact LAN policy");
+    }
+}
+
+void wireGuardAppSplitReserveKeepsItsUdpLeaseAndPromotesTheSameChild()
+{
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        PoolFixture fixture(mode);
+        auto& pool = *fixture.pool;
+        const auto primary = pool.startWireGuard("active-wg", wireGuardXrayConfiguration(10U));
+        expect(primary.created() && !fixture.policy->endpointTcp && fixture.permit->directMode == mode &&
+            fixture.policy->dns == wireGuardXrayConfiguration(10U).interfaceConfiguration.dnsServers,
+            "Xray WireGuard did not bind UDP and the signed DNS configuration to its owned path");
+        fixture.events.clear();
+        auto collision = wireGuardXrayConfiguration(30U);
+        collision.peer.endpointHostname = "same-endpoint.example";
+        fixture.resolver->result = wireGuardXrayConfiguration(10U).peer.endpoint.address;
+        expect(!pool.startWireGuardStandby("alias-wg", std::move(collision)).created() &&
+            std::ranges::find(fixture.events, "lease+") == fixture.events.end() && !fixture.reserveProcess->active,
+            "resolved WireGuard endpoint collision allocated a reserve lease");
+        const auto standby = pool.startWireGuardStandby("reserve-wg", wireGuardXrayConfiguration(20U));
+        expect(standby.created() && fixture.policy->states[92U] == 0U && fixture.policy->payloadCommits == 1U &&
+            fixture.reservePermit->directMode == SplitTunnelMode::Off && !fixture.policy->endpointTcp &&
+            pool.interfaceLuid(standby.handle) == 92U && fixture.reserveProcess->active,
+            "standing Xray WireGuard reserve acquired payload ownership or a broad direct grant");
+        const std::string json(fixture.reserveProcess->received.begin(), fixture.reserveProcess->received.end());
+        const bool privateProbeEntersWireGuard =
+            json.find("\"inboundTag\":[\"devour-reserve-probe\"],\"outboundTag\":\"devour-reality\"") != std::string::npos ||
+            json.find("\"inboundTag\":[\"devour-tun\",\"devour-reserve-probe\"],\"outboundTag\":\"devour-reality\"") != std::string::npos;
+        expect(json.find("\"protocol\":\"wireguard\"") != std::string::npos &&
+            json.find("\"protocol\":\"freedom\"") != std::string::npos && privateProbeEntersWireGuard,
+            "private reserve proof can route through Freedom or lost the WireGuard peer");
+        fixture.reserveProcess->entryLiveness = EntryLiveness::Alive;
+        fixture.reserveProcess->nativeEntryAuthenticated = true;
+        expect(pool.armStandbyReadiness(standby.handle, probeContext("reserve-wg")).succeeded() &&
+            !vpnAdapterReady(pool.health(standby.handle)), "proxy log authenticated a WireGuard reserve");
+        fixture.reserveProbe->healthy = true;
+        expect(vpnAdapterReady(pool.health(standby.handle)), "owned WireGuard egress proof did not arm the reserve");
+        fixture.reserveProbe->observedAt = std::chrono::steady_clock::now() - std::chrono::seconds(46);
+        expect(!vpnAdapterReady(pool.health(standby.handle)), "stale private proof left the WireGuard reserve ready");
+        fixture.reserveProbe->observedAt.reset();
+        fixture.events.clear();
+        expect(pool.suspendActive(primary.handle).succeeded() && pool.promoteStandby(standby.handle).succeeded() &&
+            fixture.policy->states[91U] == 2U && fixture.policy->states[92U] == 1U &&
+            fixture.permit->directMode == SplitTunnelMode::Off && fixture.reservePermit->directMode == mode &&
+            pool.interfaceLuid(standby.handle) == 92U && vpnAdapterReady(pool.health(standby.handle)),
+            "WireGuard promotion replaced its authenticated process or failed to move payload/DNS authority");
+        expect(std::ranges::find(fixture.events, "wg-endpoint-only") < std::ranges::find(fixture.events, "suspend") &&
+            std::ranges::find(fixture.events, "promote") < std::ranges::find(fixture.events, "wg-direct"),
+            "WireGuard Freedom permit transition was out of order with native payload ownership");
+        expect(pool.stop(primary.handle).succeeded() && !fixture.process->active && fixture.reserveProcess->active,
+            "retiring the old WireGuard child stopped the promoted instance");
+    }
+}
+
+void wireGuardAppSplitRollbackRequiresExactOwnershipBeforeRestoringFreedom()
+{
+    constexpr auto mode = SplitTunnelMode::Exclude;
+    for (const bool partial : {false, true}) {
+        PoolFixture fixture(mode);
+        auto& pool = *fixture.pool;
+        const auto primary = pool.startWireGuard("active-wg", wireGuardXrayConfiguration(10U));
+        expect(primary.created(), "old owner rollback fixture failed to start");
+        fixture.policy->suspendSucceeds = false;
+        fixture.policy->partialSuspension = partial;
+        expect(!pool.suspendActive(primary.handle).succeeded() &&
+            fixture.permit->directMode == (partial ? SplitTunnelMode::Off : mode),
+            "failed retirement did not distinguish retained ownership from partial removal");
+        expect(pool.resumeActive(primary.handle).succeeded() && fixture.policy->states[91U] == 1U &&
+            fixture.permit->directMode == mode && fixture.process->active && pool.interfaceLuid(primary.handle) == 91U,
+            "old owner could not resume after its failed suspension");
+    }
+    PoolFixture fixture(mode);
+    auto& pool = *fixture.pool;
+    const auto primary = pool.startWireGuard("active-wg", wireGuardXrayConfiguration(10U));
+    const auto reserve = pool.startWireGuardStandby("reserve-wg", wireGuardXrayConfiguration(20U));
+    fixture.reserveProbe->healthy = true;
+    expect(primary.created() && reserve.created() &&
+        pool.armStandbyReadiness(reserve.handle, probeContext("reserve-wg")).succeeded() &&
+        pool.suspendActive(primary.handle).succeeded(), "direct grant rollback fixture was not armed");
+    fixture.reservePermit->failDirectArm = true;
+    expect(!pool.promoteStandby(reserve.handle).succeeded() &&
+        fixture.policy->states[92U] == 2U && fixture.reservePermit->directMode == SplitTunnelMode::Off &&
+        pool.health(reserve.handle).hardFailure && !pool.promoteStandby(reserve.handle).succeeded(),
+        "failed post-route Freedom grant left a ready or routable reserve");
+    expect(pool.stop(reserve.handle).succeeded() && pool.resumeActive(primary.handle).succeeded() &&
+        fixture.policy->states[91U] == 1U && fixture.permit->directMode == mode &&
+        fixture.process->active && !fixture.reserveProcess->active && pool.interfaceLuid(primary.handle) == 91U,
+        "failure after route promotion could not restore the old exact path");
+}
+
+void hysteriaAndAmneziaReserveTransferTheOwnedCapturePath()
+{
+    const auto start = [](WindowsXrayRealityRuntimePool& pool, const bool hysteria, const bool standby,
+        const std::string_view id, const std::uint8_t octet) {
+        if (hysteria) return pool.startHysteria2(id,
+            {.endpoint = {.address = {.address = {.bytes = {198U, 51U, 100U, octet}}, .port = 443U}},
+             .user = "fixture", .password = SecretBytes(std::vector<std::uint8_t>{'a'}),
+             .serverName = "example.test", .mtu = 1500U}, standby);
+        return pool.startAmneziaWireGuard(id, {.wireGuard = wireGuardXrayConfiguration(octet),
+            .obfuscation = {.junkPacketCount = 4U, .junkPacketMinimumSize = 64U, .junkPacketMaximumSize = 108U,
+                .initiationPadding = 16U, .responsePadding = 24U, .messageHeaders = {101U, 102U, 103U, 104U}}}, standby);
+    };
+    for (const auto mode : {SplitTunnelMode::Exclude, SplitTunnelMode::Include}) {
+        for (const bool hysteria : {false, true}) {
+            PoolFixture fixture(mode);
+            auto& pool = *fixture.pool;
+            const auto primary = start(pool, hysteria, false, "active", 10U);
+            expect(primary.created() && fixture.permit->directMode == mode,
+                "capture primary did not acquire the application policy");
+            expect(!start(pool, !hysteria, true, "same-address", 10U).created() && !fixture.reserveProcess->active,
+                "mixed capture reserve reused the primary endpoint");
+            const auto reserve = start(pool, !hysteria, true, "reserve", 20U);
+            const std::string config(fixture.reserveProcess->received.begin(), fixture.reserveProcess->received.end());
+            expect(reserve.created() && !fixture.policy->endpointTcp && fixture.policy->states[92U] == 0U &&
+                fixture.reservePermit->directMode == SplitTunnelMode::Off && fixture.policy->payloadCommits == 1U &&
+                config.find(hysteria ? "\"amneziaObfuscation\"" : "\"protocol\":\"hysteria\"") != std::string::npos,
+                "capture reserve lost the selected transport or acquired payload ownership before promotion");
+            expect(pool.armStandbyReadiness(reserve.handle, probeContext("reserve")).succeeded() &&
+                !vpnAdapterReady(pool.health(reserve.handle)), "capture reserve became ready without proof");
+            fixture.reserveProbe->healthy = true;
+            expect(vpnAdapterReady(pool.health(reserve.handle)) && pool.suspendActive(primary.handle).succeeded() &&
+                pool.promoteStandby(reserve.handle).succeeded() && pool.interfaceLuid(reserve.handle) == 92U &&
+                fixture.policy->states[92U] == 1U && fixture.reservePermit->directMode == mode &&
+                pool.stop(primary.handle).succeeded() && fixture.reserveProcess->active,
+                "capture promotion did not transfer payload and direct egress to the authenticated reserve");
+        }
+    }
+}
+
 void fullTunnelColdStartAndReserveOutrankLowerAndEqualPhysicalDefaults()
 {
     using protection::ProtectionMode;
@@ -2809,6 +3098,7 @@ int main(const int argc, char** argv)
         CloseHandle(finished);
         return wait == WAIT_OBJECT_0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    quietEngineLogsBackOffAndResetWhenDataArrives();
     fatalEngineMessagesAreBoundedAndRedacted();
     connectCancellationCrossesAdapterRuntimeAndNativeBoundaries();
     xrayManagedJobCannotKillAResumedChildOnParentClose();
@@ -2855,6 +3145,10 @@ int main(const int argc, char** argv)
     failedProcessCannotLeaveBootstrapPermit();
     recoveryCanReleaseAVanishedUserspaceTun();
     poolKeepsNativeAndIndependentReserveEvidenceSeparate();
+    liveRulesKeepEachExactXrayChildAndUpdateItsReserve();
+    wireGuardAppSplitReserveKeepsItsUdpLeaseAndPromotesTheSameChild();
+    wireGuardAppSplitRollbackRequiresExactOwnershipBeforeRestoringFreedom();
+    hysteriaAndAmneziaReserveTransferTheOwnedCapturePath();
     fullTunnelColdStartAndReserveOutrankLowerAndEqualPhysicalDefaults();
     nativeReadyReservePromotionDoesNotRequireOrRecheckPublicProof();
     nativeDeathDuringPromotionStillWithdrawsTheCommittedPayload();

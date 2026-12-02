@@ -5,8 +5,8 @@
 set -eu
 
 case "${1:-}" in
-    prepare|hysteria-1|hysteria-2|xray-1|xray-2|awg-1|awg-2|finalize) ;;
-    *) printf '%s\n' 'usage: build-linux-l2-engines.sh prepare|hysteria-1|hysteria-2|xray-1|xray-2|awg-1|awg-2|finalize [--source /opt/devour-src] [--root /opt/devour-l2/engines] [--snapshot-manifest /opt/devour-l2/source-initial.sha256] [--jobs 1..6]' >&2; exit 2 ;;
+    prepare|prepare-hysteria|hysteria-1|hysteria-2|xray-1|xray-2|awg-1|awg-2|finalize|finalize-hysteria) ;;
+    *) printf '%s\n' 'usage: build-linux-l2-engines.sh STAGE [--source /opt/devour-src] [--root /opt/devour-l2/engines] [--snapshot-manifest /opt/devour-l2/source-initial.sha256] [--reuse-hysteria-inputs /opt/devour-l2/engines] [--hysteria-arch amd64|arm64] [--jobs 1..6]' >&2; exit 2 ;;
 esac
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec python3 -B "$script_dir/linux-l2-engine-receipts.py" "$@"

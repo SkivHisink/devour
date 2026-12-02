@@ -21,11 +21,12 @@
 4. Serialize compact UTF-8 JSON with no optional whitespace.
 5. Sign the complete serialized byte sequence with pure Ed25519.
 
-Schemas 1 and 2 contain no floating-point values and restrict all strings to
-ASCII, so cross-language number and Unicode normalization differences are
-outside these canonicalization profiles. The serialization algorithm is the
-same, but the canonicalization metadata is deliberately versioned so schema 1
-is never silently reinterpreted.
+Schemas 1 and 2 contain no floating-point values. Only candidate descriptions
+may contain non-ASCII text. Emit this text directly as UTF-8, including code
+points outside the BMP, without Unicode normalization. Apply JSON escapes to
+quotes and backslashes as usual. The serialization algorithm keeps the same
+bytes for existing ASCII manifests and the canonicalization identifiers remain
+schema-specific.
 
 Equivalent Python serialization for a schema-valid object is:
 
@@ -41,6 +42,11 @@ canonical = json.dumps(
 
 Duplicate object keys must be rejected while parsing; accepting “first wins” or
 “last wins” is not compatible with this contract.
+
+Pairing receipts hash the full canonical UTF-8 manifest, including its
+signature. The signed locations resource uses the same JSON serialization with
+its existing `robbot-json-v1` signature identifier. Its ETag hashes the full
+canonical UTF-8 locations document, including its signature.
 
 ## Version and epoch acceptance
 

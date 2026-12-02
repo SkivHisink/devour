@@ -3,6 +3,10 @@ Description=Devour privileged agent
 After=dbus.service network-online.target systemd-resolved.service
 Requires=dbus.service
 Wants=network-online.target systemd-resolved.service
+ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf
+# Allow normal owner-retirement restarts and limit tight startup failure loops.
+StartLimitIntervalSec=30s
+StartLimitBurst=8
 
 [Service]
 Type=dbus
@@ -14,12 +18,23 @@ UMask=0077
 StateDirectory=devour-vpn
 StateDirectoryMode=0700
 RuntimeDirectory=amneziawg
-RuntimeDirectoryMode=0755
+RuntimeDirectory=devour-network-ownership
+RuntimeDirectory=devour-network-restore
+RuntimeDirectoryMode=0700
+# The root-only ownership receipts must survive daemon retirement and Stop.
+RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=2s
+# Bound bus-name acquisition. Native recovery runs after registration.
+TimeoutStartSec=30s
 TimeoutStopSec=15s
-KillMode=control-group
-CapabilityBoundingSet=CAP_NET_ADMIN
+# Let the main process coordinate owned cleanup. Do not signal engine stop
+# handlers directly. At final retirement systemd still kills the full cgroup.
+KillMode=mixed
+SendSIGKILL=yes
+# Resolve1's effective DefaultRoute does not distinguish explicit false.
+# Read the per-link resolver state to preserve independent DNS policy.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
 # Userspace engines open /dev/net/tun directly. PrivateDevices=yes would hide

@@ -173,6 +173,14 @@ std::vector<std::uint8_t> serialize(
     } else {
         plaintext.push_back(0U);
     }
+    if (!record.state.failedEntries.empty()) {
+        plaintext.push_back(static_cast<std::uint8_t>(record.state.failedEntries.size()));
+        for (const auto& failed : record.state.failedEntries) {
+            appendString(plaintext, failed.entryCode);
+            appendString(plaintext, failed.faultDomain);
+            appendU64(plaintext, failed.remainingSeconds);
+        }
+    }
     return plaintext;
 }
 
@@ -240,11 +248,31 @@ std::optional<Record> parse(
     }
 
     auto lastGood = reader.readString(MaximumCandidateIdSize);
-    if (!lastGood || !reader.finished()) {
+    if (!lastGood) {
         return std::nullopt;
     }
     if (!lastGood->empty()) {
         state.lastGoodCandidateId = std::move(*lastGood);
+    }
+    // Older records end after last-good. A present trailer contains the
+    // independently persisted, entry-wide cooldowns from a confirmed failure.
+    if (!reader.finished()) {
+        const auto failedCount = reader.readU8();
+        if (!failedCount || *failedCount == 0U || *failedCount > MaximumPersistedCandidates)
+            return std::nullopt;
+        state.failedEntries.reserve(*failedCount);
+        for (std::size_t index = 0U; index < *failedCount; ++index) {
+            auto entryCode = reader.readString(32U);
+            auto faultDomain = reader.readString(64U);
+            const auto remainingSeconds = reader.readU64();
+            if (!entryCode || !faultDomain || !remainingSeconds) return std::nullopt;
+            state.failedEntries.push_back({
+                .entryCode = std::move(*entryCode),
+                .faultDomain = std::move(*faultDomain),
+                .remainingSeconds = *remainingSeconds,
+            });
+        }
+        if (!reader.finished()) return std::nullopt;
     }
     if (!isStructurallyValidPersistedFailoverState(state)) {
         return std::nullopt;
@@ -295,7 +323,8 @@ bool sameState(
         sameCooldowns &&
         first.automaticSwitchAgesSeconds ==
             second.automaticSwitchAgesSeconds &&
-        first.lastGoodCandidateId == second.lastGoodCandidateId;
+        first.lastGoodCandidateId == second.lastGoodCandidateId &&
+        first.failedEntries == second.failedEntries;
 }
 
 } // namespace devour::failover::failover_state_record

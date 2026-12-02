@@ -5,8 +5,8 @@
 // Windows: Devour.exe is a GUI-subsystem program, so started from a console it
 // would print nowhere. This console program starts it with its standard
 // streams on pipes and forwards them (UTF-8, Unicode console aware).
-// Linux: the application already writes to the terminal, so the launcher simply
-// execs it; with an access key it feeds the key on the child's stdin instead.
+// Linux: Devour writes directly to the terminal. The launcher execs one-shot
+// commands and uses a private stdin pipe for held connections or access keys.
 
 #include "DevourCliArguments.h"
 
@@ -29,9 +29,13 @@
 #include <atomic>
 #include <thread>
 #else
+#include "LinuxHeldConnectionStop.h"
+#include "client/linux/InvokingUser.h"
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <climits>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -323,29 +327,77 @@ std::optional<std::string> readAccessKey(const CliPlan& plan)
     return trimmed(line);
 }
 
-// A held connection on Linux is the exec'd application itself, so Ctrl+C
-// (SIGINT) reaches it directly; there is no pipe to keep open.
+volatile std::sig_atomic_t heldWriter = -1;
+
+void closeHeldInput(int) noexcept
+{
+    // sigaction blocks the other stop signals until this handler returns.
+    const int writer = heldWriter;
+    heldWriter = -1;
+    if (writer >= 0) {
+        const int savedError = errno;
+        close(writer);
+        errno = savedError;
+    }
+}
+
+int waitForChild(const pid_t child)
+{
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child) return 1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
 int run(const std::vector<std::string>& arguments, const std::optional<std::string>& standardInput,
-    bool /*keepStdinOpen*/)
+     bool keepStdinOpen)
 {
     const auto application = applicationPath();
     if (!application || access(application->c_str(), X_OK) != 0) {
         std::fputs("devour-cli: Devour was not found next to devour-cli; reinstall Devour\n", stderr);
         return 127;
     }
+    // A finite hold also owns a live session until its normal Stop finishes.
+    keepStdinOpen = !standardInput && (keepStdinOpen ||
+        std::find(arguments.begin(), arguments.end(), "--connect") != arguments.end());
     std::vector<char*> argv;
     argv.push_back(const_cast<char*>(application->c_str()));
     for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
-    if (!standardInput) {
+    if (!standardInput && !keepStdinOpen) {
         execv(application->c_str(), argv.data());
         std::perror("devour-cli: cannot start Devour");
         return 126;
     }
     int channel[2];
-    if (pipe(channel) != 0) {
+    if (pipe2(channel, O_CLOEXEC) != 0) {
         std::perror("devour-cli: pipe");
         return 125;
+    }
+    sigset_t stopSignals;
+    if (keepStdinOpen) {
+        sigemptyset(&stopSignals);
+        for (const int signal : devour::cli_launcher::LinuxHeldStopSignals) sigaddset(&stopSignals, signal);
+        // Publish the writer and fork before a signal can close the descriptor.
+        if (sigprocmask(SIG_BLOCK, &stopSignals, nullptr) != 0) {
+            std::perror("devour-cli: cannot block stop signals");
+            return 125;
+        }
+        heldWriter = channel[1];
+        struct sigaction action {};
+        action.sa_handler = closeHeldInput;
+        action.sa_mask = stopSignals;
+        for (const int signal : devour::cli_launcher::LinuxHeldStopSignals) {
+            if (sigaction(signal, &action, nullptr) != 0) {
+                std::perror("devour-cli: cannot handle stop signals");
+                return 125;
+            }
+        }
     }
     const pid_t child = fork();
     if (child < 0) {
@@ -353,14 +405,34 @@ int run(const std::vector<std::string>& arguments, const std::optional<std::stri
         return 125;
     }
     if (child == 0) {
-        dup2(channel[0], STDIN_FILENO);
-        close(channel[0]);
         close(channel[1]);
+        const int input = channel[0] == STDIN_FILENO ? fcntl(STDIN_FILENO, F_SETFD, 0)
+                                                     : dup2(channel[0], STDIN_FILENO);
+        if (input < 0) {
+            std::perror("devour-cli: cannot attach Devour input");
+            _exit(126);
+        }
+        if (channel[0] != STDIN_FILENO) close(channel[0]);
+        if (keepStdinOpen && ::setenv(devour::cli_launcher::LinuxHeldInputEnvironment, "1", 1) != 0) {
+            std::perror("devour-cli: cannot mark Devour lifetime pipe");
+            _exit(126);
+        }
+        // The exec resets handlers. Devour unblocks these signals only after
+        // installing its own handlers, so an early group signal stays pending.
         execv(application->c_str(), argv.data());
         std::perror("devour-cli: cannot start Devour");
         _exit(126);
     }
     close(channel[0]);
+    if (keepStdinOpen) {
+        if (sigprocmask(SIG_UNBLOCK, &stopSignals, nullptr) != 0) {
+            const int savedError = errno;
+            closeHeldInput(0);
+            errno = savedError;
+            std::perror("devour-cli: cannot unblock stop signals");
+        }
+        return waitForChild(child);
+    }
     std::signal(SIGPIPE, SIG_IGN);
     const std::string line = *standardInput + "\n";
     for (std::size_t offset = 0; offset < line.size();) {
@@ -370,11 +442,7 @@ int run(const std::vector<std::string>& arguments, const std::optional<std::stri
         offset += std::size_t(written);
     }
     close(channel[1]);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return 1;
+    return waitForChild(child);
 }
 
 #endif
@@ -383,6 +451,11 @@ int run(const std::vector<std::string>& arguments, const std::optional<std::stri
 
 int main(int argc, char** argv)
 {
+#ifndef _WIN32
+    // The supervising launcher and its child both belong to the invoking
+    // user, including for direct signals to a process started through sudo.
+    if (!devour::client::linux_desktop::adoptInvokingUser("devour-cli")) return 77;
+#endif
     std::vector<std::string> arguments;
 #ifdef _WIN32
     // UTF-8 arguments regardless of the console code page.

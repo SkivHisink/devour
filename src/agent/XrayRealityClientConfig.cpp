@@ -1,11 +1,13 @@
 #include "agent/XrayRealityClientConfig.h"
 #include "agent/LocalAgentContract.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace devour::agent {
@@ -21,10 +23,8 @@ void append(std::vector<std::uint8_t>& output,
     output.insert(output.end(), value.begin(), value.end());
 }
 
-void appendJsonString(std::vector<std::uint8_t>& output,
-                      const std::string_view value)
+void appendJsonStringContents(std::vector<std::uint8_t>& output, const std::string_view value)
 {
-    output.push_back('"');
     for (const unsigned char byte : value) {
         if (byte < 0x20U) {
             throw std::invalid_argument("control byte in Xray JSON string");
@@ -34,6 +34,12 @@ void appendJsonString(std::vector<std::uint8_t>& output,
         }
         output.push_back(byte);
     }
+}
+
+void appendJsonString(std::vector<std::uint8_t>& output, const std::string_view value)
+{
+    output.push_back('"');
+    appendJsonStringContents(output, value);
     output.push_back('"');
 }
 
@@ -133,6 +139,133 @@ void appendIp(std::vector<std::uint8_t>& output,
         output.insert(output.end(), encoded.data(), result.ptr);
     }
 }
+
+#ifdef _WIN32
+void appendWireGuardOutbound(std::vector<std::uint8_t>& output, const WireGuardConfiguration& configuration,
+                             const AmneziaWireGuardObfuscation* const obfuscation)
+{
+    const auto& interface = configuration.interfaceConfiguration;
+    const auto& peer = configuration.peer;
+    append(output, "\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":");
+    appendBase64Url(output, interface.privateKey.bytes());
+    append(output, ",\"address\":[");
+    bool first = true;
+    for (const auto& prefix : interface.addresses) {
+        if (!first) output.push_back(',');
+        first = false;
+        // Xray's internal network stack accepts host addresses only.
+        output.push_back('"');
+        appendIp(output, prefix.address);
+        output.push_back('"');
+    }
+    append(output, "],\"mtu\":");
+    appendUnsigned(output, interface.mtu);
+    if (obfuscation) {
+        const auto& obfs = *obfuscation;
+        const std::array values{obfs.junkPacketCount, obfs.junkPacketMinimumSize, obfs.junkPacketMaximumSize,
+            obfs.initiationPadding, obfs.responsePadding, obfs.cookiePadding, obfs.dataPadding,
+            obfs.messageHeaders[0], obfs.messageHeaders[1], obfs.messageHeaders[2], obfs.messageHeaders[3]};
+        append(output, ",\"amneziaObfuscation\":[");
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (i != 0U) output.push_back(',');
+            appendUnsigned(output, values[i]);
+        }
+        output.push_back(']');
+    }
+    if (peer.reserved) {
+        append(output, ",\"reserved\":[");
+        for (std::size_t index = 0; index < peer.reserved->size(); ++index) {
+            if (index != 0U) output.push_back(',');
+            appendUnsigned(output, (*peer.reserved)[index]);
+        }
+        output.push_back(']');
+    }
+    append(output, ",\"peers\":[{\"publicKey\":");
+    appendBase64Url(output, peer.publicKey);
+    if (peer.presharedKey) {
+        append(output, ",\"preSharedKey\":");
+        appendBase64Url(output, peer.presharedKey->bytes());
+    }
+    append(output, ",\"endpoint\":\"");
+    const bool ipv6 = peer.endpoint.address.family == WireGuardAddressFamily::Ipv6;
+    if (ipv6) output.push_back('[');
+    appendIp(output, peer.endpoint.address);
+    if (ipv6) output.push_back(']');
+    output.push_back(':');
+    appendUnsigned(output, peer.endpoint.port);
+    append(output, "\",\"keepAlive\":");
+    appendUnsigned(output, peer.persistentKeepaliveSeconds);
+    append(output, ",\"allowedIPs\":[");
+    first = true;
+    for (const auto& prefix : peer.allowedNetworks) {
+        if (!first) output.push_back(',');
+        first = false;
+        output.push_back('"');
+        appendIp(output, prefix.address);
+        output.push_back('/');
+        appendUnsigned(output, prefix.prefixLength);
+        output.push_back('"');
+    }
+    append(output, "]}]},\"streamSettings\":{");
+}
+
+void appendHysteria2Outbound(std::vector<std::uint8_t>& output, const Hysteria2Configuration& configuration)
+{
+    append(output, "\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"address\":\"");
+    appendIp(output, configuration.endpoint.address.address);
+    append(output, "\",\"port\":");
+    appendUnsigned(output, configuration.endpoint.address.port);
+    append(output, "},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"serverName\":");
+    appendJsonString(output, configuration.serverName);
+    append(output, "},\"hysteriaSettings\":{\"version\":2,\"auth\":\"");
+    if (!configuration.rawAuth) {
+        appendJsonStringContents(output, configuration.user);
+        output.push_back(':');
+    }
+    const auto password = configuration.password.bytes();
+    appendJsonStringContents(output, {reinterpret_cast<const char*>(password.data()), password.size()});
+    output.push_back('"');
+    if (configuration.tlsMode == Hysteria2TlsMode::PinnedSelfSigned) {
+        append(output, ",\"devourLeafPinSha256\":\"");
+        for (const auto byte : *configuration.certificateSha256) appendHexByte(output, byte);
+        output.push_back('"');
+        if (configuration.serviceIssued && !configuration.rawAuth) append(output, ",\"devourDeferSni\":true");
+    }
+    append(output, "},\"finalmask\":{\"quicParams\":{\"keepAlivePeriod\":10}}");
+}
+
+[[nodiscard]] bool isValidWireGuardOutbound(const WireGuardConfiguration& configuration)
+{
+    const auto& interface = configuration.interfaceConfiguration;
+    const auto& peer = configuration.peer;
+    const auto keyValid = [](const std::span<const std::uint8_t> key) {
+        return key.size() == WireGuardKeyBytes && std::ranges::any_of(key, [](const auto byte) { return byte != 0U; });
+    };
+    return !peer.endpointHostname && isValidWireGuardEndpointAddress(peer.endpoint.address) && peer.endpoint.port != 0U &&
+        keyValid(interface.privateKey.bytes()) && keyValid(peer.publicKey) &&
+        (!peer.presharedKey || keyValid(peer.presharedKey->bytes())) &&
+        !interface.addresses.empty() && interface.addresses.size() <= MaximumWireGuardInterfaceAddresses &&
+        std::ranges::all_of(interface.addresses, [](const auto& prefix) {
+            return isValidWireGuardUnicastAddress(prefix.address);
+        }) && !interface.dnsServers.empty() && interface.dnsServers.size() <= MaximumWireGuardDnsServers &&
+        std::ranges::all_of(interface.dnsServers, isValidWireGuardUnicastAddress) &&
+        !peer.allowedNetworks.empty() && peer.allowedNetworks.size() <= MaximumWireGuardAllowedNetworks;
+}
+
+void appendWireGuardDns(std::vector<std::uint8_t>& output, const WireGuardConfiguration& configuration)
+{
+    append(output, "\"dns\":{\"servers\":[");
+    bool first = true;
+    for (const auto& server : configuration.interfaceConfiguration.dnsServers) {
+        if (!first) output.push_back(',');
+        first = false;
+        append(output, "{\"address\":\"");
+        appendIp(output, server);
+        append(output, "\",\"domains\":[\"regexp:.*\"]}");
+    }
+    append(output, "],\"tag\":\"devour-dns\",\"disableFallback\":true},\n");
+}
+#endif
 
 [[nodiscard]] std::string_view fingerprintName(
     const XrayRealityFingerprint value)
@@ -365,7 +498,8 @@ std::size_t deviceRoutingRulesBound(const SplitTunnelPolicy& policy) noexcept
 // fields of one rule; ours ORs its matchers). ruleTag u<N> lets the traffic
 // journal name the rule that matched.
 void appendDeviceRoutingRules(std::vector<std::uint8_t>& output,
-                              const SplitTunnelPolicy& policy)
+                              const SplitTunnelPolicy& policy, const bool managed, const bool allowLan,
+                              const std::span<const std::string> onLink)
 {
     append(output, "{\"type\":\"field\",\"ruleTag\":\"dns\",\"inboundTag\":[\"devour-tun\"],"
                    "\"port\":\"53\",\"outboundTag\":\"devour-reality\"},");
@@ -387,10 +521,25 @@ void appendDeviceRoutingRules(std::vector<std::uint8_t>& output,
             }
             append(output, "],\"outboundTag\":");
             appendJsonString(output, routingOutboundTag(rule.action));
+            if (rule.network == RoutingRuleNetwork::Tcp) append(output, ",\"network\":\"tcp\"");
+            if (rule.network == RoutingRuleNetwork::Udp) append(output, ",\"network\":\"udp\"");
             append(output, "},");
         };
         emit("domain", rule.domains);
         emit("ip", rule.ips);
+    }
+    if (managed) {
+        // Explicit user rules above take precedence over LAN access.
+        append(output, "{\"type\":\"field\",\"ruleTag\":\"lan\",\"inboundTag\":[\"devour-tun\"],"
+            "\"ip\":[\"10.0.0.0/8\",\"172.16.0.0/12\",\"192.168.0.0/16\",\"169.254.0.0/16\","
+            "\"224.0.0.0/4\",\"255.255.255.255/32\",\"fc00::/7\",\"fe80::/10\",\"ff00::/8\"");
+        for (const auto& prefix : onLink) {
+            output.push_back(',');
+            appendJsonString(output, prefix);
+        }
+        append(output, "],\"outboundTag\":");
+        appendJsonString(output, allowLan ? "devour-direct" : "devour-reality");
+        append(output, "},");
     }
     append(output, "{\"type\":\"field\",\"ruleTag\":\"final\",\"inboundTag\":[\"devour-tun\"],\"outboundTag\":");
     appendJsonString(output, routingOutboundTag(policy.routingFinal));
@@ -402,6 +551,8 @@ void appendApplicationRoutingRule(std::vector<std::uint8_t>& output,
                                   const std::string_view routingSnapshotPath)
 {
     const bool inverse = policy.applicationsMode == SplitTunnelMode::Include;
+    // An empty exclusion set cannot emit a rule that matches every TUN flow.
+    if (!inverse && policy.executables.empty()) return;
     append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"],\"process\":[");
     bool first = true;
     for (const auto& executable : policy.executables) {
@@ -438,12 +589,11 @@ void appendApplicationRoutingRule(std::vector<std::uint8_t>& output,
     return true;
 }
 
-// Closes the routing object and the document. The observatory, when asked
+// Closes the document. The observatory, when asked
 // for, probes only the entry outbound; it never adds a listener or a route.
 void appendDocumentTail(std::vector<std::uint8_t>& output,
                         const std::string_view entryProbeUrl)
 {
-    append(output, "]}");
     if (!entryProbeUrl.empty()) {
         append(output, ",\n\"observatory\":{\"subjectSelector\":[\"devour-reality\"],\"probeURL\":");
         appendJsonString(output, entryProbeUrl);
@@ -454,8 +604,46 @@ void appendDocumentTail(std::vector<std::uint8_t>& output,
     append(output, "\n}\n");
 }
 
+void appendRoutingConfig(std::vector<std::uint8_t>& output, const SplitTunnelPolicy* const policy,
+    const std::string_view snapshot, const bool managed, const bool allowLan,
+    const std::span<const std::string> onLink)
+{
+    const bool rules = policy && policy->routingRulesEnabled;
+    const bool inverse = policy && policy->mode == SplitTunnelMode::Include;
+    const bool applications = policy && policy->applicationsMode != SplitTunnelMode::Off;
+    append(output, "{\"domainStrategy\":");
+    appendJsonString(output, managed || rules ? "AsIs" : "IPIfNonMatch");
+    append(output, ",\"rules\":[");
+    if (rules) {
+        if (managed) {
+            append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-reserve-probe\"],"
+                           "\"outboundTag\":\"devour-reality\"},"
+                           "{\"type\":\"field\",\"inboundTag\":[\"devour-dns\"],"
+                           "\"outboundTag\":\"devour-reality\"},");
+        }
+        appendDeviceRoutingRules(output, *policy, managed, allowLan, onLink);
+    } else {
+        if (inverse) appendInverseRoutingRules(output, *policy);
+        if (applications) appendApplicationRoutingRule(output, *policy, snapshot);
+        if (inverse && applications) {
+            append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-reserve-probe\"],"
+                           "\"outboundTag\":\"devour-reality\"},"
+                           "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"],"
+                           "\"outboundTag\":\"devour-direct\"}");
+        } else {
+            append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"");
+            if (managed) append(output, ",\"devour-reserve-probe\"");
+            append(output, "],\"outboundTag\":\"devour-reality\"}");
+        }
+        if (managed) append(output, ",{\"type\":\"field\",\"inboundTag\":[\"devour-dns\"],"
+                                    "\"outboundTag\":\"devour-reality\"}");
+    }
+    append(output, "]}");
+}
+
+template<typename Configuration>
 profile::SecretBytes renderClientJson(
-    const XrayRealityConfiguration& configuration,
+    const Configuration& configuration,
     const std::string_view tunnelInterface,
     const std::string_view outboundInterface,
     const std::optional<std::uint32_t> outboundSocketMark,
@@ -463,15 +651,32 @@ profile::SecretBytes renderClientJson(
     const SplitTunnelPolicy* const splitTunnel = nullptr,
     const std::string_view routingSnapshotPath = {},
     const std::uint64_t physicalOutboundLuid = 0U,
-    const std::string_view entryProbeUrl = {})
+    const std::string_view entryProbeUrl = {},
+    const AmneziaWireGuardObfuscation* const obfuscation = nullptr,
+    const bool allowLan = false, const std::span<const std::string> onLink = {})
 {
+    constexpr bool wireGuard = std::is_same_v<Configuration, WireGuardConfiguration>;
+    constexpr bool hysteria = std::is_same_v<Configuration, Hysteria2Configuration>;
+    const auto mtu = [&] {
+        if constexpr (wireGuard) return configuration.interfaceConfiguration.mtu;
+        else if constexpr (hysteria) return static_cast<std::uint16_t>(configuration.mtu == 0U ? 1500U : configuration.mtu);
+        else return configuration.mtu;
+    }();
+    const bool validEntry = [&] {
+        if constexpr (wireGuard) {
+            return privateProxy != nullptr && physicalOutboundLuid != 0U && isValidWireGuardOutbound(configuration) &&
+                (!obfuscation || (!configuration.peer.reserved && isValidAmneziaWireGuardObfuscation(*obfuscation)));
+        } else if constexpr (hysteria) {
+            return privateProxy != nullptr && physicalOutboundLuid != 0U && !configuration.endpoint.hostname &&
+                isValidHysteria2Configuration(configuration);
+        } else {
+            return !configuration.endpoint.hostname &&
+                isValidWireGuardEndpointAddress(configuration.endpoint.address.address) &&
+                configuration.endpoint.address.port != 0U && isValidXrayEntryConfiguration(configuration);
+        }
+    }();
     if ((!entryProbeUrl.empty() && (privateProxy != nullptr || !validEntryProbeUrl(entryProbeUrl))) ||
-        configuration.endpoint.hostname.has_value() ||
-        !isValidWireGuardEndpointAddress(
-            configuration.endpoint.address.address) ||
-        configuration.endpoint.address.port == 0U ||
-        !isValidXrayEntryConfiguration(configuration) ||
-        configuration.mtu < 1280U || configuration.mtu > 9000U ||
+        !validEntry || mtu < 1280U || mtu > 9000U ||
         tunnelInterface.empty() || tunnelInterface.size() > 15U ||
         outboundInterface.empty() || outboundInterface.size() > 512U ||
         (outboundSocketMark.has_value() && *outboundSocketMark == 0U) ||
@@ -480,6 +685,7 @@ profile::SecretBytes renderClientJson(
         throw std::invalid_argument("invalid Xray entry client policy");
     }
     const bool rules = splitTunnel != nullptr && splitTunnel->routingRulesEnabled;
+    const bool liveRules = privateProxy != nullptr && physicalOutboundLuid != 0U;
     // A physical-direct outbound must be pinned to the verified interface:
     // the Windows LUID selector, or on Linux the socket mark that keeps it out
     // of the tunnel's policy route.
@@ -512,7 +718,7 @@ profile::SecretBytes renderClientJson(
     // Include has up to 256 bounded selectors. Reserve the pipe's full bound
     // before copying any credentials, preventing a secret-bearing reallocation.
     output.reserve((applications ? 1024U * 1024U : inverse ? 128U * 1024U : 12U * 1024U) +
-                   (rules ? deviceRoutingRulesBound(*splitTunnel) : 0U) +
+                   (rules ? deviceRoutingRulesBound(*splitTunnel) + onLink.size() * 96U : 0U) +
                    (entryProbeUrl.empty() ? 0U : 2048U));
     append(output, privateProxy != nullptr
         ? "{\n\"log\":{\"loglevel\":\"info\",\"access\":\"none\",\"dnsLog\":false},\n"
@@ -521,16 +727,20 @@ profile::SecretBytes renderClientJson(
         // Any engine-side domain lookup (including an application Freedom
         // destination) uses the proxy. Numeric resolver and entry addresses
         // avoid a bootstrap lookup through Windows' physical DNS servers.
-        append(output, "\"dns\":{\"servers\":[{\"address\":\"1.1.1.1\",\"domains\":[\"regexp:.*\"]}],\"tag\":\"devour-dns\","
-                       "\"disableFallback\":true},\n");
+        if constexpr (wireGuard) {
+            appendWireGuardDns(output, configuration);
+        } else {
+            append(output, "\"dns\":{\"servers\":[{\"address\":\"1.1.1.1\",\"domains\":[\"regexp:.*\"]}],\"tag\":\"devour-dns\","
+                           "\"disableFallback\":true},\n");
+        }
     }
     append(output,
            "\"inbounds\":[{\"tag\":\"devour-tun\",\"protocol\":\"tun\","
            "\"settings\":{\"name\":");
     appendJsonString(output, tunnelInterface);
     append(output, ",\"MTU\":");
-    appendUnsigned(output, configuration.mtu);
-    if (inverse || rules) {
+    appendUnsigned(output, mtu);
+    if (inverse || rules || liveRules) {
         append(output, "},\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"routeOnly\":true");
     }
     if (privateProxy != nullptr) {
@@ -547,16 +757,22 @@ profile::SecretBytes renderClientJson(
     }
     append(output,
            "}}],\n\"outbounds\":[{\"tag\":\"devour-reality\",");
-    appendOutboundSettings(output, configuration);
-    appendStreamSettings(output, configuration);
-    append(output, ",\"sockopt\":{\"interface\":");
+    if constexpr (wireGuard) {
+        appendWireGuardOutbound(output, configuration, obfuscation);
+    } else if constexpr (hysteria) {
+        appendHysteria2Outbound(output, configuration);
+    } else {
+        appendOutboundSettings(output, configuration);
+        appendStreamSettings(output, configuration);
+    }
+    append(output, wireGuard ? "\"sockopt\":{\"interface\":" : ",\"sockopt\":{\"interface\":");
     appendJsonString(output, outboundBinding);
     if (outboundSocketMark.has_value()) {
         append(output, ",\"mark\":");
         appendUnsigned(output, *outboundSocketMark);
     }
     append(output, "}},\"mux\":{\"enabled\":false}}");
-    if (applications || rules) {
+    if (applications || rules || liveRules) {
         append(output, ",{\"tag\":\"devour-direct\",\"protocol\":\"freedom\",\"settings\":{\"domainStrategy\":\"ForceIP\"},"
                        "\"streamSettings\":{\"sockopt\":{\"interface\":");
         appendJsonString(output, outboundBinding);
@@ -566,41 +782,9 @@ profile::SecretBytes renderClientJson(
         }
         append(output, "}}}");
     }
-    if (rules) append(output, ",{\"tag\":\"devour-block\",\"protocol\":\"blackhole\",\"settings\":{}}");
-    append(output, "],\n\"routing\":{\"domainStrategy\":");
-    appendJsonString(output, privateProxy != nullptr || rules ? "AsIs" : "IPIfNonMatch");
-    append(output, ",\"rules\":[");
-    if (rules) {
-        if (privateProxy != nullptr) {
-            append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-reserve-probe\"],\"outboundTag\":\"devour-reality\"},"
-                           "{\"type\":\"field\",\"inboundTag\":[\"devour-dns\"],\"outboundTag\":\"devour-reality\"},");
-        }
-        appendDeviceRoutingRules(output, *splitTunnel);
-        appendDocumentTail(output, entryProbeUrl);
-        return profile::SecretBytes(std::move(output));
-    }
-    if (inverse) appendInverseRoutingRules(output, *splitTunnel);
-    if (applications) appendApplicationRoutingRule(output, *splitTunnel, routingSnapshotPath);
-    if (inverseApplications) {
-        // A reserve health proof is always an entry proof, independent of
-        // destination and application selectors.
-        append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-reserve-probe\"],"
-                       "\"outboundTag\":\"devour-reality\"},"
-                       "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"],"
-                       "\"outboundTag\":\"devour-direct\"},"
-                       "{\"type\":\"field\",\"inboundTag\":[\"devour-dns\"],\"outboundTag\":\"devour-reality\"}]}\n}\n");
-        return profile::SecretBytes(std::move(output));
-    }
-    // Only included destination routes enter the TUN. Preserve the entry
-    // fallback for DNS answers without inspectable SNI and for private probes;
-    // a freedom fallback here would leak selected encrypted traffic.
-    append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"");
-    if (privateProxy != nullptr) {
-        append(output, ",\"devour-reserve-probe\"");
-    }
-    append(output, "],\"outboundTag\":\"devour-reality\"}");
-    if (privateProxy != nullptr) append(output,
-        ",{\"type\":\"field\",\"inboundTag\":[\"devour-dns\"],\"outboundTag\":\"devour-reality\"}");
+    if (rules || liveRules) append(output, ",{\"tag\":\"devour-block\",\"protocol\":\"blackhole\",\"settings\":{}}");
+    append(output, "],\n\"routing\":");
+    appendRoutingConfig(output, splitTunnel, routingSnapshotPath, privateProxy != nullptr, allowLan, onLink);
     appendDocumentTail(output, entryProbeUrl);
     return profile::SecretBytes(std::move(output));
 }
@@ -625,14 +809,18 @@ profile::SecretBytes renderXrayRealityClientJsonForPlatform(
 }
 
 #ifdef _WIN32
-profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
-    const XrayRealityConfiguration& configuration,
+namespace {
+
+template<typename Configuration>
+profile::SecretBytes renderWindowsClientJson(
+    const Configuration& configuration,
     const WindowsUserspaceSlotIdentity& slot,
     const std::string_view physicalOutboundInterface,
     const WindowsUserspaceProxyRenderView proxy,
     const SplitTunnelPolicy* const splitTunnel,
     const std::string_view routingSnapshotPath,
-    const std::uint64_t physicalOutboundLuid)
+    const std::uint64_t physicalOutboundLuid, const WindowsXrayLanRouting lan,
+    const AmneziaWireGuardObfuscation* obfuscation = nullptr)
 {
     const auto& expected = windowsUserspaceSlotIdentity(ProtocolEngineKind::XrayReality, slot.slot);
     const auto lowerHex = [](const auto bytes) {
@@ -653,7 +841,68 @@ profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
     }
     const PrivateProxyRenderView view{proxy.port, proxy.username, proxy.password};
     return renderClientJson(configuration, slot.tunName, physicalOutboundInterface,
-                            std::nullopt, &view, splitTunnel, routingSnapshotPath, physicalOutboundLuid);
+                            std::nullopt, &view, splitTunnel, routingSnapshotPath, physicalOutboundLuid, {}, obfuscation,
+                            lan.allowed, lan.onLink);
+}
+
+} // namespace
+
+std::vector<std::uint8_t> renderWindowsManagedXrayRoutingJson(const SplitTunnelPolicy& policy,
+    const std::string_view routingSnapshotPath, const WindowsXrayLanRouting lan)
+{
+    if (!isValidSplitTunnelPolicy(policy) ||
+        (policy.applicationsMode == SplitTunnelMode::Include && routingSnapshotPath.empty())) {
+        throw std::invalid_argument("invalid Xray live routing policy");
+    }
+    std::vector<std::uint8_t> output;
+    appendRoutingConfig(output, &policy, routingSnapshotPath, true, lan.allowed, lan.onLink);
+    return output;
+}
+
+profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const XrayRealityConfiguration& configuration,
+    const WindowsUserspaceSlotIdentity& slot,
+    const std::string_view physicalOutboundInterface,
+    const WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* const splitTunnel,
+    const std::string_view routingSnapshotPath,
+    const std::uint64_t physicalOutboundLuid, const WindowsXrayLanRouting lan)
+{
+    return renderWindowsClientJson(configuration, slot, physicalOutboundInterface, proxy,
+        splitTunnel, routingSnapshotPath, physicalOutboundLuid, lan);
+}
+
+profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const WireGuardConfiguration& configuration,
+    const WindowsUserspaceSlotIdentity& slot,
+    const std::string_view physicalOutboundInterface,
+    const WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* const splitTunnel,
+    const std::string_view routingSnapshotPath,
+    const std::uint64_t physicalOutboundLuid, const WindowsXrayLanRouting lan)
+{
+    return renderWindowsClientJson(configuration, slot, physicalOutboundInterface, proxy,
+        splitTunnel, routingSnapshotPath, physicalOutboundLuid, lan);
+}
+
+profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const Hysteria2Configuration& configuration, const WindowsUserspaceSlotIdentity& slot,
+    const std::string_view physicalOutboundInterface, const WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* const splitTunnel, const std::string_view routingSnapshotPath,
+    const std::uint64_t physicalOutboundLuid, const WindowsXrayLanRouting lan)
+{
+    return renderWindowsClientJson(configuration, slot, physicalOutboundInterface, proxy,
+        splitTunnel, routingSnapshotPath, physicalOutboundLuid, lan);
+}
+
+profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const AmneziaWireGuardConfiguration& configuration, const WindowsUserspaceSlotIdentity& slot,
+    const std::string_view physicalOutboundInterface, const WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* const splitTunnel, const std::string_view routingSnapshotPath,
+    const std::uint64_t physicalOutboundLuid, const WindowsXrayLanRouting lan)
+{
+    return renderWindowsClientJson(configuration.wireGuard, slot, physicalOutboundInterface, proxy,
+        splitTunnel, routingSnapshotPath, physicalOutboundLuid, lan, &configuration.obfuscation);
 }
 #endif
 

@@ -951,12 +951,13 @@ void androidEnrollmentAndPairingUseExactPlatformOnWire()
     const auto enrollmentCode = bytes(EnrollmentCode);
     auto enrollment = challengeRequest(enrollmentCode);
     enrollment.platform = "android";
-    enrollment.appVersion = "0.4.4";
+    enrollment.appVersion = "0.5.26";
     server.enqueue(jsonResponse(200, "OK", challengeJson()));
     expect(client.createEnrollmentChallenge(context, enrollment).succeeded(),
         "Android enrollment failed before reaching the API transport");
-    expect(Json::parse(server.requests().back().body.toStdString()).at("platform") == "android",
-        "Android enrollment platform changed at the HTTP boundary");
+    const auto enrollmentBody = Json::parse(server.requests().back().body.toStdString());
+    expect(enrollmentBody.at("platform") == "android" && enrollmentBody.at("app_version") == "0.5.26",
+        "Android enrollment lost its platform or description capability at the HTTP boundary");
 
     const auto pairingCode = bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD");
     devour::client::PairingClaimRequest pairing{};
@@ -965,12 +966,13 @@ void androidEnrollmentAndPairingUseExactPlatformOnWire()
     pairing.encryptionPublicKey.fill(0x44U);
     pairing.encryptionKeyId = std::string(EncryptionKeyId);
     pairing.platform = "android";
-    pairing.appVersion = "0.4.4";
+    pairing.appVersion = "0.5.26";
     server.enqueue(jsonResponse(200, "OK", pairingReceiptJson()));
     expect(client.claimPairing(context, pairing, proof()).succeeded(),
         "Android pairing failed before reaching the API transport");
-    expect(Json::parse(server.requests().back().body.toStdString()).at("platform") == "android",
-        "Android pairing platform changed at the HTTP boundary");
+    const auto pairingBody = Json::parse(server.requests().back().body.toStdString());
+    expect(pairingBody.at("platform") == "android" && pairingBody.at("app_version") == "0.5.26",
+        "Android pairing lost its platform or description capability at the HTTP boundary");
 
     const auto requests = server.requests().size();
     for (const std::string_view unsupported : {"Android", "android ", "ios", "unknown"}) {
@@ -1385,6 +1387,114 @@ void transientChallengeRetryIsBoundedAndUsesFreshOwnerProof()
         server.requests()[0].headers.at("dpop") != server.requests()[1].headers.at("dpop"),
         "challenge retry changed owner body/idempotency or replayed its proof");
 }
+
+void exitSwitchPollsBeyondThirtyRepliesAndKeepsServerReason()
+{
+    using namespace std::chrono_literals;
+    LoopbackHttpServer server;
+    auto api = makeClient(server);
+    auto context = mutationContext();
+    const auto access = bytes(AccessToken);
+    unsigned generated = 0;
+    context.freshDpopProof = [&](std::string_view token) -> std::optional<std::string> {
+        expect(token == AccessToken, "exit switch retry lost its access token domain");
+        return std::string(24U, 'a') + std::to_string(++generated) + "." +
+            std::string(24U, 'b') + "." + std::string(32U, 'c');
+    };
+    auto problem = Json::parse(problemJson(409, "request_in_progress"));
+    problem["retry_after_seconds"] = 0U;
+    const auto pending = [&] {
+        return jsonResponse(409, "Working", problem.dump(), "application/problem+json");
+    };
+    for (unsigned index = 0; index < 31U; ++index) server.enqueue(pending());
+    server.enqueue(jsonResponse(200, "OK", R"({
+        "schema":1,"current":"de","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"de","region":"de","label":"Germany"}]})"));
+    const auto switched = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(switched.succeeded() && switched.value->current == "de" &&
+        server.requests().size() == 32U && generated == 31U,
+        "exit switch stopped polling before the committed selection");
+    const auto& first = server.requests().front();
+    for (std::size_t index = 1; index < server.requests().size(); ++index) {
+        const auto& attempt = server.requests()[index];
+        expect(attempt.method == "POST" && attempt.target == "/v1/exits" &&
+            attempt.body == first.body && attempt.headers.at("idempotency-key") == IdempotencyKey &&
+            attempt.headers.at("x-request-id") == RequestId &&
+            attempt.headers.at("dpop") != server.requests()[index - 1U].headers.at("dpop"),
+            "exit switch retry changed the mutation or replayed its proof");
+    }
+
+    problem["retry_after_seconds"] = 1U;
+    api.setOperationControl({.deadline = std::chrono::steady_clock::now() + 250ms});
+    server.enqueue(pending());
+    const auto overBudget = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(overBudget.error == ClientApiError::RequestInProgress &&
+        overBudget.problemCode == "request_in_progress" && overBudget.retryAfter == 1s &&
+        server.requests().size() == 33U, "exit switch retried before the server delay");
+
+    problem["retry_after_seconds"] = 0U;
+    api.setOperationControl({.deadline = std::chrono::steady_clock::now() + 500ms});
+    server.enqueue(pending());
+    server.enqueue({.holdOpen = true});
+    const auto spent = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(spent.error == ClientApiError::RequestInProgress &&
+        spent.problemCode == "request_in_progress" && server.requests().size() == 35U,
+        "exit switch lost the last confirmed server reason at the deadline");
+
+    api.setOperationControl({});
+    server.enqueue(jsonResponse(409, "Conflict", problemJson(409, "exit_unavailable"),
+        "application/problem+json"));
+    const auto refused = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(refused.error == ClientApiError::ExitUnavailable && refused.problemCode == "exit_unavailable" &&
+        server.requests().size() == 36U, "exit switch hid or retried a terminal refusal");
+
+    problem.erase("retry_after_seconds");
+    server.enqueue(pending());
+    const auto unscheduled = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(unscheduled.error == ClientApiError::RequestInProgress && !unscheduled.retryAfter &&
+        server.requests().size() == 37U, "exit switch retried without a scheduling hint");
+
+    std::stop_source stopped;
+    api.setOperationControl({.stopToken = stopped.get_token()});
+    problem["retry_after_seconds"] = 1U;
+    server.enqueue(pending());
+    QTimer stopTimer;
+    stopTimer.setSingleShot(true);
+    QObject::connect(&stopTimer, &QTimer::timeout, [&] { stopped.request_stop(); });
+    stopTimer.start(50);
+    const auto cancelled = api.selectExit(context, DeviceId, access, proof(), "de");
+    expect(cancelled.error == ClientApiError::Cancelled && server.requests().size() == 38U,
+        "exit switch posted again after cancellation");
+}
+
+#ifdef _WIN32
+void exitSwitchFitsTheUdpHelperExchangeBudget()
+{
+    const QString path = QCoreApplication::applicationDirPath() + "/devour_client_api_udp_test_helper.exe";
+    QFile executable(path);
+    expect(executable.open(QIODevice::ReadOnly), "synthetic exit-switch UDP helper missing");
+    const auto digest = QCryptographicHash::hash(executable.readAll(), QCryptographicHash::Sha256).toHex();
+    executable.close();
+    QtNetworkClientApi api({.baseUrl = "https://198.51.100.123:8443",
+        .transportMode = devour::client::ClientApiTransportMode::Http3Udp,
+        .udpHelperPath = std::filesystem::path(path.toStdWString()),
+        .udpHelperExpectedSha256 = digest.toStdString(),
+        .trustMode = devour::client::ClientApiTrustMode::LeafSha256,
+        .leafCertificateSha256 = std::string(64U, 'a')});
+    auto context = mutationContext();
+    const auto makeProof = [](const char marker) {
+        return std::string(24U, marker) + "." + std::string(24U, 'b') + "." + std::string(32U, 'c');
+    };
+    unsigned refreshed = 0;
+    context.freshDpopProof = [&](std::string_view) -> std::optional<std::string> {
+        ++refreshed;
+        return makeProof('F');
+    };
+    const auto result = api.selectExit(context, DeviceId, bytes(AccessToken), makeProof('P'), "de");
+    expect(result.succeeded() && result.value->current == "de" && refreshed == 1U,
+        "synthetic UDP exit switch could not deliver the initial request and follow-up within the helper limit");
+}
+#endif
 
 void proxyAvailabilityErrorsDoNotRequireApplicationProblemBodies()
 {
@@ -2952,6 +3062,77 @@ void legacySubscriptionTrafficAndExactParserRemainCompatible()
     }
 }
 
+void serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag()
+{
+    LoopbackHttpServer server;
+    QtNetworkClientApi client({
+        .baseUrl = server.baseUrl(), .appVersion = "0.5.26", .allowInsecureLoopbackForTests = true,
+    });
+    const auto token = bytes(AccessToken);
+    const ClientRequestContext read{.requestId = std::string(RequestId)};
+    const auto checkRequest = [&](const std::string_view method, const std::string_view path) {
+        const auto& request = server.requests().back();
+        expect(request.method == method && request.target == path &&
+            request.headers.at("x-devour-client-version") == "0.5.26", "description version header is missing");
+    };
+
+    server.enqueue({.status = 304, .reason = "Not Modified"});
+    expect(client.fetchProfile(read, DeviceId, token, proof(), "\"profile\"").succeeded(),
+        "profile transport fixture failed");
+    checkRequest("GET", "/v1/profile");
+
+    auto exits = Json::parse(R"({"schema":3,"current":"ams","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"ams","region":"nl","label":"Amsterdam","entries":["enx1"],"locked":false}]})");
+    server.enqueue(jsonResponse(200, "OK", exits.dump()));
+    const auto legacy = client.fetchExits(read, DeviceId, token, proof());
+    expect(legacy.succeeded() && legacy.value->options.front().description.empty(), "legacy exits changed");
+    checkRequest("GET", "/v1/exits");
+
+    const auto vector = Json::parse(w1FixtureBytes("server-description-locations-vector.json").toStdString());
+    const auto description = vector.at("input").at("locations").at(0).at("description");
+    exits["options"][0]["description"] = description;
+    for (const bool select : {false, true}) {
+        server.enqueue(jsonResponse(200, "OK", exits.dump(2, ' ', true)));
+        const auto result = select ? client.selectExit(mutationContext(), DeviceId, token, proof(), "ams")
+            : client.fetchExits(read, DeviceId, token, proof());
+        expect(result.succeeded() && result.value->options.front().description.size() == description.size() &&
+            result.value->options.front().description.at("ja") == description.at("ja").get<std::string>(),
+            "exit description or unknown language was discarded");
+        checkRequest(select ? "POST" : "GET", "/v1/exits");
+    }
+    for (const Json& invalid : std::vector<Json>{
+            1, {{"ru", "text"}}, {{"en", std::string(49U, 'x')}},
+            {{"en", "a\xc2\x80"}}, {{"en", "a\xc2\x9b"}}, {{"en", "a\xc2\x9f"}}}) {
+        exits["options"][0]["description"] = invalid;
+        server.enqueue(jsonResponse(200, "OK", exits.dump()));
+        expect(client.fetchExits(read, DeviceId, token, proof()).error == ClientApiError::InvalidResponse,
+            "malformed exit description was accepted");
+    }
+
+    const auto wire = vector.at("input").dump(2, ' ', true);
+    const auto tag = "\"" + vector.at("signed_sha256").get<std::string>() + "\"";
+    const auto fetch = [&](const std::string_view etag = {}) {
+        return client.fetchSignedResource(read, ClientSignedResource::Locations, DeviceId, token, proof(), etag);
+    };
+    server.enqueue({.headers = {{"Content-Type", "application/json"}, {"ETag", tag}},
+        .body = QByteArray::fromStdString(wire)});
+    const auto locations = fetch();
+    expect(locations.succeeded() && locations.value->document == wire && locations.value->etag == tag,
+        "locations ETag did not match the bot's full canonical UTF-8 bytes");
+    checkRequest("GET", "/v1/locations");
+    expect(server.requests().back().headers.at("x-rb-locations-capabilities") == "locations-v1",
+        "locations capability opt-in missing");
+
+    server.enqueue({.status = 304, .reason = "Not Modified", .headers = {{"ETag", tag}}});
+    const auto cached = fetch(tag);
+    expect(cached.succeeded() && cached.value->status == ProfileFetchStatus::NotModified &&
+        server.requests().back().headers.at("if-none-match") == tag,
+        "description-bearing locations conditional read did not preserve the ETag");
+    server.enqueue({.headers = {{"Content-Type", "application/json"}, {"ETag", metadataTag(vector.at("input"))}},
+        .body = QByteArray::fromStdString(wire)});
+    expect(fetch().error == ClientApiError::InvalidResponse, "locations accepted a non-UTF-8 canonical ETag");
+}
+
 void signedMetadataUsesBoundedAuthenticatedResources()
 {
     LoopbackHttpServer server;
@@ -3845,14 +4026,19 @@ public:
     devour::agent::LocalAgentSessionResult sessionStatus() override
     {
         using namespace devour::agent;
+        ++statusReads;
         LocalAgentWireRequest request{.command = LocalAgentCommand::SessionStatus,
             .context = {.requestId = std::string(RequestId), .deadlineUnixMilliseconds = 1'000'000}};
         auto response = coordinator.handle(actor, request, coordinator.captureGeneration(), [&] {
-            ++observations;
+            ++legacyDispatches;
             return LocalAgentWireResponse{.requestId = request.context.requestId,
                 .session = LocalAgentSessionResult{.state = LocalAgentConnectionState::Disconnected}};
         });
-        if (response.session) return std::move(*response.session);
+        if (response.session) {
+            provedDisconnected = response.session->succeeded() &&
+                response.session->state == LocalAgentConnectionState::Disconnected;
+            return std::move(*response.session);
+        }
         // The .74 typed-admission path is intentionally not a successful
         // default Disconnected session when native admission denied the read.
         return {.error = LocalAgentError::Rejected, .sessionError = LocalAgentSessionError::CleanupFailure,
@@ -3860,7 +4046,9 @@ public:
     }
     devour::agent::WindowsProtectionCoordinator& coordinator;
     devour::agent::AuthenticatedDiagnosticActor actor;
-    unsigned observations{0U};
+    unsigned statusReads{0U};
+    unsigned legacyDispatches{0U};
+    bool provedDisconnected{false};
 };
 
 class UpgradePolicyClock final : public devour::profile::IWallClock {
@@ -3980,7 +4168,8 @@ void activated073CacheUpgradeReachesApiAndKeyFallbackWithoutNetworkMutation()
     UpgradeAgent agent(coordinator);
     const auto writesBeforeRead = io.writes;
     const auto captured = devour::app::captureClientApiTunnelRoute(agent);
-    expect(captured.available && !captured.required && !captured.route && agent.observations == 1U &&
+    expect(captured.available && !captured.required && !captured.route && agent.statusReads == 1U &&
+        agent.legacyDispatches == 0U && agent.provedDisconnected &&
         native.mutations == 0U && io.writes == writesBeforeRead,
         "activated upgrade was denied before HTTP or its status observation mutated protection");
 
@@ -4143,18 +4332,26 @@ void enrollmentOperationHasOneDeadlineAndCanBeCancelled()
     const auto deadlineError = client.completeEnrollment(context, ChallengeId, proof()).error;
     const auto finished = std::chrono::steady_clock::now();
     const auto delta = finished - deadline;
-    expect(deadlineError == ClientApiError::RequestTimeout && finished >= deadline &&
+    // Allow a few milliseconds for the Windows Qt timer and steady_clock to
+    // disagree on the boundary of this 100 ms wait.
+    expect(deadlineError == ClientApiError::RequestTimeout && delta >= -std::chrono::milliseconds(5) &&
         delta < std::chrono::milliseconds(400),
         "completion aborted before the absolute deadline or ignored it in favor of its independent 30s budget; error=" +
             std::string(devour::client::clientApiErrorCode(deadlineError)) + "; delta_us=" +
             std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(delta).count()));
+    std::this_thread::sleep_until(deadline);
     const auto count = server.requests().size();
     expect(client.fetchCatalog({.requestId = std::string(RequestId)}).error == ClientApiError::RequestTimeout &&
         server.requests().size() == count, "next enrollment stage restarted the operation deadline");
+    // The timed-out request can leave an unused response in the first server
+    // under load. Give the retry an independent response queue.
+    LoopbackHttpServer retryServer;
+    expect(client.setOrigin(retryServer.baseUrl()), "retry fixture origin was refused");
     client.setOperationControl({});
-    server.enqueue(jsonResponse(503, "Unavailable", problemJson(503, "recovery_required"),
+    retryServer.enqueue(jsonResponse(503, "Unavailable", problemJson(503, "recovery_required"),
         "application/problem+json"));
-    expect(client.completeEnrollment(context, ChallengeId, proof()).error == ClientApiError::ProvisioningFailed,
+    expect(client.completeEnrollment(context, ChallengeId, proof()).error == ClientApiError::ProvisioningFailed &&
+        retryServer.requests().size() == 1U,
         "clearing operation scope did not permit a later user retry");
 }
 
@@ -4210,6 +4407,7 @@ int main(int argc, char* argv[])
         std::pair<std::string, std::function<void()>>>
         tests{
             {"entry control discovery strict and own-entry gateway", entryControlDiscoveryIsStrictAndPicksTheTunnelsOwnEntry},
+            {"location switch bounded polling and server reason", exitSwitchPollsBeyondThirtyRepliesAndKeepsServerReason},
             {"local networks device auth, action wire and capability",localNetworksUseDeviceProofAndExactActionPaths},
             {"pre-TLS timeout rotates but authenticated timeout stays ambiguous", tlsPreDeliveryTimeoutCanRotateButAuthenticatedTimeoutCannot},
             {"replay-safe reads rotate real TLS doors within one deadline", replaySafeReadsRotateRealTlsDoorsWithinOneDeadline},
@@ -4230,6 +4428,7 @@ int main(int argc, char* argv[])
             {"signed subscription capability and explicit legacy separation", signedSubscriptionCapabilityAndErrorsNeverFallBackImplicitly},
             {"signed subscription strict conditional ETag binding", signedSubscriptionConditionalResponsesBindTheRequestedEtag},
             {"legacy subscription traffic and exact parser compatibility", legacySubscriptionTrafficAndExactParserRemainCompatible},
+            {"server descriptions version and locations ETag", serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag},
             {"signed metadata resource wire and validators", signedMetadataUsesBoundedAuthenticatedResources},
             {"signed metadata resource-specific response limits", signedMetadataResponseLimitsAreResourceSpecific},
             {"SPKI authentication before credentials and key rotation", signedOriginsAuthenticateBeforeCredentials},
@@ -4240,6 +4439,7 @@ int main(int argc, char* argv[])
             {"plain proxy 5xx and 429 remain retryable", proxyAvailabilityErrorsDoNotRequireApplicationProblemBodies},
             {"Retry-After HTTP-date and invalid optional metadata", retryAfterHttpDatesAndInvalidOptionalMetadataPreserveResponses},
 #ifdef _WIN32
+            {"location switch synthetic UDP helper exchange limit", exitSwitchFitsTheUdpHelperExchangeBudget},
             {"activated .73 cache upgrade and key-door TLS fallback", activated073CacheUpgradeReachesApiAndKeyFallbackWithoutNetworkMutation},
 #endif
             {

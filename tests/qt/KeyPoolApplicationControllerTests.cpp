@@ -369,8 +369,8 @@ public:
                 .entries = state_->currentExitEntries},
                 {.code = "fr", .region = "fr", .label = "France", .entries = state_->otherExitEntries}}};
     }
-    std::optional<client::DeviceExits> selectExit(const std::string& code) override
-    { ++state_->exitSelections; state_->selectedExit = code; return refreshExits(); }
+    client::ClientApiResult<client::DeviceExits> selectExit(const std::string& code) override
+    { ++state_->exitSelections; state_->selectedExit = code; return {.value = refreshExits()}; }
     app::ClientLifecycleSnapshot deactivate() override
     {
         ++state_->deactivations;
@@ -572,6 +572,9 @@ public:
     { return connectSession(std::move(selection), std::move(key), agent::SplitTunnelPolicy{}); }
     agent::LocalAgentSessionResult connectSession(agent::LocalAgentSessionSelection selection, std::string key,
         agent::SplitTunnelPolicy policy) override
+    { return connectSession(std::move(selection), std::move(key), std::move(policy), std::nullopt); }
+    agent::LocalAgentSessionResult connectSession(agent::LocalAgentSessionSelection selection, std::string key,
+        agent::SplitTunnelPolicy policy, [[maybe_unused]] std::optional<agent::protection::Generation> authority) override
     {
 #if defined(_WIN32) || defined(WIN32)
         if (state_->modelService) {
@@ -579,7 +582,7 @@ public:
             state_->attempted.push_back(selection.candidateId);
             auto result = state_->modelService->dispatch({.command = agent::LocalAgentCommand::ConnectSession,
                 .context = {.idempotencyKey = std::move(key)}, .sessionSelection = std::move(selection),
-                .splitTunnelPolicy = std::move(policy)});
+                .splitTunnelPolicy = std::move(policy), .connectAuthority = std::move(authority)});
             syncModelProtection(state_);
             state_->lastModelConnect = modelSessionResponse(std::move(result));
             return *state_->lastModelConnect;
@@ -746,6 +749,8 @@ public:
     { return agent_.adoptProtectedDisconnect(status); }
     bool adoptServiceOwnedCleanup(bool retain, bool protectedState) override
     { return agent_.adoptServiceOwnedCleanup(retain, protectedState); }
+    void setReconnectAuthority(std::optional<agent::protection::Generation> authority) noexcept override
+    { agent_.setReconnectAuthority(std::move(authority)); }
 private:
     LocalClient client_;
     client::OpenSslRequestIdGenerator ids_;
@@ -910,7 +915,8 @@ struct Fixture {
     app::KeyPoolController pool;
     app::ApplicationController controller;
     explicit Fixture(const bool survivingSession = false,
-        std::shared_ptr<State> initialState = std::make_shared<State>())
+        std::shared_ptr<State> initialState = std::make_shared<State>(),
+        const bool wireGuardPoolConnectionsAvailable = true)
         : state(std::move(initialState))
         , pool({.load = [value = state] {
                 if (value->catalogBytes.size() == 0U) return app::KeyPoolStorageLoad{.missing = true};
@@ -931,7 +937,8 @@ struct Fixture {
                 value->catalogBytes = std::move(encoded.bytes);
                 return app::KeyPoolStorageLoad{.catalog = std::move(catalog)};
             },
-            .clientFactory = [value = state] { return std::make_unique<LocalClient>(value); }})
+            .clientFactory = [value = state] { return std::make_unique<LocalClient>(value); },
+            .wireGuardPoolConnectionsAvailable = wireGuardPoolConnectionsAvailable})
         , controller([value = state] { return std::make_unique<Runtime>(value); },
             [value = state](agent::LocalAgentVpnProfileBinding profile) -> std::unique_ptr<failover::IVpnAgent> {
 #if defined(_WIN32) || defined(WIN32)
@@ -1230,6 +1237,7 @@ struct OwnTestState {
     std::atomic<bool> ownSourceActive{false};
     std::atomic<bool> protectedNow{false}, networkChanged{false};
     std::atomic<bool> failBinding{false};
+    std::atomic<bool> networkMonitorHealthy{true};
     std::atomic<std::uint64_t> expiredRevision{0U};
     std::atomic<char> scopeCharacter{'a'};
     std::function<void()> networkCallback;
@@ -1259,8 +1267,8 @@ public:
             .options = {{.code = "de", .region = "de", .label = "Germany"},
                 {.code = "fr", .region = "fr", .label = "France"}}};
     }
-    std::optional<client::DeviceExits> selectExit(const std::string&) override
-    { ++state_->exitSelections; return refreshExits(); }
+    client::ClientApiResult<client::DeviceExits> selectExit(const std::string&) override
+    { ++state_->exitSelections; return {.value = refreshExits()}; }
     client::ClientApiResult<client::LocalNetworks> executeLocalNetworks(const client::LocalNetworkCommand&) override
     {
         ++state_->operatorLanRequests;
@@ -1381,7 +1389,7 @@ private:
 class OwnTestNetworkMonitor final : public failover::INetworkChangeMonitor {
 public:
     explicit OwnTestNetworkMonitor(std::shared_ptr<OwnTestState> state = {}) : state_(std::move(state)) {}
-    bool healthy() const noexcept override { return true; }
+    bool healthy() const noexcept override { return !state_ || state_->networkMonitorHealthy; }
     void setEventCallback(std::function<void()> callback) override
     { if (state_) state_->networkCallback = std::move(callback); }
     failover::NetworkChangeEvents consumeEvents() noexcept override
@@ -1707,7 +1715,7 @@ private slots:
             member.pool.metadataForKey(member.key)->localNetwork->peerPublicKey);
     }
 
-    void ownSubsetSaveFailureStopsProtectedAndRequiresSanitizedUserRetry()
+    void ownSubsetSaveFailureRestagesControlOnlyAutomatically()
     {
         const auto entry = std::make_shared<OwnEntry>();
         entry->exists = true; entry->joined = {OwnDeviceA, OwnDeviceB}; entry->extraMember = true;
@@ -1722,17 +1730,17 @@ private slots:
         { const std::lock_guard lock(entry->mutex); entry->extraMember = false; }
         QVERIFY(fixture.lan->refresh());
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.offlineProtected() && fixture.lan->routesExpired(), 3000);
-        QVERIFY(!fixture.controller.connectionRequestedForTesting());
+        QVERIFY(fixture.controller.connectionRequestedForTesting());
         QCOMPARE(fixture.memory->catalog, catalogBeforeFailure);
         const auto attempts = fixture.attempts(); const auto stages = fixture.stages().size();
         QTest::qWait(3300); fixture.networkChange(); QTest::qWait(200);
         QCOMPARE(fixture.attempts(), attempts); QCOMPARE(fixture.stages().size(), stages);
         QVERIFY(fixture.controller.offlineProtected()); QVERIFY(!fixture.controller.online());
         QCOMPARE(fixture.state->protectionDisables.load(), disables); QCOMPARE(fixture.state->protectionReleases.load(), 0);
-        fixture.controller.retry(); QTest::qWait(150);
+        QTest::qWait(150);
         QCOMPARE(fixture.stages().size(), stages); // OwnTestPersistence is still unavailable.
-        fixture.memory->failWrites = false; fixture.controller.retry();
-        QTRY_VERIFY_WITH_TIMEOUT(fixture.stages().size() > stages, 3000);
+        fixture.memory->failWrites = false;
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.stages().size() > stages, 6000);
         const auto retryStages = fixture.stages();
         QCOMPARE(retryStages[stages].members, std::vector<std::string>{"10.90.0.1"});
         QVERIFY(!retryStages[stages].expiresAt); QVERIFY(retryStages[stages].protectedAtStage);
@@ -1744,7 +1752,7 @@ private slots:
         QCOMPARE(fixture.state->operatorLanRequestsDuringOwn.load(), 0);
     }
 
-    void ownLeaseRenewalFailureNeverRetriesAfterTimerOrNetworkChange()
+    void ownLeaseRenewalFailureRetriesRestageWithoutUsingRetiredBinding()
     {
         const auto entry = std::make_shared<OwnEntry>(); entry->exists = true; entry->joined = {OwnDeviceA, OwnDeviceB};
         OwnFixture fixture(entry); QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart(), 3000);
@@ -1756,12 +1764,15 @@ private slots:
         QVERIFY(fixture.lan->refresh());
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.offlineProtected() && fixture.lan->routesExpired(), 3000);
         const auto attempts = fixture.attempts();
-        QTest::qWait(3300); fixture.networkChange(); QTest::qWait(200);
+        QTest::qWait(100); fixture.networkChange(); QTest::qWait(100);
         QCOMPARE(fixture.attempts(), attempts); QVERIFY(fixture.controller.offlineProtected());
+        QVERIFY(fixture.controller.connectionRequestedForTesting());
+        { const std::lock_guard lock(fixture.state->mutex); fixture.state->failStage = false; }
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.online() && fixture.attempts() > attempts, 7000);
         QCOMPARE(fixture.state->protectionDisables.load(), disables); QCOMPARE(fixture.state->protectionReleases.load(), 0);
     }
 
-    void ownRouteBindingFailureNeverRecoversWithRetiredProfile()
+    void ownRouteBindingFailureRestagesWithoutUsingRetiredProfile()
     {
         const auto entry=std::make_shared<OwnEntry>();
         entry->exists=true; entry->joined={OwnDeviceA,OwnDeviceB};
@@ -1779,16 +1790,15 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.offlineProtected() && fixture.lan->routesExpired(),3000);
         QVERIFY(fixture.stages().back().revision>previous.revision);
         QCOMPARE(fixture.stages().back().members.size(),std::size_t(3U));
-        QVERIFY(!fixture.controller.connectionRequestedForTesting());
+        QVERIFY(fixture.controller.connectionRequestedForTesting());
         const auto attempts=fixture.attempts();const auto stages=fixture.stages().size();
-        QTest::qWait(3300);fixture.networkChange();QTest::qWait(200);
+        QTest::qWait(100);fixture.networkChange();QTest::qWait(100);
         QCOMPARE(fixture.attempts(),attempts);QCOMPARE(fixture.stages().size(),stages);
         QVERIFY(fixture.controller.offlineProtected());
         QCOMPARE(fixture.state->protectionDisables.load(),disables);
         QCOMPARE(fixture.state->protectionReleases.load(),0);
         fixture.state->failBinding=false;
-        fixture.controller.retry();
-        QTRY_VERIFY_WITH_TIMEOUT(fixture.stages().size()>stages,3000);
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.stages().size()>stages,6000);
         QCOMPARE(fixture.stages()[stages].members,std::vector<std::string>{"10.90.0.1"});
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.online() && !fixture.lan->busy() &&
             fixture.stages().back().members.size()==3U,6000);
@@ -1798,6 +1808,23 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.canDisconnect() && !fixture.controller.stopping(),3000);
         QVERIFY(!fixture.controller.connectionRequestedForTesting());
     }
+
+#if defined(_WIN32) || defined(WIN32)
+    void initialOwnStageRecoversWhenNetworkMonitorBecomesHealthy()
+    {
+        const auto entry = std::make_shared<OwnEntry>();
+        OwnFixture fixture(entry);
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart(), 3000);
+        fixture.state->networkMonitorHealthy = false;
+        bool admitted = false;
+        QTRY_VERIFY_WITH_TIMEOUT(admitted || (admitted = fixture.connectOwn()), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.poolConnectionPending() && fixture.stages().size() == 1U, 3000);
+        QVERIFY(fixture.controller.connectionRequestedForTesting());
+        QCOMPARE(fixture.attempts(), std::size_t(0U));
+        fixture.state->networkMonitorHealthy = true;
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.online() && fixture.attempts() == 1U, 6000);
+    }
+#endif
 
     void ownLateRosterCannotChangeOperatorSource()
     {
@@ -1865,8 +1892,19 @@ private slots:
         QCOMPARE(fixture.state->operatorLanRequestsDuringOwn.load(), 0);
     }
 
+    void ownStoppedProfileUserRetryBootstrapsControlBeforeFreshEnrollment_data()
+    {
+        QTest::addColumn<bool>("stopDuringStage");
+        QTest::addColumn<bool>("stopDuringRouteWrite");
+        QTest::newRow("fresh_enrollment") << false << false;
+        QTest::newRow("stop_during_stage") << true << false;
+        QTest::newRow("stop_during_route_write") << false << true;
+    }
+
     void ownStoppedProfileUserRetryBootstrapsControlBeforeFreshEnrollment()
     {
+        QFETCH(bool, stopDuringStage);
+        QFETCH(bool, stopDuringRouteWrite);
         const auto entry = std::make_shared<OwnEntry>(); entry->exists = true; entry->joined = {OwnDeviceA, OwnDeviceB};
         OwnFixture fixture(entry); QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart(), 3000);
         bool admitted = false; QTRY_VERIFY_WITH_TIMEOUT(admitted || (admitted = fixture.connectOwn()), 3000);
@@ -1876,11 +1914,53 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.canDisconnect() && !fixture.controller.stopping(), 3000);
         QVERIFY(!fixture.controller.connectionRequestedForTesting());
         const auto previous = fixture.stages().back(); const auto stages = fixture.stages().size();
-        const auto enrollments = entry->enrollments.load(); fixture.controller.retry();
+        const auto enrollments = entry->enrollments.load();
+        const auto attempts = fixture.attempts();
+        if (stopDuringRouteWrite) {
+            bool stopped = false;
+            const auto observer = connect(&fixture.pool, &app::KeyPoolController::changed, &fixture.controller, [&] {
+                if (!std::exchange(stopped, true)) fixture.controller.stop();
+            });
+            fixture.controller.retry();
+            disconnect(observer);
+            QVERIFY(stopped);
+            QTest::qWait(300);
+            QVERIFY(!fixture.controller.poolConnectionPending());
+            QVERIFY(!fixture.controller.online());
+            QVERIFY(!fixture.controller.connectionRequestedForTesting());
+            QCOMPARE(fixture.stages().size(), stages);
+            QCOMPARE(fixture.attempts(), attempts);
+            return;
+        }
+        if (stopDuringStage) {
+            const std::lock_guard lock(fixture.state->mutex);
+            fixture.state->holdStage = true;
+        }
+        fixture.controller.retry();
         QTRY_VERIFY_WITH_TIMEOUT(fixture.stages().size() > stages, 3000);
         const auto bootstrap = fixture.stages()[stages];
         QVERIFY(bootstrap.revision > previous.revision);
         QCOMPARE(bootstrap.members, std::vector<std::string>{"10.90.0.1"}); QVERIFY(!bootstrap.expiresAt);
+        if (stopDuringStage) {
+            QVERIFY(fixture.controller.poolConnectionPending());
+            QVERIFY(fixture.controller.connectionRequestedForTesting());
+            QCOMPARE(fixture.attempts(), attempts);
+            fixture.controller.stop();
+            QVERIFY(!fixture.controller.connectionRequestedForTesting());
+            {
+                const std::lock_guard lock(fixture.state->mutex);
+                fixture.state->releaseStage = true;
+            }
+            fixture.state->changed.notify_all();
+            QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.poolConnectionPending() &&
+                !fixture.controller.canDisconnect() && !fixture.controller.stopping(), 3000);
+            QTest::qWait(1100);
+            QVERIFY(!fixture.controller.online());
+            QVERIFY(!fixture.controller.connectionRequestedForTesting());
+            QCOMPARE(fixture.attempts(), attempts);
+            QCOMPARE(entry->enrollments.load(), enrollments);
+            return;
+        }
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.online() && !fixture.lan->busy() &&
             fixture.stages().back().members.size() == 2U, 6000);
         QVERIFY(entry->enrollments.load() > enrollments);
@@ -2026,20 +2106,13 @@ private slots:
             terminal.normalRequestReleased && terminal.mode == protectionMode(mode) &&
             terminal.reconnectEpoch == terminalRecord.generation, qPrintable(terminalDiagnostic));
         faults->loseReconnectStatus = false;
+        const auto proofReads = control->reconnectStatusReads.load();
         if (!startBeforeProof) {
             controller.refreshProtectionStatus();
             QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("Disconnected"), 4000);
-            QVERIFY(!controller.connectionRequestedForTesting());
+            QVERIFY(controller.connectionRequestedForTesting());
             QCOMPARE(protection->mode(), mode);
-            // Disconnected is published before an asynchronous terminal
-            // receipt has necessarily retired every local handle. This row
-            // starts after that proof; keep the separate Start-before-proof
-            // row racing the receipt, and use Home's admission here.
-            QTRY_VERIFY2_WITH_TIMEOUT(controller.canStart() && !controller.clientLifecycleBusy() &&
-                !controller.serviceSessionDiscoveryPending(), qPrintable(fixture.diagnosticState()), 4000);
-        }
-        const auto proofReads = control->reconnectStatusReads.load();
-        controller.start();
+        } else controller.start();
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online(), qPrintable(fixture.diagnosticState()), 4000);
         QVERIFY(control->reconnectStatusReads > proofReads);
         QCOMPARE(control->connects.load(), 3U);
@@ -2146,12 +2219,13 @@ private slots:
                 fixture.state->networkChanged = true;
                 controller.processNetworkChangeForTesting();
             }
-            // The same explicit Start must retire the service's older terminal
-            // request before adopting a baseline for this new user intent.
+            // A new click keeps the same intent while the first lease receipt
+            // settles. A retained protected replacement still needs its
+            // exact epoch read before the next native attempt.
             faults->loseReconnectStatus = false;
             const auto proofReads = control->reconnectStatusReads.load();
             controller.start();
-            QVERIFY(control->reconnectStatusReads > proofReads);
+            if (!initial) QTRY_VERIFY_WITH_TIMEOUT(control->reconnectStatusReads > proofReads, 2000);
             QVERIFY(controller.connectionRequestedForTesting());
             controller.refreshProtectionStatus();
             if (waitUnderlay) {
@@ -2165,11 +2239,7 @@ private slots:
         } else {
             faults->loseReconnectStatus = false;
             controller.refreshProtectionStatus();
-            QTRY_VERIFY2_WITH_TIMEOUT(controller.connectionState() == QStringLiteral("Disconnected") &&
-                controller.canStart() && !controller.clientLifecycleBusy() &&
-                !controller.serviceSessionDiscoveryPending(), qPrintable(fixture.diagnosticState()), 4000);
-            QVERIFY(!controller.connectionRequestedForTesting());
-            controller.start();
+            QVERIFY(controller.connectionRequestedForTesting());
         }
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online(), qPrintable(fixture.diagnosticState()), 4000);
         QCOMPARE(control->connects.load(), initial ? 2U : 3U);
@@ -2178,7 +2248,7 @@ private slots:
         QVERIFY(!control->native.global && !control->native.selective && !control->native.connected);
     }
 
-    void namedPipeInitialNormalDeadlineDiscardsLateConnectAndAllowsNextStart()
+    void namedPipeInitialNormalDeadlineDiscardsLateConnectAndRetries()
     {
         PipeReconnectFixture fixture(agent::protection::ProtectionMode::Normal);
         auto& controller = fixture.controller;
@@ -2196,7 +2266,7 @@ private slots:
             control->expireNormalWindow();
             QTest::qWait(1250);
             releasedWhileInitialConnectHeld = controller.connectionState() == QStringLiteral("Disconnected") &&
-                !controller.connectionRequestedForTesting() && !controller.busy() &&
+                controller.connectionRequestedForTesting() && !controller.busy() &&
                 !controller.offlineProtected() && !controller.trafficProtected() &&
                 controller.protectionState() == QStringLiteral("Unprotected") &&
                 !control->native.global && !control->native.selective;
@@ -2205,13 +2275,9 @@ private slots:
         deadline.start();
         controller.start();
         QVERIFY2(releasedWhileInitialConnectHeld, qPrintable(fixture.diagnosticState()));
-        QTRY_VERIFY2_WITH_TIMEOUT(controller.connectionState() == QStringLiteral("Disconnected") &&
-            controller.canStart() && !controller.clientLifecycleBusy() &&
-            !controller.serviceSessionDiscoveryPending(), qPrintable(fixture.diagnosticState()), 4000);
-        QVERIFY(!controller.connectionRequestedForTesting());
+        QVERIFY(controller.connectionRequestedForTesting());
         QVERIFY(!control->native.global && !control->native.selective && !control->native.connected);
         QCOMPARE(control->connects.load(), 1U);
-        controller.start();
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online(), qPrintable(fixture.diagnosticState()), 4000);
         QCOMPARE(control->connects.load(), 2U);
         controller.stop();
@@ -2278,14 +2344,8 @@ private slots:
         faults->loseReconnectStatus = false;
         controller.refreshProtectionStatus();
         QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("Disconnected"), 4000);
-        QVERIFY(!controller.connectionRequestedForTesting());
+        QVERIFY(controller.connectionRequestedForTesting());
         QVERIFY(!fixture.service.control->native.global && !fixture.service.control->native.selective);
-        // The released request is displayed as Disconnected before queued
-        // owner-release adoption has settled the core. Re-enter through the
-        // same readiness predicate as the UI, rather than racing that receipt.
-        QTRY_VERIFY2_WITH_TIMEOUT(controller.canStart() && !controller.clientLifecycleBusy() &&
-            !controller.serviceSessionDiscoveryPending(), qPrintable(fixture.diagnosticState()), 4000);
-        controller.start();
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online(), qPrintable(fixture.diagnosticState()), 4000);
         QCOMPARE(fixture.service.control->connects.load(), 2U);
         controller.stop();
@@ -2361,16 +2421,11 @@ private slots:
         const bool accepted = controller.reconnectWithProtocol(QStringLiteral("vmess"));
         if (lostReplies < 3U && !teardownFailure) QVERIFY2(accepted, qPrintable(fixture.diagnosticState()));
         else if (!accepted) {
-            // Uncertainty does not apply the unaccepted protocol choice. A
-            // retained teardown legitimately projects OfflineProtected;
-            // reconcile its original key and retry the existing selection.
+            // The chosen protocol stays queued until the original command's
+            // exact epoch establishes that teardown completed.
             controller.refreshProtectionStatus();
-            QTRY_VERIFY_WITH_TIMEOUT(controller.connectionState() == QStringLiteral("OfflineProtected") ||
-                controller.connectionState() == QStringLiteral("Disconnected"), 4000);
-            controller.start();
         }
-        const auto expectedCandidate = accepted ? ServerB : ServerA;
-        QTRY_VERIFY2_WITH_TIMEOUT(controller.online() && controller.activeCandidateId() == expectedCandidate,
+        QTRY_VERIFY2_WITH_TIMEOUT(controller.online() && controller.activeCandidateId() == ServerB && control->native.connected,
             qPrintable(fixture.diagnosticState()), 4000);
         QVERIFY(pressureSucceeded);
         QCOMPARE(control->connects.load(), 2U);
@@ -2403,9 +2458,12 @@ private slots:
         QVERIFY(fixture.refreshGuiProtection());
         controller.setForeignVpnSourceForTesting([] { return QStringLiteral("Synthetic foreign VPN"); });
         (void)controller.reconnectWithProtocol(QStringLiteral("vmess"));
-        QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("Disconnected"), 4000);
-        QVERIFY(!controller.connectionRequestedForTesting());
-        QVERIFY(!control->native.global && !control->native.selective && !control->native.connected && !control->native.requested);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("ForeignVpn"), 4000);
+        QVERIFY(controller.connectionRequestedForTesting());
+        control->expireNormalWindow();
+        controller.refreshProtectionStatus();
+        QTRY_VERIFY_WITH_TIMEOUT(!control->native.global && !control->native.selective &&
+            !control->native.connected && !control->native.requested, 4000);
         const auto disconnects = control->legacyDisconnectCalls.load(), releases = control->legacyReleaseCalls.load();
         controller.retry();
         controller.start();
@@ -2516,6 +2574,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!protection->refreshing() && protection->modeChangeAllowed(), 4000);
         QVERIFY(protection->requestProtectionMode(mode));
         QTRY_VERIFY_WITH_TIMEOUT(!protection->busy() && protection->mode() == mode, 4000);
+        QCOMPARE(fixture.service.control->connects.load(), 1U);
         fixture.state->networkAvailable = true;
         fixture.state->networkChanged = true;
         controller.processNetworkChangeForTesting();
@@ -2623,7 +2682,7 @@ private slots:
             // while the primary pipe's replacement Connect still owns its lock.
             QTest::qWait(1250);
             releasedWhileConnectHeld = controller.connectionState() == QStringLiteral("Disconnected") &&
-                !controller.connectionRequestedForTesting() && !controller.busy() &&
+                controller.connectionRequestedForTesting() && !controller.busy() &&
                 !controller.offlineProtected() && !controller.trafficProtected() &&
                 controller.protectionState() == QStringLiteral("Unprotected") &&
                 !control->native.global && !control->native.selective;
@@ -2633,17 +2692,11 @@ private slots:
         (void)controller.reconnectWithProtocol(QStringLiteral("vmess"));
         QVERIFY(releasedWhileConnectHeld);
         QVERIFY(control->reconnectStatusReads > 0U);
-        QVERIFY(!controller.connectionRequestedForTesting());
+        QVERIFY(controller.connectionRequestedForTesting());
         QVERIFY(!control->native.global && !control->native.selective && !control->native.connected);
         controller.pollHealthForTesting();
         QTest::qWait(100);
         QCOMPARE(control->connects.load(), 2U);
-        // Disconnected is projected before asynchronous receipt adoption has
-        // necessarily retired the handles. This is the proof-before-Start row.
-        QTRY_VERIFY2_WITH_TIMEOUT(controller.connectionState() == QStringLiteral("Disconnected") &&
-            controller.canStart() && !controller.clientLifecycleBusy() &&
-            !controller.serviceSessionDiscoveryPending(), qPrintable(fixture.diagnosticState()), 4000);
-        controller.start();
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online(), qPrintable(fixture.diagnosticState()), 4000);
         QCOMPARE(control->connects.load(), 3U);
         QVERIFY(control->native.global);
@@ -2677,13 +2730,19 @@ private slots:
             protection->mode() == QStringLiteral("normal"), 3000);
         state->dropOwnerStatusReplies = 3U;
         controller.start();
+#ifdef _WIN32
+        QVERIFY(controller.connectionRequestedForTesting());
+#else
         QVERIFY(!controller.connectionRequestedForTesting());
+#endif
         QVERIFY(!controller.online());
         QVERIFY(!controller.busy());
         QVERIFY(state->attempted.empty());
         QVERIFY(!controller.homeActionError().isEmpty());
         state->dropOwnerStatusReplies = 1U;
+#ifndef _WIN32
         controller.start();
+#endif
         QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 3000);
         QCOMPARE(state->dropOwnerStatusReplies.load(), 0U);
         QCOMPARE(state->attempted.size(), std::size_t(1U));
@@ -2731,7 +2790,7 @@ private slots:
             return predicate();
         };
         const auto run = [&](const std::vector<Event>& events, Mode mode) {
-            if (elapsed.elapsed() > 120000) { failure = QStringLiteral("GUI_MODEL bounded runtime exceeded"); return false; }
+            if (elapsed.elapsed() > 600000) { failure = QStringLiteral("GUI_MODEL bounded runtime exceeded"); return false; }
             auto state = std::make_shared<State>();
             state->typedProtection = true;
             state->modeledProtectionTransitions = true;
@@ -2874,12 +2933,24 @@ private slots:
                     break;
                 case LostReply:
                     if (wasOnline && !foreign) {
+                        const auto previous = controller.activeCandidateId();
+                        const auto expected = previous == ServerA ? ServerB : ServerA;
+                        const auto connects = state->modelService->service.connects.load();
                         state->dropProtectedReplies = 3U;
                         state->dropReconnectStatusReplies = 1U;
                         (void)reconnectOppositeEntry();
+                        const bool lostReply = state->dropProtectedReplies.load() < 3U;
                         controller.refreshProtectionStatus();
-                        controller.start();
                         requireOnline = state->networkAvailable;
+                        if (requireOnline && lostReply && !check(waitFor([&] {
+                                // The GUI retains its last Online projection
+                                // while resolving the lost command-39 receipt.
+                                // Advance the model only after the actual
+                                // replacement tunnel has come back.
+                                return state->modelService->service.native.connected.load() && controller.online() &&
+                                    state->modelService->service.connects.load() == connects + 1U &&
+                                    controller.activeCandidateId() == expected;
+                            }), "I4_lost_reply_native_reconnect_completed")) return false;
                     }
                     break;
                 case ForeignVpn:
@@ -2892,9 +2963,14 @@ private slots:
                         state->modelService->service.expireNormalWindow();
                         syncModelProtection(state);
                         controller.refreshProtectionStatus();
-                        if (!check(waitFor([&] { return controller.connectionState() == QStringLiteral("Disconnected") &&
-                                !controller.connectionRequestedForTesting(); }), "I3_Normal_deadline_Disconnected")) return false;
-                        stopped = true;
+                        if (!check(waitFor([&] {
+                                const auto presentation = controller.connectionState();
+                                return (presentation == QStringLiteral("Disconnected") ||
+                                           (foreign && presentation == QStringLiteral("ForeignVpn"))) &&
+                                    controller.connectionRequestedForTesting() && !controller.trafficProtected() &&
+                                    !state->protection.load();
+                            }),
+                                "I3_Normal_deadline_opens_protection_and_retains_intent")) return false;
                     }
                     break;
                 case OldService:
@@ -3778,7 +3854,12 @@ private slots:
         state->ownerReleaseStatusUnavailable = true;
         Fixture fixture(true, state);
         auto& controller = fixture.controller;
+#ifdef _WIN32
+        QTRY_VERIFY_WITH_TIMEOUT(controller.serviceSessionDiscoveryPending() && controller.stopRetryAvailable() &&
+            controller.canDisconnect(), 3000);
+#else
         QTRY_VERIFY_WITH_TIMEOUT(!controller.serviceSessionDiscoveryPending() && controller.canDisconnect(), 3000);
+#endif
         state->traceOwnerStop = true;
         QVERIFY(!controller.disconnectServiceAndConfirm());
         const std::lock_guard lock(state->mutex);
@@ -3790,7 +3871,12 @@ private slots:
     {
         Fixture fixture(true);
         auto& controller = fixture.controller;
+#ifdef _WIN32
+        QTRY_VERIFY_WITH_TIMEOUT(controller.serviceSessionDiscoveryPending() && controller.stopRetryAvailable() &&
+            controller.canDisconnect(), 3000);
+#else
         QTRY_VERIFY_WITH_TIMEOUT(!controller.serviceSessionDiscoveryPending() && controller.canDisconnect(), 3000);
+#endif
         fixture.state->traceOwnerStop = true;
         QVERIFY(controller.disconnectServiceAndConfirm());
         const std::lock_guard lock(fixture.state->mutex);
@@ -3799,7 +3885,8 @@ private slots:
         QVERIFY(!fixture.state->survivingSession);
     }
 
-    void normalReleasedReconnectSnapshotEndsGuiIntent_data()
+#if defined(_WIN32) || defined(WIN32)
+    void normalReleasedReconnectSnapshotKeepsGuiIntent_data()
     {
         QTest::addColumn<bool>("duringConnect");
         QTest::addColumn<int>("cleanupError");
@@ -3811,7 +3898,7 @@ private slots:
         }
     }
 
-    void normalReleasedReconnectSnapshotEndsGuiIntent()
+    void normalReleasedReconnectSnapshotKeepsGuiIntent()
     {
         QFETCH(bool, duringConnect);
         QFETCH(int, cleanupError);
@@ -3850,7 +3937,7 @@ private slots:
                 // this release; the serial Connect is deliberately still held.
                 QTest::qWait(1250);
                 disconnectedWhileOldCallHeld = controller.connectionState() == QStringLiteral("Disconnected") &&
-                    !controller.busy() && !controller.offlineProtected() &&
+                    controller.connectionRequestedForTesting() && !controller.busy() && !controller.offlineProtected() &&
                     controller.protectionState() == QStringLiteral("Unprotected") && !controller.trafficProtected();
                 { const std::lock_guard lock(state->mutex); state->releaseConnect = true; }
                 state->changed.notify_all();
@@ -3861,23 +3948,25 @@ private slots:
         if (!duringConnect) publishReleasedDeadline(true);
         if (duringConnect) QVERIFY(disconnectedWhileOldCallHeld);
         QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("Disconnected"), 3000);
-        QVERIFY(!controller.connectionRequestedForTesting());
-        QVERIFY(!controller.canDisconnect());
+        QVERIFY(controller.connectionRequestedForTesting());
         const auto attempts = state->attempted.size();
         controller.pollHealthForTesting();
         QTest::qWait(300);
         QCOMPARE(state->attempted.size(), attempts);
         QVERIFY(!state->protection);
+        state->admitFreshConnectAfterOwnerRelease = true;
+        state->failConnect = false;
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online() && state->attempted.size() > attempts, 5000);
+        controller.stop();
     }
 
-    void foreignVpnEndsOnlyNormalReconnect_data() { protectionModeRows(); }
-
-    void normalTerminalReleaseFencesImmediateCandidateRetry_data()
+    void normalTerminalReleaseFencesOldEpochAndRetries_data()
     {
         QTest::addColumn<bool>("lostStatus");
         QTest::newRow("confirmed_terminal_release") << false;
         QTest::newRow("lost_status_after_terminal_release") << true;
     }
+#endif
 
     void blockedOwnerObserverDoesNotDelayConnectAndCannotUndoStop_data()
     {
@@ -4018,7 +4107,8 @@ private slots:
         QVERIFY(state->attempted.empty());
     }
 
-    void normalTerminalReleaseFencesImmediateCandidateRetry()
+#if defined(_WIN32) || defined(WIN32)
+    void normalTerminalReleaseFencesOldEpochAndRetries()
     {
         QFETCH(bool, lostStatus);
         auto state = std::make_shared<State>();
@@ -4039,8 +4129,8 @@ private slots:
         state->unavailableReleaseStatusReplies = lostStatus ? 2 : 0;
         (void)controller.reconnectWithProtocol(QStringLiteral("vmess"));
         QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("Disconnected"), 3000);
-        QVERIFY(!controller.connectionRequestedForTesting());
-        QVERIFY(!controller.canDisconnect());
+        QVERIFY(controller.connectionRequestedForTesting());
+        QVERIFY(!controller.trafficProtected());
         {
             const std::lock_guard lock(state->mutex);
             QCOMPARE(state->attempted, (std::vector<std::string>{"entry-a", "entry-b"}));
@@ -4049,14 +4139,15 @@ private slots:
         }
         const auto ownerReleases = state->protectionReleases.load();
         state->failConnect = false;
-        controller.start();
-        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 3000);
-        QCOMPARE(state->protectionReleases.load(), ownerReleases + 1);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 5000);
+        QCOMPARE(state->protectionReleases.load(), ownerReleases);
         controller.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect(), 3000);
     }
 
-    void foreignVpnEndsOnlyNormalReconnect()
+    void foreignVpnDefersReconnectUntilUnderlaySafe_data() { protectionModeRows(); }
+
+    void foreignVpnDefersReconnectUntilUnderlaySafe()
     {
         QFETCH(QString, mode);
         auto state = std::make_shared<State>();
@@ -4076,19 +4167,18 @@ private slots:
             return state->protectedCommandEntered ? QStringLiteral("Synthetic foreign VPN") : QString{};
         });
         (void)controller.reconnectWithProtocol(QStringLiteral("vmess"));
-        QVERIFY(!controller.connectionRequestedForTesting());
-        if (mode == QStringLiteral("strict")) {
-            QVERIFY(state->protection);
-            QCOMPARE(state->protectionReleases.load(), 0);
-        } else {
-            QVERIFY(!state->protection);
-            QCOMPARE(controller.connectionState(), QStringLiteral("Disconnected"));
-            QCOMPARE(state->protectionReleases.load(), mode == QStringLiteral("normal") ? 1 : 0);
-        }
+        QVERIFY(controller.connectionRequestedForTesting());
+        QCOMPARE(state->protection.load(), mode != QStringLiteral("no_blocking"));
+        QCOMPARE(state->protectionReleases.load(), 0);
+        QCOMPARE(state->attempted.size(), std::size_t(1));
+        controller.setForeignVpnSourceForTesting([] { return QString{}; });
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 5000);
+        QCOMPARE(state->attempted.size(), std::size_t(2));
         controller.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect(), 3000);
         QVERIFY(!state->protection);
     }
+#endif
 
     void egressHintRequiresCompletedFailureAndFreshSuccess()
     {
@@ -4247,6 +4337,8 @@ private slots:
                 controller.connectionProgress().isEmpty();
         };
         auto failed = failover::HealthSnapshot::online();
+        failed.telemetryAvailable = false; // Exercise the legacy error-only reply.
+        failed.peerStatisticsAvailable = false;
         failed.receiveRequired = false;
         failed.dnsHealthy = false;
         failed.egressProbeHealthy = false;
@@ -4523,15 +4615,21 @@ private slots:
     void survivingLocalSessionRequiresStopBeforeExplicitOperatorRestage()
     {
         Fixture fixture(true);
+#ifdef _WIN32
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.serviceSessionDiscoveryPending() && fixture.controller.stopRetryAvailable() &&
+            fixture.controller.canDisconnect(), 3000);
+#else
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.serviceSessionDiscoveryPending() &&
             fixture.controller.canDisconnect(), 3000);
+#endif
         QVERIFY(!fixture.controller.canStart());
         QVERIFY(!fixture.controller.online());
         QVERIFY(fixture.controller.stopRetryAvailable());
         QVERIFY(!fixture.controller.useOperatorProfile());
         QCOMPARE(fixture.state->bootstraps.load(), 1);
         fixture.controller.stop();
-        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.canDisconnect() && !fixture.controller.stopping(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.canDisconnect() && !fixture.controller.stopping() &&
+            !fixture.controller.serviceSessionDiscoveryPending(), 3000);
         QVERIFY(!fixture.state->survivingSession);
         QVERIFY(fixture.controller.useOperatorProfile());
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && fixture.controller.clientProfileReady(), 3000);
@@ -4741,22 +4839,54 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(fixture.state->bootstraps.load() == 2 && fixture.controller.canStart(), 3000);
     }
 
+    void rejectedLocalStageRestagesOperatorWithoutStartingIt_data()
+    {
+        QTest::addColumn<bool>("capabilityRefused");
+        QTest::addColumn<bool>("stoppedSavedSource");
+        QTest::newRow("native_rejection") << false << false;
+        QTest::newRow("android_capability_refusal") << true << false;
+        QTest::newRow("native_rejection_after_stopped_saved_source") << false << true;
+    }
+
     void rejectedLocalStageRestagesOperatorWithoutStartingIt()
     {
-        Fixture fixture;
+        QFETCH(bool, capabilityRefused);
+        QFETCH(bool, stoppedSavedSource);
+        Fixture fixture(false, std::make_shared<State>(), !capabilityRefused);
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
-        const auto selected = fixture.add(ServerA);
+        const auto selected = capabilityRefused
+            ? fixture.addConfiguration(ServerA, importedWireGuardConfiguration(false)) : fixture.add(ServerA);
         QVERIFY(!selected.isEmpty());
+        if (stoppedSavedSource) {
+            const auto prior = fixture.addConfiguration(ServerB,
+                QStringLiteral("trojan://synthetic-prior-test-password@prior.example:443#Prior"));
+            QVERIFY(!prior.isEmpty());
+            bool priorAdmitted = false;
+            QTRY_VERIFY_WITH_TIMEOUT(priorAdmitted || (priorAdmitted = fixture.controller.connectPoolKey(prior)), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.online(), 3000);
+            fixture.controller.stop();
+            QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.canDisconnect() && !fixture.controller.stopping(), 3000);
+            QVERIFY(fixture.controller.poolSourceActive());
+        }
+        const auto stagesBefore = fixture.state->localStages.load();
+        const auto attemptedBefore = [&] {
+            const std::lock_guard lock(fixture.state->mutex);
+            return fixture.state->attempted;
+        }();
         fixture.state->failStage = true;
         bool admitted = false;
         QTRY_VERIFY_WITH_TIMEOUT(admitted || (admitted = fixture.controller.connectPoolKey(selected)), 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.poolConnectionPending() && fixture.controller.canStart(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.poolConnectionPending() && fixture.controller.canStart() &&
+            fixture.controller.clientProfileReady(), 3000);
         QVERIFY(!fixture.controller.poolSourceActive());
+        QVERIFY(!fixture.controller.connectionRequestedForTesting());
         QCOMPARE(fixture.state->bootstraps.load(), 2);
-        QCOMPARE(fixture.state->localStages.load(), 1);
+        QCOMPARE(fixture.state->localStages.load() - stagesBefore, capabilityRefused ? 0 : 1);
+        QCOMPARE(fixture.pool.error(), capabilityRefused ? QStringLiteral("protocol_unavailable")
+            : QStringLiteral("local_stage_rejected"));
         QVERIFY(!fixture.controller.homeActionError().isEmpty());
         const std::lock_guard lock(fixture.state->mutex);
-        QVERIFY(fixture.state->attempted.empty());
+        QCOMPARE(fixture.state->attempted, attemptedBefore);
     }
 };
 int main(int argc, char** argv)

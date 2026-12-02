@@ -7,10 +7,50 @@ function Capture-Name($statement){
  if($text -cmatch '^\$r11(?:Caught|Final)[0-9]+=\(Initialize-DevourPrimaryFailure -Failure \$(?:_|failure)(?: -DefaultCode (?:\$Code|''RB_[A-Z0-9_]+''))?(?: -Primary(?::\(-not \$(?:ForUninstall|RecoverableProbe)\))?)?\)$' -or $text -ceq '$r11Caught6=(Get-DevourFirstInstallFailure -ErrorRecord $_ -AttemptId $InstallAttemptId -DefaultCode ''RB_INSTALL_FAILED'')'){return ($text -split '=')[0]}
  return $null
 }
+function Preserved-Handler-Primary($block,[string]$fn){
+ $statements=@($block.Statements)
+ if($statements.Count -ne 2){return $null}
+ if($fn -ceq 'Invoke-DevourLegacyFirewallCleanup' -and
+    $statements[0].Extent.Text -ceq '$firewallFailure=(Initialize-DevourPrimaryFailure -Failure $_)'){return '$firewallFailure'}
+ # Capture native command details before the finally restores command context.
+ # The outer cutover stage still owns the first explicit failure code.
+ if($fn -ceq 'Invoke-WfpCleanupAgentCommand' -and $statements[0].Extent.Text -ceq '$r102CommandFailure=$_' -and
+    $statements[1] -is [Management.Automation.Language.TryStatementAst] -and
+    $statements[1].Body.Extent.Text -ceq '{Initialize-DevourInstallFailureDetails $r102CommandFailure;throw}'){return '$r102CommandFailure'}
+ return $null
+}
 function Check-Block($b,$try,[string]$kind,[string]$fn){
  if($fn -cin @('Read-DevourInstallAttempt','Save-DevourAttemptPrimary','Get-DevourFirstInstallFailure','Write-DevourStableInstallFailure')){return 'ATTEMPT_LIFECYCLE_FIXED_METADATA_ONLY'}
  $statements=@($b.Statements)
  if($statements.Count -eq 0){return 'EMPTY_NO_SECONDARY_OPERATION'}
+ if($kind -ceq 'catch'){
+  # These branches either refuse invalid optional input or set a constant
+  # in-process debt flag and rethrow, with no cleanup or diagnostic IO.
+  $body=$b.Extent.Text.Trim('{}').Trim()
+  if(($fn -cin @('Get-DevourOwnedAdapterRetirementProof','Get-DevourBootstrapAclContext') -and $body -ceq 'return $null') -or
+     ($fn -cin @('Wait-DevourPendingNativeCommands','Invoke-DevourBoundedCommand') -and $body -ceq '$Script:DevourNativeOperationPending=$true;throw') -or
+     ($fn -ceq 'Assert-DevourLegacyNativeProcessInventory' -and $body -ceq "throw 'Legacy native recovery cannot decode a possible retention owner'")){
+   return 'FIXED_NO_SECONDARY_OPERATION'
+  }
+  if($fn -ceq 'Write-DevourOwnedAdapterRetirementDebt' -and $statements.Count -eq 1 -and
+     $statements[0] -is [Management.Automation.Language.TryStatementAst]){
+   $warning=$statements[0]
+   if(-not $warning.Finally -and $warning.CatchClauses.Count -eq 1 -and $warning.CatchClauses[0].CatchTypes.Count -eq 0 -and
+      $warning.CatchClauses[0].Body.Statements.Count -eq 0 -and
+      $warning.Body.Extent.Text -ceq "{Write-Warning 'Owned adapter retirement debt is retained in its authenticated journal and MSI log; the auxiliary protected-log append failed.' -WarningAction Continue}"){
+    return 'OPTIONAL_WARNING_FAILURE_CONTAINED'
+   }
+  }
+ }
+ # Before the diagnostics helper has loaded, the entry trap can only print
+ # the already formatted original failure. Admit that exact console fallback.
+ if($kind -ceq 'catch' -and $fn -ceq '<entry/trap>' -and
+    (Ancestor $try ([Management.Automation.Language.TrapStatementAst])) -and
+    $try.CatchClauses.Count -eq 1 -and $try.CatchClauses[0].CatchTypes.Count -eq 0 -and
+    -not $try.Finally -and $try.Body.Extent.Text -ceq '{[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);[Console]::Error.WriteLine($early)}' -and
+    $statements.Count -eq 1 -and $statements[0].Extent.Text -ceq 'Write-Error -Message $early -ErrorAction Continue'){
+  return 'ENTRY_TRAP_ORIGINAL_FAILURE_OUTPUT'
+ }
  # Generated outgoing-error capture has no fallible cleanup/IO operation.
  if($kind -ceq 'catch' -and $statements.Count -eq 2 -and
     (Capture-Name $statements[0]) -cmatch '^\$r11Final' -and $statements[1].Extent.Text -ceq 'throw'){
@@ -19,7 +59,7 @@ function Check-Block($b,$try,[string]$kind,[string]$fn){
  # Handler body: capture incoming error, then every original statement under
  # a try whose only catch delegates to the verified primary-wins primitive.
  if($kind -ceq 'catch' -and $statements.Count -eq 2 -and
-    (Capture-Name $statements[0]) -cmatch '^\$r11Caught' -and
+    ((Capture-Name $statements[0]) -cmatch '^\$r11Caught' -or (Preserved-Handler-Primary $b $fn)) -and
     $statements[1] -is [Management.Automation.Language.TryStatementAst]){
   $inner=$statements[1];Ensure ($inner.CatchClauses.Count -eq 1 -and $inner.CatchClauses[0].CatchTypes.Count -eq 0 -and -not $inner.Finally) 'Malformed handler guard'
   $name=($statements[0].Extent.Text -split '=')[0]
@@ -36,23 +76,30 @@ function Check-Block($b,$try,[string]$kind,[string]$fn){
   $inner=$statements[0];Ensure ($inner.CatchClauses.Count -eq 1 -and $inner.CatchClauses[0].CatchTypes.Count -eq 0 -and -not $inner.Finally) 'Malformed finalizer guard'
   Ensure ($try.CatchClauses.Count -eq 1) 'Finalizer has no outgoing-primary capture'
   $capture=$try.CatchClauses[0].Body.Statements
-  Ensure ($capture.Count -eq 2 -and (Capture-Name $capture[0]) -cmatch '^\$r11Final' -and $capture[1].Extent.Text -ceq 'throw') 'Finalizer primary capture malformed'
-  $name=($capture[0].Extent.Text -split '=')[0]
+  $name=Preserved-Handler-Primary $try.CatchClauses[0].Body $fn
+  if(-not $name){
+   Ensure ($capture.Count -eq 2 -and (Capture-Name $capture[0]) -cmatch '^\$r11Final' -and $capture[1].Extent.Text -ceq 'throw') 'Finalizer primary capture malformed'
+   $name=($capture[0].Extent.Text -split '=')[0]
+  }
   Ensure ($inner.CatchClauses[0].Body.Extent.Text.Contains('-Primary '+$name+' ') -and $inner.CatchClauses[0].Body.Extent.Text.Contains('-Secondary $_')) 'Finalizer guard dropped outgoing primary'
   return 'PRIMARY_GUARDED_FINALIZER'
  }
  # The delegate has no fallible operation besides the verified terminal throw
  # primitive. Its primary variable is structurally checked by its parent guard.
  if($kind -ceq 'catch' -and $statements.Count -eq 1 -and
-    $statements[0].Extent.Text -cmatch '^Throw-DevourPrimaryFailure -Primary \$(r11Caught[0-9]+|r11Final[0-9]+|Failure|ErrorRecord|failure) -Secondary \$_ -Result ''(HandlingFailed|FinalizerFailed)''$'){
+    $statements[0].Extent.Text -cmatch '^Throw-DevourPrimaryFailure -Primary \$(r11Caught[0-9]+|r11Final[0-9]+|Failure|ErrorRecord|failure|firewallFailure|r102CommandFailure) -Secondary \$_ -Result ''(HandlingFailed|FinalizerFailed)''$'){
   Ensure ($try.CatchClauses.Count -eq 1 -and $try.CatchClauses[0].CatchTypes.Count -eq 0) 'Typed generated delegate can miss secondary faults'
   $primary=([regex]::Match($statements[0].Extent.Text,'-Primary (\$[A-Za-z0-9]+) ')).Groups[1].Value
   $proved=$false;$parent=$try.Parent
   while($parent){
    if($parent -is [Management.Automation.Language.TryStatementAst]){
-    foreach($c in $parent.CatchClauses){foreach($statement in @($c.Body.Statements)){if((Capture-Name $statement) -ceq $primary){$proved=$true}}}
+    foreach($c in $parent.CatchClauses){
+     if((Preserved-Handler-Primary $c.Body $fn) -ceq $primary){$proved=$true}
+     foreach($statement in @($c.Body.Statements)){if((Capture-Name $statement) -ceq $primary){$proved=$true}}
+    }
    }
    if($parent -is [Management.Automation.Language.StatementBlockAst]){
+    if((Preserved-Handler-Primary $parent $fn) -ceq $primary){$proved=$true}
     foreach($statement in @($parent.Statements)){if((Capture-Name $statement) -ceq $primary){$proved=$true}}
    }
    $parent=$parent.Parent
@@ -68,12 +115,12 @@ function Check-Block($b,$try,[string]$kind,[string]$fn){
  throw ('Unguarded catch/finally '+$fn+':'+$b.Extent.StartLineNumber+'; '+$kind)
 }
 $lifecycleShapes=@{
- 'Read-DevourInstallAttempt'='6a8e30c55835b0fbbb1853e901318a390f53ade873572e211847c9e4e63f3fb5'
- 'Save-DevourAttemptPrimary'='42e14dff7ca05a3722dd845d1956789ea8bde3ebd3b73b167fbe6b20ccd78777'
- 'Get-DevourFirstInstallFailure'='dc6466c00e69b38625e50f861352503ae9658628a8c6234b1d209261432075ea'
- # Current function is byte-identical to the packaged .89 baseline. Its
- # bounded own-WFP cleanup detail append was missing from this old shape pin.
- 'Write-DevourStableInstallFailure'='11eb8dca26a5e3b796d35bcd5bb09183ab88b99b7a1f1ced9884c63169937f83'
+ # Pins cover the exact current lifecycle implementation, including native
+ # attempt validation and bounded append-only diagnostic metadata.
+ 'Read-DevourInstallAttempt'='1bed3a8f6910ff0735d3d65552a492f7bd2fcaea6f3a5b6af0d77b864c2259e9'
+ 'Save-DevourAttemptPrimary'='7063e16071c663e4ec32fcff66c8aac4e6b913e7793aa5e10ce29ecd3db9685e'
+ 'Get-DevourFirstInstallFailure'='d3736a94171ce8e0182aa0f763a2859083cb255b407537e0c1213dd98ee76814'
+ 'Write-DevourStableInstallFailure'='96d44ec036ffd99aa86f5c83f15d44d6a2c7995f83d3a025935296dde718a1eb'
 }
 $rows=@();$logical=0
 foreach($rel in @('scripts/provision-agent.ps1','scripts/windows/install-devour.ps1','scripts/windows/devour-install-diagnostics.ps1')){
@@ -94,7 +141,7 @@ foreach($rel in @('scripts/provision-agent.ps1','scripts/windows/install-devour.
   foreach($item in $blocks){
    $b=$item.Body;$kind=$item.Kind;$proof=Check-Block $b $t $kind $fn
    $operations=@($b.FindAll({param($n)$n -is [Management.Automation.Language.CommandAst] -or $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -or $n -is [Management.Automation.Language.MemberExpressionAst] -or $n -is [Management.Automation.Language.ConvertExpressionAst] -or $n -is [Management.Automation.Language.ThrowStatementAst]},$true)|ForEach-Object {$_.Extent.Text})
-   $fallible=$operations.Count -gt 0 -and $proof -cnotin @('OUTGOING_PRIMARY_CAPTURE','VERIFIED_PRIMARY_THROW_DELEGATE')
+   $fallible=$operations.Count -gt 0 -and $proof -cnotin @('OUTGOING_PRIMARY_CAPTURE','VERIFIED_PRIMARY_THROW_DELEGATE','FIXED_NO_SECONDARY_OPERATION')
    if($proof -cin @('PRIMARY_GUARDED_HANDLER','PRIMARY_GUARDED_FINALIZER')){$logical++}
    $rows+=[pscustomobject]@{Path=$rel;Function=$fn;Kind=$kind;Line=$b.Extent.StartLineNumber;Operations=$operations;Fallible=$fallible;PrimaryPreserved=$true;Proof=$proof;SecondaryResult=$(if($proof -ceq 'PRIMARY_GUARDED_FINALIZER'){'FinalizerFailed'}elseif($proof -ceq 'PRIMARY_GUARDED_HANDLER'){'HandlingFailed'}else{'propagated/no operation'})}
   }

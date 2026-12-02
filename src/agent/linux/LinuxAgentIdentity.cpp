@@ -1,5 +1,7 @@
 #include "agent/linux/LinuxAgentIdentity.h"
 
+#include "agent/linux/LinuxAgentIpcContract.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -100,6 +102,14 @@ LinuxAgentIdentityResult verifyLinuxAgentIdentity(
     if (!isLinuxAgentAbsoluteInstallPath(installedPath)) {
         return {.failure = LinuxAgentIdentityFailure::UnsafePath};
     }
+    std::string_view expectedUnit;
+    if (serviceName == "app.devour.client.Agent1") {
+        expectedUnit = "devour-vpn-agent.service";
+    } else if (serviceName == LinuxNetworkRestoreService) {
+        expectedUnit = "devour-network-restore.service";
+    } else {
+        return {.failure = LinuxAgentIdentityFailure::WrongUnit};
+    }
     auto first = backend.owner(serviceName);
     if (!first.owner) {
         return {.failure = first.failure == LinuxAgentIdentityFailure::None
@@ -120,7 +130,7 @@ LinuxAgentIdentityResult verifyLinuxAgentIdentity(
             ? LinuxAgentIdentityFailure::SystemdUnavailable
             : LinuxAgentIdentityFailure::UnitPropertiesUnavailable};
     }
-    if (systemd.unit->id != "devour-vpn-agent.service") {
+    if (systemd.unit->id != expectedUnit) {
         return {.failure = LinuxAgentIdentityFailure::WrongUnit};
     }
     if (systemd.unit->mainPid != first.owner->pid) {

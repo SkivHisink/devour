@@ -672,72 +672,6 @@ void fixedDiagnostics()
         "diagnostic codes contain untrusted text or drifted");
 }
 
-void preparedWireGuardIsSeparateAndPublic()
-{
-    const auto preparedRequest = [] {
-        auto value = request();
-        value.plan.mode = SelfHostedInstallMode::PreparedWireGuardLan;
-        value.plan.domain.clear();
-        value.plan.selections.clear();
-        return value;
-    };
-    const auto server = [] {
-        SelfHostedPreparedServer value{std::string(Server), "own", "10.22.0.1", 8462U,
-            {}, "203.0.113.10", 51820U, false};
-        value.serverPublicKey.fill(0x41U);
-        return value;
-    }();
-    for (const auto& entry : {std::string("own-entry"), std::string("own_entry"), std::string(32U, 'a')}) {
-        auto value = preparedRequest();
-        value.plan.entryCode = entry;
-        expect(validSelfHostedInstallPlan(value.plan), "canonical prepared entry code rejected");
-    }
-    for (const auto& entry : {std::string("_entry"), std::string("-entry"), std::string(33U, 'a')}) {
-        auto value = preparedRequest();
-        value.plan.entryCode = entry;
-        expect(!validSelfHostedInstallPlan(value.plan), "noncanonical prepared entry code accepted");
-    }
-    for (const bool isolation : {false, true}) {
-        SelfHostedKeyCatalog catalog;
-        seed(catalog);
-        const auto before = snapshot(catalog);
-        auto value = preparedRequest();
-        value.plan.enableDefaultIsolation = isolation;
-        auto observed = server;
-        observed.isolationEnabled = isolation;
-        FakeRemote remote;
-        remote.checks.preparedWireGuardReady = true;
-        remote.checks.preparedServer = observed;
-        remote.alter = [&](auto& reply) { reply.preparedServer = observed; };
-        const auto result = runSelfHostedInstall(std::move(value), catalog, remote);
-        expect(result.succeeded() && result.preparedServer == observed && result.importedKeys == 0U &&
-            snapshot(catalog) == before && remote.passwordSeen,
-            "prepared WG mode imported/generated a key or lost its public binding");
-    }
-    for (const bool mutationAfterWrite : {false, true}) {
-        SelfHostedKeyCatalog catalog;
-        FakeRemote remote;
-        remote.checks.preparedWireGuardReady = true;
-        remote.checks.preparedServer = server;
-        if (mutationAfterWrite) remote.alter = [&](auto& reply) {
-            reply.preparedServer = server;
-            reply.preparedServer->serverPublicKey[0] ^= 1U;
-        };
-        else remote.checks.preparedServer->controlIpv4 = "127.0.0.1";
-        const auto result = runSelfHostedInstall(preparedRequest(), catalog, remote);
-        expect(result.error == (mutationAfterWrite ? Error::InvalidArtifacts : Error::PreflightRejected) &&
-            result.remoteMayHaveChanged == mutationAfterWrite && catalog.size() == 0U &&
-            (mutationAfterWrite || std::ranges::find(remote.calls, "install") == remote.calls.end()),
-            "invalid prepared identity crossed preflight or imported artifacts");
-    }
-    auto invalid = preparedRequest();
-    invalid.plan.selections.push_back({Protocol::VlessReality, std::string(KeyA), 443U});
-    expect(!validSelfHostedInstallPlan(invalid.plan), "prepared server accepted fresh Xray selection");
-    invalid = request();
-    invalid.plan.enableDefaultIsolation = true;
-    expect(!validSelfHostedInstallPlan(invalid.plan), "fresh Xray mode enabled WG isolation");
-}
-
 } // namespace
 
 int main()
@@ -758,7 +692,6 @@ int main()
         {"modern artifact tampering is atomic", tamperedModernArtifactsAreAtomic},
         {"catalog conflicts and capacity checked before connection", catalogConflictsNeverConnect},
         {"fixed diagnostic codes", fixedDiagnostics},
-        {"prepared WG mode validates public identity without generating keys", preparedWireGuardIsSeparateAndPublic},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

@@ -32,9 +32,13 @@ read_required(
     "src/agent/linux/LinuxAmneziaWireGuardDeviceApi.cpp" device_source)
 foreach(required IN ITEMS
         "UAPI listener started"
-        "safeRootOwnedSocket"
+        "rootOwnedSocketIdentity"
+        "SO_PEERCRED"
+        "findLinuxOwnedTunnelLink"
+        "removeLinuxOwnedTunnelLink"
         "S_ISSOCK"
-        "state.st_uid == 0U"
+        "state.st_uid != 0U"
+        "peer.uid != 0U"
         "SO_SNDTIMEO"
         "SO_RCVTIMEO"
         "renderLinuxAmneziaWireGuardUapiSet"
@@ -148,7 +152,7 @@ endforeach()
 read_required("linux/systemd/devour-vpn-agent.service.in" systemd_unit)
 foreach(required IN ITEMS
         "RuntimeDirectory=amneziawg"
-        "RuntimeDirectoryMode=0755"
+        "RuntimeDirectoryMode=0700"
         "DeviceAllow=/dev/net/tun rw"
         "CapabilityBoundingSet=CAP_NET_ADMIN")
     require_contains("${systemd_unit}" "${required}"

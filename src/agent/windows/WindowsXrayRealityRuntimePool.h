@@ -35,8 +35,16 @@ public:
     [[nodiscard]] bool supportsStandby() const noexcept override;
     [[nodiscard]] VpnInstanceResult start(
         std::string_view candidateId, XrayRealityConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startWireGuard(
+        std::string_view candidateId, WireGuardConfiguration configuration) override;
     [[nodiscard]] VpnInstanceResult startStandby(
         std::string_view candidateId, XrayRealityConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startWireGuardStandby(
+        std::string_view candidateId, WireGuardConfiguration configuration) override;
+    [[nodiscard]] VpnInstanceResult startHysteria2(
+        std::string_view candidateId, Hysteria2Configuration configuration, bool standby) override;
+    [[nodiscard]] VpnInstanceResult startAmneziaWireGuard(
+        std::string_view candidateId, AmneziaWireGuardConfiguration configuration, bool standby) override;
     [[nodiscard]] VpnAdapterResult armStandbyReadiness(
         VpnInstanceHandle handle, const VpnStandbyProbeContext& context) noexcept override;
     [[nodiscard]] VpnAdapterResult promoteStandby(VpnInstanceHandle handle) noexcept override;
@@ -50,9 +58,11 @@ public:
     [[nodiscard]] std::optional<std::string> candidateId(VpnInstanceHandle handle) const noexcept override;
     [[nodiscard]] std::optional<std::uint64_t> interfaceLuid(VpnInstanceHandle handle) const noexcept override;
     [[nodiscard]] VpnAdapterHealth health(VpnInstanceHandle handle) noexcept override;
+    [[nodiscard]] VpnAdapterResult applyRoutingRules(const SplitTunnelPolicy& policy,
+        const std::function<bool()>& publish = {}) noexcept;
 
 private:
-    enum class Role : std::uint8_t { Starting, Standby, Active, Suspended };
+    enum class Role : std::uint8_t { Starting, Standby, Active, Suspended, FailedPromotion };
     struct Instance {
         std::size_t slot;
         VpnInstanceHandle childHandle{InvalidVpnInstanceHandle};
@@ -62,7 +72,7 @@ private:
     };
     [[nodiscard]] bool bound(const Instance& instance) const noexcept;
     [[nodiscard]] VpnInstanceResult startInternal(
-        std::string_view candidateId, XrayRealityConfiguration configuration, bool standby);
+        std::string_view candidateId, WindowsXrayEntry configuration, bool standby);
     [[nodiscard]] VpnAdapterResult stopLocked(VpnInstanceHandle handle) noexcept;
     std::array<std::shared_ptr<WindowsXrayRealityRuntime>, 2U> children_;
     mutable std::mutex mutex_;

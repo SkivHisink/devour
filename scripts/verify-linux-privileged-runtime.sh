@@ -159,9 +159,14 @@ running_agent_sha256=$(sha256sum "/proc/$running_agent_pid/exe" | awk '{print $1
   fail "systemd did not apply NoNewPrivileges"
 [ "$(systemctl show -P DevicePolicy devour-vpn-agent.service)" = "closed" ] ||
   fail "systemd did not apply the closed device policy"
-[ "$(systemctl show -P CapabilityBoundingSet devour-vpn-agent.service)" = \
-    "cap_net_admin" ] ||
-  fail "systemd capability boundary is not exactly CAP_NET_ADMIN"
+for unit in devour-vpn-agent.service devour-network-restore.service; do
+  case "$(systemctl show -P CapabilityBoundingSet "$unit")" in
+    'cap_dac_read_search cap_net_admin'|'cap_net_admin cap_dac_read_search') ;;
+    *) fail "unexpected capability boundary for $unit" ;;
+  esac
+  [ "$(systemctl show -P AmbientCapabilities "$unit")" = "cap_net_admin" ] ||
+    fail "unexpected ambient capability for $unit"
+done
 [ "$(stat -c '%U:%G:%a' /var/lib/devour-vpn)" = "root:root:700" ] ||
   fail "root state directory ownership or mode is wrong"
 

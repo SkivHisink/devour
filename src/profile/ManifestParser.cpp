@@ -1,6 +1,7 @@
 #include "profile/ManifestParser.h"
 
 #include "profile/Encoding.h"
+#include "profile/ServerDescriptionJson.h"
 
 #include <nlohmann/json.hpp>
 
@@ -392,9 +393,10 @@ bool parseCandidate(
                 "config_envelope",
                 "probe_policy",
             },
-            {"display_name", "city"}) ||
+            {"display_name", "city", "description"}) ||
         !readOptionalDisplayText(value, "display_name", candidate.displayName) ||
         !readOptionalDisplayText(value, "city", candidate.city) ||
+        !readServerDescription(value, candidate.description) ||
         !readString(value, "candidate_id", candidate.id) ||
         !isUuid(candidate.id) ||
         !readString(value, "entry_code", candidate.entryCode) ||
@@ -796,6 +798,9 @@ ManifestParseResult ManifestParser::parse(
     ManifestError error = ManifestError::None;
     if (!parseManifest(parsedJson, parsedManifest, error)) {
         return {.error = error};
+    }
+    if (!hasAsciiOutsideServerDescriptions(parsedJson, "candidates")) {
+        return {.error = ManifestError::InvalidShape};
     }
 
     parsedJson.erase("signature");

@@ -19,34 +19,70 @@ TestCase {
         property bool enabled: true
         property bool protocolSupported: true
         property bool reconnectRequired: false
+        property bool nativeTunnel: false
+        property bool applyPending: false
+        property var appliedRevision: 0
         property string error: ""
         property string preset: "all-vpn"
         property var rules: []
         property string finalAction: "proxy"
         property bool journalAvailable: true
+        property bool journalEnabled: false
+        property string journalState: "off"
+        property string journalError: ""
         property var journal: []
         property string lastAction: ""
+        property string lastImport: ""
         function setJournalActive(active) {}
+        function setJournalEnabled(value) { journalEnabled = value; journalState = value ? "recording" : "off" }
         function clearJournal() { lastAction = "clear" }
-        function addRuleForTarget(target, action) { return "" }
+        function addRuleForTarget(target, action) { lastAction = "target:" + target + ":" + action; return "" }
         function setEnabled(value) { enabled = value; return "" }
         function applyPreset(id) { preset = id; return "" }
         function moveRule(from, to) { lastAction = "move:" + from + ":" + to; return "" }
         function removeRule(index) { lastAction = "remove:" + index; return "" }
         function setFinalAction(action) { finalAction = action; return "" }
-        function updateRule(index, action, text) { lastAction = "update:" + index; return "" }
-        function addRule(action, text) { lastAction = "add"; return "" }
-        function importJson(text) { return {error: "", count: 0, skippedRules: 0, skippedValues: 0} }
-        function exportJson() { return "{}" }
+        function updateRule(index, action, text, network) {
+            lastAction = "update:" + index + ":" + action + ":" + text + ":" + network
+            return ""
+        }
+        function addRule(action, text, network) {
+            if (text.indexOf("bad") >= 0) return "invalid:bad"
+            lastAction = "add:" + action + ":" + text + ":" + network
+            return ""
+        }
+        function setRuleEnabled(index, value) {
+            lastAction = "enabled:" + index + ":" + value
+            const next = rules.slice()
+            next[index] = Object.assign({}, next[index], {enabled: value})
+            rules = next
+            return ""
+        }
+        function importJson(text) { lastImport = text; return {error: "", count: 3, skippedRules: 1, skippedValues: 0} }
+        function exportJson() { return "{\"routing\":{\"rules\":[]}}" }
+        function importFromFile(url) { return {error: "", count: 0, skippedRules: 0, skippedValues: 0} }
+        function exportToFile(url) { return "" }
     }
 
-    QtObject { id: fakeController }
+    QtObject {
+        id: fakeController
+        property int nameRulesDnsState: 0
+    }
 
     RoutingRulesPage {
         id: page
         anchors.fill: parent
         applicationController: fakeController
         routingRules: fakeRules
+    }
+
+    Component {
+        id: freshPage
+        RoutingRulesPage {
+            anchors.fill: parent
+            applicationController: fakeController
+            routingRules: fakeRules
+        }
     }
 
     // Hidden: inspected only, so it never takes the routing page's pointer events.
@@ -75,84 +111,479 @@ TestCase {
     function overlaps(a, b) {
         return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
     }
+    function popup(name) {
+        const item = findChild(page, name)
+        verify(item !== null, name)
+        return item
+    }
+    function closePopups() {
+        for (const name of ["routingRuleMenu", "routingRulesImportMenu", "routingRulesExportMenu",
+                            "routingRuleDialog", "routingRulesImportDialog"]) {
+            const item = findChild(page, name)
+            if (item) item.close()
+        }
+        tryVerify(function() {
+            for (const name of ["routingRuleMenu", "routingRuleDialog", "routingRulesImportDialog"])
+                if (findChild(page, name).visible) return false
+            return true
+        })
+    }
+    function defaultRules() {
+        return [
+            {action: "direct", text: "geosite:category-ru, geoip:ru", kinds: ["list", "country"], network: "any", enabled: true},
+            {action: "block", text: "ads.example.com", kinds: ["site"], network: "any", enabled: true}
+        ]
+    }
 
     function init() {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
         fakeRules.lastAction = ""
-        fakeRules.rules = [
-            {action: "direct", text: "geosite:category-ru, geoip:ru"},
-            {action: "block", text: "ads.example.com"}
-        ]
+        fakeRules.lastImport = ""
+        fakeRules.nativeTunnel = false
+        page.search = ""
+        page.actionFilter = "all"
+        page.kindFilter = "all"
+        page.stateFilter = "all"
+        page.filtersOpen = false
+        page.notice = ""
+        page.actionError = ""
+        fakeRules.rules = defaultRules()
         // New delegates are placed on the next layout polish.
         tryVerify(function() {
             const first = findChild(page, "routingRuleRow0")
             const second = findChild(page, "routingRuleRow1")
-            return first !== null && second !== null && second.y >= first.y + first.height
+            if (first === null || second === null) return false
+            // Each card sits in its own slot: compare positions on the page.
+            return second.mapToItem(page, 0, 0).y >= first.mapToItem(page, 0, 0).y + first.height
         })
         waitForRendering(page)
         // Park the pointer away from the rule buttons left by a previous test.
         mouseMove(testCase, testCase.width - 2, testCase.height - 2)
     }
+    function cleanup() {
+        closePopups()
+    }
 
     function test_ruleTextUsesTheCardWidth() {
         const card = row(0)
         const text = part(0, "routingRuleText")
-        verify(text.width >= card.width * 0.6,
+        verify(text.width >= card.width * 0.45,
             "the rule text is squeezed: " + text.width + " of " + card.width)
         compare(text.lineCount, 1)
     }
 
-    function test_ruleButtonsAreAlwaysOutlinedAndClearOfTheText() {
+    function test_protocolNoticeMatchesPlatform() {
+        const notice = findChild(page, "routingRulesProtocolNotice")
+        const wireGuard = findChild(page, "routingRulesWireGuardNotice")
+        const windows = Qt.platform.os === "windows"
+        verify(notice.visible)
+        for (const protocol of ["VLESS", "VMess", "Trojan", "Shadowsocks", "Hysteria 2"])
+            verify(notice.text.indexOf(protocol) >= 0, notice.text)
+        compare(notice.text.indexOf("WireGuard") >= 0, windows)
+        compare(notice.text.indexOf("AmneziaWG") >= 0, windows)
+        // The WireGuard details are folded until asked for.
+        const more = findChild(page, "routingRulesWireGuardMore")
+        compare(more.visible, windows)
+        verify(!wireGuard.visible)
+        if (windows) {
+            mouseClick(more)
+            verify(wireGuard.visible)
+            mouseClick(more)
+            verify(!wireGuard.visible)
+        }
+    }
+
+    function test_ruleControlsAreOutlinedAndClearOfTheText() {
         const card = row(1)
         const text = rectIn(part(1, "routingRuleText"), card)
-        for (const name of ["routingRuleMoveUp", "routingRuleEdit", "routingRuleDelete"]) {
-            const button = part(1, name)
-            verify(!button.hovered)
-            verify(button.background.border.width >= 1, name + " has no outline without hover")
-            verify(!overlaps(text, rectIn(button, card)), name + " overlaps the rule text")
-        }
+        const button = part(1, "routingRuleMenuButton")
+        verify(!button.hovered)
+        verify(button.background.border.width >= 1, "the rule menu button has no outline without hover")
+        verify(!overlaps(text, rectIn(button, card)), "the menu button overlaps the rule text")
+        verify(!overlaps(text, rectIn(part(1, "routingRuleEnabled"), card)), "the switch overlaps the rule text")
     }
 
-    function test_hoverOverButtonLabelHighlightsTheButton() {
+    function test_hoverOverMenuButtonHighlightsIt() {
         const card = row(1)
-        for (const name of ["routingRuleMoveUp", "routingRuleEdit", "routingRuleDelete"]) {
-            const button = part(1, name)
-            // A string copy: a value-type read stays live and follows the hover.
-            const restingBorder = String(button.background.border.color)
-            // Over the label itself, where the owner pointed.
-            mouseMove(button.contentItem, button.contentItem.width / 2, button.contentItem.height / 2)
-            tryCompare(button, "hovered", true)
-            // Let the hover colour animation finish before judging it.
-            wait(Theme.durationFast * 3)
-            verify(button.background.border.width >= 1, name + " has no outline under the pointer")
-            verify(!Qt.colorEqual(button.background.color, card.color),
-                name + " hover is invisible on the card")
-            verify(String(button.background.border.color) !== restingBorder || button.danger,
-                name + " outline does not react to hover")
-            mouseMove(card, 4, 4)
-            tryCompare(button, "hovered", false)
-        }
+        const button = part(1, "routingRuleMenuButton")
+        // A string copy: a value-type read stays live and follows the hover.
+        const restingBorder = String(button.background.border.color)
+        mouseMove(button.contentItem, button.contentItem.width / 2, button.contentItem.height / 2)
+        tryCompare(button, "hovered", true)
+        // Let the hover colour animation finish before judging it.
+        wait(Theme.durationFast * 3)
+        verify(button.background.border.width >= 1, "no outline under the pointer")
+        verify(!Qt.colorEqual(button.background.color, card.color), "hover is invisible on the card")
+        verify(String(button.background.border.color) !== restingBorder, "outline does not react to hover")
+        mouseMove(card, 4, 4)
+        tryCompare(button, "hovered", false)
     }
 
-    function test_phoneWidthKeepsButtonsInsideTheCard() {
+    function test_phoneWidthKeepsControlsInsideTheCard() {
         testCase.width = 360
         try {
+            // Let the narrower layout settle before clicking in it.
+            waitForRendering(page)
+            mouseClick(findChild(page, "routingRulesFiltersButton"))
+            tryVerify(() => page.filtersOpen)
             waitForRendering(page)
             const card = row(1)
-            const names = ["routingRuleMoveUp", "routingRuleEdit", "routingRuleDelete"]
-            const rects = names.map(function(name) { return rectIn(part(1, name), card) })
-            for (let i = 0; i < rects.length; ++i) {
-                verify(rects[i].x >= 0 && rects[i].x + rects[i].width <= card.width,
-                    names[i] + " leaves the card")
-                verify(part(1, names[i]).width >= part(1, names[i]).contentItem.implicitWidth,
-                    names[i] + " is narrower than its label")
-                for (let j = i + 1; j < rects.length; ++j)
-                    verify(!overlaps(rects[i], rects[j]), names[i] + " overlaps " + names[j])
+            for (const name of ["routingRuleEnabled", "routingRuleMenuButton", "routingRuleText"]) {
+                const rect = rectIn(part(1, name), card)
+                verify(rect.x >= 0 && rect.x + rect.width <= card.width + 0.5, name + " leaves the card")
             }
-            verify(part(1, "routingRuleText").width >= card.width * 0.4)
+            verify(part(1, "routingRuleText").width >= card.width * 0.3)
+            // The toolbar and filters stay on the screen.
+            for (const name of ["routingRuleAdd", "routingRulesImport", "routingRulesExport", "routingRulesFiltersButton",
+                                "routingRulesActionFilter", "routingRulesKindFilter", "routingRulesStateFilter"]) {
+                const item = findChild(page, name)
+                const rect = rectIn(item, page)
+                verify(rect.x >= 0 && rect.x + rect.width <= page.width + 0.5, name + " leaves the page")
+            }
         } finally {
+            page.filtersOpen = false
             testCase.width = 636
         }
+    }
+
+    function test_rightClickOpensTheMenuOfThatRule() {
+        const menu = popup("routingRuleMenu")
+        const card = row(1)
+        mouseClick(card, card.width / 2, card.height / 2, Qt.RightButton)
+        tryVerify(() => menu.opened)
+        const title = findChild(menu, "routingRuleMenuTitle").text
+        verify(title.indexOf("2") >= 0 && title.indexOf("ads.example.com") >= 0, title)
+        verify(findChild(menu, "routingRuleMenuUp").enabled)
+        verify(findChild(menu, "routingRuleMenuTop").enabled)
+        verify(!findChild(menu, "routingRuleMenuDown").enabled)
+        mouseClick(findChild(menu, "routingRuleMenuUp"))
+        tryVerify(() => !menu.visible)
+        compare(fakeRules.lastAction, "move:1:0")
+
+        mouseClick(card, card.width / 2, card.height / 2, Qt.RightButton)
+        tryVerify(() => menu.opened)
+        mouseClick(findChild(menu, "routingRuleMenuDelete"))
+        tryVerify(() => !menu.visible)
+        compare(fakeRules.lastAction, "remove:1")
+    }
+
+    function test_menuButtonAndLongPressOpenTheMenu() {
+        const menu = popup("routingRuleMenu")
+        mouseClick(part(0, "routingRuleMenuButton"))
+        tryVerify(() => menu.opened)
+        verify(!findChild(menu, "routingRuleMenuUp").enabled, "the first rule cannot move up")
+        verify(findChild(menu, "routingRuleMenuBottom").enabled)
+        mouseClick(findChild(menu, "routingRuleMenuBottom"))
+        tryVerify(() => !menu.visible)
+        compare(fakeRules.lastAction, "move:0:1")
+
+        // Touch screens: a long press on the card.
+        const card = row(1)
+        mousePress(card, card.width / 2, card.height / 2)
+        tryVerify(() => menu.opened, 3000)
+        mouseRelease(card, card.width / 2, card.height / 2)
+        verify(findChild(menu, "routingRuleMenuTitle").text.indexOf("ads.example.com") >= 0)
+    }
+
+    function test_editOpensADialogWithTheRule() {
+        const menu = popup("routingRuleMenu")
+        const dialog = popup("routingRuleDialog")
+        mouseClick(part(0, "routingRuleMenuButton"))
+        tryVerify(() => menu.opened)
+        mouseClick(findChild(menu, "routingRuleMenuEdit"))
+        tryVerify(() => dialog.opened)
+        verify(dialog.title.indexOf("1") >= 0, dialog.title)
+        const matchers = findChild(dialog, "routingRuleMatchers")
+        compare(matchers.text, "geosite:category-ru, geoip:ru")
+        compare(findChild(dialog, "routingRuleAction").currentIndex, 1)
+        verify(findChild(dialog, "routingRuleScope").text.indexOf("TCP and UDP") >= 0)
+        matchers.text = "example.org"
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "update:0:direct:example.org:any")
+        verify(findChild(page, "routingRulesNotice").text.indexOf("1") >= 0)
+    }
+
+    function test_addRuleKeepsTheDialogOpenOnAnError() {
+        const dialog = popup("routingRuleDialog")
+        mouseClick(findChild(page, "routingRuleAdd"))
+        tryVerify(() => dialog.opened)
+        const matchers = findChild(dialog, "routingRuleMatchers")
+        compare(matchers.text, "")
+        verify(!findChild(dialog, "routingRuleSave").enabled)
+        matchers.text = "bad entry"
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        verify(dialog.visible)
+        verify(findChild(dialog, "routingRuleDialogError").text.indexOf("bad") >= 0)
+        matchers.text = "example.net"
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "add:proxy:example.net:any")
+    }
+
+    function test_networkChoiceAndWireGuardLimits() {
+        if (Qt.platform.os !== "windows") skip("TCP/UDP-only rules are applied on Windows only")
+        const dialog = popup("routingRuleDialog")
+        mouseClick(findChild(page, "routingRuleAdd"))
+        tryVerify(() => dialog.opened)
+        const network = findChild(dialog, "routingRuleNetwork")
+        const hint = findChild(dialog, "routingRuleNetworkHint")
+        verify(network.visible)
+        verify(!hint.visible)
+        findChild(dialog, "routingRuleAction").currentIndex = 1
+        network.currentIndex = 1
+        verify(hint.visible)
+        verify(findChild(dialog, "routingRuleScope").text.indexOf("TCP only") >= 0)
+        // Keep the transport selector for IP blocks and userspace rules.
+        findChild(dialog, "routingRuleAction").currentIndex = 2
+        verify(!hint.visible)
+        findChild(dialog, "routingRuleMatchers").text = "quic.example.com"
+        network.currentIndex = 2
+        const scope = findChild(dialog, "routingRuleScope")
+        verify(scope.text.includes("UDP only"))
+        fakeRules.nativeTunnel = true
+        verify(scope.text.includes("DNS name blocks apply to TCP and UDP"))
+        fakeRules.nativeTunnel = false
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "add:block:quic.example.com:udp")
+
+        // A TCP-only Direct rule while WireGuard is selected: the page says the VPN will not connect.
+        const warning = findChild(page, "routingRulesNetworkWarning")
+        verify(!warning.visible)
+        const rules = defaultRules()
+        rules.push({action: "direct", text: "10.0.0.0/8", kinds: ["address"], network: "tcp", enabled: true})
+        fakeRules.rules = rules
+        verify(!warning.visible, "Xray applies TCP-only Direct rules")
+        fakeRules.nativeTunnel = true
+        verify(warning.visible)
+        verify(warning.text.indexOf("3") >= 0, warning.text)
+        tryVerify(() => findChild(page, "routingRuleRow2") !== null)
+        const badge = part(2, "routingRuleNetworkBadge")
+        verify(badge.visible)
+        compare(badge.text, "TCP only")
+        verify(!part(0, "routingRuleNetworkBadge").visible)
+    }
+
+    function test_switchTurnsARuleOffWithoutDeletingIt() {
+        const toggle = part(1, "routingRuleEnabled")
+        verify(toggle.checked)
+        mouseClick(toggle)
+        compare(fakeRules.lastAction, "enabled:1:false")
+        compare(fakeRules.rules.length, 2)
+        tryVerify(() => findChild(page, "routingRuleRow1") !== null)
+        verify(!part(1, "routingRuleEnabled").checked)
+        verify(part(1, "routingRuleText").font.strikeout)
+        // The menu turns it back on.
+        const menu = popup("routingRuleMenu")
+        mouseClick(part(1, "routingRuleMenuButton"))
+        tryVerify(() => menu.opened)
+        mouseClick(findChild(menu, "routingRuleMenuToggle"))
+        tryVerify(() => !menu.visible)
+        compare(fakeRules.lastAction, "enabled:1:true")
+    }
+
+    function test_searchAndFiltersKeepTheRealNumbers() {
+        const list = findChild(page, "routingRulesList")
+        page.actionFilter = "block"
+        tryCompare(list, "count", 1)
+        tryVerify(() => findChild(page, "routingRuleRow1") !== null && findChild(page, "routingRuleRow1").visible)
+        compare(part(1, "routingRuleNumber").text, "2.")
+        verify(findChild(page, "routingRulesCount").text.indexOf("1 of 2") >= 0)
+        page.actionFilter = "all"
+        page.kindFilter = "country"
+        tryCompare(list, "count", 1)
+        compare(page.shownRules[0].index, 0)
+        page.kindFilter = "all"
+        page.search = "ADS.example"
+        tryCompare(list, "count", 1)
+        compare(page.shownRules[0].index, 1)
+        page.search = "nothing-like-this"
+        tryCompare(list, "count", 0)
+        verify(findChild(page, "routingRulesEmpty").visible)
+        page.search = ""
+        const rules = defaultRules()
+        rules[0].enabled = false
+        fakeRules.rules = rules
+        page.stateFilter = "off"
+        tryCompare(list, "count", 1)
+        compare(page.shownRules[0].index, 0)
+        page.stateFilter = "on"
+        tryCompare(list, "count", 1)
+        compare(page.shownRules[0].index, 1)
+    }
+
+    function test_manyRulesScrollInsideTheList() {
+        const list = findChild(page, "routingRulesList")
+        const rules = []
+        for (let i = 0; i < 64; ++i)
+            rules.push({action: i % 3 === 0 ? "block" : "proxy", text: "site" + i + ".example", kinds: ["site"],
+                        network: "any", enabled: true})
+        fakeRules.rules = rules
+        tryCompare(list, "count", 64)
+        waitForRendering(page)
+        verify(list.contentHeight > list.height * 2, "64 rules fit without scrolling?")
+        const listRect = rectIn(list, page)
+        verify(listRect.y + listRect.height <= page.height + 0.5, "the list grows past the page")
+        // The controls below the list stay on the screen.
+        const finalBox = findChild(page, "routingRulesFinal")
+        verify(rectIn(finalBox, page).y + finalBox.height <= page.height + 0.5, "the final action left the screen")
+        // Only the visible rules are created.
+        verify(findChild(page, "routingRuleRow63") === null || !findChild(page, "routingRuleRow63").visible
+            || list.contentY > 0)
+        list.positionViewAtEnd()
+        tryVerify(() => findChild(page, "routingRuleRow63") !== null)
+        compare(part(63, "routingRuleNumber").text, "64.")
+    }
+
+    function test_freshPageOpensAtTheTop() {
+        // A real window size and the owner's rule count; the header settles after creation.
+        testCase.width = 440
+        testCase.height = 700
+        const opened = createTemporaryObject(freshPage, testCase)
+        verify(opened !== null)
+        try {
+            const list = findChild(opened, "routingRulesList")
+            tryVerify(() => findChild(opened, "routingRuleRow0") !== null)
+            waitForRendering(opened)
+            wait(300)
+            tryVerify(() => Math.abs(list.contentY - list.originY) < 1, 3000, "the page opened scrolled down")
+            const toggle = findChild(opened, "routingRulesToggle")
+            verify(toggle.mapToItem(opened, 0, 0).y >= 0, "the switch is above the visible area")
+        } finally {
+            testCase.width = 636
+            testCase.height = 900
+        }
+    }
+
+    function test_browserDnsNoticeAppearsWithRulesEnabled() {
+        const notice = findChild(page, "routingRulesBrowserDnsNotice")
+        verify(notice !== null)
+        try {
+            verify(notice.visible)
+            verify(notice.text.includes("can bypass name rules"))
+            verify(notice.text.includes("system DNS"))
+            fakeRules.enabled = false
+            verify(!notice.visible)
+        } finally {
+            fakeRules.enabled = true
+        }
+    }
+
+    function test_liveApplyShowsProgressThenApplied() {
+        const state = findChild(page, "routingRulesApplyState")
+        verify(state !== null)
+        try {
+            verify(!state.visible)
+            fakeRules.applyPending = true
+            compare(state.text, "Applying routing rules…")
+            verify(state.visible)
+            fakeRules.applyPending = false
+            fakeRules.appliedRevision = 7
+            compare(state.text, "Applied.")
+            tryVerify(() => !state.visible, 5000, "the applied note stays forever")
+            // An older service still asks for a reconnect instead.
+            fakeRules.reconnectRequired = true
+            fakeRules.applyPending = true
+            verify(!state.visible)
+        } finally {
+            fakeRules.applyPending = false
+            fakeRules.reconnectRequired = false
+        }
+    }
+
+    function test_pausedNameRulesSayWhy() {
+        const state = findChild(page, "routingRulesDnsState")
+        verify(state !== null)
+        try {
+            verify(!state.visible)
+            fakeController.nameRulesDnsState = 1
+            verify(!state.visible, "healthy name rules need no note")
+            fakeController.nameRulesDnsState = 2
+            verify(state.visible)
+            verify(state.text.indexOf("Name rules paused") === 0)
+            fakeController.nameRulesDnsState = 3
+            verify(state.text.indexOf("kill switch") > 0)
+            fakeRules.enabled = false
+            verify(!state.visible, "no note while the rules are off")
+        } finally {
+            fakeController.nameRulesDnsState = 0
+            fakeRules.enabled = true
+        }
+    }
+
+    function test_expandingKeepsTheTopInView() {
+        if (Qt.platform.os !== "windows") skip("The WireGuard details exist on Windows only")
+        const list = findChild(page, "routingRulesList")
+        list.positionViewAtBeginning()
+        waitForRendering(page)
+        const more = findChild(page, "routingRulesWireGuardMore")
+        const notice = findChild(page, "routingRulesWireGuardNotice")
+        mouseClick(more)
+        tryVerify(() => notice.visible)
+        verify(notice.text.includes("Blocked names return NXDOMAIN"))
+        verify(notice.text.includes("the VPN takes priority"))
+        verify(notice.text.includes("IPv6 answers for Direct names use the VPN"))
+        tryVerify(() => Math.abs(list.contentY - list.originY) < 1, 2000, "the page jumped away from the top")
+        verify(rectIn(findChild(page, "routingRulesToggle"), page).y >= 0, "the switch scrolled out of view")
+        mouseClick(more)
+        tryVerify(() => !notice.visible)
+        tryVerify(() => Math.abs(list.contentY - list.originY) < 1)
+    }
+
+    function test_journalIsReachableInASmallWindow() {
+        testCase.width = 440
+        testCase.height = 640
+        const requested = []
+        const handler = function() { requested.push(1) }
+        page.journalRequested.connect(handler)
+        try {
+            waitForRendering(page)
+            for (const name of ["routingRulesJournalRow", "routingRulesFinal", "routingRuleAdd"]) {
+                const item = findChild(page, name)
+                verify(item !== null && item.visible, name)
+                const rect = rectIn(item, page)
+                verify(rect.y >= 0 && rect.y + rect.height <= page.height + 0.5, name + " is off the screen: " + rect.y)
+            }
+            verify(findChild(page, "routingRulesList").height > 0, "the rule list has no room")
+            mouseClick(findChild(page, "routingRulesJournalRow"))
+            compare(requested.length, 1)
+            const action = findChild(page.header, "pageActionButton")
+            verify(action !== null && action.visible, "no journal button in the header")
+            mouseClick(action)
+            compare(requested.length, 2)
+        } finally {
+            page.journalRequested.disconnect(handler)
+            testCase.width = 636
+            testCase.height = 900
+        }
+    }
+
+    function test_importAndExportAreInTheToolbar() {
+        const importMenu = popup("routingRulesImportMenu")
+        mouseClick(findChild(page, "routingRulesImport"))
+        tryVerify(() => importMenu.opened)
+        verify(findChild(importMenu, "routingRulesImportFile") !== null)
+        const dialog = popup("routingRulesImportDialog")
+        mouseClick(findChild(importMenu, "routingRulesImportPaste"))
+        tryVerify(() => dialog.opened)
+        const area = findChild(dialog, "routingRulesJson")
+        verify(!findChild(dialog, "routingRulesImportApply").enabled)
+        area.text = "{\"routing\":{\"rules\":[]}}"
+        mouseClick(findChild(dialog, "routingRulesImportApply"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastImport, "{\"routing\":{\"rules\":[]}}")
+        const notice = findChild(page, "routingRulesNotice")
+        verify(notice.visible)
+        verify(notice.text.indexOf("3") >= 0 && notice.text.indexOf("1") >= 0, notice.text)
+
+        const exportMenu = popup("routingRulesExportMenu")
+        mouseClick(findChild(page, "routingRulesExport"))
+        tryVerify(() => exportMenu.opened)
+        verify(findChild(exportMenu, "routingRulesExportFile") !== null)
+        mouseClick(findChild(exportMenu, "routingRulesExportCopy"))
+        tryVerify(() => !exportMenu.visible)
+        verify(notice.text.indexOf("clipboard") >= 0, notice.text)
     }
 
     function test_journalButtonsAreAlwaysOutlined() {
@@ -166,75 +597,371 @@ TestCase {
         verify(findChild(journalPage, "trafficJournalFilter_all").highlighted)
     }
 
+    function setJournal(enabled, state, error) {
+        fakeRules.journalEnabled = enabled
+        fakeRules.journalState = state
+        fakeRules.journalError = error
+    }
+
+    function test_emptyJournalSaysWhy() {
+        const empty = findChild(journalPage, "trafficJournalEmpty")
+        const note = findChild(journalPage, "trafficJournalStateNote")
+        verify(empty !== null && note !== null)
+        // A child of a hidden page is never visible: show the page while its note is judged.
+        journalPage.visible = true
+        try {
+            setJournal(false, "off", "")
+            compare(journalPage.journalStatus, "off")
+            verify(empty.text.indexOf("Turn the journal on") === 0, empty.text)
+            setJournal(true, "not-connected", "")
+            verify(empty.text.indexOf("Connect the VPN") === 0, empty.text)
+            setJournal(true, "recording", "")
+            verify(empty.text.indexOf("Recording") === 0, empty.text)
+            verify(!note.visible)
+            setJournal(true, "unavailable", "etw-access-denied")
+            verify(empty.text.indexOf("could not start") > 0, empty.text)
+            verify(note.visible)
+            compare(note.text, "Reason: etw-access-denied")
+            // An older service has no state: the switch and the poll error decide.
+            setJournal(true, "", "")
+            compare(journalPage.journalStatus, "recording")
+            setJournal(true, "", "agent-unreachable")
+            compare(journalPage.journalStatus, "not-connected")
+        } finally {
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalRowShowsAppEngineAndRuleForEveryProtocol() {
+        const rows = [
+            {time: "10:00:01", network: "TCP", destination: "93.184.216.34:443", domain: "example.com",
+             target: "example.com", rule: "tunnel", outbound: "proxy", app: "firefox.exe", engine: "wireguard"},
+            {time: "10:00:02", network: "UDP", destination: "192.168.1.10:53", domain: "",
+             target: "192.168.1.10:53", rule: "split", outbound: "direct", app: "svchost.exe", engine: "amneziawg"},
+            {time: "10:00:03", network: "TCP", destination: "1.1.1.1:443", domain: "",
+             target: "1.1.1.1:443", rule: "u2", outbound: "block", app: "", engine: "xray"},
+            {time: "10:00:04", network: "TCP", destination: "8.8.8.8:443", domain: "",
+             target: "8.8.8.8:443", rule: "default", outbound: "proxy", app: "chrome.exe", engine: "hysteria2"}
+        ]
+        try {
+            setJournal(true, "recording", "")
+            fakeRules.journal = rows
+            compare(journalPage.rows.length, 4)
+            const first = journalPage.detailLine(rows[0])
+            for (const part of ["10:00:01", "TCP", "firefox.exe", "93.184.216.34:443", "all traffic via VPN", "WireGuard"])
+                verify(first.indexOf(part) >= 0, part + " missing in: " + first)
+            verify(journalPage.detailLine(rows[1]).indexOf("split tunneling") >= 0)
+            verify(journalPage.detailLine(rows[1]).indexOf("AmneziaWG") >= 0)
+            verify(journalPage.detailLine(rows[2]).indexOf("rule 2") >= 0)
+            verify(journalPage.detailLine(rows[3]).indexOf("no rule") >= 0)
+            verify(journalPage.detailLine(rows[3]).indexOf("Hysteria2") >= 0)
+            journalPage.search = "chrome"
+            compare(journalPage.rows.length, 1)
+            compare(journalPage.rows[0].engine, "hysteria2")
+            journalPage.search = ""
+            journalPage.filter = "direct"
+            compare(journalPage.rows.length, 1)
+            compare(journalPage.rows[0].app, "svchost.exe")
+        } finally {
+            journalPage.search = ""
+            journalPage.filter = "all"
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+        }
+    }
+
+    function test_journalGroupsRepeatedConnections() {
+        const same = {network: "TCP", destination: "87.250.250.242:443", domain: "music.example",
+                      target: "music.example", rule: "u3", outbound: "direct", app: "Music.exe", engine: "wireguard"}
+        const rows = []
+        for (let sequence = 6; sequence >= 2; --sequence)
+            rows.push(Object.assign({sequence: sequence, time: "10:00:0" + sequence}, same))
+        rows.push({sequence: 1, time: "10:00:01", network: "UDP", destination: "1.1.1.1:53", domain: "",
+                   target: "1.1.1.1:53", rule: "final", outbound: "proxy", app: "svchost.exe", engine: "wireguard"})
+        try {
+            setJournal(true, "recording", "")
+            fakeRules.journal = rows
+            verify(journalPage.groupRepeats, "repeats are grouped by default")
+            compare(journalPage.rows.length, 2)
+            compare(journalPage.rows[0].count, 5)
+            compare(journalPage.rows[0].target, "music.example")
+            verify(journalPage.detailLine(journalPage.rows[0]).indexOf("10:00:02–10:00:06") === 0,
+                journalPage.detailLine(journalPage.rows[0]))
+            compare(journalPage.rows[1].count, 1)
+            journalPage.groupRepeats = false
+            compare(journalPage.rows.length, 6)
+            journalPage.groupRepeats = true
+            journalPage.filter = "proxy"
+            compare(journalPage.rows.length, 1)
+            compare(journalPage.rows[0].target, "1.1.1.1:53")
+        } finally {
+            journalPage.filter = "all"
+            journalPage.groupRepeats = true
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+        }
+    }
+
+    // Owner rule 30.11: only neighbours merge, the journal order is kept.
+    // A, B, B, C, A -> A, 2×B, C, A (not 2×B, C, 2×A).
+    function test_journalGroupsOnlyConsecutiveRepeats() {
+        function conn(sequence, target, app, outbound) {
+            return {sequence: sequence, time: "10:00:0" + sequence, network: "TCP", destination: target + ":443",
+                    domain: target, target: target, rule: "tunnel", outbound: outbound, app: app, engine: "wireguard"}
+        }
+        const a = "api.ipify.org", b = "music.example", c = "jira.example"
+        try {
+            setJournal(true, "recording", "")
+            fakeRules.journal = [conn(5, a, "curl.exe", "proxy"), conn(4, b, "Music.exe", "proxy"),
+                                 conn(3, b, "Music.exe", "proxy"), conn(2, c, "chrome.exe", "direct"),
+                                 conn(1, a, "curl.exe", "proxy")]
+            const rows = journalPage.rows
+            compare(rows.length, 4)
+            compare(rows.map(row => row.target).join(","), [a, b, c, a].join(","))
+            compare(rows.map(row => row.count).join(","), "1,2,1,1")
+            compare(rows[0].sequence, 5)
+            compare(rows[3].sequence, 1)
+            verify(journalPage.detailLine(rows[1]).indexOf("10:00:03–10:00:04") === 0, journalPage.detailLine(rows[1]))
+            verify(journalPage.detailLine(rows[0]).indexOf("–") < 0, journalPage.detailLine(rows[0]))
+            // A row hidden by the filter still separates the runs around it.
+            journalPage.filter = "proxy"
+            compare(journalPage.rows.map(row => row.target).join(","), [a, b, a].join(","))
+            compare(journalPage.rows.map(row => row.count).join(","), "1,2,1")
+            journalPage.filter = "all"
+            journalPage.search = "ipify"
+            compare(journalPage.rows.length, 2)
+        } finally {
+            journalPage.search = ""
+            journalPage.filter = "all"
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+        }
+    }
+
+    // A run may hold several apps reaching one address; a click
+    // opens it to show each record with its own time and app.
+    function test_journalRunOpensToShowEachRecordAndApp() {
+        function conn(sequence, target, app) {
+            return {sequence: sequence, time: "10:00:0" + sequence, network: "TCP", destination: "104.26.13.205:443",
+                    domain: target, target: target, rule: "tunnel", outbound: "proxy", app: app, engine: "wireguard"}
+        }
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            fakeRules.journal = [conn(5, "api.ipify.org", "curl.exe"), conn(4, "api.ipify.org", "chrome.exe"),
+                                 conn(3, "api.ipify.org", "curl.exe"), conn(2, "music.example", "Music.exe"),
+                                 conn(1, "api.ipify.org", "")]
+            compare(journalPage.rows.length, 3)
+            compare(journalPage.rows.map(row => row.count).join(","), "3,1,1")
+            const summary = journalPage.detailLine(journalPage.rows[0])
+            verify(summary.indexOf("10:00:03–10:00:05") === 0 && summary.indexOf("curl.exe, chrome.exe") > 0, summary)
+
+            tryVerify(() => findChild(journalPage, "trafficJournalRow2") !== null)
+            const run = findChild(journalPage, "trafficJournalRow0")
+            const members = findChild(run, "trafficJournalRowMembers")
+            verify(findChild(run, "trafficJournalRowExpand").visible)
+            verify(!findChild(findChild(journalPage, "trafficJournalRow1"), "trafficJournalRowExpand").visible)
+            verify(!members.visible)
+
+            mouseClick(run, 40, 10)
+            tryVerify(() => members.visible)
+            const lines = [0, 1, 2].map(index => findChild(run, "trafficJournalRowMember" + index).text)
+            verify(lines[0].indexOf("10:00:05") === 0 && lines[0].indexOf("curl.exe") > 0, lines[0])
+            verify(lines[1].indexOf("10:00:04") === 0 && lines[1].indexOf("chrome.exe") > 0, lines[1])
+            verify(lines[2].indexOf("10:00:03") === 0 && lines[2].indexOf("curl.exe") > 0, lines[2])
+            verify(lines.every(line => line.indexOf("104.26.13.205:443") > 0), lines.join(" / "))
+            compare(findChild(run, "trafficJournalRowMember3"), null)
+            // A single record does not open.
+            mouseClick(findChild(journalPage, "trafficJournalRow1"), 40, 10)
+            verify(!journalPage.isExpanded(journalPage.rows[1]))
+
+            // A new record joining the run keeps it open.
+            const newest = conn(6, "api.ipify.org", "firefox.exe")
+            newest.destination = "104.26.12.205:443"
+            fakeRules.journal = [newest].concat(fakeRules.journal)
+            tryVerify(() => journalPage.rows[0].count === 4)
+            verify(journalPage.isExpanded(journalPage.rows[0]))
+            verify(journalPage.detailLine(journalPage.rows[0]).indexOf("firefox.exe, curl.exe +1") > 0,
+                   journalPage.detailLine(journalPage.rows[0]))
+
+            // Search finds a run by any of its apps.
+            journalPage.search = "chrome"
+            compare(journalPage.rows.length, 1)
+            compare(journalPage.rows[0].count, 4)
+            journalPage.search = "104.26.13.205"
+            compare(journalPage.rows[0].count, 4)
+            journalPage.search = ""
+
+            // A second click closes it.
+            mouseClick(findChild(journalPage, "trafficJournalRow0"), 40, 10)
+            tryVerify(() => !journalPage.isExpanded(journalPage.rows[0]))
+            const currentRun = findChild(journalPage, "trafficJournalRow0")
+            findChild(journalPage, "trafficJournalGroup").forceActiveFocus()
+            keyClick(Qt.Key_Tab)
+            verify(currentRun.activeFocus)
+            keyClick(Qt.Key_Return)
+            verify(journalPage.isExpanded(journalPage.rows[0]))
+            keyClick(Qt.Key_Enter)
+            verify(!journalPage.isExpanded(journalPage.rows[0]))
+            keyClick(Qt.Key_Space)
+            verify(journalPage.isExpanded(journalPage.rows[0]))
+
+            // Literal-address runs show the address on each expanded member too.
+            const address = {target: newest.destination, destination: newest.destination, domain: ""}
+            fakeRules.journal = [Object.assign(conn(8, "", "curl.exe"), address),
+                                 Object.assign(conn(7, "", "chrome.exe"), address)]
+            tryCompare(journalPage, "newJournalRows", 0)
+            compare(journalPage.rows[0].target, address.target)
+            const addressRun = findChild(journalPage, "trafficJournalRow0")
+            mouseClick(addressRun, 40, 10)
+            tryVerify(() => findChild(addressRun, "trafficJournalRowMember1") !== null)
+            for (let index = 0; index < 2; ++index)
+                verify(findChild(addressRun, "trafficJournalRowMember" + index).text.includes(address.destination))
+
+            // A restarted service can reuse sequences after clearing the journal.
+            fakeRules.journal = []
+            compare(journalPage.rows.length, 0)
+            fakeRules.journal = [conn(8, "other.example", "curl.exe"), conn(7, "other.example", "chrome.exe")]
+            compare(journalPage.rows[0].count, 2)
+            verify(!journalPage.isExpanded(journalPage.rows[0]))
+        } finally {
+            journalPage.search = ""
+            journalPage.filter = "all"
+            journalPage.expandedGroups = ({})
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function journalRows(first, last) {
+        const rows = []
+        for (let sequence = last; sequence >= first; --sequence)
+            rows.push({sequence: sequence, time: "10:00:00", network: "TCP", destination: "10.0.0." + sequence + ":443",
+                       domain: "", target: "10.0.0." + sequence + ":443", rule: "final", outbound: "proxy",
+                       app: "", engine: "xray"})
+        return rows
+    }
+
+    function test_journalRowMenuOpensOnRightClickAndNamesTheTarget() {
+        const rows = [
+            {sequence: 2, time: "10:00:02", network: "UDP", destination: "172.30.159.255:137", domain: "",
+             target: "172.30.159.255:137", rule: "final", outbound: "proxy", app: "svchost.exe", engine: "xray"},
+            {sequence: 1, time: "10:00:01", network: "TCP", destination: "93.184.216.34:443", domain: "example.com",
+             target: "example.com", rule: "final", outbound: "proxy", app: "firefox.exe", engine: "xray"}
+        ]
+        const menu = findChild(journalPage, "trafficJournalRowMenu")
+        verify(menu !== null)
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            fakeRules.journal = rows
+            tryVerify(() => findChild(journalPage, "trafficJournalRow1") !== null)
+            const address = findChild(journalPage, "trafficJournalRow0")
+
+            // A left click does not open it.
+            mouseClick(address, 40, address.height / 2)
+            wait(50)
+            verify(!menu.visible)
+
+            mouseClick(address, 40, address.height / 2, Qt.RightButton)
+            tryVerify(() => menu.opened)
+            compare(findChild(menu, "trafficJournalMenuTarget").text, "172.30.159.255")
+            verify(findChild(menu, "trafficJournalMenuScope").text.indexOf("any port, every app") >= 0)
+            mouseClick(findChild(menu, "trafficJournalAction_block"))
+            tryVerify(() => !menu.visible)
+            compare(fakeRules.lastAction, "target:172.30.159.255:137:block")
+            compare(journalPage.actionError, "added")
+            const notice = findChild(journalPage, "trafficJournalActionNotice")
+            verify(notice.visible)
+            verify(notice.text.indexOf("Hysteria 2") >= 0, notice.text)
+            compare(notice.text.indexOf("Hysteria 2 is unsupported") >= 0, Qt.platform.os !== "windows")
+            compare(notice.text.indexOf("WireGuard") >= 0, Qt.platform.os === "windows")
+            compare(notice.text.indexOf("AmneziaWG") >= 0, Qt.platform.os === "windows")
+
+            // Touch screens: a long press opens it too.
+            const site = findChild(journalPage, "trafficJournalRow1")
+            site.pressAndHold()
+            tryVerify(() => menu.opened)
+            compare(findChild(menu, "trafficJournalMenuTarget").text, "example.com")
+            verify(findChild(menu, "trafficJournalMenuScope").text.indexOf("subdomains") >= 0)
+            menu.close()
+            tryVerify(() => !menu.visible)
+        } finally {
+            menu.close()
+            journalPage.actionError = ""
+            fakeRules.lastAction = ""
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalKeepsTheScrollPositionWhileNewRowsArrive() {
+        const list = findChild(journalPage, "trafficJournalList")
+        const showNew = findChild(journalPage, "trafficJournalShowNew")
+        verify(list !== null && showNew !== null)
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            const old = journalRows(1, 60)
+            fakeRules.journal = old
+            compare(journalPage.rows.length, 60)
+
+            // A poll with the same rows does not rebuild the list.
+            const shown = journalPage.shownJournal
+            fakeRules.journal = old.slice()
+            verify(journalPage.shownJournal === shown)
+
+            tryVerify(() => list.contentHeight > list.height + 400)
+            list.contentY = list.originY + 400
+            verify(!list.atYBeginning)
+            const firstVisible = list.indexAt(10, list.contentY + 5)
+            fakeRules.journal = journalRows(61, 70).concat(old)
+            compare(journalPage.rows.length, 60)
+            compare(list.contentY, list.originY + 400)
+            compare(list.indexAt(10, list.contentY + 5), firstVisible)
+            compare(journalPage.newJournalRows, 10)
+            verify(showNew.visible)
+            verify(showNew.text.indexOf("10") >= 0, showNew.text)
+
+            // The button brings the new rows in and returns to the top.
+            mouseClick(showNew)
+            compare(journalPage.rows.length, 70)
+            tryVerify(() => list.atYBeginning)
+            verify(!showNew.visible)
+            compare(journalPage.rows[0].sequence, 70)
+
+            // Search keeps a run if any member matches, including an older app.
+            fakeRules.journal = fakeRules.journal.map(row => Object.assign({}, row, {app: "curl.exe"}))
+            fakeRules.journal = [Object.assign({}, fakeRules.journal[0], {sequence: 71})]
+                .concat(fakeRules.journal)
+            journalPage.search = "curl"
+            tryVerify(() => journalPage.rows.length === 70)
+            list.contentY = list.originY + 400
+            verify(!list.atYBeginning)
+            const newMember = Object.assign({}, fakeRules.journal[0], {sequence: 72, app: "chrome.exe"})
+            fakeRules.journal = [newMember].concat(fakeRules.journal)
+            compare(journalPage.rows[0].count, 2)
+            compare(journalPage.newJournalRows, 1)
+            verify(showNew.visible)
+            mouseClick(showNew)
+            tryVerify(() => list.atYBeginning)
+            compare(journalPage.rows[0].count, 3)
+        } finally {
+            journalPage.search = ""
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
     function test_noCountrySpecificSets() {
         // A general app: no ready-made sets tied to one country.
         for (const id of ["russia-direct", "blocked-only", "all-vpn"])
             verify(findChild(page, "routingPreset_" + id) === null, id + " is still offered")
-        const example = findChild(page, "routingRuleMatchers").placeholderText
+        const example = findChild(popup("routingRuleDialog"), "routingRuleMatchers").placeholderText
         verify(example.indexOf(":ru") < 0 && example.indexOf("-ru") < 0 && example.indexOf(".ru") < 0, example)
-    }
-
-    // Puts the config box near the bottom of a short window, with page left to scroll both ways.
-    function showConfigBox() {
-        testCase.height = 420
-        waitForRendering(page)
-        const view = findChild(page, "routingRulesScroll").contentItem
-        const box = findChild(page, "routingRulesJsonScroll")
-        const boxTop = box.mapToItem(view.contentItem, 0, 0).y
-        view.contentY = Math.max(0, boxTop + box.height - view.height + 40)
-        waitForRendering(page)
-        verify(view.contentY > 0, "the page has nothing to scroll back")
-        verify(view.contentY < view.contentHeight - view.height, "the page has nothing to scroll forward")
-        return {view: view, box: box}
-    }
-
-    function test_wheelOverEmptyConfigBoxScrollsThePage() {
-        try {
-            const parts = showConfigBox()
-            const area = findChild(page, "routingRulesJson")
-            const start = parts.view.contentY
-            // One notch down with the pointer on the box.
-            mouseWheel(parts.box, parts.box.width / 2, 20, 0, -120)
-            tryVerify(function() { return parts.view.contentY > start }, 2000, "the box ate the wheel (down)")
-            const lower = parts.view.contentY
-            mouseWheel(parts.box, parts.box.width / 2, 20, 0, 120)
-            tryVerify(function() { return parts.view.contentY < lower }, 2000, "the box ate the wheel (up)")
-            compare(area.text, "")
-        } finally {
-            testCase.height = 900
-        }
-    }
-
-    function test_wheelOverLongConfigScrollsTheBoxFirst() {
-        const area = findChild(page, "routingRulesJson")
-        try {
-            const lines = []
-            for (let i = 0; i < 80; ++i) lines.push("{\"domain\": [\"line" + i + ".example\"]},")
-            area.text = lines.join("\n")
-            const parts = showConfigBox()
-            const inner = parts.box.contentItem
-            verify(inner.contentHeight > inner.height)
-            const page0 = parts.view.contentY
-            mouseWheel(parts.box, parts.box.width / 2, 20, 0, -120)
-            tryVerify(function() { return inner.contentY > 0 }, 2000, "the long config did not scroll")
-            compare(parts.view.contentY, page0)
-            // At the box's end the page takes the wheel.
-            inner.contentY = inner.contentHeight - inner.height
-            mouseWheel(parts.box, parts.box.width / 2, 20, 0, -120)
-            tryVerify(function() { return parts.view.contentY > page0 }, 2000, "the page did not take over at the box's end")
-        } finally {
-            area.text = ""
-            testCase.height = 900
-        }
-    }
-
-    function test_buttonsActOnTheirOwnRule() {
-        verify(!part(0, "routingRuleMoveUp").enabled)
-        mouseClick(part(1, "routingRuleMoveUp"))
-        compare(fakeRules.lastAction, "move:1:0")
-        mouseClick(part(1, "routingRuleDelete"))
-        compare(fakeRules.lastAction, "remove:1")
-        mouseClick(part(0, "routingRuleEdit"))
-        compare(findChild(page, "routingRuleMatchers").text, "geosite:category-ru, geoip:ru")
     }
 }

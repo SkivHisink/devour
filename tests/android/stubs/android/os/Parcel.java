@@ -28,6 +28,13 @@ public final class Parcel {
         int value = ByteBuffer.wrap(bytes, position, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
         position += 4; return value;
     }
+    public void writeLong(long value) {
+        writeInt((int) value);
+        writeInt((int) (value >>> 32));
+    }
+    public long readLong() {
+        return Integer.toUnsignedLong(readInt()) | ((long) readInt() << 32);
+    }
     public void writeByteArray(byte[] value) {
         if (onWriteByteArrayForContract != null) onWriteByteArrayForContract.accept(value);
         writeInt(value.length);

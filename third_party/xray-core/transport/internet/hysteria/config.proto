@@ -19,4 +19,7 @@ message Config {
   string masq_string = 9;
   map<string, string> masq_string_headers = 10;
   int32 masq_string_status_code = 11;
+
+  bytes devour_leaf_pin_sha256 = 12;
+  bool devour_defer_sni = 13;
 }

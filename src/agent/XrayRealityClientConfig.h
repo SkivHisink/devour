@@ -4,7 +4,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #include "agent/windows/WindowsUserspaceRuntimeSupport.h"
@@ -49,6 +52,16 @@ inline constexpr std::string_view XrayEntryProbeInterval = "30s";
     std::string_view entryProbeUrl = {});
 
 #ifdef _WIN32
+struct WindowsXrayLanRouting {
+    bool allowed{false};
+    std::span<const std::string> onLink;
+};
+
+// The payload for the inherited control pipe contains only the routing object.
+[[nodiscard]] std::vector<std::uint8_t> renderWindowsManagedXrayRoutingJson(
+    const SplitTunnelPolicy& policy, std::string_view routingSnapshotPath,
+    WindowsXrayLanRouting lan = {});
+
 // Agent-private listener and fixed slot identity; never accepts listener,
 // routing or proxy fields from a profile or the app IPC boundary.
 // An admitted inverse policy adds bounded domain/IP selectors. The native
@@ -64,7 +77,34 @@ inline constexpr std::string_view XrayEntryProbeInterval = "30s";
     WindowsUserspaceProxyRenderView proxy,
     const SplitTunnelPolicy* splitTunnel = nullptr,
     std::string_view routingSnapshotPath = {},
-    std::uint64_t physicalOutboundLuid = 0U);
+    std::uint64_t physicalOutboundLuid = 0U,
+    WindowsXrayLanRouting lan = {});
+
+// The Windows TUN and routing policy stay the same. The encrypted outbound
+// uses a resolved, authenticated WireGuard candidate in Xray's userspace stack.
+[[nodiscard]] profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const WireGuardConfiguration& configuration,
+    const WindowsUserspaceSlotIdentity& slot,
+    std::string_view physicalOutboundInterface,
+    WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* splitTunnel,
+    std::string_view routingSnapshotPath,
+    std::uint64_t physicalOutboundLuid,
+    WindowsXrayLanRouting lan = {});
+
+[[nodiscard]] profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const Hysteria2Configuration& configuration, const WindowsUserspaceSlotIdentity& slot,
+    std::string_view physicalOutboundInterface, WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* splitTunnel, std::string_view routingSnapshotPath,
+    std::uint64_t physicalOutboundLuid,
+    WindowsXrayLanRouting lan = {});
+
+[[nodiscard]] profile::SecretBytes renderWindowsManagedXrayRealityClientJson(
+    const AmneziaWireGuardConfiguration& configuration, const WindowsUserspaceSlotIdentity& slot,
+    std::string_view physicalOutboundInterface, WindowsUserspaceProxyRenderView proxy,
+    const SplitTunnelPolicy* splitTunnel, std::string_view routingSnapshotPath,
+    std::uint64_t physicalOutboundLuid,
+    WindowsXrayLanRouting lan = {});
 #endif
 
 } // namespace devour::agent

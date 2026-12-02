@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxAgentIdentity.h"
+#include "agent/linux/LinuxAgentIpcContract.h"
 
 #include <functional>
 #include <iostream>
@@ -21,6 +22,7 @@ void expect(const bool condition, const std::string& message)
 
 class FakeBackend final : public ILinuxAgentIdentityBackend {
 public:
+    std::string expectedName{"app.devour.client.Agent1"};
     LinuxAgentOwnerResult firstOwner{
         .owner = LinuxAgentOwner{":1.42", 0U, 4242U},
         .failure = LinuxAgentIdentityFailure::None};
@@ -37,7 +39,7 @@ public:
 
     LinuxAgentOwnerResult owner(const std::string& name) override
     {
-        expect(name == "app.devour.client.Agent1", "wrong bus name");
+        expect(name == expectedName, "wrong bus name");
         ++owners;
         return owners > 1U && secondOwner ? *secondOwner : firstOwner;
     }
@@ -100,6 +102,27 @@ void ownerFailuresDoNotReachSystemdOrFilesystem()
         expect(!result.peer && result.failure == LinuxAgentIdentityFailure::InvalidOwner && backend.units == 0U,
             "malformed unique owner was accepted");
     }
+}
+
+void recoveryNameRequiresItsOwnSystemdUnit()
+{
+    FakeBackend restore;
+    restore.expectedName = LinuxNetworkRestoreService;
+    restore.systemd.unit->id = "devour-network-restore.service";
+    const auto verified = verifyLinuxAgentIdentity(LinuxNetworkRestoreService, InstalledPath, restore);
+    expect(verified.peer && verified.peer->pid == 4242U && verified.peer->executableSha256 == Digest,
+        "the packaged helper was not pinned");
+
+    FakeBackend crossUnit;
+    crossUnit.expectedName = LinuxNetworkRestoreService;
+    const auto swapped = verifyLinuxAgentIdentity(LinuxNetworkRestoreService, InstalledPath, crossUnit);
+    expect(!swapped.peer && swapped.failure == LinuxAgentIdentityFailure::WrongUnit && crossUnit.hashes == 0U,
+        "the VPN unit was accepted as the restore helper");
+
+    FakeBackend unknown;
+    const auto refused = verifyLinuxAgentIdentity("app.devour.client.Unknown", InstalledPath, unknown);
+    expect(!refused.peer && refused.failure == LinuxAgentIdentityFailure::WrongUnit && unknown.owners == 0U,
+        "an unknown service name reached identity probing");
 }
 
 void systemdFailuresAndWrongUnitRefuseBeforeHashing()
@@ -220,6 +243,7 @@ int main()
         {"owner, unit and installed bytes", acceptedIdentityBindsOwnerUnitAndInstalledBytes},
         {"owner failures", ownerFailuresDoNotReachSystemdOrFilesystem},
         {"systemd and ExecStart refusals", systemdFailuresAndWrongUnitRefuseBeforeHashing},
+        {"restore helper requires its own unit", recoveryNameRequiresItsOwnSystemdUnit},
         {"filesystem refusals", everyFilesystemFailureStaysAnIdentityRefusal},
         {"owner changes during hashing", ownerReplacementWhileHashingIsRefused},
         {"no install-path fallback", installedPathHasNoNormalizationOrFallback},

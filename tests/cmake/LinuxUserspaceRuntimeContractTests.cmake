@@ -41,6 +41,7 @@ foreach(required IN ITEMS
         "SYS_close_range"
         "SYS_pidfd_open"
         "kill(-state.process, SIGTERM)"
+        "DEVOUR_AGENT_OWNS_ROUTING=1"
         "MaximumCapturedLogBytes"
         "makeConfigurationAlias"
         "mkdtemp"
@@ -57,10 +58,10 @@ foreach(required IN ITEMS
         "LinuxUserspaceEndpointTransport::Udp ? \"udp\" : \"tcp\""
         "devour-vpn:u1:endpoint"
         "devour-vpn:u1:fail-closed"
-        "reject comment"
         "optionalJsonStringEquals"
         "validateRuleset"
-        "tableOwned")
+        "replaceLinuxNftGuard"
+        "retireLinuxNftWithKernel")
     require_contains("${nft_source}" "${required}" "nftables token ${required}")
 endforeach()
 require_not_contains("${nft_source}" "std::system" "nft shell execution")
@@ -72,7 +73,7 @@ foreach(required IN ITEMS
         "/proc/self/fd/3"
         ".configurationFileExtension = \".yaml\""
         "connected to server"
-        "TUN listening"
+        "Devour Linux TUN ready"
         "LinuxUserspaceEndpointTransport::Udp")
     require_contains("${hysteria_source}" "${required}" "Hysteria token ${required}")
 endforeach()
@@ -81,14 +82,12 @@ read_required(
     "src/agent/linux/LinuxRouteNetlinkApi.cpp" route_source)
 foreach(required IN ITEMS
         "makeLinuxHysteria2RouteNetworkApi"
-        "HysteriaPolicyRuleKind"
-        "FibRuleDestinationPortMaskAttribute = 29U"
-        "RT_TABLE_COMPAT"
+        "HysteriaTable = 51804U"
+        "DevourRoutingProtocol"
         "FIB_RULE_INVERT"
-        "priority == 9000U"
-        "priority == 9010U"
-        "removeHysteriaPolicyRule"
-        "remaining->empty()")
+        "addHysteriaRule"
+        "observeHysteriaReceipts"
+        "removeRecordedRouting")
     require_contains("${route_source}" "${required}"
         "Hysteria policy-route token ${required}")
 endforeach()
@@ -96,6 +95,18 @@ require_not_contains("${route_source}" "std::system"
     "Hysteria route shell execution")
 require_not_contains("${route_source}" "popen("
     "Hysteria route popen execution")
+string(REGEX MATCH [=[fprintf\([ \t\r\n]*stderr,[ \t\r\n]*"[^"]*%s]=]
+    unstructured_route_diagnostics "${route_source}")
+if(NOT unstructured_route_diagnostics STREQUAL "")
+    message(FATAL_ERROR "Linux route diagnostics contain a free-text field")
+endif()
+
+read_required("src/agent/linux/QtLinuxNetworkRestoreHost.cpp" restore_host_source)
+string(REGEX MATCH [=[qWarning\([ \t\r\n]*"[^"]*%s]=]
+    unstructured_restore_diagnostics "${restore_host_source}")
+if(NOT unstructured_restore_diagnostics STREQUAL "")
+    message(FATAL_ERROR "Linux network restore logs a free-text field")
+endif()
 
 read_required(
     "src/agent/linux/LinuxSealedUserspaceRuntimeJournal.cpp" journal_source)
@@ -110,7 +121,8 @@ endforeach()
 read_required(
     "linux/systemd/devour-vpn-agent.service.in" systemd_unit)
 foreach(required IN ITEMS
-        "KillMode=control-group"
+        "KillMode=mixed"
+        "SendSIGKILL=yes"
         "PrivateDevices=no"
         "DevicePolicy=closed"
         "DeviceAllow=/dev/net/tun rw"
@@ -136,6 +148,8 @@ foreach(required IN ITEMS
         "91c411e8ba1330570db36285eb72829dcab9270550f675f4d9838c02c56f9841"
         "DEVOUR_HYSTERIA_LINUX_ARM64_SHA256"
         "59d455307e061a891b3a7793ba5808a5d87f839b23ba23c76b63e7de12a848d6"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SHA256"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_ARM64_SHA256"
         "DEVOUR_HYSTERIA_DEPENDENCY_PATCH_SHA256"
         "DEVOUR_HYSTERIA_COMPRESS_VERSION")
     require_contains("${pins_source}" "${required}" "pin token ${required}")
@@ -143,14 +157,38 @@ endforeach()
 
 read_required("CMakeLists.txt" cmake_source)
 foreach(required IN ITEMS
-        "RHY2L002"
+        "RHY2L004"
+        "Linux Hysteria requires an RHY2L004 bundle with agent-owned routing"
         "DEVOUR_LINUX_HYSTERIA_CONFIGURED"
         "DEVOUR_LINUX_HYSTERIA_SOURCE_ARCHIVE"
         "DEVOUR_LINUX_HYSTERIA_DEPENDENCY_PATCH"
-        "goOpenPgpLinked"
-        "SEALED_MEMFD_PROC_FD_3"
         "PROGRAMS \"\${DEVOUR_LINUX_HYSTERIA_EXECUTABLE}\"")
     require_contains("${cmake_source}" "${required}" "CMake token ${required}")
+endforeach()
+
+include("${DEVOUR_SOURCE_DIR}/cmake/ProtocolEnginePins.cmake")
+set(routing_patch "packaging/hysteria-linux-routing/linux-agent-owned-routing.patch")
+read_required("${routing_patch}" routing_patch_source)
+file(SHA256 "${DEVOUR_SOURCE_DIR}/${routing_patch}" routing_patch_sha256)
+if(NOT routing_patch_sha256 STREQUAL DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256)
+    message(FATAL_ERROR "Linux Hysteria routing patch differs from its reviewed input")
+endif()
+foreach(required IN ITEMS
+        "runtime.GOOS == \"linux\""
+        "DEVOUR_AGENT_OWNS_ROUTING"
+        "Devour Linux TUN ready"
+        "return common.Close(common.PtrOrNil(t.tunFile))")
+    require_contains("${routing_patch_source}" "${required}" "engine routing overlay token ${required}")
+endforeach()
+read_required("cmake/LinuxEngineReceipts.cmake" receipt_source)
+foreach(required IN ITEMS
+        "AGENT_OWNED_ROUTES_RULES_AND_DNS"
+        "goOpenPgpLinked"
+        "SEALED_MEMFD_PROC_FD_3"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_\${architecture_upper}"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256")
+    require_contains("${receipt_source}" "${required}" "engine receipt token ${required}")
 endforeach()
 
 message(STATUS "Linux userspace Hysteria2 runtime contract verified")

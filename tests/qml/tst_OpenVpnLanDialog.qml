@@ -20,6 +20,8 @@ TestCase {
         property bool openVpnLanProtectionRetained: false
         property string openVpnLanState: "disconnected"
         property string openVpnLanError: "none"
+        property bool openVpnLanProfileCaAndServerEkuOnly: false
+        property bool openVpnLanProfileInspecting: false
         property string openVpnComponentState: "installed"
         property string openVpnLegacyVersion: ""
         property string openVpnUnavailableReason: ""
@@ -37,6 +39,8 @@ TestCase {
         property string receivedFile: ""
         property string receivedRoutes: ""
         property string receivedName: ""
+        property string inspectedFile: ""
+        function inspectOpenVpnLanFile(file) { inspectedFile = file.toString() }
         function refreshOpenVpnLanStatus() { refreshes += 1 }
         function connectOpenVpnLanFile(file, routes, name) {
             connects += 1
@@ -81,6 +85,9 @@ TestCase {
         controller.disconnects = 0
         controller.releases = 0
         controller.refreshes = 0
+        controller.inspectedFile = ""
+        controller.openVpnLanProfileCaAndServerEkuOnly = false
+        controller.openVpnLanProfileInspecting = false
         controller.installs = 0
         foreignComponentReport.installs = 0
         foreignComponentReport.logs = 0
@@ -194,6 +201,31 @@ TestCase {
         compare(controller.receivedName, "")
         verify(findChild(dialog, "openVpnLanCertificateNameHelp").text.includes("optional"))
         verify(findChild(dialog, "openVpnLanCertificateNameHelp").text.includes("always"))
+    }
+
+    function test_selectedCertWithoutExactNameWarnsAndRemainsUsable() {
+        dialog.open()
+        tryCompare(dialog, "opened", true)
+        dialog.selectedFile = "file:///selected/test.ovpn"
+        dialog.routesText = "192.168.50.0/24"
+        compare(controller.inspectedFile, "file:///selected/test.ovpn")
+        const warning = findChild(dialog, "openVpnLanServerIdentityWarning")
+        const connectButton = findChild(dialog, "connectOpenVpnLan")
+        verify(warning !== null)
+        verify(!warning.visible)
+        controller.openVpnLanProfileInspecting = true
+        verify(!connectButton.enabled)
+        controller.openVpnLanProfileCaAndServerEkuOnly = true
+        controller.openVpnLanProfileInspecting = false
+        verify(warning.visible)
+        verify(warning.text.includes("can impersonate"))
+        verify(connectButton.enabled)
+        dialog.serverNameOverride = "server_ABc123"
+        verify(!warning.visible)
+        dialog.serverNameOverride = ""
+        verify(warning.visible)
+        dialog.close()
+        tryCompare(controller, "inspectedFile", "")
     }
 
     function test_openedRefreshIsNotStackedWhileBusyAndCloseStaysAvailable() {

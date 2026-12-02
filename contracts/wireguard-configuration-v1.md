@@ -93,6 +93,9 @@ negotiation. Credentials without members retain the three-field layout above.
 Own native WG uses a separate fifth field and never relaxes the operator
 configuration policy or the server's capability negotiation.
 
+The Xray WireGuard backend also admits the optional authenticated reserved
+bytes documented in [v2](wireguard-configuration-v2.md#xray-wireguard-reserved-bytes).
+
 Version 1 cannot re-resolve an endpoint and must not be issued for a profile
 that depends on DNS rotation. Its literal endpoint remains supported so an
 already-issued credential does not silently change meaning.

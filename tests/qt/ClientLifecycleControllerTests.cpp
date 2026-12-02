@@ -74,6 +74,13 @@ struct ClientLifecycleIdleHarness {
     { c.requestProfileRetry(); }
     static void refreshExits(ClientLifecycleController& c)
     { c.requestExitsRefresh(); }
+    static void publishExits(ClientLifecycleController& c, client::DeviceExits exits)
+    {
+        // Inject the same accepted snapshot/signal without writing shared
+        // account exit cache for later fixtures in this process.
+        c.exits_ = std::move(exits);
+        emit c.changed();
+    }
     static void retryCachedProfile(ClientLifecycleController& c)
     { c.cachedProfileRetryTimer_.stop(); c.requestCachedProfileRetry(); }
     static void publishProfile(ClientLifecycleController& c, ClientLifecycleSnapshot snapshot)
@@ -113,6 +120,7 @@ struct RuntimeObservation {
 
 struct VpnObservation {
     int connectCalls{0};
+    int disconnectCalls{0};
     std::string candidateId;
     bool protectionEnabled{false};
     bool failConnect{false};
@@ -348,6 +356,7 @@ public:
 
     void disconnect() override
     {
+        ++observation_->disconnectCalls;
     }
 
     [[nodiscard]] devour::failover::HealthSnapshot
@@ -871,6 +880,7 @@ void waitUntilCondition(
 
 struct ProfileRefreshObservation {
     std::atomic<int> profileCalls{0};
+    std::atomic<std::int64_t> firstProfileStartMilliseconds{0};
     std::atomic<int> catalogCalls{0};
     std::atomic<bool> attemptGuardObserved{false};
     std::atomic<bool> ranOutsideMainThread{false};
@@ -968,12 +978,14 @@ public:
     {
         observation_->ranOutsideMainThread.store(
             QThread::currentThread() != mainThread_);
-        const int call = observation_->profileCalls.fetch_add(1);
+        int call;
         {
             const std::scoped_lock lock(observation_->mutex);
             const auto now = std::chrono::duration_cast<
                 std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
+            if (observation_->profileCalls.load() == 0) observation_->firstProfileStartMilliseconds.store(now);
+            call = observation_->profileCalls.fetch_add(1);
             observation_->attemptGuardObserved.store(
                 observation_->persisted.loaded() &&
                 observation_->persisted.state.nextAttemptUnixMilliseconds > now);
@@ -1079,19 +1091,24 @@ void profileRefreshRespectsPersistedRetryAndPreservesBindingOnFailure()
         }, profileTestSchedule());
     controller.start();
     waitUntilFinished(controller);
-    expect(observation->profileCalls.load() == 0,
+    const auto dueMilliseconds = due.time_since_epoch().count();
+    const auto respectedDeadline = [&] {
+        return observation->profileCalls.load() == 0 ||
+            observation->firstProfileStartMilliseconds.load() >= dueMilliseconds;
+    };
+    expect(respectedDeadline(),
         "overdue signed refresh ignored persisted retry deadline");
     waitUntilCondition([&] { return !controller.catalogBusy(); },
         "persisted profile retry state did not finish loading");
     controller.setWindowVisible(false);
     controller.setWindowVisible(true);
-    expect(observation->profileCalls.load() == 0,
+    expect(respectedDeadline(),
         "foreground restoration bypassed persisted profile retry floor");
     waitUntilCondition([&] {
         return controller.error() == QStringLiteral("transport_failure");
     }, "profile refresh failure was not surfaced");
     const auto failedAt = std::chrono::steady_clock::now();
-    expect(std::chrono::system_clock::now() >= due,
+    expect(observation->firstProfileStartMilliseconds.load() >= dueMilliseconds,
         "profile refresh ran before the persisted retry deadline");
     expect(controller.profileReady() &&
         controller.connectionProfile()->manifestVersion == 1U,
@@ -2798,10 +2815,10 @@ void applicationWaitsForUsableNetworkScope()
     networkObservation->events.suspended = true;
     controller.processNetworkChangeForTesting();
     expect(
-        controller.connectionState() == QStringLiteral("Disconnected") &&
-            controller.connectionRequestedForTesting() && !vpnObservation->protectionEnabled &&
+        controller.connectionState() == QStringLiteral("OfflineProtected") &&
+            controller.connectionRequestedForTesting() && vpnObservation->protectionEnabled &&
             vpnObservation->connectCalls == 1,
-        "suspend retained a stale route, installed a Normal block or lost reconnect intent");
+        "suspend retained a stale route or lost protected reconnect intent");
 
     networkObservation->events.resumed = true;
     controller.processNetworkChangeForTesting();
@@ -2826,19 +2843,62 @@ void applicationWaitsForUsableNetworkScope()
     networkObservation->healthy = false;
     controller.processNetworkChangeForTesting();
     expect(
-        controller.connectionState() == QStringLiteral("Disconnected") &&
-            !vpnObservation->protectionEnabled,
-        "unhealthy monitor retained a stale path or blocked internet");
+        controller.connectionState() == QStringLiteral("OfflineProtected") &&
+            controller.connectionRequestedForTesting() && vpnObservation->protectionEnabled,
+        "unhealthy monitor retained a stale path or lost protected recovery");
     networkObservation->healthy = true;
     networkObservation->events.networkChanged = true;
     controller.processNetworkChangeForTesting();
     expect(vpnObservation->connectCalls == 3 && !controller.online() &&
             controller.connectionRequestedForTesting() && vpnObservation->protectionEnabled,
         "recovered monitor did not reconnect the original request before fresh health" + observationDetail());
+    const auto disconnectsBeforeFlap = vpnObservation->disconnectCalls;
+    networkObservation->healthy = false;
+    controller.processNetworkChangeForTesting();
+    expect(vpnObservation->disconnectCalls == disconnectsBeforeFlap,
+        "monitor loss tore down a connecting tunnel");
     controller.pollHealthForTesting();
     expect(controller.online() && controller.connectionRequestedForTesting() &&
             vpnObservation->protectionEnabled && vpnObservation->connectCalls == 3,
         "fresh health did not complete automatic monitor recovery" + observationDetail());
+    for (int tick = 0; tick < 12; ++tick) {
+        networkObservation->healthy = (tick % 2) != 0;
+        networkObservation->events.networkChanged = networkObservation->healthy;
+        controller.processNetworkChangeForTesting();
+        controller.pollHealthForTesting();
+    }
+    expect(controller.online() && vpnObservation->connectCalls == 3 &&
+            vpnObservation->disconnectCalls == disconnectsBeforeFlap,
+        "monitor flapping restarted a verified tunnel within the recovery backoff");
+
+    networkObservation->leaseStatus = devour::failover::FailoverControllerLeaseStatus::Contended;
+    controller.processNetworkChangeForTesting();
+    expect(controller.online() && vpnObservation->disconnectCalls == disconnectsBeforeFlap,
+        "a busy controller lease restarted the same recovery episode");
+    networkObservation->leaseStatus = devour::failover::FailoverControllerLeaseStatus::Acquired;
+    networkObservation->healthy = true;
+    controller.processNetworkChangeForTesting();
+    const auto stableAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(3100);
+    waitUntilCondition([&] { return std::chrono::steady_clock::now() >= stableAt; },
+        "network monitor fixture did not span its healthy rearm interval", 4500);
+    controller.processNetworkChangeForTesting();
+
+    networkObservation->healthy = false;
+    const auto outageStarted = std::chrono::steady_clock::now();
+    controller.processNetworkChangeForTesting();
+    expect(vpnObservation->connectCalls == 3 && vpnObservation->disconnectCalls == disconnectsBeforeFlap + 1,
+        "a new monitor outage bypassed the native reconnect backoff");
+    waitUntilCondition([&] { return controller.online() && vpnObservation->connectCalls == 4; },
+        "persistent monitor outage prevented the bounded native recovery attempt", 5500);
+    expect(std::chrono::steady_clock::now() - outageStarted >= std::chrono::milliseconds(2900),
+        "recovery happened before the three-second backoff");
+    for (int tick = 0; tick < 12; ++tick) {
+        controller.processNetworkChangeForTesting();
+        controller.pollHealthForTesting();
+    }
+    expect(controller.online() && controller.connectionRequestedForTesting() &&
+            vpnObservation->connectCalls == 4 && vpnObservation->disconnectCalls == disconnectsBeforeFlap + 1,
+        "an always-unhealthy monitor repeatedly tore down the recovered tunnel");
 }
 
 void applicationWaitsForControllerLease()
@@ -5419,6 +5479,7 @@ struct ApplicationRefreshObservation {
     // Runs once, on the agent worker thread, inside the next disconnect.
     std::function<void()> onDisconnect;
     bool rejectReplacement{false};
+    bool permitInPlaceRefresh{false};
     int persistenceCreations{0};
 };
 
@@ -5586,7 +5647,8 @@ private:
     devour::client::ClientApiRequestControl localNetworkControl_;
 };
 
-class ApplicationRefreshAgent final : public devour::failover::IVpnAgent {
+class ApplicationRefreshAgent final : public devour::failover::IVpnAgent,
+    public devour::agent::ILocalAgentSessionControl {
 public:
     ApplicationRefreshAgent(
         const std::uint64_t version,
@@ -5643,6 +5705,16 @@ public:
     [[nodiscard]] devour::failover::HealthSnapshot health() override
     {
         return devour::failover::HealthSnapshot::online();
+    }
+
+    void cancelPendingConnect() noexcept override {}
+    bool adoptServiceSession(const devour::agent::LocalAgentSessionResult&,
+        const std::vector<devour::failover::Candidate>&) override { return false; }
+    bool advanceProfile(const devour::agent::LocalAgentVpnProfileBinding& binding) noexcept override
+    {
+        if (!observation_->permitInPlaceRefresh) return false;
+        version_ = binding.manifestVersion;
+        return true;
     }
 
 private:
@@ -5736,8 +5808,8 @@ public:
     { ++observation_->deactivations; return {.state = EnrollmentState::Unenrolled}; }
     ClientLifecycleSnapshot importProfile(const std::string&) override
     { ++observation_->imports; return applicationRefreshProfile(100U); }
-    std::optional<devour::client::DeviceExits> selectExit(const std::string&) override
-    { ++observation_->exits; return std::nullopt; }
+    devour::client::ClientApiResult<devour::client::DeviceExits> selectExit(const std::string&) override
+    { ++observation_->exits; return {.error = devour::client::ClientApiError::CapabilityUnavailable}; }
 private:
     std::shared_ptr<LocalSourceLifecycleObservation> observation_;
 };
@@ -6207,8 +6279,8 @@ void applicationRebindsConnectedProfileWithProtectionIntent()
                    std::vector<std::uint64_t>{42U, 43U},
            "connected refresh lost protection or connection intent");
     expect(observation->events == std::vector<std::string>{
-               "connect:42", "disconnect:42", "disable_guard", "connect:43"},
-           "replacement reused old session or connected without retiring it");
+               "connect:42", "disconnect:42", "connect:43"},
+           "replacement reused the old session or released the guard");
     expect(observation->persistenceCreations == 1,
            "connected replacement created a competing controller lease");
 }
@@ -6351,11 +6423,100 @@ void serviceDisconnectRetriesBusyWithoutCreatingAnotherSession()
         !controller.canDisconnect(), "CLI Stop did not retry two busy replies and confirm cleanup");
 }
 
+struct ExitCancellationObservation {
+    std::atomic<int> posts{0};
+    std::atomic<bool> returnedLateSelection{false};
+};
+
+class ExitCancellationRuntime final : public IClientLifecycleRuntime {
+public:
+    explicit ExitCancellationRuntime(std::shared_ptr<ExitCancellationObservation> observation)
+        : observation_(std::move(observation)) {}
+
+    ClientLifecycleSnapshot bootstrap() override { return applicationRefreshProfile(42U); }
+    bool exitsRefreshEnabled() const noexcept override { return true; }
+    std::optional<devour::client::DeviceExits> refreshExits() override
+    {
+        return devour::client::DeviceExits{.available = true, .current = "pol",
+            .options = {{.code = "pol"}, {.code = "ams"}}};
+    }
+    void setOperationRequestControl(const devour::client::ClientApiRequestControl& control) override
+    {
+        control_ = control;
+    }
+    devour::client::ClientApiResult<devour::client::DeviceExits> selectExit(const std::string& code) override
+    {
+        ++observation_->posts;
+        const auto retry = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!control_.stopToken.stop_requested() && std::chrono::steady_clock::now() < retry)
+            QThread::msleep(2);
+        if (!control_.stopToken.stop_requested()) ++observation_->posts;
+        // Model a success already on its way to the UI when Stop arrives.
+        auto selection = refreshExits();
+        selection->current = code;
+        observation_->returnedLateSelection = true;
+        return {.value = std::move(selection)};
+    }
+
+private:
+    std::shared_ptr<ExitCancellationObservation> observation_;
+    devour::client::ClientApiRequestControl control_;
+};
+
+void explicitConnectionActionsCancelExitSwitch()
+{
+    for (const auto action : {QStringLiteral("Stop"), QStringLiteral("Cancel"), QStringLiteral("Disconnect")}) {
+        const auto observation = std::make_shared<ExitCancellationObservation>();
+        ApplicationController controller([observation] {
+            return std::make_unique<ExitCancellationRuntime>(observation);
+        });
+        if (action == QStringLiteral("Disconnect")) {
+            const auto service = std::make_shared<ServiceSessionObservation>();
+            controller.setSessionControlClientFactory([service] {
+                return std::make_unique<ExistingServiceSessionClient>(service);
+            });
+        }
+        controller.startClientLifecycle();
+        waitUntilCondition([&] { return controller.exits().value(QStringLiteral("available")).toBool(); },
+            "initial exit list was not published");
+        int changes = 0;
+        QObject::connect(&controller, &ApplicationController::clientLifecycleChanged, &controller, [&] { ++changes; });
+        controller.selectExit(QStringLiteral("ams"));
+        expect(changes > 0 && controller.exits().value(QStringLiteral("pendingCode")).toString() == QStringLiteral("ams") &&
+            controller.exits().value(QStringLiteral("busy")).toBool(), "shared exit switch state lost the new page's pending target");
+        waitUntilCondition([&] { return observation->posts == 1; }, "exit switch never posted");
+        const auto beforeStop = changes;
+        if (action == QStringLiteral("Stop")) controller.stop();
+        else if (action == QStringLiteral("Cancel")) controller.cancelConnection();
+        else expect(controller.disconnectServiceAndConfirm(), "fixture Disconnect was not service-confirmed");
+        expect(changes > beforeStop && controller.exits().value(QStringLiteral("pendingCode")).toString().isEmpty() &&
+            !controller.exits().value(QStringLiteral("busy")).toBool(), "cancellation left an active pending row");
+        waitUntilCondition([&] { return observation->returnedLateSelection.load(); }, "switch worker ignored cancellation");
+        QEventLoop settle;
+        QTimer::singleShot(50, &settle, &QEventLoop::quit);
+        settle.exec();
+        expect(observation->posts == 1 && controller.exits().value(QStringLiteral("current")).toString() == QStringLiteral("pol"),
+            "explicit connection action allowed another POST or a late selection");
+    }
+}
+
 struct StopConfirmationObservation {
     std::atomic<int> disconnects{0}, releases{0}, statuses{0}, protectionReads{0}, connects{0}, typedReleases{0}, localHealthReads{0};
     bool cleanupFails{false};
     bool disconnectReplyLost{false};
     bool typedReleaseFails{false};
+    bool ownerReleaseCleanupPending{false};
+    devour::agent::protection::ProtectionError ownerReleaseError{
+        devour::agent::protection::ProtectionError::CleanupRequired};
+    std::atomic<devour::agent::OwnerStopCleanup> ownerStopCleanup{devour::agent::OwnerStopCleanup::None};
+    std::atomic<bool> stopTrafficReleaseProven{true};
+    bool holdOwnerStopReply{false};
+    std::atomic<bool> releaseHeldStopReply{false};
+    std::atomic<bool> holdDiscoveryReply{false}, discoveryReplyEntered{false};
+    std::atomic<bool> heldStopPublished{false};
+    bool holdStopBeforePublication{false};
+    bool delayStopConfirmation{false};
+    std::chrono::steady_clock::time_point stopConfirmationReady{};
     int invalidReleaseProof{-1};
     devour::agent::LocalAgentSessionResult session{
         .state = devour::agent::LocalAgentConnectionState::Connected,
@@ -6383,7 +6544,17 @@ public:
     devour::agent::LocalAgentCapabilities capabilities() override { return {.available = true}; }
     devour::agent::LocalAgentResult stageProfile(devour::agent::StageProfileRequest) override { return {}; }
     devour::agent::LocalAgentSessionResult sessionStatus() override
-    { ++value_->statuses; return value_->session; }
+    {
+        ++value_->statuses;
+        const auto session = value_->session;
+        if (value_->holdDiscoveryReply) {
+            value_->discoveryReplyEntered = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (value_->holdDiscoveryReply && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return session;
+    }
     devour::agent::LocalAgentSessionResult disconnectSession(std::string) override
     {
         ++value_->disconnects;
@@ -6406,7 +6577,27 @@ public:
             .state = devour::agent::LocalAgentConnectionState::Disconnected};
     }
     devour::agent::ProtectionSnapshot protectionStatus() override
-    { ++value_->protectionReads; return value_->protection; }
+    {
+        ++value_->protectionReads;
+        auto snapshot = value_->protection;
+        using namespace devour::agent::protection;
+        if (value_->delayStopConfirmation && value_->stopConfirmationReady != std::chrono::steady_clock::time_point{}) {
+            const bool settled = std::chrono::steady_clock::now() >= value_->stopConfirmationReady;
+            snapshot.phase = settled ? ProtectionPhase::IdleOpen : ProtectionPhase::RecoveryProtected;
+            snapshot.error = settled ? ProtectionError::None : ProtectionError::DurableWriteRequired;
+            snapshot.ownerStopCleanup = settled ? devour::agent::OwnerStopCleanup::None : devour::agent::OwnerStopCleanup::Retrying;
+            return snapshot;
+        }
+        if (snapshot.lastOwnerStop == snapshot.generation && !value_->stopTrafficReleaseProven) {
+            if (snapshot.mode == ProtectionMode::NoBlocking)
+                snapshot.observed = devour::agent::ProtectionObservation::Unknown;
+            else
+                snapshot.phase = ProtectionPhase::RecoveryProtected;
+        }
+        if (snapshot.lastOwnerStop == snapshot.generation && snapshot.phase == ProtectionPhase::IdleOpen)
+            snapshot.ownerStopCleanup = value_->ownerStopCleanup;
+        return snapshot;
+    }
     devour::agent::ProtectionSnapshot mutateProtection(devour::agent::ProtectionOperation operation,
         devour::agent::ProtectionMutation mutation, std::string) override
     {
@@ -6416,12 +6607,59 @@ public:
         expect(operation == ProtectionOperation::Release && mutation.expected == value_->protection.generation,
             "Stop did not use a fresh generation for typed Release");
         auto released = value_->protection;
+        if (value_->holdStopBeforePublication) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (!value_->releaseHeldStopReply && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (value_->ownerReleaseCleanupPending) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            ++released.generation.value;
+            released.lastOwnerStop = released.generation;
+            released.phase = ProtectionPhase::RecoveryProtected;
+            released.observed = ProtectionObservation::Open;
+            released.error = value_->ownerReleaseError;
+            value_->protection = released;
+            // The serial lane proves routes and DNS released before its first
+            // status poll, while the journal still has cleanup debt.
+            value_->protection.phase = ProtectionPhase::IdleOpen;
+            value_->session = {.error = LocalAgentError::Rejected,
+                .sessionError = LocalAgentSessionError::CleanupFailure,
+                .adapterErrorCode = "cleanup_required", .state = LocalAgentConnectionState::CleanupRequired};
+            return released;
+        }
         if (value_->typedReleaseFails) { released.error = ProtectionError::CleanupRequired; return released; }
         ++released.generation.value;
         released.phase = ProtectionPhase::IdleOpen;
         released.observed = ProtectionObservation::Open;
         released.error = ProtectionError::None;
         released.lanRestoreRequired = false;
+        if (value_->holdStopBeforePublication) {
+            released.lastOwnerStop = released.generation;
+            value_->protection = released;
+            value_->session = {};
+            value_->heldStopPublished = true;
+            return released;
+        }
+        if (value_->delayStopConfirmation) {
+            value_->stopConfirmationReady = std::chrono::steady_clock::now() + std::chrono::milliseconds(550);
+            released.lastOwnerStop = released.generation;
+            value_->protection = released;
+            value_->session = {};
+            released.phase = ProtectionPhase::RecoveryProtected;
+            released.error = ProtectionError::DurableWriteRequired;
+            released.lastOwnerStop.reset(); // The legacy mutation reply omits the watermark.
+            return released;
+        }
+        if (value_->holdOwnerStopReply) {
+            released.lastOwnerStop = released.generation;
+            value_->protection = released;
+            value_->session = {};
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+            while (!value_->releaseHeldStopReply && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return {}; // The accepted service mutation lost its reply.
+        }
         switch (value_->invalidReleaseProof) {
         case 0: released.phase = ProtectionPhase::DisconnectedProtected; released.observed = ProtectionObservation::Protected; break;
         case 1: released.available = false; break;
@@ -6839,6 +7077,247 @@ void failedServiceStopHasABoundedRetryBudgetAndExplicitRecovery()
     controller->shutdownForTesting();
 }
 
+#ifdef _WIN32
+void desktopStopThenQuitFencesStaleConnectedDiscovery()
+{
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create desktop Stop settings");
+    const auto settings = temporary.filePath(QStringLiteral("desktop.ini"));
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    const auto factory = [service] { return std::make_unique<StopConfirmationClient>(service); };
+    {
+        QSettings retained(settings, QSettings::IniFormat);
+        retained.setValue(QStringLiteral("runtime/desktopConnectionIntent"), QVariantMap{
+            {QStringLiteral("profile"), QString::fromStdString(service->session.selection->profileId)},
+            {QStringLiteral("device"), QString::fromStdString(service->session.selection->deviceId)}});
+        retained.sync();
+    }
+    const auto make = [&] {
+        auto controller = applicationWithStopConfirmation(service);
+        controller->enableDesktopConnectionIntent(settings);
+        return controller;
+    };
+    bool intentRevokedWhileStopping = false;
+    {
+        auto controller = make();
+        service->holdDiscoveryReply = true;
+        service->holdStopBeforePublication = true;
+        QTimer stopThenQuit;
+        stopThenQuit.setInterval(10);
+        QObject::connect(&stopThenQuit, &QTimer::timeout, [&] {
+            if (!service->discoveryReplyEntered) return;
+            stopThenQuit.stop();
+            controller->stop();
+            controller->quitDevour();
+            service->holdDiscoveryReply = false;
+        });
+        stopThenQuit.start();
+        controller->setSessionControlClientFactory(factory);
+        controller->startClientLifecycle();
+        waitUntilCondition([&] { return !stopThenQuit.isActive() && service->typedReleases == 1; },
+            "Stop and Quit did not dispatch the independent owner release");
+        intentRevokedWhileStopping = controller->stopping() && !controller->connectionRequestedForTesting() &&
+            !QSettings(settings, QSettings::IniFormat).contains(QStringLiteral("runtime/desktopConnectionIntent"));
+    }
+    service->releaseHeldStopReply = true;
+    waitUntilCondition([&] { return service->heldStopPublished.load(); },
+        "owner release did not finish after the old GUI exited");
+    auto controller = make();
+    controller->setSessionControlClientFactory(factory);
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->canStart() && controller->homeActionError().isEmpty(); },
+        "relaunched GUI did not settle to Ready", 7000);
+    expect(intentRevokedWhileStopping && !controller->connectionRequestedForTesting() &&
+        service->typedReleases == 1 && service->connects == 0,
+        "stale Connected discovery rewrote the revoked desktop intent before Quit");
+}
+
+void desktopStopWithDelayedConfirmationNeverProjectsAnError()
+{
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create desktop Stop settings");
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    auto controller = applicationWithStopConfirmation(service);
+    controller->enableDesktopConnectionIntent(temporary.filePath(QStringLiteral("desktop.ini")));
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->online(); }, "desktop Stop did not adopt its session");
+    service->delayStopConfirmation = true;
+    bool sawStopping = false;
+    bool sawError = false;
+    const auto observeHome = [&] {
+        sawStopping |= controller->stopping();
+        sawError |= !controller->homeActionError().isEmpty() || !controller->serviceDisconnectError().isEmpty();
+    };
+    QObject::connect(controller.get(), &ApplicationController::connectionChanged, observeHome);
+    QObject::connect(controller.get(), &ApplicationController::homeActionErrorChanged, observeHome);
+    controller->stop();
+    waitUntilCondition([&] { return !controller->stopping() && controller->canStart(); },
+        "desktop Stop did not settle to Ready", 7000);
+    expect(sawStopping && !sawError && service->typedReleases == 1 && service->connects == 0,
+        "a successful Stop showed a cleanup error between Stopping and Ready");
+    controller->shutdownForTesting();
+}
+
+void verifyDesktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart(
+    const devour::agent::protection::ProtectionError cleanupError)
+{
+    using namespace devour::agent;
+    using namespace devour::agent::protection;
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create the desktop Stop settings fixture");
+    const auto settings = temporary.filePath(QStringLiteral("desktop.ini"));
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    service->ownerReleaseError = cleanupError;
+    if (cleanupError == ProtectionError::DurableWriteRequired)
+        service->protection.mode = ProtectionMode::NoBlocking;
+    const auto make = [&] {
+        auto controller = applicationWithStopConfirmation(service);
+        controller->enableDesktopConnectionIntent(settings);
+        controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+        controller->startClientLifecycle();
+        return controller;
+    };
+    {
+        auto controller = make();
+        waitUntilCondition([&] { return controller->online(); }, "desktop Stop did not adopt its service session");
+        service->ownerReleaseCleanupPending = true;
+        service->stopTrafficReleaseProven = false;
+        bool quitReturnedWhileStopping = false;
+        QTimer::singleShot(10, controller.get(), [&] {
+            const bool wasStopping = controller->stopping();
+            controller->quitDevour();
+            quitReturnedWhileStopping = wasStopping && controller->stopping();
+        });
+        controller->stop();
+        waitUntilCondition([&] { return !controller->stopping(); }, "owner Stop did not return its pending receipt");
+        expect(!controller->serviceStopCleanupPending() && !controller->offlineProtected() &&
+            controller->connectionState() == QStringLiteral("StopUnconfirmed"),
+            "an owner Stop watermark was mistaken for proof of traffic release");
+        if (service->protection.mode == ProtectionMode::NoBlocking) {
+            // Let the read-only poll receive IdleOpen/Unknown with real debt.
+            const auto reads = service->protectionReads.load();
+            QEventLoop unverified;
+            QTimer::singleShot(3000, &unverified, &QEventLoop::quit);
+            unverified.exec(QEventLoop::ExcludeUserInputEvents);
+            expect(service->protectionReads > reads && !controller->serviceStopCleanupPending() &&
+                    controller->connectionState() == QStringLiteral("StopUnconfirmed"),
+                "IdleOpen without observed Open was treated as confirmed Stop cleanup");
+        }
+        service->stopTrafficReleaseProven = true;
+        QEventLoop quiet;
+        QTimer::singleShot(10500, &quiet, &QEventLoop::quit);
+        quiet.exec(QEventLoop::ExcludeUserInputEvents);
+        expect(service->typedReleases == 1,
+            "the desktop Stop budget was reset and resent Release " + std::to_string(service->typedReleases.load()) + " times");
+        expect(quitReturnedWhileStopping, "Quit did not return while the desktop Stop was pending");
+        expect(controller->serviceStopCleanupPending() && !controller->stopping() && !controller->online() &&
+                !controller->connectionRequestedForTesting() &&
+                !controller->canStart() && !controller->canDisconnect() &&
+                controller->connectionState() == QStringLiteral("StoppedWithCleanupPending") &&
+                controller->homeActionError() == QStringLiteral("Stopped, finishing cleanup"),
+            "accepted owner Stop did not present a final cleanup state");
+        controller->quitDevour();
+        expect(service->typedReleases == 1, "Quit resent an already-accepted Stop");
+    }
+    auto controller = make();
+    waitUntilCondition([&] { return controller->homeActionError() == QStringLiteral("Stopped, finishing cleanup"); },
+        "restarted GUI did not recognize the agent's pending cleanup");
+    expect(controller->serviceStopCleanupPending() && !controller->stopping() && !controller->canStart() &&
+            !controller->connectionRequestedForTesting() &&
+            service->typedReleases == 1 && service->connects == 0,
+        "restarted GUI repeated Stop or restored the revoked Connected intent");
+    expect(!controller->serviceSessionDiscoveryPending() && !controller->clientServiceStarting() &&
+            controller->startUnavailableReason() == QStringLiteral("The VPN service is finishing cleanup."),
+        "authenticated Stop cleanup debt left restarted GUI stuck in service discovery");
+    const bool nativeSweepSucceeded = cleanupError == ProtectionError::DurableWriteRequired;
+    service->ownerStopCleanup = nativeSweepSucceeded
+        ? OwnerStopCleanup::EmergencySweepCompleted : OwnerStopCleanup::EmergencySweepFailed;
+    const auto escalationMessage = nativeSweepSucceeded
+        ? QStringLiteral("Emergency network cleanup finished. The VPN service is completing the Stop.")
+        : QStringLiteral("The VPN service could not finish emergency cleanup.");
+    waitUntilCondition([&] { return controller->startUnavailableReason() == escalationMessage; },
+        "restarted GUI did not publish the emergency cleanup status", 5000);
+    expect(!controller->canStart(), "GUI offered Connect while emergency cleanup debt still blocked admission");
+    service->ownerStopCleanup = OwnerStopCleanup::None;
+    service->ownerReleaseCleanupPending = false;
+    service->session = {};
+    service->protection.phase = ProtectionPhase::IdleOpen;
+    service->protection.observed = ProtectionObservation::Open;
+    service->protection.error = ProtectionError::None;
+    waitUntilCondition([&] { return controller->canStart() && controller->homeActionError().isEmpty(); },
+        "read-only discovery did not settle the desktop Stop", 5000);
+    controller->start();
+    expect(controller->online() && !controller->serviceStopCleanupPending() &&
+            service->connects == 1 && service->typedReleases == 1,
+        "Connect did not work after the agent finished cleanup");
+    controller->shutdownForTesting();
+}
+
+void desktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart()
+{
+    using devour::agent::protection::ProtectionError;
+    verifyDesktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart(ProtectionError::CleanupRequired);
+    verifyDesktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart(ProtectionError::DurableWriteRequired);
+}
+
+void desktopOwnerStopTimesOutBeforeLostReplyAndObservesItsReceipt()
+{
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create the lost Stop reply settings fixture");
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    auto controller = applicationWithStopConfirmation(service);
+    controller->enableDesktopConnectionIntent(temporary.filePath(QStringLiteral("desktop.ini")));
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->online(); }, "lost Stop reply fixture did not adopt the service session");
+    service->holdOwnerStopReply = true;
+    const auto started = std::chrono::steady_clock::now();
+    controller->stop();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    expect(elapsed < std::chrono::milliseconds(500) && controller->stopping() &&
+            !controller->connectionRequestedForTesting(),
+        "the GUI Stop invocation waited for the owner Release reply");
+    waitUntilCondition([&] { return !controller->stopping(); },
+        "a missing Release reply exceeded the desktop Stop exchange budget", 8500);
+    waitUntilCondition([&] { return controller->canStart() && controller->homeActionError().isEmpty(); },
+        "read-only discovery could not confirm the Stop while its reply remained held", 4000);
+    expect(service->typedReleases == 1 && service->disconnects == 0 && service->releases == 0 && service->connects == 0,
+        "lost-reply reconciliation repeated a service mutation");
+    service->releaseHeldStopReply = true;
+    controller->shutdownForTesting();
+}
+
+void desktopOwnerStopFencesFailoverDuringNativeTeardown()
+{
+    using namespace devour::agent::protection;
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create the Stop teardown settings fixture");
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    service->protection.mode = ProtectionMode::NoBlocking;
+    auto controller = applicationWithStopConfirmation(service);
+    controller->enableDesktopConnectionIntent(temporary.filePath(QStringLiteral("desktop.ini")));
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->online(); }, "Stop did not adopt its active session");
+    service->holdOwnerStopReply = true;
+    bool injected = false;
+    QTimer::singleShot(50, controller.get(), [&] {
+        controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+        injected = true;
+    });
+    controller->stop();
+    waitUntilCondition([&] { return injected; }, "teardown health was not delivered");
+    service->releaseHeldStopReply = true;
+    expect(service->disconnects == 0 && service->releases == 0 && service->connects == 0 &&
+            !controller->offlineProtected(),
+        "owner Stop teardown triggered ColdSwitch, a reconnect or OfflineProtected");
+    waitUntilCondition([&] { return controller->canStart() && controller->homeActionError().isEmpty(); },
+        "an accepted Stop did not settle to Disconnected", 8500);
+    controller->shutdownForTesting();
+}
+#endif
+
 struct ConcurrentCancelObservation {
     std::atomic<bool> entered{false}, cancelled{false}, protection{false}, concurrentCancel{false};
     std::atomic<int> cancelCalls{0};
@@ -6978,9 +7457,9 @@ void networkNotificationsRecomputeTheOnlineScope()
     network->scope = {.status = devour::failover::NetworkScopeStatus::Unavailable};
     network->events = {.suspended = true, .resumed = true};
     controller->processNetworkChangeForTesting();
-    expect(!controller->online() && !observation->protectionEnabled &&
+    expect(!controller->online() && observation->protectionEnabled && controller->connectionRequestedForTesting() &&
         observation->connectedVersions == std::vector<std::uint64_t>{42U, 42U},
-        "network absence retained a stale Online path or a Normal-mode block");
+        "network absence retained stale Online state or lost protected recovery intent");
 }
 
 void foreignFullTunnelAppearingOnlineStopsOnlyOurPath()
@@ -6996,12 +7475,14 @@ void foreignFullTunnelAppearingOnlineStopsOnlyOurPath()
     expect(controller->online(), "online conflict fixture did not connect");
     *foreign = QStringLiteral("MainPC");
     controller->pollHealthForTesting();
-    expect(!controller->online() && !controller->connectionRequestedForTesting() &&
-        !observation->protectionEnabled && observation->connectedVersions == std::vector<std::uint64_t>{42U} &&
+    expect(!controller->online() && controller->connectionRequestedForTesting() &&
+        observation->protectionEnabled && observation->connectedVersions == std::vector<std::uint64_t>{42U} &&
         controller->homeActionError().contains(QStringLiteral("MainPC")),
         "foreign full tunnel did not stop only our path with its actual adapter name");
-    expect(observation->events == std::vector<std::string>{"connect:42", "disconnect:42", "disable_guard"},
+    expect(observation->events == std::vector<std::string>{"connect:42", "disconnect:42"},
         "foreign conflict performed unexpected network lifecycle operations");
+    expect(controller->connectionState() == QStringLiteral("ForeignVpn") && controller->connectionRequestedForTesting(),
+        "foreign full tunnel hid its cause behind a reconnect countdown or discarded Connected intent");
 }
 
 void nativeConnectionFailureKeepsSpecificSafeScreenReason()
@@ -7036,11 +7517,11 @@ void liveEngineExitKeepsSpecificSafeScreenReason()
     auto failure = devour::failover::HealthSnapshot::hardFailureSample();
     failure.errorCode = "engine_exited";
     controller->submitHealthSampleForTesting(failure);
-    expect(!controller->online() && !observation->protectionEnabled &&
+    expect(!controller->online() && observation->protectionEnabled && controller->connectionRequestedForTesting() &&
         controller->connectionFailure() == QStringLiteral("engine_exited") &&
         controller->homeActionError() ==
             QStringLiteral("The VPN engine stopped unexpectedly. Try another protocol."),
-        "live engine exit became a generic screen error or retained internet protection");
+        "live engine exit lost protected recovery intent or its specific screen error");
 }
 
 void applicationReplacementFactoryFailureCannotReuseOldProfile()
@@ -7056,8 +7537,7 @@ void applicationReplacementFactoryFailureCannotReuseOldProfile()
     waitForApplicationRefresh([&] { return observation->boundVersions.size() >= 2U; });
     controller->retry();
     controller->start();
-    expect(controller->connectionState() == QStringLiteral("Disconnected") &&
-               !observation->protectionEnabled && !controller->canStart() &&
+    expect(!controller->online() && observation->protectionEnabled && !controller->canStart() &&
                !controller->canRetry() && observation->connectedVersions ==
                    std::vector<std::uint64_t>{42U},
            "failed new binding allowed a superseded profile to reconnect");
@@ -7079,9 +7559,8 @@ void applicationStopDuringProfileReplacementCancelsReconnect()
     controller->start();
     network->scope.status = devour::failover::NetworkScopeStatus::Unavailable;
     waitForApplicationRefresh([&] { return observation->boundVersions.size() == 2U; });
-    expect(controller->connectionState() == QStringLiteral("Disconnected") &&
-        !observation->protectionEnabled && controller->canDisconnect(),
-        "replacement blocked internet or lost cancellable intent while waiting for network");
+    expect(!controller->online() && observation->protectionEnabled && controller->canDisconnect(),
+        "replacement lost protection or cancellable intent while waiting for network");
     controller->stop();
     network->scope.status = devour::failover::NetworkScopeStatus::Available;
     controller->processNetworkChangeForTesting();
@@ -7169,6 +7648,63 @@ void applicationReplacementDoesNotRelaxProtocolPin()
     controller->processNetworkChangeForTesting();
     expect(observation->connectedVersions == std::vector<std::uint64_t>{42U, 43U},
            "network event undid the user's explicit Stop");
+}
+
+void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    for (const unsigned scenario : {0U, 1U, 2U}) {
+        const bool updateExit = scenario != 0U;
+        const bool offline = scenario == 2U;
+        const auto observation = std::make_shared<ApplicationRefreshObservation>();
+        observation->localNetworkFixture = true; // Keep the signed timer out of the forced refresh.
+        observation->permitInPlaceRefresh = true;
+        const auto network = std::make_shared<NetworkObservation>();
+        auto initial = applicationRefreshProfile(42U);
+        initial.connectionCandidates.front().protocol = "xray_client";
+        auto replacement = applicationRefreshProfile(43U);
+        replacement.connectionCandidates.front().id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        replacement.connectionCandidates.front().entryCode = "entry_b";
+        const auto expectedReplacement = replacement.connectionCandidates.front().id;
+        if (updateExit) initial.connectionCandidates.push_back(replacement.connectionCandidates.front());
+        auto controller = applicationWithRefresh(observation, network, replacement, initial);
+        controller->startClientLifecycle();
+        waitForApplicationRefresh([&] { return controller->canStart(); });
+        expect(controller->setManagedProtocolPin(QStringLiteral("xray")),
+            "intersection fixture failed to pin the old protocol");
+        controller->start();
+        expect(controller->online(), "intersection fixture did not connect the old signed route");
+        if (offline) {
+            observation->connectFailureCode = "engine_start_failure";
+            controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+            expect(!controller->online() && controller->automaticReconnectSeconds() >= 0,
+                "offline intersection fixture did not arm native recovery on the old scope");
+        }
+        auto* lifecycle = controller->findChild<ClientLifecycleController*>();
+        expect(lifecycle != nullptr, "intersection fixture is missing its lifecycle controller");
+        if (updateExit) {
+            ClientLifecycleIdleHarness::publishExits(*lifecycle,
+                {.available = true, .current = "fixture-exit",
+                    .options = {{.code = "fixture-exit", .region = "de", .entries = {"entry_b"}}}});
+        } else ClientLifecycleIdleHarness::publishProfile(*lifecycle, replacement);
+        expect(controller->online() != offline && controller->connectionRequestedForTesting() &&
+            controller->eligibleCandidateCount() == (updateExit ? 2 : 1) &&
+            controller->routePreferenceError() == QStringLiteral("no_eligible_candidate"),
+            "empty candidate intersection tore down the working path or failed to surface the conflict");
+        if (offline) {
+            expect(controller->automaticReconnectSeconds() >= 0,
+                "empty offline intersection retired the scheduled recovery");
+            controller->stop();
+            continue;
+        }
+        expect(observation->connectedVersions.size() == 1,
+            "working path was replaced in response to the empty intersection");
+        controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+        waitForApplicationRefresh([&] { return controller->online(); });
+        expect(observation->connectedCandidate == expectedReplacement && controller->connectionRequestedForTesting(),
+            "empty candidate intersection prevented native recovery through a published candidate");
+        controller->stop();
+    }
 }
 
 void applicationRouteDataComesOnlyFromSignedProfile()
@@ -7360,7 +7896,7 @@ void offlineImportRebindsConnectedProfileWithoutReleasingProtection()
     waitForApplicationRefresh([&] { return controller->online() && vpn->connectedVersions.size() >= 2U; });
     expect(controller->online() && vpn->connectedVersions == std::vector<std::uint64_t>{42U, 43U} &&
            vpn->protectionEnabled && vpn->events == std::vector<std::string>{
-               "connect:42", "disconnect:42", "disable_guard", "connect:43"},
+               "connect:42", "disconnect:42", "connect:43"},
            "signed import lost intent or reused the superseded connection; online=" +
                std::to_string(controller->online()) + "; protection=" + std::to_string(vpn->protectionEnabled) +
                "; connects=" + std::to_string(vpn->connectedVersions.size()) + "; events=" +
@@ -7490,7 +8026,8 @@ public:
             expect(event.value(QStringLiteral("schema")).toInt() == 1 &&
                    event.value(QStringLiteral("fields")).isObject(), "diagnostic shape drifted");
             const auto fields = event.value(QStringLiteral("fields")).toObject();
-            expect(fields.size() <= 16, "controller exceeded bounded diagnostic fields");
+            expect(static_cast<std::size_t>(fields.size()) <= devour::diagnostics::MaximumDiagnosticEventFields,
+                "controller exceeded bounded diagnostic fields");
             for (auto it = fields.begin(); it != fields.end(); ++it) {
                 expect(it.value().isDouble(), "controller diagnostic included nonnumeric data");
             }
@@ -8578,10 +9115,10 @@ void policyRestrictionPreservesTunnelGuardAndRecoveryCommands()
     expect(controller.openVpnLanError() == QStringLiteral("client_policy_restricted") && !controller.openVpnLanBusy(),
         "restricted policy admitted LAN profile reads or connect work");
     controller.submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
-    expect(controller.connectionState() == QStringLiteral("Disconnected") &&
-        !vpn->protectionEnabled && !controller.canStart() &&
+    expect(controller.connectionState() == QStringLiteral("OfflineProtected") &&
+        controller.connectionRequestedForTesting() && vpn->protectionEnabled && !controller.canStart() &&
         !controller.canRetry() && vpn->connectCalls == 1,
-        "restricted path failure blocked internet or started a replacement tunnel");
+        "restricted path failure lost protected intent or started a replacement tunnel");
     controller.stop();
     expect(!vpn->protectionEnabled && !controller.canStart(), "Stop failed or required-update policy permitted restart");
     controller.start();
@@ -9360,6 +9897,7 @@ int main(int argc, char* argv[])
             {"typed service admission failures keep cause and retry policy", typedServiceAdmissionFailuresKeepTheirCauseAndRetryPolicy},
             {"Russian service protection context", russianServiceAndProtectionMessagesUseActualContext},
             {"unadoptable service session retains explicit Stop", unadoptableServiceSessionStillShowsStopAndConfirmsCleanup},
+            {"Stop Cancel and confirmed Disconnect cancel exit switch", explicitConnectionActionsCancelExitSwitch},
             {"service disconnect retries busy without replacement", serviceDisconnectRetriesBusyWithoutCreatingAnotherSession},
             {"Strict service Stop releases through real bridge and preserves selected mode", strictServiceStopReleasesProtectionThroughRealBridge},
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
@@ -9373,6 +9911,13 @@ int main(int argc, char* argv[])
             {"Strict Stop before profile releases protection", strictServiceStopBeforeProfileReleasesProtection},
             {"explicit Stop requires a valid typed open receipt", explicitStopRequiresValidTypedOpenReleaseProof},
             {"service Stop retries are bounded and explicitly recoverable", failedServiceStopHasABoundedRetryBudgetAndExplicitRecovery},
+#ifdef _WIN32
+            {"desktop Stop then Quit fences stale Connected discovery", desktopStopThenQuitFencesStaleConnectedDiscovery},
+            {"desktop Stop delayed confirmation goes from Stopping to Ready", desktopStopWithDelayedConfirmationNeverProjectsAnError},
+            {"desktop owner Stop hands off cleanup and reconnects after restart", desktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart},
+            {"desktop owner Stop bounds a lost reply and observes its receipt", desktopOwnerStopTimesOutBeforeLostReplyAndObservesItsReceipt},
+            {"desktop owner Stop fences failover during native teardown", desktopOwnerStopFencesFailoverDuringNativeTeardown},
+#endif
             {"Stop cancels service Connect independently", applicationStopCancelsServiceConnectOutsideSerialMutex},
             {"unchanged active manifest survives refresh but never revocation",
                 unchangedManifestRetainsLiveTunnelButRevocationRetiresIt},
@@ -9409,6 +9954,10 @@ int main(int argc, char* argv[])
             {
                 "application replacement preserves hard protocol pin",
                 applicationReplacementDoesNotRelaxProtocolPin,
+            },
+            {
+                "empty refresh or exit intersection keeps working path and allows signed recovery",
+                emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery,
             },
             {
                 "application refresh replaces signed failover policy",

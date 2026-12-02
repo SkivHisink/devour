@@ -6,6 +6,14 @@
       <arg name="request" type="ay" direction="in"/>
       <arg name="response" type="ay" direction="out"/>
     </method>
+    <method name="ConnectAdmission">
+      <arg name="connect_request_id" type="ay" direction="in"/>
+      <arg name="admission_nonce" type="ay" direction="out"/>
+    </method>
+    <method name="RetryStartupRecovery">
+      <arg name="disconnect_request" type="ay" direction="in"/>
+      <arg name="retry_accepted" type="ay" direction="out"/>
+    </method>
     <!-- Commits the preceding response only after request-id validation. -->
     <method name="Acknowledge">
       <arg name="acknowledgement" type="ay" direction="in"/>

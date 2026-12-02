@@ -3003,6 +3003,10 @@
             <source>The provider has no available connections for this device. Contact your VPN provider.</source>
             <translation>服务商没有适用于此设备的连接。请联系 VPN 服务商。</translation>
         </message>
+        <message>
+            <source>The app could not verify the VPN service endpoint. Run the installer to repair Devour.</source>
+            <translation>应用无法验证 VPN 服务端点。请运行安装程序修复 Devour。</translation>
+        </message>
     </context>
     <context>
         <name>HomePage</name>
@@ -3546,7 +3550,23 @@
             <source>Reported by server for this device: %1 GB</source>
             <translation>服务器报告的此设备流量：%1 GB</translation>
         </message>
-</context>
+        <message>
+            <source>Reconnecting…</source>
+            <translation>正在重新连接…</translation>
+        </message>
+        <message>
+            <source>Next attempt in %1 s</source>
+            <translation>%1 秒后再次尝试</translation>
+        </message>
+        <message>
+            <source>Another VPN is active</source>
+            <translation>其他 VPN 正在运行</translation>
+        </message>
+        <message>
+            <source>CLEANUP</source>
+            <translation>正在清理</translation>
+        </message>
+    </context>
     <context>
         <name>LabeledField</name>
         <message>
@@ -3663,6 +3683,10 @@
         <message>
             <source>CONNECTION</source>
             <translation>连接</translation>
+        </message>
+        <message>
+            <source>The connection comes back by itself when the switch finishes.</source>
+            <translation>切换完成后，连接会自动恢复。</translation>
         </message>
     </context>
     <context>
@@ -4098,7 +4122,11 @@
             <source>Certificate name (optional)</source>
             <translation>证书名称（可选）</translation>
         </message>
-</context>
+        <message>
+            <source>This profile checks the certificate authority and server certificate role only. A server with another valid server certificate from the same authority can impersonate this VPN server. Enter the expected certificate name if you know it.</source>
+            <translation>此配置仅检查证书颁发机构（CA）和服务器证书角色。持有同一 CA 签发的其他有效服务器证书的服务器可以冒充此 VPN 服务器。如果知道预期的证书名称，请输入。</translation>
+        </message>
+    </context>
     <context>
         <name>PageHeader</name>
         <message>
@@ -4291,6 +4319,14 @@
         <message>
             <source>The saved server is also your exit point.</source>
             <translation>已保存的服务器同时也是您的出口节点。</translation>
+        </message>
+        <message>
+            <source>Switching the exit point... %1 s</source>
+            <translation>正在切换出口节点… %1 秒</translation>
+        </message>
+        <message>
+            <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
+            <translation>等待结束时服务仍在切换出口节点。请一分钟后再检查出口。</translation>
         </message>
     </context>
     <context>
@@ -5652,6 +5688,34 @@
             <source>Could not update the exceptions. Connect again.</source>
             <translation>无法更新例外规则。请重新连接。</translation>
         </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.</source>
+            <translation>WireGuard 和 AmneziaWG 只能将“拦截”规则限定为 TCP 或 UDP。请在路由规则中将“直连”和“经 VPN”规则设为“TCP 和 UDP”，或将其关闭。</translation>
+        </message>
+        <message>
+            <source>This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.</source>
+            <translation>此 VPN 服务无法按应用路由 AmneziaWG。请更新 VPN 服务、选择 WireGuard，或关闭按应用路由。</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.</source>
+            <translation>使用此 VPN 服务时，所选协议无法按应用路由。请选择受支持的协议以保留您的按应用策略。</translation>
+        </message>
+        <message>
+            <source>Stopped, finishing cleanup</source>
+            <translation>已停止，正在完成清理</translation>
+        </message>
+        <message>
+            <source>The VPN service is finishing cleanup.</source>
+            <translation>VPN 服务正在完成清理。</translation>
+        </message>
+        <message>
+            <source>Emergency network cleanup finished. The VPN service is completing the Stop.</source>
+            <translation>紧急网络清理已完成。VPN 服务正在完成停止。</translation>
+        </message>
+        <message>
+            <source>The VPN service could not finish emergency cleanup.</source>
+            <translation>VPN 服务未能完成紧急清理。</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6229,8 +6293,8 @@
             <translation>Xray 按程序的完整路径匹配。在“仅通过 VPN”模式下，网站或应用任一匹配即可使用 VPN。</translation>
         </message>
         <message>
-            <source>Application routing requires VLESS, VMess, Trojan or Shadowsocks on Windows. It is unavailable with WireGuard, AmneziaWG and Hysteria 2. Choose a supported protocol first.</source>
-            <translation>Windows 上的应用路由需要 VLESS、VMess、Trojan 或 Shadowsocks。不支持 WireGuard、AmneziaWG 和 Hysteria 2。请先选择支持的协议。</translation>
+            <source>Per-application routing is unavailable with WireGuard, AmneziaWG and Hysteria 2 on Windows. Choose VLESS, VMess, Trojan or Shadowsocks to route by application. With WireGuard or AmneziaWG, use Routing rules to route by site or address for all applications.</source>
+            <translation>在 Windows 上，WireGuard、AmneziaWG 和 Hysteria 2 不支持按应用路由。要按应用路由，请选择 VLESS、VMess、Trojan 或 Shadowsocks。使用 WireGuard 或 AmneziaWG 时，可通过路由规则按网站或地址为所有应用设置路由。</translation>
         </message>
         <message>
             <source>Application lists are available on Windows only.</source>
@@ -6312,7 +6376,23 @@
             <source>Add %1</source>
             <translation>添加 %1</translation>
         </message>
-</context>
+        <message>
+            <source>Choose WireGuard, AmneziaWG, Hysteria 2, VLESS, VMess, Trojan or Shadowsocks to use application routing.</source>
+            <translation>请选择 WireGuard、AmneziaWG、Hysteria 2、VLESS、VMess、Trojan 或 Shadowsocks 以使用按应用路由。</translation>
+        </message>
+        <message>
+            <source>Application routing is unavailable for this connection with the current VPN service. Choose a supported protocol or update the VPN service.</source>
+            <translation>当前 VPN 服务下，此连接无法按应用路由。请选择受支持的协议或更新 VPN 服务。</translation>
+        </message>
+        <message>
+            <source>Exact executable paths are matched by Xray. In VPN-only mode a site or an application match uses the VPN.</source>
+            <translation>Xray 匹配程序的确切路径。在“仅 VPN”模式下，网站或应用任一匹配即走 VPN。</translation>
+        </message>
+        <message>
+            <source>Executable unavailable. This application is skipped.</source>
+            <translation>可执行文件不可用，已跳过此应用。</translation>
+        </message>
+    </context>
     <context>
         <name>InverseSplitDraftPanel</name>
         <message>
@@ -7637,8 +7717,20 @@
             <translation>规则自上而下检查，第一条匹配的规则生效。它们会替代其他分流模式。</translation>
         </message>
         <message>
-            <source>Rules work only with VLESS, VMess, Trojan and Shadowsocks. Choose one of them in "Protocol and routing" or turn the rules off.</source>
-            <translation>规则仅适用于 VLESS、VMess、Trojan 和 Shadowsocks。请在“协议与路由”中选择其一，或关闭规则。</translation>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG. Hysteria 2 is unsupported.</source>
+            <translation>在 Windows 上，路由规则适用于 VLESS、VMess、Trojan、Shadowsocks、WireGuard 和 AmneziaWG。Hysteria 2 暂不受支持。</translation>
+        </message>
+        <message>
+            <source>Routing rules work with VLESS, VMess, Trojan and Shadowsocks. Hysteria 2 is unsupported.</source>
+            <translation>路由规则适用于 VLESS、VMess、Trojan 和 Shadowsocks。Hysteria 2 暂不受支持。</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. Per-application routing is unavailable.</source>
+            <translation>使用 WireGuard 和 AmneziaWG 时，域名规则适用于由 VPN 处理的 DNS 查询。VPN 在 DNS 响应中看到某个地址之前，从缓存或外部 DNS 获取的地址以及直接输入的地址都按 IP 规则处理。多个域名共用同一地址时，按“拦截”“经 VPN”“直连”的顺序确定优先级。匹配到“直连”的 IPv6 流量将被拦截。某些保留 IPv4 地址无法直连。不支持按应用路由。</translation>
+        </message>
+        <message>
+            <source>Choose a supported protocol in "Protocol and routing" or turn the rules off.</source>
+            <translation>请在“协议和路由”中选择受支持的协议，或关闭规则。</translation>
         </message>
         <message>
             <source>Saved. Reconnect the VPN to apply the new rules.</source>
@@ -7732,6 +7824,298 @@
             <source>See where each connection went</source>
             <translation>查看每个连接的去向</translation>
         </message>
+        <message>
+            <source>Could not read or write the file.</source>
+            <translation>无法读取或写入该文件。</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. Set Direct and Via VPN rules to TCP and UDP.</source>
+            <translation>WireGuard 和 AmneziaWG 只能将“拦截”规则限定为 TCP 或 UDP。请将“直连”和“经 VPN”规则设为“TCP 和 UDP”。</translation>
+        </message>
+        <message>
+            <source>TCP only</source>
+            <translation>仅 TCP</translation>
+        </message>
+        <message>
+            <source>UDP only</source>
+            <translation>仅 UDP</translation>
+        </message>
+        <message>
+            <source>TCP and UDP</source>
+            <translation>TCP 和 UDP</translation>
+        </message>
+        <message>
+            <source>Imported rules: %1. Skipped rules: %2, skipped entries: %3 (ports and other conditions are not supported).</source>
+            <translation>已导入规则：%1。跳过的规则：%2，跳过的条目：%3（不支持端口和其他条件）。</translation>
+        </message>
+        <message>
+            <source>Less</source>
+            <translation>收起</translation>
+        </message>
+        <message>
+            <source>More about WireGuard rules</source>
+            <translation>关于 WireGuard 规则的更多信息</translation>
+        </message>
+        <message>
+            <source>Rules %1 limit Direct or Via VPN to TCP or UDP. WireGuard and AmneziaWG cannot do that, so the VPN will not connect: set these rules to TCP and UDP or turn them off.</source>
+            <translation>规则 %1 将“直连”或“经 VPN”限定为 TCP 或 UDP。WireGuard 和 AmneziaWG 无法做到这一点，因此 VPN 将无法连接：请将这些规则设为“TCP 和 UDP”或将其关闭。</translation>
+        </message>
+        <message>
+            <source>Search rules: site, list or address</source>
+            <translation>搜索规则：网站、列表或地址</translation>
+        </message>
+        <message>
+            <source>Any action</source>
+            <translation>任意操作</translation>
+        </message>
+        <message>
+            <source>Any type</source>
+            <translation>任意类型</translation>
+        </message>
+        <message>
+            <source>Sites</source>
+            <translation>网站</translation>
+        </message>
+        <message>
+            <source>Keywords and patterns</source>
+            <translation>关键词和模式</translation>
+        </message>
+        <message>
+            <source>Site lists (geosite)</source>
+            <translation>网站列表（geosite）</translation>
+        </message>
+        <message>
+            <source>Addresses and networks</source>
+            <translation>地址和网段</translation>
+        </message>
+        <message>
+            <source>Countries (geoip)</source>
+            <translation>国家/地区（geoip）</translation>
+        </message>
+        <message>
+            <source>On and off</source>
+            <translation>启用和停用</translation>
+        </message>
+        <message>
+            <source>Only on</source>
+            <translation>仅启用</translation>
+        </message>
+        <message>
+            <source>Only off</source>
+            <translation>仅停用</translation>
+        </message>
+        <message>
+            <source>Shown: %1 of %2. The numbers are the order in which the rules are checked.</source>
+            <translation>显示：%1 / %2。编号即规则的检查顺序。</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ⋯ to change it.</source>
+            <translation>规则：%1 条。从 1 号开始依次检查。右键单击规则或点按 ⋯ 即可更改。</translation>
+        </message>
+        <message>
+            <source>Turn this rule off</source>
+            <translation>停用此规则</translation>
+        </message>
+        <message>
+            <source>Turn this rule on</source>
+            <translation>启用此规则</translation>
+        </message>
+        <message>
+            <source>On: the rule is used</source>
+            <translation>已启用：规则生效</translation>
+        </message>
+        <message>
+            <source>Off: the rule is kept but not used</source>
+            <translation>已停用：规则保留但不生效</translation>
+        </message>
+        <message>
+            <source>Rule actions</source>
+            <translation>规则操作</translation>
+        </message>
+        <message>
+            <source>Edit, move, turn off or delete</source>
+            <translation>编辑、移动、停用或删除</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else" below. Add a rule or import a list.</source>
+            <translation>暂无规则：所有流量按下方“其他所有流量”处理。请添加规则或导入列表。</translation>
+        </message>
+        <message>
+            <source>No rules match the search and filters.</source>
+            <translation>没有符合搜索和筛选条件的规则。</translation>
+        </message>
+        <message>
+            <source>Rule %1: %2</source>
+            <translation>规则 %1：%2</translation>
+        </message>
+        <message>
+            <source>Turn off (keep the rule)</source>
+            <translation>停用（保留规则）</translation>
+        </message>
+        <message>
+            <source>Turn on</source>
+            <translation>启用</translation>
+        </message>
+        <message>
+            <source>Move to the top (checked first)</source>
+            <translation>移到顶部（最先检查）</translation>
+        </message>
+        <message>
+            <source>Move down</source>
+            <translation>下移</translation>
+        </message>
+        <message>
+            <source>Move to the bottom (checked last)</source>
+            <translation>移到底部（最后检查）</translation>
+        </message>
+        <message>
+            <source>From a file…</source>
+            <translation>从文件…</translation>
+        </message>
+        <message>
+            <source>Paste Xray JSON…</source>
+            <translation>粘贴 Xray JSON…</translation>
+        </message>
+        <message>
+            <source>To a file…</source>
+            <translation>到文件…</translation>
+        </message>
+        <message>
+            <source>Import routing rules</source>
+            <translation>导入路由规则</translation>
+        </message>
+        <message>
+            <source>Rules files (*.json)</source>
+            <translation>规则文件 (*.json)</translation>
+        </message>
+        <message>
+            <source>All files (*)</source>
+            <translation>所有文件 (*)</translation>
+        </message>
+        <message>
+            <source>Export routing rules</source>
+            <translation>导出路由规则</translation>
+        </message>
+        <message>
+            <source>Rules saved to the file.</source>
+            <translation>规则已保存到文件。</translation>
+        </message>
+        <message>
+            <source>Edit rule %1</source>
+            <translation>编辑规则 %1</translation>
+        </message>
+        <message>
+            <source>New rule</source>
+            <translation>新规则</translation>
+        </message>
+        <message>
+            <source>Action</source>
+            <translation>操作</translation>
+        </message>
+        <message>
+            <source>Traffic</source>
+            <translation>流量</translation>
+        </message>
+        <message>
+            <source>Sites, lists and networks</source>
+            <translation>网站、列表和网段</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP only, on every port and for every app.</source>
+            <translation>此规则仅作用于 TCP，适用于所有端口和所有应用。</translation>
+        </message>
+        <message>
+            <source>The rule covers UDP only (including QUIC), on every port and for every app.</source>
+            <translation>此规则仅作用于 UDP（包括 QUIC），适用于所有端口和所有应用。</translation>
+        </message>
+        <message>
+            <source>The rule covers TCP and UDP, every port and every app.</source>
+            <translation>此规则作用于 TCP 和 UDP，适用于所有端口和所有应用。</translation>
+        </message>
+        <message>
+            <source>WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. With them, this rule stops the VPN from connecting; it works with VLESS, VMess, Trojan and Shadowsocks.</source>
+            <translation>WireGuard 和 AmneziaWG 只能将“拦截”规则限定为 TCP 或 UDP。使用它们时，此规则会导致 VPN 无法连接；在 VLESS、VMess、Trojan 和 Shadowsocks 下可以正常使用。</translation>
+        </message>
+        <message>
+            <source>Rule %1 saved.</source>
+            <translation>规则 %1 已保存。</translation>
+        </message>
+        <message>
+            <source>Rule added at the end of the list. Move it up if it should be checked earlier.</source>
+            <translation>规则已添加到列表末尾。如需更早检查，请将其上移。</translation>
+        </message>
+        <message>
+            <source>Import rules from Xray JSON</source>
+            <translation>从 Xray JSON 导入规则</translation>
+        </message>
+        <message>
+            <source>Paste a whole Xray config, its "routing" block or a "rules" array. The imported rules replace the current list.</source>
+            <translation>粘贴完整的 Xray 配置、其“routing”块或“rules”数组。导入的规则将替换当前列表。</translation>
+        </message>
+        <message>
+            <source>Copy to the clipboard</source>
+            <translation>复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Rules: %1. They are checked from number 1 down. Right-click a rule or press ••• to change it.</source>
+            <translation>规则：%1 条。从 1 号开始依次检查。右键单击规则或点按 ••• 即可更改。</translation>
+        </message>
+        <message>
+            <source>No rules yet: everything follows "Everything else". Add a rule or import a list.</source>
+            <translation>暂无规则：所有流量按“其他所有流量”处理。请添加规则或导入列表。</translation>
+        </message>
+        <message>
+            <source>Filters</source>
+            <translation>筛选</translation>
+        </message>
+        <message>
+            <source>On Windows, routing rules work with VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>在 Windows 上，路由规则适用于 VLESS、VMess、Trojan、Shadowsocks、WireGuard、AmneziaWG 和 Hysteria 2。</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Until the VPN sees an address in a DNS answer, cached lookups, external DNS and literal addresses use IP rules. If several names share an address, Block takes priority, then Via VPN, then Direct. IPv6 traffic selected for Direct is blocked. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>使用 WireGuard 和 AmneziaWG 时，域名规则适用于由 VPN 处理的 DNS 查询。VPN 在 DNS 响应中看到某个地址之前，从缓存或外部 DNS 获取的地址以及直接输入的地址都按 IP 规则处理。多个域名共用同一地址时，按“拦截”“经 VPN”“直连”的顺序确定优先级。匹配到“直连”的 IPv6 流量将被拦截。某些保留 IPv4 地址无法直连。这些路由规则适用于所有应用。</translation>
+        </message>
+        <message>
+            <source>Could not apply the routing rules. The previous rules are still active.</source>
+            <translation>无法应用路由规则，之前的规则仍然有效。</translation>
+        </message>
+        <message>
+            <source>Could not verify the previous routing policy. VPN policy recovery is required.</source>
+            <translation>无法验证之前的路由策略，需要恢复 VPN 策略。</translation>
+        </message>
+        <message>
+            <source>Rules are checked from top to bottom; the first match decides. While they are on, site split tunneling is off and per-application routing waits; turning the rules off brings it back.</source>
+            <translation>规则按从上到下的顺序检查，第一个匹配项生效。规则开启期间，按网站分流关闭，按应用路由暂停；关闭规则后会恢复。</translation>
+        </message>
+        <message>
+            <source>Applying routing rules…</source>
+            <translation>正在应用路由规则…</translation>
+        </message>
+        <message>
+            <source>Applied.</source>
+            <translation>已应用。</translation>
+        </message>
+        <message>
+            <source>Name rules paused: DNS unavailable. The internet keeps working and IP rules still apply. Name rules resume when DNS answers again.</source>
+            <translation>域名规则已暂停：DNS 不可用。网络仍可正常使用，IP 规则仍然有效。DNS 恢复响应后，域名规则将重新生效。</translation>
+        </message>
+        <message>
+            <source>Name rules unavailable: DNS blocked by kill switch.</source>
+            <translation>域名规则不可用：DNS 已被断网保护阻止。</translation>
+        </message>
+        <message>
+            <source>Secure DNS (DNS over HTTPS) configured in your browser can bypass name rules. Set your browser to use system DNS.</source>
+            <translation>浏览器中配置的安全 DNS（DNS over HTTPS）可能绕过域名规则。请将浏览器设为使用系统 DNS。</translation>
+        </message>
+        <message>
+            <source>With WireGuard and AmneziaWG, name rules apply to DNS lookups handled by the VPN. Blocked names return NXDOMAIN for all transports. When the VPN sees the same address for a Direct name and a name routed via VPN, the VPN takes priority while both answers are current. IP rules still apply. Cached lookups, external DNS and literal addresses can miss name rules. IPv6 answers for Direct names use the VPN. IPv6 IP rules that select Direct block traffic. Some reserved IPv4 addresses are ineligible for Direct. These routing rules apply to all applications.</source>
+            <translation>使用 WireGuard 和 AmneziaWG 时，域名规则适用于由 VPN 处理的 DNS 查询。无论选择 TCP 还是 UDP，被拦截的域名都会返回 NXDOMAIN。如果 VPN 发现“直连”域名与“经 VPN”域名解析到同一地址，在两个响应都有效期间以 VPN 优先。IP 规则仍然有效。缓存的解析结果、外部 DNS 和直接输入的地址可能不受域名规则约束。“直连”域名的 IPv6 响应经 VPN。选择“直连”的 IPv6 IP 规则会拦截流量。某些保留 IPv4 地址无法直连。这些路由规则适用于所有应用。</translation>
+        </message>
+        <message>
+            <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
+            <translation>TCP/UDP 选项仅限制 IP 拦截。DNS 域名拦截同时适用于 TCP 和 UDP。</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -7776,12 +8160,8 @@
             <translation>记录日志</translation>
         </message>
         <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works while connected with routing rules (VLESS, VMess, Trojan, Shadowsocks).</source>
-            <translation>仅在本设备内存中保存 15 分钟，关闭后即清除。需在启用路由规则的连接下使用（VLESS、VMess、Trojan、Shadowsocks）。</translation>
-        </message>
-        <message>
-            <source>No data yet: connect the VPN with routing rules turned on.</source>
-            <translation>暂无数据：请在开启路由规则后连接 VPN。</translation>
+            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
+            <translation>仅在本设备内存中保存 15 分钟，关闭后即清除。适用于所有协议。</translation>
         </message>
         <message>
             <source>All</source>
@@ -7792,8 +8172,12 @@
             <translation>搜索：网站或地址</translation>
         </message>
         <message>
-            <source>Rule added at the top. Reconnect the VPN to apply it.</source>
-            <translation>规则已添加到最前。重新连接 VPN 以生效。</translation>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard and AmneziaWG after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>规则已添加到列表顶部。重新连接后，它将适用于 VLESS、VMess、Trojan、Shadowsocks、WireGuard 和 AmneziaWG。Hysteria 2 暂不受支持。</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>规则已添加到列表顶部。重新连接后，它将适用于 VLESS、VMess、Trojan 和 Shadowsocks。Hysteria 2 暂不受支持。</translation>
         </message>
         <message>
             <source>Could not add the rule.</source>
@@ -7812,12 +8196,103 @@
             <translation>拦截</translation>
         </message>
         <message>
-            <source>No connections yet</source>
-            <translation>暂无连接</translation>
+            <source>Rule for this address: any port, every app</source>
+            <translation>此地址的规则：任意端口，所有应用</translation>
+        </message>
+        <message>
+            <source>Rule for this site and its subdomains, every app</source>
+            <translation>此网站及其子域名的规则，所有应用</translation>
+        </message>
+        <message>
+            <source>Show new connections: %1</source>
+            <translation>显示新连接：%1</translation>
         </message>
         <message>
             <source>Clear the list</source>
             <translation>清空列表</translation>
+        </message>
+        <message>
+            <source>all traffic via VPN</source>
+            <translation>全部流量走 VPN</translation>
+        </message>
+        <message>
+            <source>split tunneling</source>
+            <translation>分流</translation>
+        </message>
+        <message>
+            <source>kill switch</source>
+            <translation>断网保护</translation>
+        </message>
+        <message>
+            <source>no rule</source>
+            <translation>无规则</translation>
+        </message>
+        <message>
+            <source>Turn the journal on to see where new connections go.</source>
+            <translation>开启日志即可查看新连接的去向。</translation>
+        </message>
+        <message>
+            <source>Connect the VPN: the journal records connections while it is on.</source>
+            <translation>请连接 VPN：VPN 开启期间日志会记录连接。</translation>
+        </message>
+        <message>
+            <source>The journal could not start on this device.</source>
+            <translation>无法在此设备上启动日志。</translation>
+        </message>
+        <message>
+            <source>Nothing matches the filter</source>
+            <translation>没有符合筛选条件的连接</translation>
+        </message>
+        <message>
+            <source>Recording. New connections appear here within a few seconds.</source>
+            <translation>正在记录。新连接会在几秒内显示在这里。</translation>
+        </message>
+        <message>
+            <source>Reason: %1</source>
+            <translation>原因：%1</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2 after you reconnect.</source>
+            <translation>规则已添加到顶部。重新连接后，它适用于 VLESS、VMess、Trojan、Shadowsocks、WireGuard、AmneziaWG 和 Hysteria 2。</translation>
+        </message>
+        <message>
+            <source>Group repeated connections</source>
+            <translation>合并重复连接</translation>
+        </message>
+        <message>
+            <source>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
+            <translation>规则已添加到顶部，并立即适用于 VLESS、VMess、Trojan、Shadowsocks、WireGuard、AmneziaWG 和 Hysteria 2。</translation>
+        </message>
+        <message>
+            <source>Tunnel ingress</source>
+            <translation>已送入隧道</translation>
+        </message>
+        <message>
+            <source>Engine decision unavailable</source>
+            <translation>引擎决策不可用</translation>
+        </message>
+    </context>
+    <context>
+        <name>devour::app::ClientOrchestrator</name>
+        <message>
+            <source>The VPN service is checking for leftover tunnel state.</source>
+            <translation>VPN 服务正在检查是否存在残留的隧道状态。</translation>
+        </message>
+        <message>
+            <source>VPN recovery failed. Press Stop, choose Restore internet access, or run devour-cli disconnect.</source>
+            <translation>VPN 恢复失败。请点击“停止”，选择“恢复互联网访问”，或运行 devour-cli disconnect。</translation>
+        </message>
+        <message>
+            <source>Permission to restore internet access was denied.</source>
+            <translation>恢复互联网访问的权限被拒绝。</translation>
+        </message>
+        <message>
+            <source>The VPN network restoration service could not be reached.</source>
+            <translation>无法连接 VPN 网络恢复服务。</translation>
+        </message>
+        <message>
+            <source>Devour could not remove or verify these network objects: %1</source>
+            <translation>Devour 无法移除或验证以下网络对象：%1</translation>
         </message>
     </context>
 </TS>

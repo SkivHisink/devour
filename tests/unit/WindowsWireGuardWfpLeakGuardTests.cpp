@@ -62,7 +62,13 @@ using devour::agent::MaximumWindowsWfpGuardTunnels;
 using devour::agent::removeWindowsWfpOwnedPolicy;
 using devour::agent::removeWindowsWfpOwnedPolicyTransaction;
 using devour::agent::reconcileWindowsWfpGuardPolicyTransaction;
+using devour::agent::RoutingRuleNetwork;
 using devour::agent::windowsWfpGuardFilterEnumerationOptions;
+
+const std::array lanDnsCallers{
+    devour::agent::WindowsWfpLanDnsCaller{{1U}, {2U}},
+    devour::agent::WindowsWfpLanDnsCaller{{3U}, {4U}},
+};
 using devour::agent::windowsWfpGuardFilterIdentity;
 using devour::agent::windowsWfpGuardRoleScope;
 using devour::agent::windowsWfpOwnedPolicySnapshotIsSafeToRemove;
@@ -291,6 +297,7 @@ public:
         const auto desired = devour::agent::makeWindowsWfpTunnelDnsProtection(tunnels);
         if (failDnsPublication || !desired) return false;
         dnsFilters = *desired;
+        if (dnsFilters.empty()) lanDnsFilters.clear();
         return true;
     }
     bool observeTunnelDnsProtection(const std::span<const WindowsWfpGuardTunnel> tunnels) noexcept override
@@ -298,16 +305,45 @@ public:
         const auto desired = devour::agent::makeWindowsWfpTunnelDnsProtection(tunnels);
         return !failDnsReadback && desired && dnsFilters == *desired;
     }
+    bool reconcileTunnelIpv6Protection(const std::span<const WindowsWfpGuardTunnel> tunnels,
+        const std::span<const std::uint64_t> limited) noexcept override
+    {
+        const auto desired = devour::agent::makeWindowsWfpTunnelIpv6Protection(tunnels, limited);
+        if (!desired) return false;
+        ipv6Filters = *desired;
+        return true;
+    }
+    bool observeTunnelIpv6Protection() noexcept override { return !failIpv6Readback; }
+    std::vector<WindowsWfpGuardFilter> ipv6Filters;
+    bool failIpv6Readback{false};
+    bool retireRoutingRulesForTunnel(const std::uint64_t luid) noexcept override
+    {
+        lastRetiredRoutingLuid = luid;
+        return !failRoutingRetirement;
+    }
+    std::uint64_t lastRetiredRoutingLuid{0U};
+    bool failRoutingRetirement{false};
     std::size_t dnsReconcileCalls{0U};
     bool failDnsPublication{false};
     bool failDnsReadback{false};
     std::vector<WindowsWfpGuardFilter> dnsFilters;
+    std::vector<WindowsWfpGuardFilter> lanDnsFilters;
+    bool setLanDns(const std::optional<devour::agent::WindowsLanDnsBinding>& binding) noexcept override
+    {
+        if (!binding) { lanDnsFilters.clear(); return true; }
+        const auto permits = devour::agent::makeWindowsWfpLanDnsPermits(*binding,
+            std::span{lanDnsCallers}.first(binding->useRulesResolver ? 2U : 1U));
+        if (dnsFilters.empty() || !permits) return false;
+        lanDnsFilters = *permits;
+        return true;
+    }
     std::optional<std::vector<std::uint8_t>> applicationIdForExecutable(const std::string_view path) noexcept override
     {
-        if (failApplicationId) return {};
+        if (failApplicationId || path == missingApplicationPath) return {};
         return std::vector<std::uint8_t>(path.begin(), path.end());
     }
     bool failApplicationId{false};
+    std::string missingApplicationPath;
     bool setDirectLanChoice(const std::optional<WireGuardEndpoint>&, bool = false) noexcept override
     { ++directLanCalls; return true; }
     std::size_t directLanCalls{0U};
@@ -334,7 +370,14 @@ public:
     {
         if (failPersistence) return false;
         requestedPersistentLifetime = persistent;
-        persistentLifetime = persistent || (state && state->inverseMode);
+        persistentLifetime = devour::agent::windowsWfpGuardPersistentLifetime(persistent, {},
+            sessionOnlyLifetime, state && state->inverseMode);
+        return true;
+    }
+
+    bool setSessionOnlyPolicyLifetime(const bool sessionOnly) noexcept override
+    {
+        sessionOnlyLifetime = sessionOnly;
         return true;
     }
 
@@ -342,6 +385,7 @@ public:
     {
         // Models BFE RPC rundown, not a C++ destructor or orderly service stop.
         if (!persistentLifetime) state.reset();
+        ipv6Filters.clear();
     }
 
     [[nodiscard]] devour::agent::WindowsWfpProtectionObservation observeProtectionPolicy() noexcept override
@@ -365,7 +409,8 @@ public:
     {
         ++reconcileCalls;
         const bool retainedSelectors = state && std::ranges::any_of(state->filters, [](const auto& filter) {
-            return !devour::agent::detail::windowsWfpOwnedBlockSweepIncludesRole(filter.role, false);
+            return filter.role >= WindowsWfpGuardFilterRole::InverseBlockIpv4 &&
+                filter.role <= WindowsWfpGuardFilterRole::ApplicationDhcpIpv6;
         });
         if (failRead || foreignOwnedPolicy) return false;
         if (!desired.inverseMode && retainedSelectors && !authorizedSelectorReplacement) {
@@ -393,7 +438,8 @@ public:
                 return false;
             }
             state = merged;
-            persistentLifetime = desired.inverseMode || requestedPersistentLifetime;
+            persistentLifetime = devour::agent::windowsWfpGuardPersistentLifetime(requestedPersistentLifetime, {},
+                sessionOnlyLifetime, desired.inverseMode);
         }
         return true;
     }
@@ -570,6 +616,7 @@ public:
     bool failPersistence{false};
     bool persistentLifetime{false};
     bool requestedPersistentLifetime{false};
+    bool sessionOnlyLifetime{false};
     bool authorityReconciliationDeferred{false};
     std::size_t policyObservationCalls{0U};
     std::function<void()> beforeReconcileCommit;
@@ -1537,6 +1584,21 @@ void endpointOnlyStateHasOnlyExactEndpointPermit()
         "endpoint-only standby permit widened beyond exact endpoint/protocol/port");
 }
 
+void standbyTransportPermitBindsTheAgentAndUnderlay()
+{
+    const auto state = stateFor({WindowsWfpGuardTunnel{
+        .interfaceLuid = 7U, .endpoint = ipv4Endpoint(9U), .endpointOnly = true,
+        .endpointUnderlayLuid = 42U, .endpointApplicationId = {1U, 2U, 3U},
+    }});
+    expect(state && !hasRole(*state, WindowsWfpGuardFilterRole::TunnelIpv4) &&
+        !hasRole(*state, WindowsWfpGuardFilterRole::TunnelIpv6), "restricted reserve published a payload permit");
+    const auto& permit = filter(*state, WindowsWfpGuardFilterRole::EndpointIpv4, 7U);
+    expect(permit.conditions.size() == 5U && permit.conditions[3].integerValue == 42U &&
+        permit.conditions[4].kind == WindowsWfpGuardConditionKind::ApplicationId &&
+        permit.conditions[4].applicationId == std::vector<std::uint8_t>{1U, 2U, 3U},
+        "reserve endpoint permit omitted the underlay or agent identity");
+}
+
 void managedEndpointOnlyStateHasNoGenericEndpointOrPayloadPermit()
 {
     WindowsWfpGuardTunnel tunnel{.interfaceLuid = 8U,
@@ -2367,6 +2429,300 @@ void primaryGlobalGuardSurvivesRestartedCleanup()
     return selected->action;
 }
 
+void routingRuleFiltersEnforceEachForwardingAction()
+{
+    const auto direct = ipv4(203U, 0U, 113U, 7U);
+    const auto proxy = ipv4(203U, 0U, 113U, 8U);
+    const auto blocked = ipv4(203U, 0U, 113U, 9U);
+    const auto fallback = ipv4(192U, 0U, 2U, 1U);
+    const auto state = stateFor({{.interfaceLuid = 7U, .endpoint = ipv4Endpoint(),
+        .routingRulesActive = true, .routingDirectUnderlayLuid = 1U,
+        .routingDirect = {{ipv4(203U, 0U, 113U, 0U), 24U}}, .routingProxy = {{proxy, 32U}},
+        .routingBlock = {{{blocked, 32U}}, {{ipv6(), 128U}}}}});
+    expect(state.has_value(), "routing filter fixture refused");
+    expect(classify(*state, 1U, direct) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 2U, direct) == WindowsWfpGuardAction::Block &&
+        classify(*state, 1U, direct, 17U, 53U) == WindowsWfpGuardAction::Block,
+        "Direct overrode interface binding or physical DNS protection");
+    for (const auto& address : {proxy, fallback})
+        expect(classify(*state, 1U, address) == WindowsWfpGuardAction::Block &&
+            classify(*state, 7U, address) == WindowsWfpGuardAction::Permit,
+            "explicit or final Proxy escaped the tunnel");
+    for (const auto& address : {blocked, ipv6()})
+        for (const auto luid : {1U, 7U})
+            for (const auto protocol : {std::uint8_t{1}, std::uint8_t{6}, std::uint8_t{17}})
+                expect(classify(*state, luid, address, protocol) == WindowsWfpGuardAction::Block,
+                    "destination Block lost precedence over another permit");
+}
+
+void routingRuleBlocksUseNativeProtocolAndDistinctIdentities()
+{
+    const WireGuardIpPrefix paired{ipv4(203U, 0U, 113U, 7U), 32U};
+    const WireGuardIpPrefix tcpOnly{ipv4(203U, 0U, 113U, 8U), 32U};
+    const WireGuardIpPrefix udpOnly{ipv6(), 128U};
+    WindowsWfpGuardTunnel leg{.interfaceLuid = 7U, .endpoint = ipv4Endpoint(), .routingRulesActive = true,
+        .routingBlock = {{paired, RoutingRuleNetwork::Tcp}, {paired, RoutingRuleNetwork::Udp},
+            {tcpOnly, RoutingRuleNetwork::Tcp}, {udpOnly, RoutingRuleNetwork::Udp}}};
+    const auto state = stateFor({leg});
+    expect(state.has_value(), "same-prefix TCP and UDP blocks conflicted");
+    expect(classify(*state, 7U, tcpOnly.address, 6U) == WindowsWfpGuardAction::Block &&
+        classify(*state, 7U, tcpOnly.address, 17U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 7U, udpOnly.address, 17U) == WindowsWfpGuardAction::Block &&
+        classify(*state, 7U, udpOnly.address, 6U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 7U, paired.address, 1U) == WindowsWfpGuardAction::Permit,
+        "protocol-qualified selector acquired broader or narrower blocking authority");
+
+    std::vector<WindowsWfpGuardFilterIdentity> pairedIdentities;
+    for (const auto& block : leg.routingBlock) {
+        const std::uint8_t protocol = block.network == RoutingRuleNetwork::Tcp ? 6U : 17U;
+        const auto projected = std::ranges::find_if(state->filters, [&](const auto& candidate) {
+            return candidate.action == WindowsWfpGuardAction::Block && candidate.lanPrefix == block.prefix &&
+                std::ranges::any_of(candidate.conditions, [&](const auto& condition) {
+                    return condition.kind == WindowsWfpGuardConditionKind::IpProtocol && condition.integerValue == protocol;
+                });
+        });
+        expect(projected != state->filters.end() && projected->persistent, "qualified persistent block missing");
+        const auto tag = devour::agent::windowsWfpGuardOwnershipTagBytes(*projected, leg.endpoint);
+        expect(devour::agent::windowsWfpGuardOwnsTag(tag) && tag[35] == protocol &&
+            !devour::agent::detail::windowsWfpOwnedBlockSweepIncludesRole(projected->role, false),
+            "qualified block lost durable owner or selective lifetime");
+        auto invalidTag = tag;
+        invalidTag[35] = 1U;
+        expect(!devour::agent::windowsWfpGuardOwnsTag(invalidTag), "unknown protocol acquired routing owner authority");
+        expect(devour::agent::detail::visitWindowsWfpGuardFilterProjection(*projected, [&](const FWPM_FILTER0& native) {
+            if (native.action.type != FWP_ACTION_BLOCK || native.numFilterConditions != 2U) return false;
+            return std::ranges::any_of(std::span(native.filterCondition, native.numFilterConditions), [&](const auto& condition) {
+                return IsEqualGUID(condition.fieldKey, FWPM_CONDITION_IP_PROTOCOL) && condition.matchType == FWP_MATCH_EQUAL &&
+                    condition.conditionValue.type == FWP_UINT8 && condition.conditionValue.uint8 == protocol;
+            });
+        }), "native WFP block did not project an exact IP protocol match");
+        if (block.prefix == paired) pairedIdentities.push_back(windowsWfpGuardFilterIdentity(*projected));
+    }
+    expect(pairedIdentities.size() == 2U && pairedIdentities[0] != pairedIdentities[1],
+        "same-prefix TCP and UDP blocks reused the same WFP key");
+    std::ranges::reverse(leg.routingBlock);
+    expect(stateFor({leg}) == state, "routing block normal form depended on input ordering");
+    leg.routingBlock.push_back(leg.routingBlock.front());
+    expect(!stateFor({leg}), "duplicate protocol-qualified block accepted");
+    leg.routingBlock = {{{leg.endpoint.address, 32U}, RoutingRuleNetwork::Tcp}};
+    const auto endpointTcpBlocked = stateFor({leg});
+    expect(endpointTcpBlocked && classify(*endpointTcpBlocked, 1U, leg.endpoint.address, 17U, leg.endpoint.port) ==
+        WindowsWfpGuardAction::Permit && classify(*endpointTcpBlocked, 7U, leg.endpoint.address, 6U) ==
+        WindowsWfpGuardAction::Block, "TCP block removed UDP tunnel admission or permitted TCP payload");
+    for (const auto network : {RoutingRuleNetwork::Udp, RoutingRuleNetwork::Any, static_cast<RoutingRuleNetwork>(0xffU)}) {
+        leg.routingBlock.front().network = network;
+        expect(!stateFor({leg}), "endpoint-conflicting or unknown block network accepted");
+    }
+}
+
+void routingRulesKeepVerifiedLanAndDiscoveryReachable()
+{
+    using namespace devour::agent;
+    const auto gateway = ipv4(192U, 168U, 77U, 1U);
+    const auto blocked = ipv4(192U, 168U, 77U, 66U);
+    const auto external = ipv4(203U, 0U, 113U, 10U);
+    const auto lan = makeWindowsWfpDirectLanPermits({.underlayLuid = 1U,
+        .prefixes = {{ipv4(192U, 168U, 77U, 0U), 24U}}}, true, true);
+    expect(lan.has_value(), "verified physical LAN projection refused");
+    auto state = stateFor({{.interfaceLuid = 7U, .endpoint = ipv4Endpoint(),
+        .routingRulesActive = true, .routingLanAccess = true,
+        .routingBlock = {{{blocked, 32U}, RoutingRuleNetwork::Tcp}}}});
+    expect(state.has_value(), "LAN Block did not coexist with final Proxy");
+    state->filters.insert(state->filters.end(), lan->begin(), lan->end());
+    expect(classify(*state, 1U, gateway, 6U, 80U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 1U, blocked, 6U, 3389U) == WindowsWfpGuardAction::Block &&
+        classify(*state, 1U, blocked, 17U, 3389U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 1U, ipv4(10U, 2U, 3U, 4U), 6U, 80U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 1U, ipv4(224U, 0U, 0U, 251U), 17U, 5353U) == WindowsWfpGuardAction::Permit &&
+        classify(*state, 2U, gateway) == WindowsWfpGuardAction::Block &&
+        classify(*state, 1U, external) == WindowsWfpGuardAction::Block &&
+        classify(*state, 7U, external) == WindowsWfpGuardAction::Permit,
+        "native LAN permit extended beyond verified underlay or bypassed an explicit rule");
+
+    const auto endpoint = ipv4Endpoint();
+    auto finalBlock = stateFor({{.interfaceLuid = 7U, .endpoint = endpoint,
+        .routingRulesActive = true, .routingLanAccess = true,
+        .routingBlock = {{{endpoint.address, 32U}, RoutingRuleNetwork::Any, true},
+            {{gateway, 32U}, RoutingRuleNetwork::Any, true}}}});
+    expect(finalBlock.has_value(), "implicit final Block conflicts with the WireGuard transport");
+    finalBlock->filters.insert(finalBlock->filters.end(), lan->begin(), lan->end());
+    expect(classify(*finalBlock, 1U, endpoint.address, 17U, endpoint.port) == WindowsWfpGuardAction::Permit &&
+        classify(*finalBlock, 7U, endpoint.address, 6U, 443U) == WindowsWfpGuardAction::Block &&
+        classify(*finalBlock, 1U, gateway, 6U, 80U) == WindowsWfpGuardAction::Permit,
+        "final Block overrode exact WireGuard transport or default physical LAN");
+}
+
+void liveRoutingRulesKeepExplicitBlocksAndRespectKillSwitch()
+{
+    using namespace devour::agent;
+    auto native = std::make_shared<FakeWfpNativeApi>();
+    WindowsWireGuardWfpLeakGuard guard(native);
+    const auto blocked = ipv4(203U, 0U, 113U, 7U);
+    const auto active = ipv4Endpoint();
+    const WireGuardEndpoint reserve{ipv4(203U, 0U, 113U, 48U), active.port};
+    const auto publicIp = ipv4(203U, 0U, 113U, 99U);
+    const auto publish = [&] {
+        return guard.setRoutingRules(7U, {}, {{publicIp, 32U}}, {{{blocked, 32U}, RoutingRuleNetwork::Tcp}});
+    };
+    expect(guard.install(7U, active) && guard.installEndpointOnly(8U, reserve) && publish(),
+        "routing policy with a prepared reserve refused");
+    const auto permitted = [&](auto luid, const auto& destination, auto protocol, auto port) {
+        return classify(*native->state, luid, destination, protocol, port, 45000U, {}, true) == WindowsWfpGuardAction::Permit;
+    };
+    const auto transport = [&](const auto& endpoint) { return permitted(1U, endpoint.address, 17U, endpoint.port); };
+    expect(native->state && native->state->globalGuardEnabled && !permitted(1U, publicIp, 6U, 443U) &&
+        permitted(7U, publicIp, 6U, 443U) && transport(active) && transport(reserve) &&
+        !permitted(1U, active.address, 6U, 22U) && !permitted(1U, reserve.address, 6U, 22U),
+        "strict allowed physical payload or blocked an admitted transport");
+    // A foreign VPN lacking transport proof refuses ordinary blocking
+    // projection. Open routing and its retirement must avoid that projection.
+    native->publicationAdmission = [](const auto& desired) { return !desired.globalGuardEnabled; };
+    expect(guard.setBlockingEnabled(false) && native->state && !native->persistentLifetime &&
+        !native->state->globalGuardEnabled && !permitted(1U, publicIp, 6U, 443U) &&
+        permitted(7U, publicIp, 6U, 443U) && permitted(1U, ipv4(1U, 1U, 1U, 1U), 6U, 443U) &&
+        permitted(1U, active.address, 6U, 22U) && permitted(1U, reserve.address, 6U, 22U) &&
+        transport(active) && transport(reserve) && !permitted(1U, blocked, 6U, 443U) &&
+        !permitted(7U, blocked, 6U, 443U) && permitted(1U, blocked, 17U, 443U),
+        "NoBlocking armed global protection or lost explicit Via VPN or Block selectors");
+    expect(guard.setRoutingRules(7U, {}, {}, {}, 0U, false) && native->observeOwnedBlocksAbsent() &&
+        guard.observeEndpointOnly(8U, reserve) && publish() && guard.observeEndpointOnly(8U, reserve),
+        "open live on/off tried to publish a global guard or disturbed the reserve");
+    expect(guard.remove(7U) && guard.observeEndpointOnly(8U, reserve) && native->observeOwnedBlocksAbsent(),
+        "retiring the last leg in open mode kept its durable blocks");
+}
+
+void noBlockingRoutingRulesLeaveNoBlocksAfterOwnerLifetime()
+{
+    using namespace devour::agent;
+    const auto proxy = WireGuardIpPrefix{ipv4(203U, 0U, 113U, 49U), 32U};
+    const auto blocked = WireGuardIpPrefix{ipv4(203U, 0U, 113U, 50U), 32U};
+    for (const bool orderly : {false, true}) {
+        const auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        expect(guard.setBlockingEnabled(false) && guard.install(7U, ipv4Endpoint()) &&
+            guard.setRoutingRules(7U, {}, {proxy}, {{blocked, RoutingRuleNetwork::Any}}) &&
+            !native->observeOwnedBlocksAbsent(), "NoBlocking lost its active routing rules");
+        if (orderly) {
+            guard.stopConnectionProtection();
+            expect(guard.disableGlobalGuard(), "orderly owner exit did not open the native policy");
+        } else {
+            native->endSessionWithoutGuardDestructor();
+        }
+        expect(native->observeOwnedBlocksAbsent(),
+            "routing BLOCKs outlived their NoBlocking owner session");
+    }
+    auto legacy = std::make_shared<FakeWfpNativeApi>();
+    WindowsWireGuardWfpLeakGuard strict(legacy);
+    expect(strict.setProtectionPersistence(true) && strict.install(7U, ipv4Endpoint()) &&
+        strict.setRoutingRules(7U, {}, {proxy}, {{blocked, RoutingRuleNetwork::Any}}),
+        "durable legacy routing fixture could not publish");
+    legacy->endSessionWithoutGuardDestructor();
+    expect(!legacy->observeOwnedBlocksAbsent() && removeWindowsWfpOwnedPolicy(*legacy) &&
+        legacy->observeOwnedBlocksAbsent(), "independent maintenance left old durable routing filters installed");
+}
+
+void noBlockingSelectiveRulesRetainEnforcementButExpireOnRundown()
+{
+    using namespace devour::agent;
+    for (const auto mode : {SplitTunnelMode::Off, SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        expect(guard.setBlockingEnabled(false) && guard.setApplicationPolicy(mode,
+            mode == SplitTunnelMode::Off ? std::vector<std::string>{} : std::vector<std::string>{"C:\\Fixture\\App.exe"}) &&
+            guard.setInversePolicy(true, {{{WireGuardAddressFamily::Ipv4, {203U, 0U, 113U, 90U}}, 32U}}) &&
+            guard.install(7U, ipv4Endpoint()) && guard.observeInverseProtection() &&
+            !native->observeOwnedBlocksAbsent(), "NoBlocking lost active selective enforcement");
+        native->endSessionWithoutGuardDestructor();
+        expect(native->observeOwnedBlocksAbsent(), "NoBlocking selective blocks survived BFE session rundown");
+    }
+}
+
+void partialTunnelIpv6ProtectionMatchesOnlyPublicUnderlayEgress()
+{
+    using namespace devour::agent;
+    const WireGuardEndpoint transport{ipv6(), 51820U};
+    const std::array tunnels{WindowsWfpGuardTunnel{.interfaceLuid = 7U, .endpoint = transport},
+        WindowsWfpGuardTunnel{.interfaceLuid = 8U, .endpoint = ipv4Endpoint(), .endpointOnly = true}};
+    WindowsWfpGuardDesiredState session;
+    session.filters = makeWindowsWfpTunnelIpv6Protection(tunnels,
+        std::span<const std::uint64_t>{&tunnels[0].interfaceLuid, 1U}).value();
+    auto otherPublic = ipv6();
+    otherPublic.bytes.back() ^= 1U;
+    const auto filtered = [&](const std::uint64_t luid, const WireGuardIpAddress& address,
+                              const std::uint8_t protocol = 6U, const std::uint16_t port = 443U) {
+        return classify(session, luid, address, protocol, port, 45000U, {}, true) == WindowsWfpGuardAction::Block;
+    };
+    expect(filtered(1U, otherPublic) && filtered(8U, otherPublic) && !filtered(7U, otherPublic),
+        "public IPv6 escaped on the underlay or used an endpoint-only reserve as payload");
+    expect(!filtered(1U, transport.address, 17U, transport.port) && filtered(1U, transport.address),
+        "IPv6 tunnel transport was blocked or exempted beyond its exact tuple");
+    const std::array tcpTunnel{WindowsWfpGuardTunnel{.interfaceLuid = 7U, .endpoint = transport, .endpointTcp = true}};
+    const WindowsWfpGuardDesiredState tcpSession{.filters = makeWindowsWfpTunnelIpv6Protection(tcpTunnel,
+        std::span<const std::uint64_t>{&tcpTunnel[0].interfaceLuid, 1U}).value()};
+    expect(classify(tcpSession, 1U, transport.address, 6U, transport.port) == WindowsWfpGuardAction::Permit &&
+        classify(tcpSession, 1U, transport.address, 17U, transport.port) == WindowsWfpGuardAction::Block,
+        "OpenVPN IPv6 outer TCP transport opened a UDP hole or was blocked");
+    for (const auto& lan : {WireGuardIpAddress{WireGuardAddressFamily::Ipv6, {0xfeU, 0x80U}},
+             WireGuardIpAddress{WireGuardAddressFamily::Ipv6, {0xfcU}},
+             WireGuardIpAddress{WireGuardAddressFamily::Ipv6, {0xffU, 0x02U}}, ipv4(8U, 8U, 8U, 8U)})
+        expect(!filtered(1U, lan), "the session IPv6 block covered LAN, multicast or IPv4");
+    expect(std::ranges::all_of(session.filters, [](const auto& filter) { return !filter.persistent; }) &&
+        makeWindowsWfpTunnelIpv6Protection(tunnels, {}).value().empty(),
+        "the session lost its dynamic lifetime or kept protection after its last limited payload");
+}
+
+void sessionIpv6ProtectionFollowsOwnerAndPayload()
+{
+    using namespace devour::agent;
+    for (const bool orderly : {false, true}) {
+        const auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        expect(guard.setBlockingEnabled(false) && guard.install(7U, ipv4Endpoint()) &&
+            guard.setSessionIpv6Protection(7U, true) && !native->ipv6Filters.empty(),
+            "NoBlocking failed to admit a guarded IPv4-only payload");
+        native->failIpv6Readback = true;
+        expect(!guard.observeSessionIpv6Protection(), "missing native IPv6 proof was accepted");
+        native->failIpv6Readback = false;
+        expect(guard.remove(7U) && native->ipv6Filters.empty(), "payload retirement left its IPv6 blocks");
+        expect(guard.install(7U, ipv4Endpoint()) && guard.setSessionIpv6Protection(7U, true),
+            "second IPv4-only payload could not arm its session guard");
+        if (orderly) {
+            guard.stopConnectionProtection();
+            expect(guard.disableGlobalGuard() && !guard.setSessionIpv6Protection(7U, true),
+                "owner Stop failed to retire and fence IPv6 protection");
+        } else {
+            native->endSessionWithoutGuardDestructor();
+        }
+        expect(native->ipv6Filters.empty(), "IPv6 session filters outlived their owner");
+    }
+}
+
+void stoppedRoutingRulesRequireFreshNativeOpeningBeforeExactRetirement()
+{
+    using namespace devour::agent;
+    auto native = std::make_shared<FakeWfpNativeApi>();
+    WindowsWireGuardWfpLeakGuard guard(native);
+    const WireGuardIpPrefix proxy{ipv4(203U, 0U, 113U, 99U), 32U};
+    expect(guard.install(7U, ipv4Endpoint()) && guard.setRoutingRules(7U, {}, {proxy}, {}),
+        "owner Stop routing fixture could not publish active rules");
+    expect(!guard.retireRoutingRulesForStop(7U) && native->lastRetiredRoutingLuid == 0U,
+        "a live tunnel gained owner Stop retirement authority");
+    guard.interruptBlockingOpenOnly();
+    expect(!guard.retireRoutingRulesForStop(7U) && native->lastRetiredRoutingLuid == 0U,
+        "the interruption latch was accepted as proof of filter withdrawal");
+    expect(guard.releaseFailedNormalPolicy(), "owned terminal opening failed");
+    native->failDnsReadback = true;
+    expect(!guard.retireRoutingRulesForStop(7U) && native->lastRetiredRoutingLuid == 0U,
+        "retirement accepted an unproved tunnel DNS state");
+    native->failDnsReadback = false;
+    native->failRoutingRetirement = true;
+    expect(!guard.retireRoutingRulesForStop(7U), "failed scoped deletion was reported clean");
+    native->failRoutingRetirement = false;
+    expect(guard.retireRoutingRulesForStop(7U) && native->lastRetiredRoutingLuid == 7U &&
+        !guard.setRoutingRules(7U, {}, {proxy}, {}),
+        "terminal cleanup changed routing publication authority");
+}
+
 struct NativeAuthorizationFrame {
     FWP_VALUE0 nextHop{};
     FWP_VALUE0 arrival{};
@@ -2474,6 +2830,17 @@ void shadowsocksTcpUdpPermitsAreBoundToPinnedApplicationPeerAndPhysicalInterface
         }
         expect(classify(desired,1U,remote,1U,8388U,45000U,xray) == WindowsWfpGuardAction::Block,
             "SS transport permit allowed another IP protocol");
+        const auto wireGuard = makeWindowsWfpXrayEndpointPermits(endpoint, 1U, xray,
+            devour::agent::SplitTunnelMode::Off, {}, true);
+        expect(wireGuard && wireGuard->size() == 2U, "Xray WireGuard reserve did not keep only its UDP pair");
+        auto wireGuardState = *bootstrap;
+        wireGuardState.filters.insert(wireGuardState.filters.end(), wireGuard->begin(), wireGuard->end());
+        auto anotherHost = remote;
+        ++anotherHost.bytes[remote.family == WireGuardAddressFamily::Ipv4 ? 3U : 15U];
+        expect(classify(wireGuardState,1U,remote,17U,8388U,45000U,xray) == WindowsWfpGuardAction::Permit &&
+            classify(wireGuardState,1U,remote,6U,8388U,45000U,xray) == WindowsWfpGuardAction::Block &&
+            classify(wireGuardState,1U,anotherHost,17U,8388U,45000U,xray) == WindowsWfpGuardAction::Block,
+            "Xray WireGuard reserve granted payload Freedom or a TCP endpoint exception");
         for (const auto& permit : *permits) {
             expect(!permit.persistent && permit.scopeLuid == 1U && permit.family == remote.family &&
                 permit.conditions.size() <= 8U &&
@@ -5414,6 +5781,110 @@ void coexistencePublicationPreservesBlocksOnAtomicReplacementFailure()
             "coexistence failure opened Strict/retained protection or changed ordinary Normal R2 behavior");
 }
 
+void normalProtectionRearmsAfterForeignTunnelFlaps()
+{
+    using namespace devour::agent;
+    using Error = WindowsForeignVpnInventoryError;
+    struct Native final : IWindowsWfpCoexistenceTestApi {
+        Error inventory{Error::None};
+        std::optional<Error> nextInventory;
+        std::optional<WindowsWfpGuardDesiredState> installed;
+        unsigned releaseCount{0U};
+        unsigned publishCount{0U};
+        bool failPublish{false};
+
+        Error refreshCoexistence(const WindowsWfpGuardDesiredState&) noexcept override
+        {
+            const auto observed = inventory;
+            if (nextInventory) { inventory = *nextInventory; nextInventory.reset(); }
+            return observed;
+        }
+        bool releaseGlobalBlocks() noexcept override { ++releaseCount; installed.reset(); return true; }
+        bool applyProjection(const WindowsWfpGuardDesiredState& desired) noexcept override
+        {
+            ++publishCount;
+            if (failPublish) return false;
+            installed = desired;
+            return true;
+        }
+        WindowsWfpOwnedBlockObservation observeOwnedBlockDebt() noexcept override
+        {
+            return installed && windowsWfpGuardNeedsLifetimeBarrier(*installed)
+                ? WindowsWfpOwnedBlockObservation::Present : WindowsWfpOwnedBlockObservation::Absent;
+        }
+    };
+    const auto native = std::make_shared<Native>();
+    WindowsSystemWfpNativeApi guard(native);
+    const auto desired = *stateFor({{7U, ipv4Endpoint()}});
+    expect(guard.reconcileAtomically(desired) && native->installed == desired,
+        "owner's original Normal policy was not published");
+
+    for (unsigned flap = 1U; flap <= 2U; ++flap) {
+        native->inventory = Error::ForeignFullTunnel;
+        guard.refreshIsolatedCoexistence();
+        expect(!native->installed && guard.protectionConflictReason() == "foreign_vpn_full_tunnel",
+            "Normal did not open for the confirmed foreign full tunnel");
+        guard.refreshIsolatedCoexistence();
+        expect(native->releaseCount == flap, "steady foreign tunnel repeated the verified BLOCK sweep");
+        native->inventory = Error::Unavailable;
+        expect(guard.observeExactlyState(desired) == WindowsWfpPolicyObservation::Mismatch && !native->installed,
+            "an unavailable inventory rearmed Normal protection or allowed stale exact health proof");
+        native->inventory = Error::None;
+        guard.refreshIsolatedCoexistence();
+        expect(native->installed == desired && guard.protectionConflictReason().empty(),
+            "clear-route notification did not rearm the exact owner policy");
+        guard.refreshIsolatedCoexistence();
+        expect(native->releaseCount == flap && native->publishCount == 1U + flap,
+            "stable notification repeated a Normal drop or rearm");
+    }
+
+    native->inventory = Error::ForeignFullTunnel;
+    guard.refreshIsolatedCoexistence();
+    native->inventory = Error::None;
+    native->nextInventory = Error::ForeignFullTunnel;
+    guard.refreshIsolatedCoexistence();
+    expect(!native->installed && guard.protectionConflictReason() == "foreign_vpn_full_tunnel",
+        "foreign route flapping between observation and publication rearmed Normal protection");
+    native->inventory = Error::None;
+    native->failPublish = true;
+    expect(guard.observeExactlyState(desired) == WindowsWfpPolicyObservation::Mismatch && !native->installed,
+        "failed Normal rearm looked protected");
+    native->failPublish = false;
+    guard.refreshIsolatedCoexistence();
+    expect(native->installed == desired, "Normal did not retry an unsuccessful rearm");
+
+    native->inventory = Error::ForeignFullTunnel;
+    guard.refreshIsolatedCoexistence();
+    guard.interruptBlockingOpenOnly();
+    native->inventory = Error::None;
+    const auto publicationsAtStop = native->publishCount;
+    guard.refreshIsolatedCoexistence();
+    expect(guard.retireAndResetStoppedOwnerReleaseAfterCleanup(), "Stop could not retire a suspended policy");
+    guard.refreshIsolatedCoexistence();
+    expect(!native->installed && native->publishCount == publicationsAtStop,
+        "foreign route withdrawal resurrected a stopped owner policy");
+    expect(guard.reconcileAtomically(desired) && native->installed == desired,
+        "new owner authorization could not publish after Stop");
+
+    native->inventory = Error::ForeignFullTunnel;
+    guard.refreshIsolatedCoexistence();
+    const auto publicationsAtOff = native->publishCount;
+    expect(guard.setSessionOnlyPolicyLifetime(true), "could not switch a suspended Normal lifetime to NoBlocking");
+    native->inventory = Error::None;
+    guard.refreshIsolatedCoexistence();
+    expect(!native->installed && native->publishCount == publicationsAtOff,
+        "foreign route withdrawal resurrected Normal protection after NoBlocking");
+
+    const auto strictNative = std::make_shared<Native>();
+    WindowsSystemWfpNativeApi strictGuard(strictNative);
+    expect(strictGuard.setProtectionPersistence(true) && strictGuard.reconcileAtomically(desired),
+        "Strict did not publish its original policy");
+    strictNative->inventory = Error::ForeignFullTunnel;
+    strictGuard.refreshIsolatedCoexistence();
+    expect(strictNative->installed == desired && strictNative->releaseCount == 0U,
+        "Normal coexistence recovery opened Strict protection");
+}
+
 void coexistenceNativePublicationUsesValidWeightsAndExactFailureDetails()
 {
     using namespace devour::agent;
@@ -6334,21 +6805,20 @@ void applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity
     const auto permit = filter(*native->state, WindowsWfpGuardFilterRole::ApplicationTunnelIpv4, 7U);
     const auto tag = devour::agent::windowsWfpGuardOwnershipTagBytes(block, {});
     expect(tag.size() == 52U && tag[4] == 5U && devour::agent::windowsWfpGuardOwnsTag(tag) &&
-        block.persistent && !permit.persistent && permit.weight > block.weight,
-        "application ownership or persistence does not distinguish durable blocks from exact tunnel permits");
+        block.persistent && !permit.persistent && permit.weight > block.weight && !native->persistentLifetime,
+        "historical ownership tags changed or NoBlocking selected a durable WFP session");
     auto changed = block; changed.conditions.front().applicationId.push_back('x');
     expect(windowsWfpGuardFilterIdentity(changed) != windowsWfpGuardFilterIdentity(block) &&
         devour::agent::windowsWfpGuardOwnershipTagBytes(changed, {}) != tag,
         "application ownership collides for distinct full executable paths");
     expect(guard.remove(7U), "Include VPN disconnect cleanup");
-    native->endSessionWithoutGuardDestructor();
     expect(native->state && hasRole(*native->state, WindowsWfpGuardFilterRole::ApplicationBlockIpv4) &&
         !hasRole(*native->state, WindowsWfpGuardFilterRole::ApplicationTunnelIpv4),
-        "crash/disconnect removed app protection or retained a detached tunnel permit");
+        "disconnect removed active-owner app protection or retained a detached tunnel permit");
     native->failApplicationId = true;
-    expect(!guard.setApplicationPolicy(SplitTunnelMode::Exclude, {path}) &&
+    expect(guard.setApplicationPolicy(SplitTunnelMode::Exclude, {path}) &&
         hasRole(*native->state, WindowsWfpGuardFilterRole::ApplicationBlockIpv4),
-        "failed executable identity lookup released accepted protection");
+        "staging an unavailable executable changed protection before the combined commit");
     native->failApplicationId = false;
     expect(guard.setApplicationPolicy(SplitTunnelMode::Exclude, {path}) && guard.setInversePolicy(false, {}),
         "Exclude atomic activation");
@@ -6364,6 +6834,29 @@ void applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity
     expect(guard.remove(7U) && guard.setApplicationPolicy(SplitTunnelMode::Off, {}) &&
         guard.setInversePolicy(false, {}) && native->state && native->state->filters.empty(),
         "explicit Off failed to remove every retained application filter");
+}
+
+void missingApplicationLeavesTheOtherSelectorsArmed()
+{
+    using devour::agent::SplitTunnelMode;
+    const std::string present = "C:\\Apps\\Selected.exe";
+    const std::string missing = "C:\\Apps\\Moved.exe";
+    const std::vector<std::uint8_t> selectedId(present.begin(), present.end());
+    const std::vector<std::uint8_t> missingId(missing.begin(), missing.end());
+    const auto native = std::make_shared<FakeWfpNativeApi>();
+    native->missingApplicationPath = missing;
+    WindowsWireGuardWfpLeakGuard guard(native);
+    const devour::agent::SplitTunnelPolicy policy{.mode = SplitTunnelMode::Exclude,
+        .applicationsMode = SplitTunnelMode::Exclude, .executables = {missing, present}};
+    expect(guard.setBlockingEnabled(false) && guard.setApplicationPolicy(policy.applicationsMode, policy.executables) &&
+            guard.setInversePolicy(false, {}) && guard.install(7U, ipv4Endpoint()) && native->state,
+        "missing executable refused the active policy");
+    const auto remote = ipv4(203U, 0U, 113U, 9U);
+    expect(classify(*native->state, 1U, remote, 6U, 443U, 45000U, selectedId) == WindowsWfpGuardAction::Permit &&
+            classify(*native->state, 1U, remote, 6U, 443U, 45000U, missingId) == WindowsWfpGuardAction::Block,
+        "missing executable weakened the complement or removed another app's exception");
+    guard.interruptBlockingOpenOnly();
+    expect(guard.stageDormantPolicy(policy, {}), "missing executable refused to stage dormant preferences");
 }
 
 void directXrayPermitsRequireThePinnedEngineAndPhysicalSourceAndRespectInverseSites()
@@ -6470,6 +6963,188 @@ void connectedDnsGuardBlocksOnlyPhysicalPlaintextDnsAndRequiresActualTunnelEgres
     }), "local port53 listener was not reachable");
     expect(std::ranges::all_of(*dns, [](const auto& filter) { return !filter.persistent; }),
         "DNS guard acquired crash-persistent blocking authority");
+}
+
+void corporateDnsNamespacesAndExactWfpExceptionsFollowPhysicalNetwork()
+{
+    using namespace devour::agent;
+    const WireGuardIpAddress dc1 = ipv4(192U, 168U, 77U, 3U), dc2 = ipv4(192U, 168U, 77U, 8U);
+    const std::array adapterSearch{std::wstring(L"Infra.Corp.Example.")};
+    const std::array globalSearch{std::wstring(L"child.corp.example"), std::wstring(L"unrelated.example")};
+    const std::array prefixes{WireGuardIpPrefix{ipv4(192U, 168U, 76U, 0U), 22U}};
+    WindowsLanDnsBinding lan{.interfaceLuid = 1U, .interfaceIndex = 3U, .servers = {dc1, dc2},
+        .sourceAddresses = {ipv4(192U, 168U, 77U, 2U)},
+        .namespaces = makeWindowsLanDnsNamespaces(L"Site.Corp.Example", adapterSearch, L"corp.example",
+            globalSearch, prefixes)};
+    for (const std::string_view name : {"manager.site.corp.example", "_ldap._tcp.dc._msdcs.corp.example",
+            "8.77.168.192.in-addr.arpa", "7.79.168.192.in-addr.arpa", "child.corp.example"})
+        expect(windowsLanDnsMatches(name, lan.namespaces), "qualified corporate namespace was absent");
+    for (const std::string_view name : {"api.other.example", "unrelated.example",
+            "notcorp.example", "1.80.168.192.in-addr.arpa"})
+        expect(!windowsLanDnsMatches(name, lan.namespaces), "unrelated namespace gained physical DNS");
+    expect(!windowsLanDnsMatches("manager.corp.example",
+        makeWindowsLanDnsNamespaces(L"hotel.example", {}, L"corp.example", globalSearch, prefixes)),
+        "a joined computer sent its corporate namespace to an unrelated LAN");
+    const WireGuardIpAddress ula{.family = WireGuardAddressFamily::Ipv6, .bytes = {0xfdU, 0x12U}};
+    const std::array v6Prefix{WireGuardIpPrefix{ula, 15U}};
+    const auto v6Zones = makeWindowsLanDnsNamespaces(L"", {}, L"", {}, v6Prefix);
+    expect(v6Zones == std::vector<std::string>{"2.1.d.f.ip6.arpa", "3.1.d.f.ip6.arpa"},
+        "non-nibble IPv6 prefix was not decomposed into exact reverse zones");
+
+    auto rulesLan = lan;
+    rulesLan.useRulesResolver = true;
+    expect(!makeWindowsWfpLanDnsPermits(lan, {}) &&
+        !makeWindowsWfpLanDnsPermits(rulesLan, std::span{lanDnsCallers}.first(1U)),
+        "LAN DNS accepted missing identity proof");
+    for (const bool strict : {false, true}) {
+        auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        expect(guard.setBlockingEnabled(strict) && !guard.setLanDns(lan) && guard.install(7U, ipv4Endpoint()),
+            "LAN DNS was granted before a payload or the fixture did not connect");
+        expect(guard.setLanDns(lan) && native->lanDnsFilters.size() == 8U,
+            "TCP/UDP DNS exceptions absent for the two controller IPs");
+        expect(guard.setRoutingRules(7U, {}, {}, {}, 0U, true, strict) &&
+            guard.setLanDns(rulesLan) && native->lanDnsFilters.size() == 16U,
+            "rules mode refused effective LAN DNS in NoBlocking or signed LAN-enabled Strict");
+        auto direct = makeWindowsWfpDirectLanPermits({.underlayLuid = 1U,
+            .prefixes = {prefixes[0]}});
+        expect(direct.has_value(), "existing LAN DNS block fixture invalid");
+        const auto classifyLan = [&](const std::uint64_t luid, const WireGuardIpAddress& address,
+                                     const std::uint8_t protocol, const WindowsWfpLanDnsCaller& caller) {
+            // Blocks in each owned sublayer have to be resolved independently.
+            const auto allows = [&](std::vector<WindowsWfpGuardFilter> filters) {
+                filters.insert(filters.end(), native->lanDnsFilters.begin(), native->lanDnsFilters.end());
+                return classify({.filters = std::move(filters)}, luid, address, protocol, 53U, 45000U,
+                    caller.applicationId, true, caller.userSecurityDescriptor) == WindowsWfpGuardAction::Permit;
+            };
+            return allows(native->dnsFilters) && allows(*direct);
+        };
+        const auto& dnsCache = lanDnsCallers[0];
+        const auto& agent = lanDnsCallers[1];
+        for (const auto protocol : std::array<std::uint8_t, 2U>{6U, 17U}) {
+            expect(!classifyLan(1U, dc1, protocol, {{0xffU}, {}}) &&
+                !classifyLan(1U, dc1, protocol, {dnsCache.applicationId, {0xffU}}) &&
+                !classifyLan(1U, dc1, protocol, {agent.applicationId, {0xffU}}) &&
+                !classifyLan(1U, dc1, protocol, {{0xffU}, dnsCache.userSecurityDescriptor}),
+                "an unrelated process reached the connected LAN resolver");
+            expect(classifyLan(1U, dc1, protocol, dnsCache) && classifyLan(1U, dc2, protocol, dnsCache) &&
+                classifyLan(1U, dc1, protocol, agent) && !classifyLan(2U, dc2, protocol, dnsCache) &&
+                !classifyLan(1U, ipv4(192U, 168U, 77U, 9U), protocol, dnsCache) &&
+                !classifyLan(1U, ipv4(8U, 8U, 8U, 8U), protocol, dnsCache),
+                "exact LAN DNS exception widened its physical egress or did not resolve the own-sublayer block");
+            UINT64 physical = 1U;
+            NativeAuthorizationFrame frame{.nextHop = {.type = FWP_UINT64, .uint64 = &physical},
+                .local = {.type = FWP_UINT64, .uint64 = &physical}, .remote = dc1, .protocol = protocol,
+                .port = 53U, .application = dnsCache.applicationId, .userIdentity = dnsCache.userSecurityDescriptor};
+            const auto nativePermit = [&] {
+                return std::ranges::any_of(native->lanDnsFilters,
+                    [&](const auto& filter) { return nativeProjectionMatchesFrame(filter, frame); });
+            };
+            expect(nativePermit(), "native authorization lost the Dnscache selectors");
+            frame.userIdentity = agent.userSecurityDescriptor;
+            expect(!nativePermit(), "native authorization admitted svchost with a different token");
+            frame.application = agent.applicationId;
+            expect(nativePermit(), "native authorization lost the rules resolver selectors");
+            frame.userIdentity = {};
+            expect(!nativePermit(), "native authorization admitted the agent image with a user token");
+        }
+        for (const auto& permit : native->lanDnsFilters)
+            expect(detail::visitWindowsWfpGuardFilterProjection(permit, [](const auto& filter) {
+                return filter.action.type == FWP_ACTION_PERMIT &&
+                    !(filter.flags & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) &&
+                    !(filter.flags & FWPM_FILTER_FLAG_PERSISTENT);
+            }), "an unrelated provider could be overridden or a LAN DNS exception could survive process death");
+
+        expect(guard.setRoutingRules(7U, {}, {}, {}, 0U, false) && guard.setLanDns(lan) &&
+            !classifyLan(1U, dc1, 17U, agent) && classifyLan(1U, dc1, 17U, dnsCache),
+            "leaving rules mode retained raw socket authority or revoked Dnscache");
+        auto replacement = lan;
+        replacement.interfaceLuid = 2U;
+        replacement.interfaceIndex = 8U;
+        replacement.namespaces = {"other.example"};
+        replacement.servers = {ipv4(10U, 42U, 1U, 9U)};
+        replacement.sourceAddresses = {ipv4(10U, 42U, 1U, 2U)};
+        expect(guard.install(8U, ipv4Endpoint()) && guard.setLanDns(replacement) && guard.remove(7U) &&
+            native->lanDnsFilters == *makeWindowsWfpLanDnsPermits(replacement, std::span{lanDnsCallers}.first(1U)),
+            "underlay change and reserve promotion retained stale DNS exceptions");
+        expect(guard.remove(8U) && native->lanDnsFilters.empty() && native->dnsFilters.empty(),
+            "disconnect retained a scoped LAN DNS exception");
+    }
+
+    auto native = std::make_shared<FakeWfpNativeApi>();
+    WindowsWireGuardWfpLeakGuard guard(native);
+    lan.requiresNoBlocking = true;
+    expect(guard.setBlockingEnabled(false) && guard.install(7U, ipv4Endpoint()) &&
+        guard.setRoutingRules(7U, {}, {}, {}, 0U, true, false) && guard.setLanDns(lan) &&
+        guard.setBlockingEnabled(true) && native->lanDnsFilters.empty() && !guard.setLanDns(lan),
+        "a NoBlocking DNS exception survived a switch to Strict");
+}
+
+void independentAleConnectFiltersAreOutsideDevourDnsOwnership()
+{
+    using namespace devour::agent;
+    const auto ownership = ownedPolicySnapshot();
+    constexpr std::uint64_t physical = 1U, tunnel = 7U;
+    const WireGuardIpPrefix aiService{ipv4(203U, 0U, 113U, 80U), 32U};
+    const WindowsWfpGuardFilter foreignBlock{.action = WindowsWfpGuardAction::Block, .weight = 1U,
+        .conditions = {{.kind = WindowsWfpGuardConditionKind::RemoteAddress, .addressPrefix = aiService},
+            {.kind = WindowsWfpGuardConditionKind::IpProtocol, .integerValue = 6U},
+            {.kind = WindowsWfpGuardConditionKind::RemotePort, .integerValue = 443U}}};
+    auto foreignPermit = foreignBlock;
+    foreignPermit.action = WindowsWfpGuardAction::Permit;
+    foreignPermit.weight = 2U;
+    foreignPermit.conditions.push_back({.kind = WindowsWfpGuardConditionKind::LocalInterface, .integerValue = tunnel});
+    WindowsWfpGuardDesiredState foreignPolicy;
+    foreignPolicy.filters = {foreignBlock, foreignPermit};
+    auto foreignObjects = ownership;
+    foreignObjects.filters = {{.blockAction = true}, {.permitAction = true}};
+    FakeOwnedPolicyRemovalTransaction foreignRemoval(foreignObjects);
+    const auto checkForeignOwnership = [&] {
+        expect(!windowsWfpOwnedBlockIsSafeToRemove(ownership, foreignObjects.filters[0], true) &&
+            !windowsWfpOwnedPermitIsSafeToRemove(ownership, foreignObjects.filters[1], false) &&
+            !removeWindowsWfpOwnedPolicyTransaction(foreignRemoval) && foreignRemoval.deleteFilterCalls == 0U &&
+            foreignRemoval.state == foreignObjects,
+            "exact-owned cleanup acquired authority over either action in the other provider and sublayer");
+    };
+    auto native = std::make_shared<FakeWfpNativeApi>();
+    WindowsWireGuardWfpLeakGuard guard(native);
+    native->publicationAdmission = [](const auto& desired) { return !desired.globalGuardEnabled; };
+    expect(guard.setBlockingEnabled(false) && guard.install(tunnel, ipv4Endpoint()),
+        "unrelated provider prevented a NoBlocking connection");
+    const auto resolver = ipv4(8U, 8U, 8U, 8U);
+    const auto checkEgress = [&](const bool connected) {
+        // Sublayers classify independently. An ordinary Devour permit on an
+        // unmatched flow cannot override the owner's terminating block.
+        WindowsWfpGuardDesiredState dnsPolicy;
+        dnsPolicy.filters = native->dnsFilters;
+        const auto permitted = [&](const auto luid, const auto& address, const auto protocol, const auto port) {
+            const auto permits = [&](const auto& sublayer) {
+                return classify(sublayer, luid, address, protocol, port, 45000U, {}, true) ==
+                    WindowsWfpGuardAction::Permit;
+            };
+            return permits(foreignPolicy) && permits(dnsPolicy) && (!native->state || permits(*native->state));
+        };
+        expect(!permitted(physical, aiService.address, 6U, 443U), "owner's physical AI egress block disappeared");
+        if (connected) {
+            expect(permitted(tunnel, aiService.address, 6U, 443U), "owner's exact tunnel AI egress permit was blocked");
+            for (const auto protocol : {6U, 17U}) {
+                expect(permitted(tunnel, resolver, protocol, 53U) && !permitted(physical, resolver, protocol, 53U),
+                    "public DNS escaped the owned tunnel or stopped working there");
+            }
+        }
+        checkForeignOwnership();
+    };
+    checkEgress(true);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        expect(guard.setRoutingRules(tunnel, {}, {aiService}, {}) && guard.observe(tunnel, ipv4Endpoint()),
+            "independent ALE_AUTH_CONNECT provider prevented native rules admission");
+        checkEgress(true);
+        expect(guard.setRoutingRules(tunnel, {}, {}, {}, 0U, false) && guard.observe(tunnel, ipv4Endpoint()),
+            "native rules retirement failed with the independent provider installed");
+        checkEgress(true);
+    }
+    expect(guard.remove(tunnel) && native->dnsFilters.empty(), "Devour retained its connected DNS guard after disconnect");
+    checkEgress(false);
 }
 
 void dnsGuardFollowsPayloadLifetimeInNoBlockingForEveryEnginePath()
@@ -6703,9 +7378,20 @@ int main()
     const std::vector<std::pair<
         std::string,
         std::function<void()>>> tests{
+        {"WG routing rules arbitrate Direct, Proxy and absolute dual-stack Block", routingRuleFiltersEnforceEachForwardingAction},
+        {"WG routing blocks project exact native protocols and have distinct durable identities", routingRuleBlocksUseNativeProtocolAndDistinctIdentities},
+        {"WG active and reserve routing rules respect NoBlocking and Strict", liveRoutingRulesKeepExplicitBlocksAndRespectKillSwitch},
+        {"NoBlocking routing rules die with their owner", noBlockingRoutingRulesLeaveNoBlocksAfterOwnerLifetime},
+        {"NoBlocking split selectors enforce in session and expire on rundown", noBlockingSelectiveRulesRetainEnforcementButExpireOnRundown},
+        {"partial tunnel IPv6 protection is confined to public underlay egress", partialTunnelIpv6ProtectionMatchesOnlyPublicUnderlayEgress},
+        {"session IPv6 protection follows owner and payload", sessionIpv6ProtectionFollowsOwnerAndPayload},
+        {"owner Stop retires exact routing rules after verified native opening", stoppedRoutingRulesRequireFreshNativeOpeningBeforeExactRetirement},
+        {"WG routing rules preserve LAN except explicit blocks", routingRulesKeepVerifiedLanAndDiscoveryReachable},
         {"terminal Stop requires DNS guard withdrawal/readback and retries failures", terminalStopRequiresDnsGuardWithdrawalAndPositiveReadbackBeforeOpenCompletion},
         {"terminal bypass withdrawal accepts retired metadata only after fresh Open and DNS proof", terminalBypassWithdrawalIsIdempotentOnlyAfterFreshOpenProof},
         {"connected DNS guard blocks physical TCP/UDP53 only and requires actual tunnel egress", connectedDnsGuardBlocksOnlyPhysicalPlaintextDnsAndRequiresActualTunnelEgress},
+        {"corporate namespaces and exact DNS exceptions follow LAN, promotion and teardown", corporateDnsNamespacesAndExactWfpExceptionsFollowPhysicalNetwork},
+        {"independent ALE_AUTH_CONNECT provider stays outside Devour DNS ownership", independentAleConnectFiltersAreOutsideDevourDnsOwnership},
         {"NoBlocking DNS guard follows every engine payload lifetime and fails admission on loss", dnsGuardFollowsPayloadLifetimeInNoBlockingForEveryEnginePath},
         {"DNS guard keeps every live payload and excludes stale LAN interfaces", dnsGuardKeepsEveryLivePayloadAndExcludesLanAndStaleInterfaces},
         {"DNS guard follows Full/Sites/Apps default DNS paths across every engine and protection mode", dnsGuardFollowsDefaultDnsPathForAllFiveModesAndEveryEnginePath},
@@ -6722,7 +7408,8 @@ int main()
         {"managed AWG registry publication fences commit and rolls back failure", managedAwgRegistryPublicationFencesCommitAndRollsBackFailure},
         {"coordinator block-first existing roles and readback", coordinatorBlockFirstUsesOnlyExistingRolesAndRequiresReadback},
         {"inverse dual-stack selected guard survives disconnect and NoBlocking", inverseGuardRetainsOnlySelectedDestinationsAcrossDisconnectAndNoBlocking},
-        {"per-application modes atomic identity, crash protection and explicit release", applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity},
+        {"per-application modes atomic identity, disconnect protection and explicit release", applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity},
+        {"per-application unavailable executable preserves other selectors", missingApplicationLeavesTheOtherSelectorsArmed},
         {"direct Xray permits physical engine-only and inverse priority", directXrayPermitsRequireThePinnedEngineAndPhysicalSourceAndRespectInverseSites},
         {"protection observation ownership and complete global policy", protectionObservationRejectsIncompleteDisabledOrForeignPolicy},
         {"invalid inputs", invalidInputsDoNotReachNativeBoundary},
@@ -6753,6 +7440,7 @@ int main()
         {"native empty next-hop response reauthorization remains narrow", responseReauthorizationUsesNativeEmptyNextHopWithoutOpeningOutbound},
         {"SS TCP/UDP exact application interface and peer binding", shadowsocksTcpUdpPermitsAreBoundToPinnedApplicationPeerAndPhysicalInterface},
         {"coexistence verified atomic publication preserves blocking", coexistencePublicationPreservesBlocksOnAtomicReplacementFailure},
+        {"Normal coexistence policy rearms through foreign tunnel flaps and respects Stop", normalProtectionRearmsAfterForeignTunnelFlaps},
         {"coexistence native BFE weights and failure context", coexistenceNativePublicationUsesValidWeightsAndExactFailureDetails},
         {"emergency open is lock-free and late native commits stay open", emergencyOpenDoesNotWaitForGuardAndFencesLateNativeCommit},
         {"network notifications never queue interrupted BFE sweeps", networkNotificationsCannotQueueInterruptedBfeSweeps},
@@ -6810,6 +7498,7 @@ int main()
         {"tunnel order is irrelevant",
          tunnelOrderDoesNotChangeTheDesiredState},
         {"endpoint-only exact permit", endpointOnlyStateHasOnlyExactEndpointPermit},
+        {"native standby transport permit binds the agent and underlay", standbyTransportPermitBindsTheAgentAndUnderlay},
         {"managed endpoint-only has no generic endpoint or payload permit", managedEndpointOnlyStateHasNoGenericEndpointOrPayloadPermit},
         {"TCP endpoint lease exact permit", tcpEndpointLeaseHasOnlyExactTcpPermitAndKeepsGlobalBlock},
         {"managed mixed-leg promotion and suspension", managedPromotionAndSuspensionPreserveOtherLegsWithoutBroadEndpointPermit},

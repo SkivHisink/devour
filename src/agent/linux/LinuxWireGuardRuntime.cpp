@@ -246,6 +246,34 @@ LinuxWireGuardNativeHealth evaluateLinuxWireGuardNativeHealth(
     return health;
 }
 
+std::optional<std::vector<LinuxWireGuardRuntimeJournalRecord>>
+readLinuxWireGuardRecoveryJournal(ILinuxWireGuardRuntimeJournal& journal,
+    const std::string_view requiredInterface) noexcept
+{
+    try {
+        auto loaded = journal.load();
+        if (loaded.error == LinuxWireGuardRuntimeJournalError::NotFound) {
+            return std::vector<LinuxWireGuardRuntimeJournalRecord>{};
+        }
+        if (!loaded.loaded() || loaded.records.size() > MaximumWireGuardTunnelLegs) {
+            return std::nullopt;
+        }
+        for (auto record = loaded.records.cbegin(); record != loaded.records.cend(); ++record) {
+            if (!isValidLinuxWireGuardRuntimeJournalRecord(*record) ||
+                (!requiredInterface.empty() && record->plan.interfaceName != requiredInterface) ||
+                std::any_of(loaded.records.cbegin(), record, [&](const auto& earlier) {
+                    return earlier.plan.interfaceName == record->plan.interfaceName ||
+                        earlier.sessionId == record->sessionId;
+                })) {
+                return std::nullopt;
+            }
+        }
+        return std::move(loaded.records);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 LinuxWireGuardRuntime::LinuxWireGuardRuntime(
     std::shared_ptr<ILinuxWireGuardNetlinkApi> netlink,
     std::shared_ptr<ILinuxNftablesLeakGuardApi> leakGuard,
@@ -260,33 +288,43 @@ LinuxWireGuardRuntime::LinuxWireGuardRuntime(
         throw std::invalid_argument(
             "Linux WireGuard runtime requires every dependency");
     }
-    LinuxWireGuardRuntimeJournalLoad loaded;
+    static_cast<void>(reloadRecoveryJournalUnlocked());
+}
+
+bool LinuxWireGuardRuntime::reloadRecoveryJournal() noexcept
+{
+    std::scoped_lock lock(mutex_);
+    return reloadRecoveryJournalUnlocked();
+}
+
+bool LinuxWireGuardRuntime::reloadRecoveryJournalUnlocked() noexcept
+{
+    journalHealthy_ = false;
+    auto records = readLinuxWireGuardRecoveryJournal(*journal_);
+    if (!records) return false;
     try {
-        loaded = journal_->load();
-    } catch (...) {
-        return;
-    }
-    if (loaded.error == LinuxWireGuardRuntimeJournalError::NotFound) {
-        journalHealthy_ = true;
-        return;
-    }
-    if (!loaded.loaded() ||
-        loaded.records.size() > MaximumWireGuardTunnelLegs) {
-        return;
-    }
-    for (auto& record : loaded.records) {
-        if (!isValidLinuxWireGuardRuntimeJournalRecord(record) ||
-            std::ranges::any_of(legs_, [&](const Leg& leg) {
-                return leg.record.plan.interfaceName ==
-                        record.plan.interfaceName ||
+        // Preserve live cleanup metadata and same-process proof of native
+        // absence for retained guards. Add any newly readable predecessor legs.
+        auto pending = legs_;
+        for (auto& record : *records) {
+            const auto existing = std::ranges::find_if(pending, [&](const Leg& leg) {
+                return leg.record.plan.interfaceName == record.plan.interfaceName ||
                     leg.record.sessionId == record.sessionId;
-            })) {
-            legs_.clear();
-            return;
+            });
+            if (existing != pending.end()) {
+                if (existing->record.sessionId != record.sessionId ||
+                    existing->record.plan != record.plan) return false;
+            } else if (std::ranges::find(retainedGuards_, record) == retainedGuards_.end()) {
+                pending.push_back({.record = std::move(record), .recovered = true});
+            }
         }
-        legs_.push_back({.record = std::move(record), .recovered = true});
+        if (pending.size() > MaximumWireGuardTunnelLegs) return false;
+        legs_ = std::move(pending);
+        journalHealthy_ = true;
+        return true;
+    } catch (...) {
+        return false;
     }
-    journalHealthy_ = true;
 }
 
 bool LinuxWireGuardRuntime::prepare(
@@ -444,6 +482,17 @@ bool LinuxWireGuardRuntime::disconnect(
             return candidate.record.plan.interfaceName == interfaceName;
         }));
     return true;
+}
+
+std::optional<LinuxJournalUnderlay> LinuxWireGuardRuntime::trafficJournalUnderlay() const noexcept
+{
+    std::scoped_lock lock(mutex_);
+    if (!journalHealthy_ || legs_.size() != 1U) return std::nullopt;
+    const auto& leg = legs_.front();
+    if (leg.recovered || leg.cleanupRequired || leg.record.phase != LinuxWireGuardRuntimePhase::Committed)
+        return std::nullopt;
+    const auto& plan = leg.record.plan;
+    return LinuxJournalUnderlay{.endpoint = plan.endpoint, .mark = plan.firewallMark};
 }
 
 LinuxWireGuardNativeHealth LinuxWireGuardRuntime::health(
@@ -621,19 +670,24 @@ bool LinuxWireGuardRuntime::cleanup(Leg& leg) noexcept
     bool protectedOutput = false;
     try {
         protectedOutput = leakGuard_->observe(leg.record.plan) ||
-            leakGuard_->install(leg.record.plan);
+            leakGuard_->repair(leg.record.plan);
     } catch (...) {
     }
-    if (!protectedOutput) {
+    if (!protectedOutput && !leg.recovered) {
         // Revoke transport credentials even if the native barrier cannot be
         // repaired. Keep the interface and policy routes to avoid opening the
         // physical underlay while the watchdog retries fail-closed cleanup.
+        bool configurationCleared = false;
         try {
-            static_cast<void>(netlink_->clearConfiguration(leg.record.plan.interfaceName));
+            configurationCleared = netlink_->clearConfiguration(leg.record.plan.interfaceName);
         } catch (...) {
         }
+        std::fprintf(stderr, "Devour Linux WireGuard guard repair failed: active_cleanup_pending configuration_cleared=%d\n",
+            configurationCleared ? 1 : 0);
         return false;
     }
+    if (!protectedOutput)
+        std::fprintf(stderr, "Devour Linux WireGuard guard repair failed: retiring recovered native state\n");
     bool networkRemoved = false;
     bool configurationCleared = false;
     bool interfaceRemoved = false;
@@ -682,7 +736,7 @@ bool LinuxWireGuardRuntime::releaseProtection() noexcept
 {
     try {
         std::scoped_lock lock(mutex_);
-        if (!journalHealthy_ || !legs_.empty()) {
+        if (!reloadRecoveryJournalUnlocked() || !legs_.empty()) {
             return false;
         }
         for (auto iterator = retainedGuards_.begin(); iterator != retainedGuards_.end();) {
