@@ -3,10 +3,15 @@ name: PR CI
 
 on:
   pull_request:
+    branches:
+      - master
     types:
       - opened
       - synchronize
       - reopened
+  push:
+    branches:
+      - master
 
 permissions:
   contents: read
@@ -17,7 +22,8 @@ jobs:
     steps:
       - name: Verify CI trigger
         run: |
-          echo "PR CI triggered successfully"
+          echo "CI triggered successfully"
           echo "Runner OS: $RUNNER_OS"
           echo "Runner architecture: $RUNNER_ARCH"
           echo "GitHub event: $GITHUB_EVENT_NAME"
+          echo "GitHub ref: $GITHUB_REF"
