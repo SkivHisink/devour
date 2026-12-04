@@ -1,0 +1,20 @@
+name: PR CI
+
+on:
+  pull_request:
+    branches:
+      - release/test
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify CI trigger
+        run: echo "PR CI triggered successfully"
