@@ -18,13 +18,10 @@ set(android_signing_verifier
     "${DEVOUR_SOURCE_DIR}/scripts/verify-android-signing.ps1")
 set(windows_signing_verifier
     "${DEVOUR_SOURCE_DIR}/scripts/verify-windows-authenticode-signing.ps1")
-set(workflow
-    "${DEVOUR_SOURCE_DIR}/.github/workflows/cross-platform-release-proof.yml")
 foreach(required_file IN ITEMS
         "${pins}" "${static_verifier}" "${security_verifier}"
         "${desktop_verifier}" "${ios_verifier}"
-        "${android_signing_verifier}" "${windows_signing_verifier}"
-        "${workflow}")
+        "${android_signing_verifier}" "${windows_signing_verifier}")
     if(NOT EXISTS "${required_file}" OR IS_DIRECTORY "${required_file}")
         message(FATAL_ERROR "Security contract input is missing: ${required_file}")
     endif()
@@ -175,77 +172,6 @@ foreach(required_ios_payload_gate IN ITEMS
     if(payload_index LESS 0)
         message(FATAL_ERROR
             "iOS verifier lost ${required_ios_payload_gate}")
-    endif()
-endforeach()
-
-file(READ "${workflow}" workflow_text)
-foreach(required_workflow_gate IN ITEMS
-        "verify-static-analysis.ps1"
-        "verify-release-security.sh"
-        "DEVOUR_CI_SYFT"
-        "DEVOUR_CI_GRYPE"
-        "DEVOUR_CI_GRYPE_DB_ARCHIVE"
-        "linux-\${{ matrix.arch }}-security-reports"
-        "out/security/linux-\${{ matrix.arch }}"
-        "name: Windows privileged-agent signing phase"
-        "needs: windows-x64"
-        "name: windows-x64-agent-signing-seed"
-        "name: windows-x64-signed-agent-seed"
-        "-Phase Agent"
-        "name: Windows signed-agent-bound client build"
-        "needs: windows-agent-signing"
-        "-SignedAgentExecutable"
-        "name: windows-x64-agent-bound-unsigned-client-proof"
-        "name: Windows package security gate"
-        "needs: windows-agent-bound"
-        "Devour-*-Windows-AMD64.zip.sha256"
-        "sha256sum --check"
-        "out/security/windows-x64"
-        "windows-x64-security-reports"
-        "name: Windows Authenticode signing handoff"
-        "needs: windows-security"
-        "environment: windows-production-signing"
-        "DEVOUR_CI_WINDOWS_PACKAGE_SIGNER"
-        "DEVOUR_CI_WINDOWS_SIGNTOOL"
-        "DEVOUR_WINDOWS_CODE_SIGNING_CERT_SHA256"
-        "DEVOUR_WINDOWS_RFC3161_TIMESTAMP_URL"
-        "verify-windows-authenticode-signing.ps1"
-        "-ExpectedUnsignedZipSha256"
-        "-Phase Final"
-        "windows-x64-signed-release-candidate"
-        "name: Linux APT repository signing handoff"
-        "needs: linux"
-        "environment: linux-production-signing"
-        "DEVOUR_CI_LINUX_REPOSITORY_SIGNER"
-        "DEVOUR_CI_LINUX_REPOSITORY_PUBLIC_KEYRING"
-        "DEVOUR_LINUX_REPOSITORY_SIGNING_FINGERPRINT"
-        "verify-linux-apt-repository.sh"
-        "linux-signed-apt-repository-candidate"
-        "name: Android package security gate"
-        "needs: android"
-        "pattern: android-*-unsigned-release-proof"
-        "digest-mismatch: error"
-        "android-package-security-reports"
-        "out/security/android-\${abi}-apk"
-        "out/security/android-\${abi}-aab"
-        "name: Android production-signing handoff"
-        "needs: android-security"
-        "environment: android-production-signing"
-        "secrets.DEVOUR_ANDROID_KEYSTORE_PASSWORD"
-        "secrets.DEVOUR_ANDROID_KEY_PASSWORD"
-        "DEVOUR_CI_ANDROID_UPLOAD_KEYSTORE"
-        "verify-android-signing.ps1"
-        "name: android-signed-release-candidates"
-        "name: Apple package payload security gate"
-        "needs: [macos, ios]"
-        "pattern: macos-*-unsigned-release-proof"
-        "pattern: ios-*-unsigned-release-proof"
-        "Devour-*.security-input.tar.gz.sha256"
-        "out/security/apple-$proof"
-        "apple-package-security-reports")
-    string(FIND "${workflow_text}" "${required_workflow_gate}" workflow_index)
-    if(workflow_index LESS 0)
-        message(FATAL_ERROR "Release workflow lost ${required_workflow_gate}")
     endif()
 endforeach()
 

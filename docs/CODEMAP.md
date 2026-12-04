@@ -490,7 +490,7 @@ Other fields:
 | `security/` | Release public pins, supply-chain pins | owned |
 | `scripts/` | Engine build/fetch, MSI/Setup, `verify-*` drivers, `provision-agent.ps1` | owned |
 | `tests/` | unit, qt, qml, cmake contracts, cli-a, android, live, helpers, scripts, fixtures | owned |
-| `docs/` | ADR 0001–0022, `API.md` (Client API, in Russian), `contracts/`, this map | owned |
+| `docs/` | ADR 0001–0022, `API.md` (Client API operator specification), `contracts/`, this map | owned |
 
 ### Version
 

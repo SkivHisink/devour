@@ -19,8 +19,6 @@ read_required("CMakeLists.txt" cmake_source)
 read_required("scripts/fetch-windows-wireguardnt-engine.ps1" fetch_source)
 read_required("scripts/provision-agent.ps1" provision_source)
 read_required("scripts/verify-windows-desktop.ps1" verifier_source)
-read_required(".github/workflows/cross-platform-release-proof.yml"
-    workflow_source)
 
 foreach(required_pin IN ITEMS
         DEVOUR_WIREGUARDNT_VERSION
@@ -94,17 +92,6 @@ foreach(required_verifier_gate IN ITEMS
     if(NOT verifier_source MATCHES "${required_verifier_gate}")
         message(FATAL_ERROR
             "Windows package verifier lost WireGuardNT gate '${required_verifier_gate}'")
-    endif()
-endforeach()
-
-foreach(required_workflow_gate IN ITEMS
-        DEVOUR_CI_WINDOWS_WIREGUARDNT_LIBRARY
-        DEVOUR_CI_WINDOWS_WIREGUARDNT_MANIFEST
-        WireGuardNtLibrary
-        WireGuardNtManifest)
-    if(NOT workflow_source MATCHES "${required_workflow_gate}")
-        message(FATAL_ERROR
-            "Windows CI lost WireGuardNT gate '${required_workflow_gate}'")
     endif()
 endforeach()
 

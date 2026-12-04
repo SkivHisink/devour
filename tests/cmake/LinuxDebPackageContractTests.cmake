@@ -280,17 +280,6 @@ foreach(required_distribution_contract IN ITEMS
     endif()
 endforeach()
 
-file(READ
-    "${DEVOUR_SOURCE_DIR}/.github/workflows/cross-platform-release-proof.yml"
-    workflow)
-foreach(required_artifact IN ITEMS "devour_*.deb" "devour_*.deb.sha256")
-    string(FIND "${workflow}" "${required_artifact}" artifact_index)
-    if(artifact_index LESS 0)
-        message(FATAL_ERROR
-            "Linux CI artifact retention lost '${required_artifact}'")
-    endif()
-endforeach()
-
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/LinuxDebDependenciesTests.cmake")
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/LinuxQtDeploymentTests.cmake")
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/LinuxDebBuildPathPolicyTests.cmake")

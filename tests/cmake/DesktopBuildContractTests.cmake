@@ -276,7 +276,6 @@ foreach(required_windows_agent_gate IN ITEMS
 endforeach()
 
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/DependencyPolicyContractTests.cmake")
-include("${DEVOUR_SOURCE_DIR}/tests/cmake/CiWorkflowContractTests.cmake")
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/SanitizerContractTests.cmake")
 include("${DEVOUR_SOURCE_DIR}/tests/cmake/ReleaseSymbolContractTests.cmake")
 

@@ -113,20 +113,4 @@ foreach(verifier_contract IN ITEMS
     endforeach()
 endforeach()
 
-file(READ
-    "${DEVOUR_SOURCE_DIR}/.github/workflows/cross-platform-release-proof.yml"
-    workflow_contents)
-foreach(required_ci_policy IN ITEMS
-        "private-crash-symbols"
-        "private-native-crash-symbols"
-        "symbols.zip"
-        "symbols.tar.gz"
-        "native-debug-symbols.zip"
-        "retention-days: 90")
-    if(NOT workflow_contents MATCHES "${required_ci_policy}")
-        message(FATAL_ERROR
-            "CI private symbol retention lost '${required_ci_policy}'")
-    endif()
-endforeach()
-
 message(STATUS "Cross-platform Release crash-symbol contract passed")

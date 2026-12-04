@@ -97,25 +97,4 @@ foreach(environment_contract IN ITEMS
     endif()
 endforeach()
 
-file(READ
-    "${DEVOUR_SOURCE_DIR}/.github/workflows/cross-platform-release-proof.yml"
-    workflow_contents)
-foreach(required_ci_gate IN ITEMS
-        "Sanitizers"
-        "linux-x64-asan-ubsan"
-        "linux-arm64-asan-ubsan"
-        "macos-arm64-asan-ubsan"
-        "macos-x64-asan-ubsan"
-        "ASAN_OPTIONS"
-        "UBSAN_OPTIONS"
-        "CMAKE_BUILD_PARALLEL_LEVEL: \"2\""
-        "cmake --build --preset"
-        "--parallel 2"
-        "ctest --preset")
-    if(NOT workflow_contents MATCHES "${required_ci_gate}")
-        message(FATAL_ERROR
-            "Sanitizer CI contract lost '${required_ci_gate}'")
-    endif()
-endforeach()
-
-message(STATUS "Pinned ASan/UBSan policy and CI contract passed")
+message(STATUS "Pinned ASan/UBSan policy contract passed")

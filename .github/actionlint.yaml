@@ -1,5 +1,0 @@
-self-hosted-runner:
-  labels:
-    - devour-pinned-2026-08-12
-    - devour-android
-    - devour-ios
