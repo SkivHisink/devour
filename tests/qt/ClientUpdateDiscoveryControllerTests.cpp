@@ -69,9 +69,9 @@ void bind(ClientUpdateDiscoveryController& controller, const Clock& clock, const
     const std::string& device = Device)
 { controller.setSource(feed(), device, clock.wall + 7 * 24h, clock.steady + 7 * 24h, network); }
 
-void settle(ClientUpdateDiscoveryController& controller)
+void settle(ClientUpdateDiscoveryController& controller, const std::chrono::seconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (controller.busy() && std::chrono::steady_clock::now() < deadline) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
         std::this_thread::sleep_for(1ms);
@@ -421,12 +421,159 @@ void freshWorkerCreatesDispatcherBeforeTransportAdmission()
     expect(result.document.empty() && result.errorCode == "network_error",
         "cancelled transport remains offline after dispatcher initialization");
 }
+
+ClientUpdateDiscoveryOptions githubOptions(QTemporaryDir& directory, Clock& clock, std::atomic<unsigned>& requests,
+    const std::string& document)
+{
+    auto configuration = options(directory, clock, requests, document);
+    configuration.installedVersion = "0.6.2";
+    configuration.trustedUpdateKeys = {};
+    configuration.checkGitHubReleases = true;
+    return configuration;
+}
+
+void gitHubAutomaticallyChecksAndRestoresNewerRelease()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.fetch = [&requests](const devour::client::PolicyUpdateFeed& source, std::stop_token) {
+        ++requests;
+        if (source.url != "https://api.github.com/repos/SkivHisink/devour/releases/latest" ||
+            !source.redirectOrigins.empty()) return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+        return UpdateFeedFetchResult{
+            R"({"tag_name":"v0.6.10","draft":false,"prerelease":false,"html_url":"https://unrelated.example.com"})"};
+    };
+    unsigned opens = 0;
+    configuration.openUrl = [&](const QUrl& url) {
+        ++opens;
+        return url.toString() == "https://github.com/SkivHisink/devour/releases/tag/v0.6.10";
+    };
+    {
+        ClientUpdateDiscoveryController controller(configuration);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (requests == 0 && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(1ms);
+        }
+        settle(controller);
+        expect(requests == 1 && controller.available() && controller.version() == "0.6.10" && opens == 0,
+            "anonymous automatic check offers a numerically newer stable GitHub release");
+        bind(controller, clock, false);
+        expect(controller.openReleasePage() && opens == 1, "GitHub page is fixed and only opened on explicit action");
+    }
+    clock.advance(23h);
+    {
+        ClientUpdateDiscoveryController restarted(configuration);
+        restarted.checkDue();
+        expect(requests == 1 && restarted.available() && restarted.version() == "0.6.10",
+            "restart restores the offer and retains the daily request interval");
+    }
+    configuration.installedVersion = "0.6.10";
+    ClientUpdateDiscoveryController upgraded(configuration);
+    upgraded.checkDue();
+    expect(requests == 1 && !upgraded.available(), "installed release suppresses the cached offer");
+}
+
+void gitHubRejectsDraftsPreviewsAndNoncanonicalTags()
+{
+    for (const auto* body : {
+        R"({"tag_name":"v0.6.1","draft":false,"prerelease":false})",
+        R"({"tag_name":"v0.6.2","draft":false,"prerelease":false})",
+        R"({"tag_name":"v0.7.0","draft":true,"prerelease":false})",
+        R"({"tag_name":"v0.7.0","draft":false,"prerelease":true})",
+        R"({"tag_name":"v0.7.0","draft":0,"prerelease":false})",
+        R"({"tag_name":"v0.7.0","draft":false})",
+        R"({"tag_name":"v0.07.0","draft":false,"prerelease":false})",
+        R"({"tag_name":"v0.7.0.1","draft":false,"prerelease":false})",
+        R"({"tag_name":"v0.7.0-rc.1","draft":false,"prerelease":false})",
+        R"({"tag_name":"v0.7.0/../../other","draft":false,"prerelease":false})"}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        ClientUpdateDiscoveryController controller(githubOptions(directory, clock, requests, body));
+        controller.checkDue();
+        settle(controller);
+        expect(requests == 1 && !controller.available() && !controller.openReleasePage(),
+            "unsupported or non-newer GitHub release cannot surface an announcement");
+    }
+}
+
+void gitHubRefreshFailureKeepsOfferOnlyUntilExpiry()
+{
+    for (const bool wallClockLags : {false, true}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto configuration = githubOptions(directory, clock, requests, {});
+        configuration.fetch = [&requests](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+            if (++requests == 1) {
+                return UpdateFeedFetchResult{R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})"};
+            }
+            return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+        };
+        ClientUpdateDiscoveryController controller(configuration);
+        controller.checkDue();
+        settle(controller);
+        expect(controller.available(), "valid GitHub check caches the offer");
+        if (wallClockLags) {
+            clock.wall += 25h;
+            clock.steady += 49h;
+        } else {
+            clock.advance(24h);
+            controller.checkDue();
+            settle(controller);
+            expect(requests == 2 && controller.available() && controller.errorCode() == "network_error",
+                "temporary failure keeps the still-fresh cached public announcement");
+            clock.advance(25h);
+        }
+        controller.checkDue();
+        settle(controller);
+        expect(requests == (wallClockLags ? 2 : 3) && !controller.available(),
+            "expired announcement cannot be restored by a failed request or lagging wall clock");
+        if (!wallClockLags) {
+            ClientUpdateDiscoveryController restarted(configuration);
+            expect(!restarted.available(), "expired offer remains expired after restart");
+        }
+    }
+}
+
+void configuredSigningKeysRetainSignedDiscovery()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto configuration = options(directory, clock, requests);
+    configuration.checkGitHubReleases = true;
+    ClientUpdateDiscoveryController controller(configuration);
+    controller.checkDue();
+    expect(!controller.busy() && requests == 0, "configured signing keys require operator policy");
+    bind(controller, clock);
+    settle(controller);
+    expect(requests == 1 && controller.available() && controller.version() == "0.3.47",
+        "signed policy uses the existing signed release path");
+}
+
+void liveGitHubRelease(const QString& expectedVersion)
+{
+    QTemporaryDir directory;
+    ClientUpdateDiscoveryOptions configuration;
+    configuration.settingsPath = directory.filePath(QStringLiteral("live-github.ini"));
+    configuration.installedVersion = "0.1.0";
+    configuration.checkGitHubReleases = true;
+    ClientUpdateDiscoveryController controller(configuration);
+    controller.checkDue();
+    settle(controller, 30s);
+    expect(controller.available() && controller.version() == expectedVersion && controller.errorCode() == "none",
+        "configured transport discovers the expected stable release from GitHub");
+}
 } // namespace
 
 int main(int argc, char* argv[])
 {
     QCoreApplication application(argc, argv);
-    const std::vector<std::pair<const char*, std::function<void()>>> tests{
+    std::vector<std::pair<const char*, std::function<void()>>> tests{
         {"verified offer and explicit action", verifiedOfferAndExplicitAction},
         {"daily failure and restart budget", dailyAttemptsSurviveFailureAndRestart},
         {"steady clock and future persisted time", processSteadyClockAndFutureTimestampAreConservative},
@@ -439,7 +586,14 @@ int main(int argc, char* argv[])
         {"broken schedule and lock fail closed", brokenScheduleAndLockFailClosed},
         {"source and redirect URL validation", sourceAndRedirectValidationIsOffline},
         {"fresh worker dispatcher before transport admission", freshWorkerCreatesDispatcherBeforeTransportAdmission},
+        {"automatic GitHub discovery and cached offer", gitHubAutomaticallyChecksAndRestoresNewerRelease},
+        {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
+        {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
+        {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},
     };
+    if (const auto expected = qEnvironmentVariable("DEVOUR_TEST_PUBLIC_GITHUB_STABLE_VERSION"); !expected.isEmpty()) {
+        tests.emplace_back("public GitHub stable release transport", [expected] { liveGitHubRelease(expected); });
+    }
     std::size_t passed = 0;
     for (const auto& [name, test] : tests) {
         try { test(); ++passed; std::cout << "[PASS] " << name << '\n'; }

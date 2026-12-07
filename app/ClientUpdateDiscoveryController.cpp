@@ -2,6 +2,8 @@
 
 #include <QFileInfo>
 #include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLockFile>
 #include <QMetaObject>
 #include <QSettings>
@@ -13,6 +15,12 @@ namespace devour::app {
 namespace {
 using namespace std::chrono_literals;
 constexpr auto DailyInterval = 24h;
+constexpr auto GitHubOfferLifetime = 48h;
+const client::PolicyUpdateFeed GitHubReleaseSource{
+    .url = "https://api.github.com/repos/SkivHisink/devour/releases/latest",
+    .pageUrl = "https://github.com/SkivHisink/devour/releases",
+    .redirectOrigins = {},
+};
 
 std::optional<std::array<unsigned, 4>> versionParts(const std::string_view text)
 {
@@ -29,6 +37,16 @@ std::optional<std::array<unsigned, 4>> versionParts(const std::string_view text)
         start = dot + 1;
     }
     return std::nullopt;
+}
+
+std::optional<std::array<unsigned, 4>> stableVersion(const std::string_view text)
+{
+    if (std::ranges::count(text, '.') != 2) return std::nullopt;
+    const auto parts = versionParts(text);
+    if (!parts) return std::nullopt;
+    const auto canonical = std::to_string((*parts)[0]) + '.' + std::to_string((*parts)[1]) + '.' +
+        std::to_string((*parts)[2]);
+    return text == canonical ? parts : std::nullopt;
 }
 
 bool sameSource(const std::optional<client::PolicyUpdateFeed>& left,
@@ -58,7 +76,11 @@ ClientUpdateDiscoveryController::ClientUpdateDiscoveryController(
     timer_.setSingleShot(true);
     timer_.setTimerType(Qt::PreciseTimer);
     connect(&timer_, &QTimer::timeout, this, &ClientUpdateDiscoveryController::checkDue);
+    options_.checkGitHubReleases = options_.checkGitHubReleases && options_.trustedUpdateKeys.empty() &&
+        stableVersion(options_.installedVersion).has_value();
+    networkAllowed_ = options_.checkGitHubReleases;
     settingsHealthy_ = loadAttempt();
+    if (options_.checkGitHubReleases) schedule();
 }
 
 ClientUpdateDiscoveryController::~ClientUpdateDiscoveryController()
@@ -76,17 +98,24 @@ std::chrono::steady_clock::time_point ClientUpdateDiscoveryController::steadyNow
 
 bool ClientUpdateDiscoveryController::sourceFresh() const
 {
-    return source_.has_value() && wallNow() < policyExpiresAt_ && steadyNow() < policyDeadline_;
+    return options_.checkGitHubReleases ||
+        (source_.has_value() && wallNow() < policyExpiresAt_ && steadyNow() < policyDeadline_);
 }
 
 bool ClientUpdateDiscoveryController::available() const
 {
+    if (options_.checkGitHubReleases) {
+        return githubOffer_ && wallNow() < githubOffer_->expiresAt && steadyNow() < githubOffer_->deadline;
+    }
     return networkAllowed_ && sourceFresh() && release_ && wallNow() < release_->expiresAt &&
         steadyNow() < releaseDeadline_;
 }
 
 QString ClientUpdateDiscoveryController::version() const
-{ return available() ? QString::fromStdString(release_->version) : QString{}; }
+{
+    if (!available()) return {};
+    return options_.checkGitHubReleases ? githubOffer_->version : QString::fromStdString(release_->version);
+}
 
 bool ClientUpdateDiscoveryController::dailyBudgetAvailable() const
 {
@@ -119,8 +148,10 @@ bool ClientUpdateDiscoveryController::loadAttempt()
     std::map<QString, ObservedRelease> records;
     for (const auto& key : keys) {
         if (key == QStringLiteral("schema") || key == QStringLiteral("last_attempt_utc")) continue;
+        if (options_.checkGitHubReleases &&
+            (key == QStringLiteral("release_version") || key == QStringLiteral("release_checked_utc"))) continue;
         const auto parts = key.split(QLatin1Char('/'));
-        if (parts.size() != 3 || parts[0] != QStringLiteral("observed") ||
+        if (options_.checkGitHubReleases || parts.size() != 3 || parts[0] != QStringLiteral("observed") ||
             !client::isCanonicalUpdateSha256(parts[1].toStdString()) ||
             (parts[2] != QStringLiteral("sequence") && parts[2] != QStringLiteral("digest"))) {
             errorCode_ = QStringLiteral("settings_error");
@@ -142,6 +173,10 @@ bool ClientUpdateDiscoveryController::loadAttempt()
         }
     }
     observedReleases_ = std::move(records);
+    if (options_.checkGitHubReleases && !loadGitHubOffer(settings, seconds)) {
+        errorCode_ = QStringLiteral("settings_error");
+        return false;
+    }
     const std::chrono::system_clock::time_point recorded{std::chrono::seconds(seconds)};
     if (!lastAttempt_ || recorded > *lastAttempt_) {
         lastAttempt_ = recorded;
@@ -151,6 +186,36 @@ bool ClientUpdateDiscoveryController::loadAttempt()
         const auto deadline = steadyNow() + remaining;
         if (!nextAttemptSteady_ || deadline > *nextAttemptSteady_) nextAttemptSteady_ = deadline;
     }
+    return true;
+}
+
+bool ClientUpdateDiscoveryController::loadGitHubOffer(const QSettings& settings, const qlonglong attempt)
+{
+    const auto cached = settings.value(QStringLiteral("release_version"));
+    const auto checkedUtc = settings.value(QStringLiteral("release_checked_utc"));
+    if (!cached.isValid() && !checkedUtc.isValid()) {
+        githubOffer_.reset();
+        return true;
+    }
+    bool timeOk = false;
+    const auto seconds = checkedUtc.toLongLong(&timeOk);
+    const auto candidate = stableVersion(cached.toString().toStdString());
+    constexpr auto latest = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::duration::max() - GitHubOfferLifetime).count();
+    if (!candidate || !timeOk || seconds < 0 || seconds > attempt || seconds > latest) return false;
+    const auto checked = std::chrono::system_clock::time_point{std::chrono::seconds(seconds)};
+    const auto expires = checked + GitHubOfferLifetime;
+    if (*candidate <= *stableVersion(options_.installedVersion) || wallNow() >= expires) {
+        githubOffer_.reset();
+        return true;
+    }
+    const auto remaining = (std::min)(expires - wallNow(),
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(GitHubOfferLifetime));
+    auto deadline = steadyNow() + remaining;
+    if (githubOffer_ && githubOffer_->version == cached.toString() && githubOffer_->expiresAt == expires) {
+        deadline = (std::min)(deadline, githubOffer_->deadline);
+    }
+    githubOffer_ = GitHubOffer{cached.toString(), expires, deadline};
     return true;
 }
 
@@ -252,6 +317,7 @@ void ClientUpdateDiscoveryController::setSource(std::optional<client::PolicyUpda
     std::string canonicalDeviceId, const std::chrono::system_clock::time_point policyExpiresAt,
     const std::chrono::steady_clock::time_point freshnessDeadline, const bool networkAllowed)
 {
+    if (options_.checkGitHubReleases) return;
     if (options_.trustedUpdateKeys.empty() || !versionParts(options_.installedVersion) ||
         !client::isSupportedUpdateChannel(options_.expectedChannel) ||
         !client::isCanonicalUpdateUuid(canonicalDeviceId) ||
@@ -280,8 +346,15 @@ void ClientUpdateDiscoveryController::schedule()
     const auto narrow = [&](const auto remaining) {
         delay = (std::min)(delay, std::chrono::ceil<std::chrono::milliseconds>(remaining));
     };
-    narrow(policyExpiresAt_ - wall);
-    narrow(policyDeadline_ - steady);
+    if (options_.checkGitHubReleases) {
+        if (available()) {
+            narrow(githubOffer_->expiresAt - wall);
+            narrow(githubOffer_->deadline - steady);
+        }
+    } else {
+        narrow(policyExpiresAt_ - wall);
+        narrow(policyDeadline_ - steady);
+    }
     if (release_) {
         narrow(release_->expiresAt - wall);
         narrow(releaseDeadline_ - steady);
@@ -314,7 +387,7 @@ void ClientUpdateDiscoveryController::checkDue()
     if (worker_.joinable()) worker_.join();
     busy_ = true;
     errorCode_ = QStringLiteral("none");
-    const auto source = *source_;
+    const auto source = options_.checkGitHubReleases ? GitHubReleaseSource : *source_;
     const auto generation = generation_;
     const auto authorityExpiresAt = policyExpiresAt_;
     const auto authorityDeadline = policyDeadline_;
@@ -339,13 +412,15 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
 {
     busy_ = false;
     if (generation != generation_ || !sourceFresh() || !networkAllowed_ ||
-        wallNow() >= authorityExpiresAt || steadyNow() >= authorityDeadline) {
+        (!options_.checkGitHubReleases && (wallNow() >= authorityExpiresAt || steadyNow() >= authorityDeadline))) {
         emit changed();
         schedule();
         return;
     }
     if (result.errorCode != QStringLiteral("none")) {
         errorCode_ = QStringLiteral("network_error");
+    } else if (options_.checkGitHubReleases) {
+        finishGitHubCheck(result.document);
     } else {
         const auto now = wallNow();
         const CapturedClock clock(now);
@@ -384,10 +459,45 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
     schedule();
 }
 
+bool ClientUpdateDiscoveryController::rememberGitHubOffer(const QString& version)
+{
+    QLockFile lock(options_.settingsPath + QStringLiteral(".discovery-lock"));
+    if (!lock.tryLock(0) || !loadAttempt()) return false;
+    QSettings settings(options_.settingsPath, QSettings::IniFormat);
+    settings.setAtomicSyncRequired(true);
+    const auto checked = settings.value(QStringLiteral("last_attempt_utc"));
+    if (version.isEmpty()) {
+        settings.remove(QStringLiteral("release_version"));
+        settings.remove(QStringLiteral("release_checked_utc"));
+    } else {
+        settings.setValue(QStringLiteral("release_version"), version);
+        settings.setValue(QStringLiteral("release_checked_utc"), checked);
+    }
+    settings.sync();
+    return settings.status() == QSettings::NoError && loadGitHubOffer(settings, checked.toLongLong());
+}
+
+void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& document)
+{
+    const auto data = QJsonDocument::fromJson(QByteArray::fromStdString(document)).object();
+    const auto tag = data.value(QStringLiteral("tag_name")).toString();
+    const auto candidate = tag.startsWith(QLatin1Char('v')) ? stableVersion(tag.mid(1).toStdString()) : std::nullopt;
+    if (data.value(QStringLiteral("draft")) != QJsonValue(false) ||
+        data.value(QStringLiteral("prerelease")) != QJsonValue(false) || !candidate) {
+        errorCode_ = QStringLiteral("verification_failed");
+        return;
+    }
+    const auto offeredVersion = *candidate > *stableVersion(options_.installedVersion) ? tag.mid(1) : QString{};
+    errorCode_ = rememberGitHubOffer(offeredVersion) ? QStringLiteral("none") : QStringLiteral("settings_error");
+}
+
 bool ClientUpdateDiscoveryController::openReleasePage()
 {
-    if (!available() || !options_.openUrl || !isSafeUpdateFeedUrl(source_->pageUrl)) return false;
-    try { return options_.openUrl(QUrl(QString::fromStdString(source_->pageUrl), QUrl::StrictMode)); }
+    if (!available() || !options_.openUrl) return false;
+    const auto page = options_.checkGitHubReleases
+        ? GitHubReleaseSource.pageUrl + "/tag/v" + githubOffer_->version.toStdString() : source_->pageUrl;
+    if (!isSafeUpdateFeedUrl(page)) return false;
+    try { return options_.openUrl(QUrl(QString::fromStdString(page), QUrl::StrictMode)); }
     catch (...) { return false; }
 }
 

@@ -13,6 +13,8 @@
 #include <optional>
 #include <thread>
 
+class QSettings;
+
 namespace devour::app {
 
 struct ClientUpdateDiscoveryOptions {
@@ -26,6 +28,7 @@ struct ClientUpdateDiscoveryOptions {
     profile::TrustedSigningKeys trustedUpdateKeys;
     std::function<bool(const QUrl&)> openUrl;
     UpdateFeedFetch fetch;
+    bool checkGitHubReleases{false};
 };
 
 class ClientUpdateDiscoveryController final : public QObject {
@@ -67,6 +70,9 @@ private:
     bool loadAttempt();
     bool reserveAttempt();
     bool rememberRelease(const client::UpdateReleaseManifest& release);
+    bool loadGitHubOffer(const QSettings& settings, qlonglong attempt);
+    bool rememberGitHubOffer(const QString& version);
+    void finishGitHubCheck(const std::string& document);
     [[nodiscard]] QString releaseScope() const;
     void schedule();
     void clearOffer();
@@ -87,6 +93,12 @@ private:
     std::map<QString, ObservedRelease> observedReleases_;
     std::optional<client::UpdateReleaseManifest> release_;
     std::chrono::steady_clock::time_point releaseDeadline_{};
+    struct GitHubOffer {
+        QString version;
+        std::chrono::system_clock::time_point expiresAt;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::optional<GitHubOffer> githubOffer_;
     QString errorCode_{QStringLiteral("none")};
     bool networkAllowed_{false};
     bool settingsHealthy_{false};

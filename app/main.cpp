@@ -549,14 +549,18 @@ int main(int argc, char* argv[])
     }
     metadataOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
     applicationController.configureClientMetadata(std::move(metadataOptions));
-#ifdef _WIN32
+#ifdef DEVOUR_DESKTOP_CLI
     devour::app::ClientUpdateDiscoveryOptions updateOptions;
-    if (!metadataDirectory.isEmpty() && QDir().mkpath(metadataDirectory)) {
-        updateOptions.settingsPath = QDir(metadataDirectory).filePath(QStringLiteral("update-discovery.ini"));
-    }
-    updateOptions.installedVersion = std::string(devour::client::compiledUpdateInstalledVersion());
+    updateOptions.installedVersion = std::string(devour::app::version::String);
+#ifdef _WIN32
     updateOptions.expectedChannel = std::string(devour::client::compiledUpdateReleaseChannel());
     updateOptions.trustedUpdateKeys = devour::client::compiledUpdateReleaseKeys();
+#endif
+    updateOptions.checkGitHubReleases = guiLaunch && updateOptions.trustedUpdateKeys.empty();
+    if (!metadataDirectory.isEmpty() && QDir().mkpath(metadataDirectory)) {
+        updateOptions.settingsPath = QDir(metadataDirectory).filePath(updateOptions.checkGitHubReleases
+            ? QStringLiteral("github-release-discovery.ini") : QStringLiteral("update-discovery.ini"));
+    }
     updateOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
     applicationController.configureUpdateDiscovery(std::move(updateOptions));
 #endif

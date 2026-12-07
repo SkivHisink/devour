@@ -96,6 +96,7 @@ UpdateFeedFetchResult fetchQtUpdateFeed(const client::PolicyUpdateFeed& source, 
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
         request.setRawHeader("Accept", "application/json");
+        request.setRawHeader("User-Agent", "Devour");
         request.setRawHeader("Accept-Encoding", "identity");
         request.setRawHeader("Connection", "close");
         QNetworkReply* reply = manager.get(request);
