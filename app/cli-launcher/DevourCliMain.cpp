@@ -242,6 +242,20 @@ int run(const std::vector<std::string>& arguments, const std::optional<std::stri
     SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
 
+    if (arguments == std::vector<std::string>{"--mcp"}) {
+        HANDLE parentInput{};
+        const auto process = GetCurrentProcess();
+        if (!DuplicateHandle(process, GetStdHandle(STD_INPUT_HANDLE), process, &parentInput,
+                0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            CloseHandle(inRead); CloseHandle(inWrite);
+            CloseHandle(outRead); CloseHandle(outWrite);
+            CloseHandle(errRead); CloseHandle(errWrite);
+            return 125;
+        }
+        CloseHandle(inRead);
+        inRead = parentInput;
+    }
+
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
     startup.dwFlags = STARTF_USESTDHANDLES;

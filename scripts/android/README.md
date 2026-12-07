@@ -30,7 +30,7 @@ powershell -NoProfile -File scripts/android/build-combined-go.ps1 -Step headers
 & $python scripts/android/record-combined-go-provenance.py
 powershell -NoProfile -File scripts/android/test-qml.ps1
 powershell -NoProfile -File scripts/android/build-apk.ps1
-& $python scripts/android/audit-apk.py out/android/artifacts/Devour-0.6.0-6000100-arm64-unsigned.apk --version 0.6.0
+& $python scripts/android/audit-apk.py out/android/artifacts/Devour-0.6.1-6010100-arm64-unsigned.apk --version 0.6.1
 ```
 
 Capture Go test/build output in `out/diag/m047b/build-flow-go-test.log` and

@@ -5,8 +5,7 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import Devour
 
-// The always-visible bar under the content: Home, Settings and Keys, shown as
-// icons only. Pressing the tab that is already current is reported too, so
+// The always-visible bar under the content. Pressing the current tab again is reported too, so
 // the shell can return that tab to its first page.
 Rectangle {
     id: bar
@@ -35,8 +34,9 @@ Rectangle {
         Repeater {
             model: [
                 { "icon": "home", "label": qsTr("Home"), "name": "homeTab" },
+                { "icon": "servers", "label": qsTr("Servers"), "name": "serversTab" },
                 { "icon": "settings", "label": qsTr("Settings"), "name": "settingsTab" },
-                { "icon": "plus", "label": qsTr("Keys and servers"), "name": "keysTab" }
+                { "icon": "plus", "label": qsTr("Keys"), "name": "keysTab" }
             ]
 
             delegate: AbstractButton {

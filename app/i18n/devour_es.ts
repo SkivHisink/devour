@@ -1148,6 +1148,14 @@
             <source>Keys and servers</source>
             <translation>Claves y servidores</translation>
         </message>
+        <message>
+            <source>Servers</source>
+            <translation>Servidores</translation>
+        </message>
+        <message>
+            <source>Keys</source>
+            <translation>Claves</translation>
+        </message>
     </context>
     <context>
         <name>ConnectionButton</name>
@@ -8271,6 +8279,10 @@
             <source>Engine decision unavailable</source>
             <translation>Decisión del motor no disponible</translation>
         </message>
+        <message>
+            <source>Rule added at the top. It takes effect immediately.</source>
+            <translation>La regla se añadió al principio de la lista y se aplica de inmediato.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8293,6 +8305,40 @@
         <message>
             <source>Devour could not remove or verify these network objects: %1</source>
             <translation>Devour no pudo eliminar ni verificar estos objetos de red: %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModsPage</name>
+        <message>
+            <source>MCP server</source>
+            <translation>Servidor MCP</translation>
+        </message>
+        <message>
+            <source>MCP enabled · devour-cli mcp</source>
+            <translation>MCP activado · devour-cli mcp</translation>
+        </message>
+        <message>
+            <source>Enable MCP for %1</source>
+            <translation>Activar MCP para %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ServerDirectoryPage</name>
+        <message>
+            <source>Servers</source>
+            <translation>Servidores</translation>
+        </message>
+        <message>
+            <source>Entries</source>
+            <translation>Entradas</translation>
+        </message>
+        <message>
+            <source>Exits</source>
+            <translation>Salidas</translation>
+        </message>
+        <message>
+            <source>Saved</source>
+            <translation>Guardados</translation>
         </message>
     </context>
 </TS>

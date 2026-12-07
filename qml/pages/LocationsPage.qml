@@ -143,14 +143,17 @@ Page {
                 Layout.bottomMargin: Theme.spacingSmall
                 visible: text.length > 0
                 text: {
+                    if (page.routeSettings.deviceExits.refreshing && !page.routeSettings.exitChoiceAvailable)
+                        return qsTr("Loading exit points…")
                     if (page.rows.length === 0) {
+                        if (page.routeSettings.ownServersOnly)
+                            return qsTr("The saved server handles both entry and exit.")
+                        if (page.applicationController && page.applicationController.clientProfileReady)
+                            return qsTr("The exit list is unavailable for this profile.")
                         return qsTr("Available after you activate a key")
                     }
                     if (!page.routeSettings.exitChoiceAvailable) {
-                        return qsTr("Your provider offers one exit point for this key")
-                    }
-                    if (page.routeSettings.planFixesExit) {
-                        return qsTr("Automatic - set by your plan")
+                        return qsTr("The exit list is unavailable. Showing the region from your profile.")
                     }
                     if (page.routeSettings.deviceExits.busy) {
                         return page.routeSettings.exitSwitchBusyText + " "
@@ -160,7 +163,14 @@ Page {
                             && page.routeSettings.deviceExits.error.length > 0) {
                         return page.routeSettings.exitSwitchFailureText
                     }
-                    return ""
+                    if (page.routeSettings.planFixesExit)
+                        return qsTr("Automatic - set by your plan")
+                    switch (page.routeSettings.deviceExits.source) {
+                    case "cache": return qsTr("Showing the last downloaded exit list.")
+                    case "entry": return qsTr("The current entry server provided this exit list.")
+                    default: return page.rows.length === 1
+                        ? qsTr("Your provider returned one exit point for this device.") : ""
+                    }
                 }
                 color: page.routeSettings.deviceExits.error
                     && page.routeSettings.deviceExits.error.length > 0
@@ -213,7 +223,7 @@ Page {
                 Layout.topMargin: Theme.spacingLarge
                 Layout.bottomMargin: Theme.spacingTiny
                 visible: page.displayRows.length > 0
-                text: qsTr("EXIT POINTS")
+                text: qsTr("Exit points (%1)").arg(page.rows.length)
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
                 font.bold: true
@@ -254,9 +264,8 @@ Page {
                     // The city; nothing when the operator's label is just the
                     // country again (in English or in the UI language).
                     readonly property string place: group
-                        ? ((modelData.currentLabel || "").length > 0
-                            ? modelData.currentLabel
-                            : qsTr("Cities: %1").arg(modelData.count))
+                        ? [modelData.currentLabel || "", qsTr("Cities: %1").arg(modelData.count)]
+                            .filter(Boolean).join(" · ")
                         : child
                         ? ""
                         : (modelData.label || "").length > 0
@@ -286,7 +295,7 @@ Page {
                         : (child ? 60 : 72)
                     leftPadding: child ? Theme.spacingLarge * 3 : Theme.spacingLarge
                     rightPadding: Theme.spacingLarge
-                    enabled: !locked && (group || current || page.routeSettings.exitSwitchEnabled)
+                    enabled: group || (!locked && (current || page.routeSettings.exitSwitchEnabled))
                     hoverEnabled: true
                     // A city row is named by its city; the country is its parent.
                     text: child && (modelData.label || "").length > 0

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "Devour Agent (MCP)",
+  "version": "1.0.0",
+  "provides": "mcp",
+  "tools": {
+    "status": "status",
+    "catalog": "catalog",
+    "exit_check": "exit_check",
+    "open_catalog": "open_catalog"
+  }
+}

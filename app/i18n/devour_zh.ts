@@ -1148,6 +1148,14 @@
             <source>Keys and servers</source>
             <translation>密钥和服务器</translation>
         </message>
+        <message>
+            <source>Servers</source>
+            <translation>服务器</translation>
+        </message>
+        <message>
+            <source>Keys</source>
+            <translation>密钥</translation>
+        </message>
     </context>
     <context>
         <name>ConnectionButton</name>
@@ -8271,6 +8279,10 @@
             <source>Engine decision unavailable</source>
             <translation>引擎决策不可用</translation>
         </message>
+        <message>
+            <source>Rule added at the top. It takes effect immediately.</source>
+            <translation>规则已添加到列表顶部，即时生效。</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8293,6 +8305,40 @@
         <message>
             <source>Devour could not remove or verify these network objects: %1</source>
             <translation>Devour 无法移除或验证以下网络对象：%1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModsPage</name>
+        <message>
+            <source>MCP server</source>
+            <translation>MCP 服务器</translation>
+        </message>
+        <message>
+            <source>MCP enabled · devour-cli mcp</source>
+            <translation>MCP 已启用 · devour-cli mcp</translation>
+        </message>
+        <message>
+            <source>Enable MCP for %1</source>
+            <translation>为 %1 启用 MCP</translation>
+        </message>
+    </context>
+    <context>
+        <name>ServerDirectoryPage</name>
+        <message>
+            <source>Servers</source>
+            <translation>服务器</translation>
+        </message>
+        <message>
+            <source>Entries</source>
+            <translation>入口</translation>
+        </message>
+        <message>
+            <source>Exits</source>
+            <translation>出口</translation>
+        </message>
+        <message>
+            <source>Saved</source>
+            <translation>已保存</translation>
         </message>
     </context>
 </TS>

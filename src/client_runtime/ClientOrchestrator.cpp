@@ -654,6 +654,9 @@ ClientOrchestrator::ClientOrchestrator(
             handleClientLifecycleChange);
     connect(clientLifecycle_.get(), &ClientLifecycleController::activationFinished,
         this, &ClientOrchestrator::setHomeActionError);
+    // Publish exit loading state without recomposing the active profile.
+    connect(clientLifecycle_.get(), &ClientLifecycleController::exitsRefreshChanged,
+        this, &ClientOrchestrator::clientLifecycleChanged, Qt::QueuedConnection);
     connect(clientLifecycle_.get(), &ClientLifecycleController::exitSwitchProgressChanged,
         this, &ClientOrchestrator::exitSwitchProgressChanged);
     connect(clientLifecycle_.get(), &ClientLifecycleController::bootstrapFinished, this, [this] {

@@ -647,6 +647,8 @@ public:
     // Exits the operator offers this device; empty when it offers no choice.
     [[nodiscard]] const std::optional<client::DeviceExits>&
     exits() const noexcept;
+    [[nodiscard]] bool exitsRefreshing() const noexcept { return exitsRefreshBusy_; }
+    [[nodiscard]] bool exitsFromCache() const noexcept { return exitsFromCache_; }
     [[nodiscard]] bool exitBusy() const noexcept;
     [[nodiscard]] QString exitError() const;
     [[nodiscard]] int exitSwitchElapsedSeconds() const noexcept;
@@ -739,6 +741,7 @@ public:
 
 signals:
     void changed();
+    void exitsRefreshChanged();
     void exitSwitchProgressChanged();
     // A bootstrap attempt completed, independently of snapshot acceptance.
     void bootstrapFinished();
@@ -980,6 +983,7 @@ private:
     std::map<std::string, EntryDisplayLabel> connectionEntryLabels_;
     std::optional<client::SubscriptionStatus> subscription_;
     std::optional<client::DeviceExits> exits_;
+    bool exitsFromCache_{false};
     bool exitBusy_{false};
     std::stop_source exitSwitchStop_;
     QElapsedTimer exitSwitchElapsed_;

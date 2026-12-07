@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.0
+    VERSION 0.6.1
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -4363,6 +4363,8 @@ if(DEVOUR_BUILD_GUI)
         pages/ConnectionPage.qml
         pages/HomePage.qml
         pages/LocationsPage.qml
+        pages/ModsPage.qml
+        pages/ServerDirectoryPage.qml
         pages/SplitTunnelingPage.qml
         pages/RoutingRulesPage.qml
         pages/TrafficJournalPage.qml
@@ -8734,6 +8736,20 @@ if(DEVOUR_BUILD_TESTS)
         devour_enable_warnings(devour_gui_instance_health_tests)
         add_test(NAME gui-instance-health COMMAND devour_gui_instance_health_tests)
         set_tests_properties(gui-instance-health PROPERTIES TIMEOUT 20)
+
+        qt_add_executable(devour_mods_mcp_tests
+            tests/qt/ModsMcpTests.cpp app/AgentMcp.cpp app/ModManager.cpp app/ModManager.h)
+        set_target_properties(devour_mods_mcp_tests PROPERTIES
+            WIN32_EXECUTABLE FALSE QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
+        target_link_libraries(devour_mods_mcp_tests PRIVATE devour_application Qt6::Network Qt6::Test)
+        target_compile_definitions(devour_mods_mcp_tests PRIVATE
+            DEVOUR_MCP_MOD_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/devour-mod.json")
+        if(WIN32)
+            target_link_libraries(devour_mods_mcp_tests PRIVATE advapi32)
+        endif()
+        devour_enable_warnings(devour_mods_mcp_tests)
+        add_test(NAME mods-mcp COMMAND devour_mods_mcp_tests)
+        set_tests_properties(mods-mcp PROPERTIES TIMEOUT 30)
 
         qt_add_executable(devour_split_tunnel_controller_tests
             tests/qt/SplitTunnelControllerTests.cpp

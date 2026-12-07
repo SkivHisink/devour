@@ -1148,6 +1148,14 @@
             <source>Keys and servers</source>
             <translation>Keys and servers</translation>
         </message>
+        <message>
+            <source>Servers</source>
+            <translation>Servers</translation>
+        </message>
+        <message>
+            <source>Keys</source>
+            <translation>Keys</translation>
+        </message>
     </context>
     <context>
         <name>ConnectionButton</name>
@@ -8271,6 +8279,10 @@
             <source>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</source>
             <translation>Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.</translation>
         </message>
+        <message>
+            <source>Rule added at the top. It takes effect immediately.</source>
+            <translation>Rule added at the top. It takes effect immediately.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8293,6 +8305,40 @@
         <message>
             <source>Devour could not remove or verify these network objects: %1</source>
             <translation>Devour could not remove or verify these network objects: %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModsPage</name>
+        <message>
+            <source>MCP server</source>
+            <translation>MCP server</translation>
+        </message>
+        <message>
+            <source>MCP enabled · devour-cli mcp</source>
+            <translation>MCP enabled · devour-cli mcp</translation>
+        </message>
+        <message>
+            <source>Enable MCP for %1</source>
+            <translation>Enable MCP for %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ServerDirectoryPage</name>
+        <message>
+            <source>Servers</source>
+            <translation>Servers</translation>
+        </message>
+        <message>
+            <source>Entries</source>
+            <translation>Entries</translation>
+        </message>
+        <message>
+            <source>Exits</source>
+            <translation>Exits</translation>
+        </message>
+        <message>
+            <source>Saved</source>
+            <translation>Saved</translation>
         </message>
     </context>
 </TS>

@@ -25,10 +25,12 @@ string(REPEAT "ab" 32 DEVOUR_MANIFEST_SIGNING_PUBLIC_KEY_HEX)
 set(DEVOUR_MANIFEST_NEXT_SIGNING_KEY_ID "")
 set(DEVOUR_MANIFEST_NEXT_SIGNING_PUBLIC_KEY_HEX "")
 set(package_root "/package with spaces")
-devour_production_handoff_command(command "${package_root}" "/python with spaces")
+set(metadata_relative_path "share/doc/devour/Devour.client-public-configuration.json")
+devour_production_handoff_command(command "${package_root}" "/python with spaces" "${metadata_relative_path}")
 set(expected "/python with spaces" -B
     "${DEVOUR_SOURCE_DIR}/scripts/verify-production-handoff.py"
     --package-root "${package_root}"
+    --metadata-relative-path "${metadata_relative_path}"
     --expected-current-key-id "${DEVOUR_MANIFEST_SIGNING_KEY_ID}"
     --expected-current-public-key-hex "${DEVOUR_MANIFEST_SIGNING_PUBLIC_KEY_HEX}")
 if(NOT "${command}" STREQUAL "${expected}")
@@ -37,16 +39,26 @@ endif()
 
 set(DEVOUR_MANIFEST_NEXT_SIGNING_KEY_ID "release-next")
 string(REPEAT "cd" 32 DEVOUR_MANIFEST_NEXT_SIGNING_PUBLIC_KEY_HEX)
-devour_production_handoff_command(command "${package_root}" "/python with spaces")
+devour_production_handoff_command(command "${package_root}" "/python with spaces" "${metadata_relative_path}")
 set(expected "/python with spaces" -B
     "${DEVOUR_SOURCE_DIR}/scripts/verify-production-handoff.py"
     --package-root "${package_root}"
+    --metadata-relative-path "${metadata_relative_path}"
     --expected-current-key-id "${DEVOUR_MANIFEST_SIGNING_KEY_ID}"
     --expected-current-public-key-hex "${DEVOUR_MANIFEST_SIGNING_PUBLIC_KEY_HEX}"
     --expected-next-key-id "${DEVOUR_MANIFEST_NEXT_SIGNING_KEY_ID}"
     --expected-next-public-key-hex "${DEVOUR_MANIFEST_NEXT_SIGNING_PUBLIC_KEY_HEX}")
 if(NOT "${command}" STREQUAL "${expected}")
     message(FATAL_ERROR "Unix overlap handoff command lost the next pin")
+endif()
+
+set(DEVOUR_CLIENT_API_TLS_TRUST_MODE "spki-sha256")
+string(SHA256 DEVOUR_CLIENT_API_TLS_SPKI_SHA256 "synthetic SPKI")
+devour_production_handoff_command(command "${package_root}" "/python with spaces" "${metadata_relative_path}")
+list(APPEND expected --expected-tls-trust-mode "spki-sha256"
+    --expected-tls-spki-sha256 "${DEVOUR_CLIENT_API_TLS_SPKI_SHA256}")
+if(NOT "${command}" STREQUAL "${expected}")
+    message(FATAL_ERROR "Unix SPKI handoff command lost the independent TLS trust inputs")
 endif()
 
 if(wrapper MATCHES "CLIENT_API_(BASE_URL|ORIGINS)|--expected-origin")
@@ -60,4 +72,4 @@ if(hash_gate LESS 0 OR preflight_gate LESS hash_gate OR
    NOT wrapper MATCHES "if\\(NOT public_configuration_count EQUAL 1\\)")
     message(FATAL_ERROR "Unix production package preflight placement or failure gate was lost")
 endif()
-message(STATUS "3/3 Unix production-handoff forwarding and placement checks passed")
+message(STATUS "4/4 Unix production-handoff forwarding and placement checks passed")

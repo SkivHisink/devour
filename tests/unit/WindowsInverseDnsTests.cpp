@@ -371,6 +371,40 @@ void routingAnswersPublishOriginalNameAndSanitizeRecords()
         rcode(controller.answer(query("other.test"), now)) == 5U,
         "switch from routing mode left catch-all admission enabled");
 }
+void routingAliasesPreserveNegativeAnswers()
+{
+    auto backend = std::make_shared<Backend>();
+    unsigned publications = 0U;
+    WindowsInverseDnsController controller(backend, {}, {},
+        [&](auto, const auto&, auto, auto) { ++publications; return true; });
+    expect(controller.setRoutingRules(), "routing rules DNS mode refused");
+    controller.setNetwork(network());
+    const auto now = WindowsInverseDnsTime{};
+    const auto request = query("www.example.test");
+    const auto verify = [&](unsigned terminalRcode, unsigned expectedRcode, bool includeAddress = false) {
+        backend->hosts.clear();
+        backend->action = [=](auto q, bool) {
+            if (queryName(q) == "edge.other.test") {
+                auto result = base(q, includeAddress ? 1U : 0U, terminalRcode);
+                if (includeAddress) record(result, "edge.other.test", 1U, 30U, {192U, 0U, 2U, 1U});
+                return result;
+            }
+            auto result = base(q);
+            Bytes target;
+            name(target, "edge.other.test");
+            record(result, "www.example.test", 5U, 30U, target);
+            return result;
+        };
+        const auto reply = controller.answer(request, now);
+        expect(rcode(reply) == expectedRcode && reply.size() == request.size() && publications == 0U &&
+            backend->hosts == std::vector<std::string>{"www.example.test", "edge.other.test"},
+            "routing DNS changed a negative CNAME result or published an address for it");
+    };
+    verify(0U, 0U);
+    verify(3U, 3U);
+    verify(3U, 2U, true);
+    verify(2U, 2U);
+}
 void routingDnsForwardsNonAddressRecordsAndObservesHints()
 {
     const auto backend = std::make_shared<Backend>();
@@ -638,6 +672,7 @@ int main()
         numericDiagnosticsIdentifyEveryGateAndRemainBounded(); nativeShapedEdnsAnswersAreAcceptedAndSanitized();
         routingDnsForwardsNonAddressRecordsAndObservesHints();
         routingAnswersPublishOriginalNameAndSanitizeRecords();
+        routingAliasesPreserveNegativeAnswers();
         firstRoutingQueryAndLanTraffic();
 #ifdef _WIN32
         nativeLifecycleCleansMarkedRulesForBothDirectionsAndRetriesReload();

@@ -1148,6 +1148,14 @@
             <source>Keys and servers</source>
             <translation>Ключи и серверы</translation>
         </message>
+        <message>
+            <source>Servers</source>
+            <translation>Серверы</translation>
+        </message>
+        <message>
+            <source>Keys</source>
+            <translation>Ключи</translation>
+        </message>
     </context>
     <context>
         <name>ConnectionButton</name>
@@ -3688,6 +3696,38 @@
             <source>The connection comes back by itself when the switch finishes.</source>
             <translation>Соединение вернётся само, когда смена закончится.</translation>
         </message>
+        <message>
+            <source>Loading exit points…</source>
+            <translation>Загрузка точек выхода…</translation>
+        </message>
+        <message>
+            <source>The saved server handles both entry and exit.</source>
+            <translation>Сохранённый сервер используется для входа и выхода.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable for this profile.</source>
+            <translation>Список выходов для этого профиля недоступен.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable. Showing the region from your profile.</source>
+            <translation>Список выходов недоступен. Показан регион из профиля.</translation>
+        </message>
+        <message>
+            <source>Showing the last downloaded exit list.</source>
+            <translation>Показан последний загруженный список выходов.</translation>
+        </message>
+        <message>
+            <source>The current entry server provided this exit list.</source>
+            <translation>Список выходов получен от текущего сервера входа.</translation>
+        </message>
+        <message>
+            <source>Your provider returned one exit point for this device.</source>
+            <translation>Провайдер вернул одну точку выхода для этого устройства.</translation>
+        </message>
+        <message>
+            <source>Exit points (%1)</source>
+            <translation>Точки выхода (%1)</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4660,6 +4700,10 @@
     <message>
             <source>Language, devices and reset</source>
             <translation>Язык, устройства и сброс</translation>
+        </message>
+        <message>
+            <source>Mods</source>
+            <translation>Моды</translation>
         </message>
 </context>
     <context>
@@ -8271,6 +8315,10 @@
             <source>Engine decision unavailable</source>
             <translation>Решение движка недоступно</translation>
         </message>
+        <message>
+            <source>Rule added at the top. It takes effect immediately.</source>
+            <translation>Правило добавлено в начало списка и уже действует.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8293,6 +8341,136 @@
         <message>
             <source>Devour could not remove or verify these network objects: %1</source>
             <translation>Devour не удалось удалить или проверить следующие сетевые объекты: %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModsPage</name>
+        <message>
+            <source>Mods</source>
+            <translation>Моды</translation>
+        </message>
+        <message>
+            <source>The local agent bridge could not start.</source>
+            <translation>Не удалось запустить локальный мост для агента.</translation>
+        </message>
+        <message>
+            <source>GitHub repository URL</source>
+            <translation>Ссылка на репозиторий GitHub</translation>
+        </message>
+        <message>
+            <source>Downloading…</source>
+            <translation>Загрузка…</translation>
+        </message>
+        <message>
+            <source>Install or update mod</source>
+            <translation>Установить или обновить мод</translation>
+        </message>
+        <message>
+            <source>Enter the HTTPS URL of a GitHub repository.</source>
+            <translation>Введите HTTPS-ссылку на репозиторий GitHub.</translation>
+        </message>
+        <message>
+            <source>The public repository or devour-mod.json could not be found.</source>
+            <translation>Публичный репозиторий или файл devour-mod.json не найден.</translation>
+        </message>
+        <message>
+            <source>GitHub refused the request or the rate limit was reached.</source>
+            <translation>GitHub отклонил запрос или достигнут лимит запросов.</translation>
+        </message>
+        <message>
+            <source>The mod could not be downloaded from GitHub.</source>
+            <translation>Не удалось загрузить мод из GitHub.</translation>
+        </message>
+        <message>
+            <source>This repository has an invalid or unsupported Devour mod manifest.</source>
+            <translation>Манифест в этом репозитории повреждён или использует неподдерживаемый формат.</translation>
+        </message>
+        <message>
+            <source>Remove a mod before installing another one.</source>
+            <translation>Удалите один из модов, чтобы установить новый.</translation>
+        </message>
+        <message>
+            <source>Devour could not read or save your installed mods.</source>
+            <translation>Не удалось прочитать или сохранить список установленных модов.</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>Удалить</translation>
+        </message>
+        <message>
+            <source>MCP server</source>
+            <translation>Сервер MCP</translation>
+        </message>
+        <message>
+            <source>MCP enabled · devour-cli mcp</source>
+            <translation>MCP включён · devour-cli mcp</translation>
+        </message>
+        <message>
+            <source>Enable MCP for %1</source>
+            <translation>Включить MCP для %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ServerDirectoryPage</name>
+        <message>
+            <source>Outside your plan</source>
+            <translation>Недоступно по вашему тарифу</translation>
+        </message>
+        <message>
+            <source>Region from your profile</source>
+            <translation>Регион из профиля</translation>
+        </message>
+        <message numerus="yes">
+            <source>%n saved key(s)</source>
+            <translation>
+                <numerusform>%n сохранённый ключ</numerusform>
+                <numerusform>%n сохранённых ключа</numerusform>
+                <numerusform>%n сохранённых ключей</numerusform>
+            </translation>
+        </message>
+        <message>
+            <source>Entry points</source>
+            <translation>Точки входа</translation>
+        </message>
+        <message>
+            <source>Exit points</source>
+            <translation>Точки выхода</translation>
+        </message>
+        <message>
+            <source>Saved servers</source>
+            <translation>Сохранённые серверы</translation>
+        </message>
+        <message>
+            <source>Subscription and saved servers</source>
+            <translation>Серверы подписки и сохранённые</translation>
+        </message>
+        <message>
+            <source>Find a server</source>
+            <translation>Найти сервер</translation>
+        </message>
+        <message>
+            <source>No matching servers</source>
+            <translation>Серверы не найдены</translation>
+        </message>
+        <message>
+            <source>No servers available for this device yet</source>
+            <translation>Для этого устройства пока нет серверов</translation>
+        </message>
+        <message>
+            <source>Servers</source>
+            <translation>Серверы</translation>
+        </message>
+        <message>
+            <source>Entries</source>
+            <translation>Входы</translation>
+        </message>
+        <message>
+            <source>Exits</source>
+            <translation>Выходы</translation>
+        </message>
+        <message>
+            <source>Saved</source>
+            <translation>Сохранённые</translation>
         </message>
     </context>
 </TS>

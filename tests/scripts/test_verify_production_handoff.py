@@ -23,24 +23,14 @@ SPEC.loader.exec_module(PREFLIGHT)
 # Deliberately synthetic public bytes, with no associated signer or secret.
 CURRENT = hashlib.sha256(b"handoff current public fixture").hexdigest()
 NEXT = hashlib.sha256(b"handoff next public fixture").hexdigest()
-ORIGINS = ["https://api.devour.invalid", "https://backup.devour.invalid:8443"]
+# The preflight compares these origins as strings and makes no network calls.
+ORIGINS = ["https://www.iana.org", "https://www.icann.org:8443"]
 LEAF_PIN = hashlib.sha256(b"synthetic public leaf certificate fingerprint").hexdigest()
+SPKI_PIN = hashlib.sha256(b"synthetic public SPKI fingerprint").hexdigest()
 ADAPTER = "c82bb89d-4ea9-4e4f-9f3f-0b5da1b120ec"
 
 
 class ProductionHandoffTests(unittest.TestCase):
-    def test_key_discovery_optional_tcp_pin_is_validated(self):
-        self.use_leaf()
-        self.metadata["schema"] = "devour.client-public-configuration.v4"
-        self.metadata["apiDiscovery"] = "access-key-v2"
-        self.metadata["apiTransport"]["tlsSpkiSha256"] = CURRENT
-        expected = self.metadata["apiTransport"]["kind"]
-        self.assertEqual(PREFLIGHT.metadata_transport(self.metadata, expected)["tlsSpkiSha256"], CURRENT)
-        for pin in ("", "ab" * 32, CURRENT.upper(), None):
-            self.metadata["apiTransport"]["tlsSpkiSha256"] = pin
-            with self.assertRaises(PREFLIGHT.PreflightError):
-                PREFLIGHT.metadata_transport(self.metadata, expected)
-
     def setUp(self):
         if PureWindowsPath(tempfile.gettempdir()).drive.lower() == "w:":
             self.fail("Test temp directory must not be on W:")
@@ -152,6 +142,32 @@ class ProductionHandoffTests(unittest.TestCase):
         self.write_metadata()
         self.run_cli(success=True)
 
+    def test_linux_split_metadata_and_agent_share_one_install_prefix(self):
+        prefix = self.root / "usr"
+        relative = "share/doc/devour/" + PREFLIGHT.METADATA_NAME
+        metadata_path = prefix / relative
+        self.metadata.update({
+            "schema": "devour.client-public-configuration.v4", "applicationVersion": "0.6.1",
+            "platform": "linux", "apiOrigins": [], "apiDiscovery": "access-key-v2",
+            "agentRelativePath": "libexec/devour-vpn-agent", "windowsAgent": {},
+            "apiTransport": {"kind": "https-tcp", "helperRelativePath": "", "helperSha256": "",
+                             "tlsTrustMode": "spki-sha256", "tlsLeafSha256": "",
+                             "tlsSpkiSha256": SPKI_PIN},
+        })
+        agent = prefix / self.metadata["agentRelativePath"]
+        agent.parent.mkdir(parents=True)
+        agent.write_bytes(self.agent_bytes)
+        agent.chmod(0o755)
+        metadata_path.parent.mkdir(parents=True)
+        metadata_path.write_text(json.dumps(self.metadata), encoding="utf-8")
+        self.expected_origins = []
+        trust = self.arguments()[2:] + ["--expected-tls-trust-mode", "spki-sha256",
+                                       "--expected-tls-spki-sha256", SPKI_PIN]
+        args = ["--package-root", str(prefix)] + trust
+        self.run_cli(args + ["--metadata-relative-path", relative], success=True)
+        self.run_cli(args + ["--metadata-relative-path", "../" + relative], error="METADATA_PATH_INVALID")
+        self.run_cli(["--package-root", str(metadata_path.parent)] + trust, error="PACKAGE_UNREADABLE")
+
     def test_overlap_requires_matching_explicit_next_pair(self):
         self.metadata["trustedSigningKeys"].append({"id": "release-2027-next", "publicKeyHex": NEXT})
         self.write_metadata()
@@ -245,7 +261,7 @@ class ProductionHandoffTests(unittest.TestCase):
                     PREFLIGHT.validate_origins([origin])
 
     def test_public_origins_accept_hostname_ipv4_and_ipv6_without_network(self):
-        for origin in (ORIGINS[0], "https://api.devour.invalid:443", "https://8.8.8.8", "https://[2606:4700:4700::1111]"):
+        for origin in (ORIGINS[0], "https://www.iana.org:443", "https://8.8.8.8", "https://[2606:4700:4700::1111]"):
             self.assertEqual(PREFLIGHT.validate_origins([origin]), [origin])
 
     def test_origin_count_types_and_duplicates(self):
@@ -679,7 +695,7 @@ class ProductionHandoffTests(unittest.TestCase):
     def use_key_discovery(self):
         self.use_leaf()
         self.metadata.update(schema="devour.client-public-configuration.v4",
-                             applicationVersion="0.3.66", apiOrigins=[], apiDiscovery="access-key-v2")
+                             applicationVersion="0.6.1", apiOrigins=[], apiDiscovery="access-key-v2")
         self.expected_origins = []
         self.write_metadata()
 
@@ -688,7 +704,65 @@ class ProductionHandoffTests(unittest.TestCase):
         report = self.run_cli(self.leaf_arguments(), success=True)
         self.assertEqual(report["checks"]["originCount"], 0)
         self.assertEqual(report["checks"]["apiDiscovery"], "access-key-v2")
-        self.assertEqual(report["checks"]["applicationVersion"], "0.3.66")
+        self.assertEqual(report["checks"]["applicationVersion"], "0.6.1")
+
+    def test_schema4_rejects_noncanonical_release_versions(self):
+        self.use_key_discovery()
+        for version in ("0.06.1", "0.6.01", "0.6", "0.6.1.0", "0.6.1-rc.1",
+                        "0.6.1\n", "4294967296.6.1", 6):
+            with self.subTest(version=version):
+                self.metadata["applicationVersion"] = version
+                self.write_metadata()
+                self.run_cli(self.leaf_arguments(), error="APPLICATION_VERSION_UNSUPPORTED")
+
+    def test_schema4_leaf_and_optional_spki_each_require_exact_expectation(self):
+        self.use_key_discovery()
+        self.metadata["apiTransport"]["tlsSpkiSha256"] = SPKI_PIN
+        self.write_metadata()
+        args = self.leaf_arguments() + ["--expected-tls-spki-sha256"]
+        report = self.run_cli(args + [SPKI_PIN], success=True)
+        self.assertEqual(report["checks"]["tlsLeafSha256"], LEAF_PIN)
+        self.assertEqual(report["checks"]["tlsSpkiSha256"], SPKI_PIN)
+        self.run_cli(self.leaf_arguments(), error="EXPECTED_TLS_SPKI_PIN_REQUIRED")
+        self.run_cli(args + [NEXT], error="EXPECTED_TLS_SPKI_PIN_MISMATCH")
+        self.run_cli(args + [SPKI_PIN.upper()], error="TLS_SPKI_PIN_INVALID")
+        for pin, error in (("", "TLS_SPKI_PIN_INVALID"), (None, "TLS_SPKI_PIN_INVALID"),
+                           (SPKI_PIN.upper(), "TLS_SPKI_PIN_INVALID"),
+                           ("ab" * 32, "TLS_SPKI_PIN_PLACEHOLDER")):
+            with self.subTest(pin=pin):
+                self.metadata["apiTransport"]["tlsSpkiSha256"] = pin
+                self.write_metadata()
+                self.run_cli(args + [SPKI_PIN], error=error)
+        self.metadata["apiTransport"].pop("tlsSpkiSha256")
+        self.write_metadata()
+        self.run_cli(args + [SPKI_PIN], error="EXPECTED_TLS_SPKI_PIN_MISMATCH")
+
+    def test_schema4_tcp_spki_requires_pin_and_rejects_mixed_trust(self):
+        self.use_key_discovery()
+        self.metadata["apiTransport"] = {
+            "kind": "https-tcp", "helperRelativePath": "", "helperSha256": "",
+            "tlsTrustMode": "spki-sha256", "tlsLeafSha256": "", "tlsSpkiSha256": SPKI_PIN,
+        }
+        self.write_metadata()
+        args = self.arguments() + ["--expected-tls-trust-mode", "spki-sha256",
+                                   "--expected-adapter-guid", ADAPTER]
+        self.run_cli(args, error="EXPECTED_TLS_SPKI_PIN_REQUIRED")
+        pinned = args + ["--expected-tls-spki-sha256", SPKI_PIN]
+        self.run_cli(pinned, success=True)
+        self.run_cli(args + ["--expected-tls-spki-sha256", NEXT], error="EXPECTED_TLS_SPKI_PIN_MISMATCH")
+        self.run_cli(pinned + ["--expected-tls-leaf-sha256", LEAF_PIN],
+                     error="EXPECTED_TLS_LEAF_PIN_UNEXPECTED")
+        self.run_cli(pinned + ["--expected-api-transport", "http3-udp"], error="TLS_SPKI_REQUIRES_TCP")
+        for field in ("tlsLeafSha256", "customCaSha256"):
+            baseline = copy.deepcopy(self.metadata)
+            target = self.metadata["apiTransport"] if field == "tlsLeafSha256" else self.metadata
+            target[field] = LEAF_PIN
+            self.write_metadata()
+            self.run_cli(pinned, error="TLS_MIXED_TRUST_REJECTED")
+            self.metadata = baseline
+        self.metadata["apiTransport"].pop("tlsSpkiSha256")
+        self.write_metadata()
+        self.run_cli(pinned, error="TLS_SPKI_PIN_REQUIRED")
 
     def test_schema4_refuses_any_compiled_or_expected_bootstrap_address(self):
         self.use_key_discovery()

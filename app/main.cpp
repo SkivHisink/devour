@@ -16,9 +16,11 @@
 #include "app/SplitTunnelSettings.h"
 #include "client/UpdateProductionTrustConfiguration.h"
 #ifdef DEVOUR_DESKTOP_CLI
+#include "app/AgentMcp.h"
 #include "app/AppPreferences.h"
 #include "app/GuiInstanceIdentity.h"
 #include "app/GuiInstanceHealth.h"
+#include "app/ModManager.h"
 #include "app/OpenVpnComponentReport.h"
 #include "app/SplitTunnelController.h"
 #include "app/RoutingRulesController.h"
@@ -368,6 +370,14 @@ int main(int argc, char* argv[])
         std::getenv("WAYLAND_DISPLAY") == nullptr && std::getenv("QT_QPA_PLATFORM") == nullptr)
         ::setenv("QT_QPA_PLATFORM", "offscreen", 1);
 #endif
+#endif
+#ifdef DEVOUR_DESKTOP_CLI
+    if (argc == 2 && std::string_view(argv[1]) == "--mcp") {
+        QCoreApplication app(argc, argv);
+        return devour::app::runAgentMcp(devour::app::currentGuiInstanceScope().serverName,
+            QString::fromLatin1(devour::app::version::String.data(),
+                static_cast<qsizetype>(devour::app::version::String.size())));
+    }
 #endif
     QGuiApplication app(argc, argv);
 #if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
@@ -722,6 +732,13 @@ int main(int argc, char* argv[])
 
 #endif
 
+#ifdef DEVOUR_DESKTOP_CLI
+    const auto modsPath = metadataDirectory.isEmpty() ? QString{} :
+        QDir(metadataDirectory).filePath(QStringLiteral("mods-v1.json"));
+    devour::app::ModManager mods(modsPath, instanceScope.enabled());
+    devour::app::AgentMcp agentMcp(instanceScope.serverName, mods, applicationController);
+    mods.setAgentAvailable(agentMcp.isListening());
+#endif
     QQmlApplicationEngine engine;
 #if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
     applicationController.enableDesktopConnectionIntent();
@@ -883,6 +900,10 @@ int main(int argc, char* argv[])
             QVariant::fromValue(static_cast<QObject*>(&applicationController)),
         },
 #ifdef DEVOUR_DESKTOP_CLI
+        {
+            QStringLiteral("mods"),
+            QVariant::fromValue(static_cast<QObject*>(&mods)),
+        },
         {
             QStringLiteral("preferences"),
             QVariant::fromValue(static_cast<QObject*>(&preferences)),

@@ -91,7 +91,10 @@ TestCase {
         tabClick.clear()
         mouseClick(tab)
         compare(tabClick.count, 1)
-        compare(tabClick.signalArguments[0][0], 2)
+        compare(tabClick.signalArguments[0][0], 3)
+        mouseClick(findChild(tabs, "serversTab"))
+        compare(tabClick.count, 2)
+        compare(tabClick.signalArguments[1][0], 1)
         if (Qt.platform.os === "android") compare(tab.ToolTip.visible, false)
     }
 

@@ -15,12 +15,12 @@ Page {
     // Local split tunnelling (desktop); absent where the platform has none.
     property var splitTunnel: null
     property var routingRules: null
+    property bool modsAvailable: false
 
     signal applicationRequested()
     signal splitTunnelRequested()
     signal routingRulesRequested()
-    signal locationsRequested()
-    signal serversRequested()
+    signal modsRequested()
     signal connectionRequested()
     signal localNetworksRequested()
     signal activationRequested()
@@ -57,26 +57,6 @@ Page {
                 value: Qt.platform.os === "android" || Qt.platform.os === "ios"
                     ? qsTr("Language, devices and reset") : qsTr("Start, language, diagnostics, reset")
                 onClicked: page.applicationRequested()
-            }
-
-            NavigationRow {
-                objectName: "serversSettingsRow"
-
-                Layout.fillWidth: true
-                iconName: "servers"
-                text: qsTr("Entry points")
-                value: page.routeSettings.entryStatusText
-                onClicked: page.serversRequested()
-            }
-
-            NavigationRow {
-                objectName: "locationsSettingsRow"
-
-                Layout.fillWidth: true
-                iconName: "pin"
-                text: qsTr("Exit points")
-                value: page.routeSettings.exitSummary
-                onClicked: page.locationsRequested()
             }
 
             NavigationRow {
@@ -129,6 +109,15 @@ Page {
                 text: qsTr("Local networks")
                 value: qsTr("Devices on one entry point")
                 onClicked: page.localNetworksRequested()
+            }
+
+            NavigationRow {
+                objectName: "modsSettingsRow"
+                Layout.fillWidth: true
+                visible: page.modsAvailable
+                iconName: "application"
+                text: qsTr("Mods")
+                onClicked: page.modsRequested()
             }
 
             NavigationRow {

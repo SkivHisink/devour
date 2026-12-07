@@ -875,10 +875,10 @@ TestCase {
             compare(journalPage.actionError, "added")
             const notice = findChild(journalPage, "trafficJournalActionNotice")
             verify(notice.visible)
-            verify(notice.text.indexOf("Hysteria 2") >= 0, notice.text)
-            compare(notice.text.indexOf("Hysteria 2 is unsupported") >= 0, Qt.platform.os !== "windows")
-            compare(notice.text.indexOf("WireGuard") >= 0, Qt.platform.os === "windows")
-            compare(notice.text.indexOf("AmneziaWG") >= 0, Qt.platform.os === "windows")
+            if (Qt.platform.os === "windows")
+                compare(notice.text, "Rule added at the top. It takes effect immediately.")
+            else
+                verify(notice.text.indexOf("Hysteria 2 is unsupported") >= 0, notice.text)
 
             // Touch screens: a long press opens it too.
             const site = findChild(journalPage, "trafficJournalRow1")

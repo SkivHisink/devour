@@ -47,10 +47,11 @@ function(devour_run_checked description)
     endif()
 endfunction()
 
-function(devour_production_handoff_command output package_root python_executable)
+function(devour_production_handoff_command output package_root python_executable metadata_relative_path)
     set(command "${python_executable}" -B
         "${DEVOUR_SOURCE_DIR}/scripts/verify-production-handoff.py"
-        --package-root "${package_root}")
+        --package-root "${package_root}"
+        --metadata-relative-path "${metadata_relative_path}")
     list(APPEND command
         --expected-current-key-id "${DEVOUR_MANIFEST_SIGNING_KEY_ID}"
         --expected-current-public-key-hex "${DEVOUR_MANIFEST_SIGNING_PUBLIC_KEY_HEX}")
@@ -59,6 +60,12 @@ function(devour_production_handoff_command output package_root python_executable
         list(APPEND command
             --expected-next-key-id "${DEVOUR_MANIFEST_NEXT_SIGNING_KEY_ID}"
             --expected-next-public-key-hex "${DEVOUR_MANIFEST_NEXT_SIGNING_PUBLIC_KEY_HEX}")
+    endif()
+    if(DEFINED DEVOUR_CLIENT_API_TLS_TRUST_MODE)
+        list(APPEND command --expected-tls-trust-mode "${DEVOUR_CLIENT_API_TLS_TRUST_MODE}")
+    endif()
+    if(NOT "${DEVOUR_CLIENT_API_TLS_SPKI_SHA256}" STREQUAL "")
+        list(APPEND command --expected-tls-spki-sha256 "${DEVOUR_CLIENT_API_TLS_SPKI_SHA256}")
     endif()
     set(${output} "${command}" PARENT_SCOPE)
 endfunction()
@@ -190,13 +197,27 @@ if(DEVOUR_PRODUCTION_RUNTIME)
         "-DDEVOUR_REQUIRE_PRODUCTION_RUNTIME=ON")
     include("${DEVOUR_SOURCE_DIR}/cmake/ClientSigningTrust.cmake")
     devour_append_signing_trust_configuration(configure_command)
-    if(DEFINED DEVOUR_CLIENT_API_CA_PEM_FILE AND
-       NOT DEVOUR_CLIENT_API_CA_PEM_FILE STREQUAL "")
+    if(NOT DEFINED DEVOUR_CLIENT_API_TRANSPORT)
+        set(DEVOUR_CLIENT_API_TRANSPORT "https-tcp")
+    endif()
+    if(NOT DEVOUR_CLIENT_API_TRANSPORT STREQUAL "https-tcp")
+        message(FATAL_ERROR "Unix production verification requires HTTPS TCP")
+    endif()
+    if(NOT DEFINED DEVOUR_CLIENT_API_TLS_TRUST_MODE)
+        set(DEVOUR_CLIENT_API_TLS_TRUST_MODE "ca")
+    endif()
+    include("${DEVOUR_SOURCE_DIR}/cmake/ClientApiUdpTransport.cmake")
+    devour_validate_client_api_tls_trust()
+    if(NOT "${DEVOUR_CLIENT_API_CA_PEM_FILE}" STREQUAL "")
         devour_require_file("${DEVOUR_CLIENT_API_CA_PEM_FILE}"
             "Client API CA certificate")
-        list(APPEND configure_command
-            "-DDEVOUR_CLIENT_API_CA_PEM_FILE=${DEVOUR_CLIENT_API_CA_PEM_FILE}")
     endif()
+    list(APPEND configure_command
+        "-DDEVOUR_CLIENT_API_TRANSPORT=${DEVOUR_CLIENT_API_TRANSPORT}"
+        "-DDEVOUR_CLIENT_API_TLS_TRUST_MODE=${DEVOUR_CLIENT_API_TLS_TRUST_MODE}"
+        "-DDEVOUR_CLIENT_API_TLS_LEAF_SHA256="
+        "-DDEVOUR_CLIENT_API_TLS_SPKI_SHA256=${DEVOUR_CLIENT_API_TLS_SPKI_SHA256}"
+        "-DDEVOUR_CLIENT_API_CA_PEM_FILE=${DEVOUR_CLIENT_API_CA_PEM_FILE}")
 
     if(DEVOUR_DESKTOP_PLATFORM STREQUAL "linux")
         foreach(required_value IN ITEMS
@@ -616,16 +637,14 @@ if(DEVOUR_DESKTOP_PLATFORM STREQUAL "linux")
         message(FATAL_ERROR "Extracted Linux package has no Devour executable")
     endif()
     if(DEVOUR_PRODUCTION_RUNTIME)
-        set(packaged_agent "")
-        foreach(candidate IN LISTS extracted_files)
-            if(candidate MATCHES "/libexec/devour-vpn-agent$")
-                set(packaged_agent "${candidate}")
-                break()
-            endif()
-        endforeach()
-        if(packaged_agent STREQUAL "")
+        # GNUInstallDirs paths are relative to the installed prefix of bin/Devour.
+        get_filename_component(package_bin "${application_executable}" DIRECTORY)
+        get_filename_component(package_prefix "${package_bin}" DIRECTORY)
+        set(packaged_agent "${package_prefix}/libexec/devour-vpn-agent")
+        if(NOT EXISTS "${packaged_agent}" OR IS_DIRECTORY "${packaged_agent}" OR
+           IS_SYMLINK "${packaged_agent}" OR IS_SYMLINK "${package_prefix}/libexec")
             message(FATAL_ERROR
-                "Extracted Linux production package has no privileged agent")
+                "Extracted Linux production package has no regular privileged agent under its install prefix")
         endif()
         file(SHA256 "${packaged_agent}" packaged_agent_sha256)
         string(TOLOWER "${DEVOUR_LINUX_AGENT_EXPECTED_SHA256}"
@@ -663,9 +682,12 @@ if(DEVOUR_DESKTOP_PLATFORM STREQUAL "linux")
             message(FATAL_ERROR
                 "Extracted Linux production package requires exactly one public configuration")
         endif()
+        list(GET public_configuration_files 0 public_configuration_file)
+        file(RELATIVE_PATH public_configuration_relative
+            "${package_prefix}" "${public_configuration_file}")
         find_program(devour_handoff_python NAMES python3 REQUIRED)
         devour_production_handoff_command(handoff_command
-            "${release_metadata_root}" "${devour_handoff_python}")
+            "${package_prefix}" "${devour_handoff_python}" "${public_configuration_relative}")
         execute_process(
             COMMAND ${handoff_command}
             RESULT_VARIABLE handoff_result

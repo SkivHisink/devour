@@ -19,6 +19,10 @@ Device routing rules (Xray-compatible `geosite` / `geoip` matchers), split
 tunneling by site and by application, a local traffic journal, and a
 self-hosted server installer are part of the client.
 
+The desktop client supports [GitHub mods, including an optional MCP server](docs/MODS.md).
+See the [roadmap](docs/ROADMAP.md) for priorities and outstanding platform and
+provider checks.
+
 ## Layout
 
 | Path | Contents |

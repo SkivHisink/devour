@@ -17,7 +17,12 @@ ApplicationWindow {
     // OpenVpnComponentReport on desktop: why the OpenVPN component install
     // failed and which OpenVPN is on the machine; null elsewhere.
     property var openVpnComponent: null
+    property var mods: null
     property bool suppressAutoConnect: false
+    readonly property int homeTabIndex: 0
+    readonly property int serversTabIndex: 1
+    readonly property int settingsTabIndex: 2
+    readonly property int keysTabIndex: 3
 
     readonly property bool mobilePlatform:
         Qt.platform.os === "android" || Qt.platform.os === "ios"
@@ -315,7 +320,7 @@ ApplicationWindow {
         }
 
         function onFocusSubscriptionRequested() {
-            window.showTab(0)
+            window.showTab(window.homeTabIndex)
             if (homeStack.depth > 1) homeStack.pop(null, StackView.Immediate)
             if (homeStack.currentItem) homeStack.currentItem.focusSubscriptionCard()
         }
@@ -328,6 +333,17 @@ ApplicationWindow {
 
     function showTab(index) {
         tabBar.currentIndex = index
+    }
+
+    Connections {
+        target: window.mods
+        function onOpenCatalogRequested() {
+            window.showTab(window.serversTabIndex)
+            if (serversStack.depth > 1)
+                serversStack.pop(null, StackView.Immediate)
+            window.show()
+            window.raise()
+        }
     }
 
     // Set only by an explicit Quit (tray menu or Settings), so the close below
@@ -411,7 +427,7 @@ ApplicationWindow {
         HomePage {
             applicationController: window.applicationController
             routeSettings: routeState
-            onActivationRequested: window.showTab(2)
+            onActivationRequested: window.showTab(window.keysTabIndex)
             onLocationsRequested: homeStack.push(locationsPageComponent)
         }
     }
@@ -428,12 +444,12 @@ ApplicationWindow {
                 settingsStack.push(applicationSettingsPageComponent)
             onSplitTunnelRequested: settingsStack.push(splitTunnelPageComponent)
             routingRules: window.routingRules
+            modsAvailable: window.mods !== null
             onRoutingRulesRequested: settingsStack.push(routingRulesPageComponent)
-            onLocationsRequested: settingsStack.push(locationsPageComponent)
-            onServersRequested: settingsStack.push(serversPageComponent)
+            onModsRequested: settingsStack.push(modsPageComponent)
             onConnectionRequested: settingsStack.push(connectionPageComponent)
             onLocalNetworksRequested: settingsStack.push(localNetworkPageComponent)
-            onActivationRequested: window.showTab(2)
+            onActivationRequested: window.showTab(window.keysTabIndex)
             onAboutRequested: settingsStack.push(aboutPageComponent)
             onQuitRequested: window.quitApplication()
         }
@@ -445,7 +461,7 @@ ApplicationWindow {
         ActivationPage {
             applicationController: window.applicationController
             rootPage: true
-            onActivated: window.showTab(0)
+            onActivated: window.showTab(window.homeTabIndex)
             onSavedKeysRequested: keysStack.push(serversPageComponent, { "showPool": true })
         }
     }
@@ -504,6 +520,24 @@ ApplicationWindow {
             preferences: window.preferences
             splitDrafts: window.splitTunnel
             onBackRequested: StackView.view.pop()
+        }
+    }
+
+    Component {
+        id: modsPageComponent
+        ModsPage {
+            mods: window.mods
+            onBackRequested: StackView.view.pop()
+        }
+    }
+
+    Component {
+        id: serverDirectoryComponent
+        ServerDirectoryPage {
+            routeSettings: routeState
+            onEntriesRequested: serversStack.push(serversPageComponent, { "showPool": false })
+            onExitsRequested: serversStack.push(locationsPageComponent)
+            onSavedRequested: serversStack.push(serversPageComponent, { "showPool": true })
         }
     }
 
@@ -570,9 +604,7 @@ ApplicationWindow {
         anchors.bottom: parent.bottom
 
         function stackAt(index) {
-            return index === 0
-                ? homeStack
-                : index === 1 ? settingsStack : keysStack
+            return [homeStack, serversStack, settingsStack, keysStack][index]
         }
 
         StackLayout {
@@ -588,6 +620,14 @@ ApplicationWindow {
                 objectName: "homeStack"
                 clip: true
                 initialItem: homePageComponent
+            }
+
+            StackView {
+                id: serversStack
+
+                objectName: "serversStack"
+                clip: true
+                initialItem: serverDirectoryComponent
             }
 
             StackView {

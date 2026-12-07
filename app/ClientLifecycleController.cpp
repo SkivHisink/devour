@@ -2090,6 +2090,7 @@ void ClientLifecycleController::applyExits(client::DeviceExits exits)
     } else {
         exits_.reset();
     }
+    exitsFromCache_ = false;
     storeCachedExits(exits_);
     describeActiveAccount();
     emit changed();
@@ -2122,10 +2123,13 @@ void ClientLifecycleController::requestExitsRefresh()
                     if (result.has_value() && !guard->exitBusy_ &&
                         guard->accountGeneration_ == generation) {
                         guard->applyExits(std::move(*result));
+                    } else {
+                        emit guard->exitsRefreshChanged();
                     }
                 },
                 Qt::QueuedConnection);
         });
+    emit exitsRefreshChanged();
 }
 
 namespace {
@@ -2437,7 +2441,7 @@ void ClientLifecycleController::cancelBackgroundRequests()
     if (mobileApplicationActive_ && cachedProfileRetryPending_ && !localSourceActive_ && !observational_ && !backgroundSuspended_)
         cachedProfileRetryTimer_.start(250);
     catalogProfileInFlight_ = false;
-    exitsRefreshBusy_ = false;
+    if (std::exchange(exitsRefreshBusy_, false)) emit exitsRefreshChanged();
     if (!localSourceActive_ && !dormant() && !observational_ && !backgroundSuspended_) {
         if (metadataRefreshEnabled_ && metadataCacheLoaded_)
             metadataRefreshTimer_.start(static_cast<int>(metadataSchedule_.minimumInterval.count()));
@@ -4783,6 +4787,7 @@ void ClientLifecycleController::applySnapshot(
             // location is on screen at once instead of the profile's region
             // until the next fetch.
             exits_ = loadCachedExits();
+            exitsFromCache_ = exits_.has_value();
         }
         // Preserve actionable fixed API categories. In particular a request
         // that never reached the challenge endpoint says nothing about whether

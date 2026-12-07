@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/devour-mod.schema.json",
+  "title": "Devour mod manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "version", "tools"],
+  "properties": {
+    "schema": { "const": 1 },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "\\S",
+      "description": "Devour also rejects control and format characters (Unicode Cc and Cf)."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$(?![\\s\\S])"
+    },
+    "provides": {
+      "const": "mcp",
+      "description": "Declares an MCP server mod. Omit for a pack of tools for the enabled MCP server mod."
+    },
+    "tools": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 8,
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{0,31}$(?![\\s\\S])" },
+      "additionalProperties": {
+        "enum": ["status", "catalog", "exit_check", "open_catalog", "route_smoke"]
+      }
+    }
+  }
+}

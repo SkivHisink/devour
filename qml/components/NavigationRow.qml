@@ -73,6 +73,7 @@ AbstractButton {
             Label {
                 Layout.fillWidth: true
                 text: row.text
+                textFormat: Text.PlainText
                 color: row.danger ? Theme.danger : Theme.textPrimary
                 font.pixelSize: Theme.fontSubtitle
                 wrapMode: Text.WordWrap

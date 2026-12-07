@@ -318,7 +318,7 @@ Page {
             objectName: "trafficJournalActionNotice"
             text: page.actionError === "" ? "" : page.actionError === "added"
                 ? (Qt.platform.os === "windows"
-                    ? qsTr("Rule added at the top. It applies right away to VLESS, VMess, Trojan, Shadowsocks, WireGuard, AmneziaWG and Hysteria 2.")
+                    ? qsTr("Rule added at the top. It takes effect immediately.")
                     : qsTr("Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported."))
                 : qsTr("Could not add the rule.")
             visible: text.length > 0

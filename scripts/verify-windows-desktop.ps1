@@ -48,6 +48,8 @@ param(
 
     [string] $ClientApiTlsLeafSha256,
 
+    [string] $ClientApiTlsSpkiSha256,
+
     [ValidateSet('https-tcp', 'http3-udp')]
     [string] $ClientApiTransport = 'https-tcp',
 
@@ -102,8 +104,17 @@ if ($NoDemoContract -and $ProductionRuntime) {
 if ($ClientApiTransport -cnotin @('https-tcp', 'http3-udp')) {
     throw 'Client API transport must be exactly https-tcp or http3-udp.'
 }
-if ($ClientApiTlsTrustMode -cnotin @('ca', 'leaf-sha256')) {
-    throw 'Client API TLS trust must be exactly ca or leaf-sha256.'
+if ($ClientApiTlsTrustMode -cnotin @('ca', 'leaf-sha256', 'spki-sha256')) {
+    throw 'Client API TLS trust must be exactly ca, leaf-sha256 or spki-sha256.'
+}
+if ($ClientApiTlsSpkiSha256) {
+    if ($ClientApiTlsSpkiSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'Client API TLS SPKI pin must be exact lowercase SHA-256.'
+    }
+    if ($ClientApiTlsSpkiSha256 -ceq ($ClientApiTlsSpkiSha256.Substring(0, 2) * 32) -or
+        $ClientApiTlsSpkiSha256 -ceq 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') {
+        throw 'Client API TLS SPKI pin must not be a placeholder.'
+    }
 }
 if ($ClientApiTlsTrustMode -ceq 'leaf-sha256') {
     if ($ClientApiTransport -cne 'http3-udp' -or $ClientApiCaPemFile -or
@@ -113,6 +124,12 @@ if ($ClientApiTlsTrustMode -ceq 'leaf-sha256') {
     if ($ClientApiTlsLeafSha256 -ceq ($ClientApiTlsLeafSha256.Substring(0, 2) * 32) -or
         $ClientApiTlsLeafSha256 -ceq 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') {
         throw 'Client API TLS leaf pin must not be a placeholder.'
+    }
+}
+elseif ($ClientApiTlsTrustMode -ceq 'spki-sha256') {
+    if ($ClientApiTransport -cne 'https-tcp' -or -not $ClientApiTlsSpkiSha256 -or
+        $ClientApiTlsLeafSha256 -or $ClientApiCaPemFile) {
+        throw 'Client API TLS SPKI trust requires HTTPS TCP and an exact SPKI pin without mixed leaf or CA configuration.'
     }
 }
 elseif ($ClientApiTlsLeafSha256) {
@@ -890,6 +907,7 @@ function New-ProductionConfigureCommand {
         [string] $FixedUpdateVerifierSha256 = ''
     )
 
+    $spkiPin = Get-Variable ClientApiTlsSpkiSha256 -ValueOnly -ErrorAction Ignore
     $productionConfigure = 'cmake --preset desktop-windows-release'
     if ($UseFresh) {
         $productionConfigure += ' --fresh'
@@ -902,6 +920,7 @@ function New-ProductionConfigureCommand {
         ' -DDEVOUR_CLIENT_API_TRANSPORT="' + $ClientApiTransport + '"' +
         ' -DDEVOUR_CLIENT_API_TLS_TRUST_MODE="' + $ClientApiTlsTrustMode + '"' +
         ' -DDEVOUR_CLIENT_API_TLS_LEAF_SHA256="' + $ClientApiTlsLeafSha256 + '"' +
+        ' -DDEVOUR_CLIENT_API_TLS_SPKI_SHA256="' + $spkiPin + '"' +
         ' -DDEVOUR_CLIENT_API_CA_PEM_FILE="' + $ClientApiCaPemFile + '"' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE="' + $ClientApiUdpHelperExecutable + '"' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_SHA256="' + $ClientApiUdpHelperSha256 + '"' +
@@ -974,6 +993,11 @@ function New-ProductionHandoffArguments {
         $handoffArguments.Add('--expected-tls-leaf-sha256')
         $handoffArguments.Add($ClientApiTlsLeafSha256)
     }
+    $spkiPin = Get-Variable ClientApiTlsSpkiSha256 -ValueOnly -ErrorAction Ignore
+    if ($spkiPin) {
+        $handoffArguments.Add('--expected-tls-spki-sha256')
+        $handoffArguments.Add($spkiPin)
+    }
     $handoffArguments.Add('--expected-adapter-guid')
     $handoffArguments.Add($AgentAdapterGuid)
     if ($ClientApiTransport -ceq 'http3-udp') {
@@ -1042,6 +1066,7 @@ elseif ($NoDemoContract) {
         ' -DDEVOUR_CLIENT_API_TRANSPORT="https-tcp"' +
         ' -DDEVOUR_CLIENT_API_TLS_TRUST_MODE="ca"' +
         ' -DDEVOUR_CLIENT_API_TLS_LEAF_SHA256=""' +
+        ' -DDEVOUR_CLIENT_API_TLS_SPKI_SHA256=""' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE=""' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_SHA256=""')
     $commands.Add('cmake --build --preset desktop-windows-no-demo-contract')
@@ -1056,6 +1081,7 @@ else {
         ' -DDEVOUR_CLIENT_API_TRANSPORT="https-tcp"' +
         ' -DDEVOUR_CLIENT_API_TLS_TRUST_MODE="ca"' +
         ' -DDEVOUR_CLIENT_API_TLS_LEAF_SHA256=""' +
+        ' -DDEVOUR_CLIENT_API_TLS_SPKI_SHA256=""' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE=""' +
         ' -DDEVOUR_CLIENT_API_UDP_HELPER_SHA256=""')
     if ($WireGuardNtLibrary -or $AmneziaWireGuardTunnelLibrary -or

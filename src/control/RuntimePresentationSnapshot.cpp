@@ -279,6 +279,8 @@ constexpr Field Nested[]{
     {"devicePairing","expiresAt","QString"},
     {"devicePairing","error","QString"},
     {"exits","available","bool"},
+    {"exits","source","QString"},
+    {"exits","refreshing","bool"},
     {"exits","busy","bool"},
     {"exits","pendingCode","QString"},
     {"exits","chooseEntry","bool"},

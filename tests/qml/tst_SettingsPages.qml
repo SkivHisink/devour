@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import QtTest
 import Devour
 
@@ -66,6 +67,16 @@ TestCase {
         applicationController: testDriver.controller
     }
 
+    Component {
+        id: shellComponent
+        App {
+            visible: true
+            applicationController: testDriver.controller
+            preferences: testPreferences
+            suppressAutoConnect: true
+        }
+    }
+
     function init() {
         // Activation/exit publications replace arrays reactively. A stale
         // index must never produce an undefined label during these transitions.
@@ -112,6 +123,43 @@ TestCase {
         compare(findChild(application, "windowsUsersApplyButton"), null)
         const text = visibleText(application)
         verify(!/S-1-5-|Windows users|Пользователи Windows|C:\\Users\\/i.test(text))
+    }
+
+    function test_serversTabOwnsAllServerSections() {
+        const shell = createTemporaryObject(shellComponent, testCase)
+        verify(shell !== null)
+        const servers = findChild(shell.contentItem, "serversStack")
+        verify(servers !== null)
+        shell.showTab(shell.serversTabIndex)
+        tryCompare(servers, "depth", 1)
+
+        const entriesButton = findChild(servers.currentItem, "serverDirectoryEntries")
+        entriesButton.clicked()
+        tryCompare(servers, "depth", 2)
+        compare(servers.currentItem.showPool, false)
+        servers.pop(null, StackView.Immediate)
+        tryCompare(servers, "depth", 1)
+        tryCompare(servers, "busy", false)
+
+        const exitsButton = findChild(servers.currentItem, "serverDirectoryExits")
+        exitsButton.clicked()
+        tryCompare(servers, "depth", 2)
+        verify(findChild(servers.currentItem, "locationsStatus") !== null)
+        servers.pop(null, StackView.Immediate)
+        tryCompare(servers, "depth", 1)
+        tryCompare(servers, "busy", false)
+
+        const savedButton = findChild(servers.currentItem, "serverDirectorySaved")
+        savedButton.clicked()
+        tryCompare(servers, "depth", 2)
+        compare(servers.currentItem.showPool, true)
+
+        shell.showTab(shell.settingsTabIndex)
+        const settingsStack = findChild(shell.contentItem, "settingsStack")
+        const settingsRoot = settingsStack.currentItem
+        compare(findChild(settingsRoot, "serversSettingsRow"), null)
+        compare(findChild(settingsRoot, "locationsSettingsRow"), null)
+        compare(findChild(settingsRoot, "serverDirectorySettingsRow"), null)
     }
 
     function test_settingsAndKeysStaySimpleBeforeActivation() {

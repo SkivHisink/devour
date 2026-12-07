@@ -457,7 +457,10 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         return finish(std::move(response), WindowsInverseDnsReason::Answered, 5U);
     }
     if (parsed->rcode != 0U && parsed->rcode != 3U) return refuse(WindowsInverseDnsReason::UpstreamRcode, 2U);
-    if (parsed->rcode == 3U && std::any_of(parsed->records.begin(), parsed->records.end(), [](const auto& r) { return r.prefix.has_value(); }))
+    const auto containsAddress = [](const Parsed& packet) {
+        return std::ranges::any_of(packet.records, [](const auto& record) { return record.prefix.has_value(); });
+    };
+    if (parsed->rcode == 3U && containsAddress(*parsed))
         return refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
     const bool addressQuestion = q->type == 1U || q->type == 28U || q->type == 255U;
     std::vector<Record> selected;
@@ -485,26 +488,32 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         })) continue;
         const auto follow = makeQuery(current, q->type, static_cast<std::uint16_t>(word(query, 0U) + hop + 1U));
         auto nextResponse = exchange(follow); auto next = parse(nextResponse, follow);
-        if (!next || next->truncated || next->rcode != 0U) return refuse(WindowsInverseDnsReason::AliasFailure, nextResponse.empty() ? 2U : 3U);
+        if (!next || next->truncated) return refuse(WindowsInverseDnsReason::AliasFailure, nextResponse.empty() ? 2U : 3U);
+        if (next->rcode != 0U) {
+            if (!routingRules_ || next->rcode != 3U) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
+            if (containsAddress(*next)) return refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
+        }
         parsed = std::move(next);
     }
     if (!completed) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
     const bool aliases = std::any_of(selected.begin(), selected.end(), [](const auto& r) { return !r.alias.empty(); });
     const bool addresses = std::any_of(selected.begin(), selected.end(), [](const auto& r) { return r.prefix.has_value(); });
     if (aliases && !addressQuestion) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
-    if (aliases && !addresses && (q->type == 1U || q->type == 28U || q->type == 255U)) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
     if (routingRules_) {
         if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+        // A verified alias target can legitimately have no address records.
+        if (!addresses) return finish(failure(query, parsed->rcode), WindowsInverseDnsReason::Answered, 5U);
         std::vector<WindowsRoutingDnsAddress> hosts;
         for (auto& record : selected) {
             record.ttl = std::min(record.ttl, MaximumWindowsRoutingDnsTtl);
             if (record.prefix) hosts.push_back({*record.prefix, record.ttl});
         }
-        auto encoded = addresses ? combined(query, *q, selected) : failure(query, parsed->rcode);
+        auto encoded = combined(query, *q, selected);
         if (encoded.empty()) return refuse(WindowsInverseDnsReason::EncodingFailure, 5U);
         if (!publish(hosts)) return refuse(publicationRefusal, 4U);
         return finish(std::move(encoded), WindowsInverseDnsReason::Answered, 5U);
     }
+    if (aliases && !addresses) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
     auto learned = learned_;
     for (const auto& record : selected) if (record.prefix && std::find(learned.begin(), learned.end(), *record.prefix) == learned.end()) learned.push_back(*record.prefix);
     // Non-address questions (for example MX) can legitimately return address

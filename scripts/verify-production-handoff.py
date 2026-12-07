@@ -130,10 +130,10 @@ def validate_pin(key_id, public_hex):
     return {"id": key_id, "publicKeyHex": normalized}
 
 
-def validate_leaf_pin(value):
-    require(type(value) is str and LOWER_HASH.fullmatch(value), "TLS_LEAF_PIN_INVALID")
+def validate_tls_pin(value, pin_type):
+    require(type(value) is str and LOWER_HASH.fullmatch(value), f"TLS_{pin_type}_PIN_INVALID")
     require(len(set(bytes.fromhex(value))) > 1 and value != hashlib.sha256(b"").hexdigest(),
-            "TLS_LEAF_PIN_PLACEHOLDER")
+            f"TLS_{pin_type}_PIN_PLACEHOLDER")
     return value
 
 
@@ -191,21 +191,21 @@ def package_root(value):
     return root
 
 
-def safe_child(root, relative):
+def safe_child(root, relative, path_error):
     require(type(relative) is str and 0 < len(relative) <= 1024 and relative.isascii(),
-            "AGENT_PATH_INVALID")
+            path_error)
     require(not PureWindowsPath(relative).drive and "\\" not in relative and
-            not relative.startswith("/"), "AGENT_PATH_INVALID")
+            not relative.startswith("/"), path_error)
     components = relative.split("/")
     require(len(components) <= 32 and all(
         re.fullmatch(r"[A-Za-z0-9._-]{1,128}", component) and
         component not in (".", "..") and not component.endswith(".") and
         not re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", component, re.I)
-        for component in components), "AGENT_PATH_INVALID")
+        for component in components), path_error)
     require(not any(_sensitive_component(component) for component in components),
             "SENSITIVE_PATH_REJECTED")
     candidate = root.joinpath(*components)
-    require(os.path.commonpath((str(root), str(candidate))) == str(root), "AGENT_PATH_INVALID")
+    require(os.path.commonpath((str(root), str(candidate))) == str(root), path_error)
     _check_directory_chain(candidate.parent)
     info = candidate.lstat()
     require(not _linked(info), "PATH_LINK_REJECTED")
@@ -223,8 +223,8 @@ def _file_identity(info):
 
 
 @contextmanager
-def regular_file(root, relative, executable=False):
-    path, before = safe_child(root, relative)
+def regular_file(root, relative, executable=False, *, path_error="AGENT_PATH_INVALID"):
+    path, before = safe_child(root, relative, path_error)
     require(not executable or before.st_size > 0, "AGENT_FILE_EMPTY")
     if executable and os.name != "nt":
         require(bool(before.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)),
@@ -235,10 +235,10 @@ def regular_file(root, relative, executable=False):
         opened = os.fstat(stream.fileno())
         require(stat.S_ISREG(opened.st_mode) and not _linked(opened) and
                 _file_identity(before) == _file_identity(opened), "PACKAGE_CHANGED_DURING_CHECK")
-        _, after_open = safe_child(root, relative)
+        _, after_open = safe_child(root, relative, path_error)
         require(_file_identity(opened) == _file_identity(after_open), "PACKAGE_CHANGED_DURING_CHECK")
         yield stream
-        _, after_read = safe_child(root, relative)
+        _, after_read = safe_child(root, relative, path_error)
         after_descriptor = os.fstat(stream.fileno())
         require(_file_identity(opened) == _file_identity(after_descriptor) ==
                 _file_identity(after_read) and opened.st_ctime_ns == after_descriptor.st_ctime_ns,
@@ -257,8 +257,9 @@ def _reject_constant(_value):
     raise PreflightError("METADATA_INVALID_JSON")
 
 
-def load_metadata(root):
-    with regular_file(root, METADATA_NAME) as stream:
+def load_metadata(root, relative=METADATA_NAME):
+    require(relative.split("/")[-1] == METADATA_NAME, "METADATA_PATH_INVALID")
+    with regular_file(root, relative, path_error="METADATA_PATH_INVALID") as stream:
         require(os.fstat(stream.fileno()).st_size <= MAX_METADATA_BYTES, "METADATA_TOO_LARGE")
         raw = stream.read(MAX_METADATA_BYTES + 1)
         require(len(raw) <= MAX_METADATA_BYTES, "METADATA_TOO_LARGE")
@@ -295,22 +296,24 @@ def metadata_transport(metadata, expected_transport):
     require(type(transport) is dict and set(transport) == transport_fields,
             "API_TRANSPORT_SHAPE_INVALID")
     if "tlsSpkiSha256" in transport:
-        pin = transport["tlsSpkiSha256"]
-        require(type(pin) is str and LOWER_HASH.fullmatch(pin), "TLS_SPKI_PIN_INVALID")
-        require(len(set(bytes.fromhex(pin))) > 1 and pin != hashlib.sha256(b"").hexdigest(),
-                "TLS_SPKI_PIN_PLACEHOLDER")
+        validate_tls_pin(transport["tlsSpkiSha256"], "SPKI")
     if not explicit_trust:
         transport = {**transport, "tlsTrustMode": "ca", "tlsLeafSha256": ""}
     require(type(transport["kind"]) is str and transport["kind"] in ("https-tcp", "http3-udp"),
             "API_TRANSPORT_INVALID")
     require(transport["kind"] == expected_transport, "EXPECTED_API_TRANSPORT_MISMATCH")
-    require(type(transport["tlsTrustMode"]) is str and
-            transport["tlsTrustMode"] in ("ca", "leaf-sha256"), "TLS_TRUST_MODE_INVALID")
-    if transport["tlsTrustMode"] == "ca":
+    trust_mode = transport["tlsTrustMode"]
+    modes = ("ca", "leaf-sha256", "spki-sha256") if key_discovery else ("ca", "leaf-sha256")
+    require(type(trust_mode) is str and trust_mode in modes, "TLS_TRUST_MODE_INVALID")
+    if trust_mode == "ca":
         require(transport["tlsLeafSha256"] == "", "CA_LEAF_PIN_UNEXPECTED")
-    else:
+    elif trust_mode == "leaf-sha256":
         require(transport["kind"] == "http3-udp", "TLS_LEAF_REQUIRES_UDP")
-        validate_leaf_pin(transport["tlsLeafSha256"])
+        validate_tls_pin(transport["tlsLeafSha256"], "LEAF")
+    else:
+        require(transport["kind"] == "https-tcp", "TLS_SPKI_REQUIRES_TCP")
+        require("tlsSpkiSha256" in transport, "TLS_SPKI_PIN_REQUIRED")
+        require(transport["tlsLeafSha256"] == "", "TLS_MIXED_TRUST_REJECTED")
     if transport["kind"] == "https-tcp":
         require(transport["helperRelativePath"] == "" and transport["helperSha256"] == "",
                 "TCP_HELPER_CONFIGURATION_INVALID")
@@ -325,8 +328,15 @@ def metadata_transport(metadata, expected_transport):
 def validate_metadata(metadata, expected_transport="https-tcp"):
     transport = metadata_transport(metadata, expected_transport)
     version = metadata["applicationVersion"]
-    require(type(version) is str and re.fullmatch(r"0\.3\.(?:0|[1-9][0-9]*)", version),
-            "APPLICATION_VERSION_UNSUPPORTED")
+    if metadata["schema"] == "devour.client-public-configuration.v4":
+        # Current metadata carries the project's canonical major.minor.patch.
+        component = r"(?:0|[1-9][0-9]{0,9})"
+        supported_version = (type(version) is str and
+                             re.fullmatch(rf"{component}(?:\.{component}){{2}}", version) and
+                             all(int(part) <= 0xFFFFFFFF for part in version.split(".")))
+    else:
+        supported_version = type(version) is str and re.fullmatch(r"0\.3\.(?:0|[1-9][0-9]*)", version)
+    require(supported_version, "APPLICATION_VERSION_UNSUPPORTED")
     require(type(metadata["localAgentProtocol"]) is int and metadata["localAgentProtocol"] == 6,
             "AGENT_PROTOCOL_UNSUPPORTED")
     require(metadata["platform"] in ("windows", "linux"), "PLATFORM_UNSUPPORTED")
@@ -349,7 +359,7 @@ def validate_metadata(metadata, expected_transport="https-tcp"):
     ca_hash = metadata["customCaSha256"]
     require(type(ca_hash) is str and (ca_hash == "" or LOWER_HASH.fullmatch(ca_hash)),
             "CA_HASH_INVALID")
-    if transport["tlsTrustMode"] == "leaf-sha256":
+    if transport["tlsTrustMode"] in ("leaf-sha256", "spki-sha256"):
         require(ca_hash == "", "TLS_MIXED_TRUST_REJECTED")
     else:
         require(transport["kind"] != "http3-udp" or ca_hash != "", "UDP_CA_PIN_REQUIRED")
@@ -374,13 +384,19 @@ def verify(arguments):
     expected_transport = arguments.expected_api_transport
     require(expected_transport in ("https-tcp", "http3-udp"), "EXPECTED_API_TRANSPORT_INVALID")
     expected_trust = arguments.expected_tls_trust_mode
-    require(expected_trust in ("ca", "leaf-sha256"), "EXPECTED_TLS_TRUST_MODE_INVALID")
+    require(expected_trust in ("ca", "leaf-sha256", "spki-sha256"), "EXPECTED_TLS_TRUST_MODE_INVALID")
     expected_leaf = arguments.expected_tls_leaf_sha256
+    expected_spki = arguments.expected_tls_spki_sha256
     if expected_trust == "leaf-sha256":
         require(expected_transport == "http3-udp", "TLS_LEAF_REQUIRES_UDP")
-        validate_leaf_pin(expected_leaf)
+        validate_tls_pin(expected_leaf, "LEAF")
     else:
         require(expected_leaf is None, "EXPECTED_TLS_LEAF_PIN_UNEXPECTED")
+    if expected_trust == "spki-sha256":
+        require(expected_transport == "https-tcp", "TLS_SPKI_REQUIRES_TCP")
+        require(expected_spki is not None, "EXPECTED_TLS_SPKI_PIN_REQUIRED")
+    if expected_spki is not None:
+        validate_tls_pin(expected_spki, "SPKI")
     expected_helper_hash = arguments.expected_udp_helper_sha256
     if expected_transport == "http3-udp":
         require(type(expected_helper_hash) is str and HEX_KEY.fullmatch(expected_helper_hash),
@@ -397,7 +413,7 @@ def verify(arguments):
         expected_keys.append(validate_pin(next_id, next_hex))
     validate_ring(expected_keys)
     root = package_root(arguments.package_root)
-    metadata = load_metadata(root)
+    metadata = load_metadata(root, arguments.metadata_relative_path)
     actual_keys = validate_metadata(metadata, expected_transport)
     if metadata["schema"] == "devour.client-public-configuration.v4":
         require(arguments.expected_origin is None, "COMPILED_API_ORIGINS_FORBIDDEN")
@@ -409,6 +425,10 @@ def verify(arguments):
     require(transport["tlsTrustMode"] == expected_trust, "EXPECTED_TLS_TRUST_MODE_MISMATCH")
     if expected_trust == "leaf-sha256":
         require(transport["tlsLeafSha256"] == expected_leaf, "EXPECTED_TLS_LEAF_PIN_MISMATCH")
+    actual_spki = transport.get("tlsSpkiSha256")
+    if actual_spki is not None:
+        require(expected_spki is not None, "EXPECTED_TLS_SPKI_PIN_REQUIRED")
+    require(actual_spki == expected_spki, "EXPECTED_TLS_SPKI_PIN_MISMATCH")
     expected_guid = arguments.expected_adapter_guid
     if metadata["schema"] in ("devour.client-public-configuration.v3",
                               "devour.client-public-configuration.v4") and metadata["platform"] == "windows":
@@ -446,7 +466,7 @@ def verify(arguments):
                 break
             digest.update(chunk)
     require(digest.hexdigest() == metadata["agentExpectedSha256"], "AGENT_SHA256_MISMATCH")
-    return {
+    checks = {
         "platform": metadata["platform"], "applicationVersion": metadata["applicationVersion"], "localAgentProtocol": 6,
         "originCount": len(expected_origins), "signingKeyCount": len(expected_keys),
         "apiDiscovery": metadata.get("apiDiscovery", "legacy-compiled-origins"),
@@ -454,6 +474,9 @@ def verify(arguments):
         "apiTransport": expected_transport, "udpHelperSha256": helper_hash,
         "tlsTrustMode": expected_trust, "tlsLeafSha256": expected_leaf or "",
     }
+    if expected_spki is not None:
+        checks["tlsSpkiSha256"] = expected_spki
+    return checks
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
@@ -464,6 +487,8 @@ class SafeArgumentParser(argparse.ArgumentParser):
 def main(argv=None):
     parser = SafeArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--package-root", required=True)
+    parser.add_argument("--metadata-relative-path", default=METADATA_NAME,
+                        help="public configuration path relative to the extracted install prefix")
     parser.add_argument("--expected-origin", action="append", help=argparse.SUPPRESS)
     parser.add_argument("--expected-current-key-id", required=True)
     parser.add_argument("--expected-current-public-key-hex", required=True)
@@ -473,6 +498,7 @@ def main(argv=None):
     parser.add_argument("--expected-udp-helper-sha256")
     parser.add_argument("--expected-tls-trust-mode", default="ca")
     parser.add_argument("--expected-tls-leaf-sha256")
+    parser.add_argument("--expected-tls-spki-sha256")
     parser.add_argument("--expected-adapter-guid")
     parser.add_argument("--expected-service-sid", default=WINDOWS_SERVICE_SID)
     parser.add_argument("--expected-pipe-name", default=WINDOWS_PIPE_NAME)

@@ -40,6 +40,7 @@ inline constexpr std::string_view HelpText =
     "  exits                          list exit locations\n"
     "  exit <code>                    choose the exit location for next connections\n"
     "  protocols                      list the protocols offered to this device\n"
+    "  mcp                            serve MCP over stdin/stdout for the running window\n"
     "  activate                       activate this device with an access key\n"
     "                                 (asked for without echo, or read from stdin)\n"
     "  recover                        repair a device that needs recovery\n"
@@ -47,8 +48,8 @@ inline constexpr std::string_view HelpText =
     "  version                        show the devour-cli version\n"
     "  help                           show this help\n"
     "\n"
-    "Close the Devour window first: the window and devour-cli are two separate\n"
-    "clients of the one Devour service.\n"
+    "Keep Devour open for MCP and enable an installed MCP mod in Settings > Mods.\n"
+    "Close the Devour window before running VPN commands from the terminal.\n"
     "On Linux, `sudo devour-cli ...` acts for the user who ran sudo.\n";
 
 [[nodiscard]] inline bool isPassThroughFlag(std::string_view argument)
@@ -89,6 +90,7 @@ inline constexpr std::string_view HelpText =
     if (command == "status") return simple("--status");
     if (command == "disconnect") return simple("--disconnect");
     if (command == "exits") return simple("--exits");
+    if (command == "mcp") return simple("--mcp");
     if (command == "protocols") return simple("--protocols");
     if (command == "recover") return simple("--recover");
     if (command == "diagnostics") return simple("--diagnostics");

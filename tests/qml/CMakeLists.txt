@@ -159,6 +159,11 @@ add_test(NAME qml-routing-rules COMMAND devour_qml_language_tests
 set_tests_properties(qml-routing-rules PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 90)
+add_test(NAME qml-server-directory COMMAND devour_qml_language_tests
+    -input "${CMAKE_CURRENT_SOURCE_DIR}/ServerDirectory.qml")
+set_tests_properties(qml-server-directory PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
+    TIMEOUT 30)
 add_test(NAME qml-own-network-import-languages COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_KeyPool.qml")
 set_tests_properties(qml-own-network-import-languages PROPERTIES
@@ -250,6 +255,7 @@ add_test(NAME qml-home-main COMMAND devour_qml_tests
     HomePageApplicationController::test_unadoptedSessionDuringPendingDiscoveryKeepsStop)
 add_test(NAME qml-settings-simple COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SettingsPages.qml"
+    SimpleSettingsPages::test_serversTabOwnsAllServerSections
     SimpleSettingsPages::test_settingsAndKeysStaySimpleBeforeActivation
     SimpleSettingsPages::test_connectionBeforeAndAfterActivation
     SimpleSettingsPages::test_applicationNormalHasMarginsAndNoAccounts

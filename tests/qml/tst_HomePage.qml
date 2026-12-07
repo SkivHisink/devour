@@ -1645,12 +1645,11 @@ TestCase {
         tryCompare(testDriver.controller, "connectionState", "Disconnected")
     }
 
-    function test_settingsKeepEntryBeforeExit() {
-        const entry = findChild(settingsPage, "serversSettingsRow")
-        const exit = findChild(settingsPage, "locationsSettingsRow")
-        verify(entry !== null)
-        verify(exit !== null)
-        verify(entry.y < exit.y)
+    function test_settingsDoesNotDuplicateServerNavigation() {
+        compare(findChild(settingsPage, "serversSettingsRow"), null)
+        compare(findChild(settingsPage, "locationsSettingsRow"), null)
+        compare(findChild(settingsPage, "serverDirectorySettingsRow"), null)
+        verify(findChild(settingsPage, "connectionSettingsRow") !== null)
     }
 
     function test_temporaryExitShowsOnlyFreshDifferentAuthoritativeCountry() {

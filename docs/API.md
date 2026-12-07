@@ -956,10 +956,18 @@ again is safe. The current server does not use this request's Idempotency-Key.
 `choose_entry=false`/`choose_exit=false` indicates plan restrictions.
 The client treats any `404` as absence of this capability.
 
-The client [exits.schema.json](../contracts/exits.schema.json) still describes
-**only schema1** and lags behind the client. The current schema1–3 contract is
-in `contracts/exits.schema.json`. The schema3 example above is validated
-against it, and the parser confirms client acceptance.
+The client requests exits after enrollment bootstrap and as part of scheduled
+catalog refresh for the active enrolled device. The regular catalog interval
+defaults to 30 minutes. Catalog expiration, network events and retry backoff
+can change the next request time. Reopening the window can refresh a catalog
+whose last successful fetch was over five minutes ago, subject to the retry
+schedule. A successful exit selection also returns a list in the POST response.
+This contract defines the per-request response. The operator controls when the
+available options change.
+
+The [exits response schema](../contracts/exits.schema.json) covers versions
+1–3. The schema3 example above is validated against it, and the parser
+confirms client acceptance.
 
 ### 11.2 Common envelope for additional signed resources
 

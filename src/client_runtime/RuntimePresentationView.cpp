@@ -510,11 +510,13 @@ QVariantMap RuntimePresentationView::subscription() const
 
 QVariantMap RuntimePresentationView::exits() const
 {
-    QVariantMap result{{QStringLiteral("available"), false}};
+    QVariantMap result{{QStringLiteral("available"), false},
+        {QStringLiteral("source"), runtime_.poolSourceActive_ ? QStringLiteral("saved_keys") : QStringLiteral("profile")}};
     if (runtime_.poolSourceActive_ || !runtime_.clientLifecycleConfigured()) {
         return result;
     }
     const auto& exits = runtime_.clientLifecycle_->exits();
+    result.insert(QStringLiteral("refreshing"), runtime_.clientLifecycle_->exitsRefreshing());
     result.insert(QStringLiteral("busy"), runtime_.clientLifecycle_->exitBusy());
     result.insert(QStringLiteral("pendingCode"), runtime_.clientLifecycle_->pendingExitCode());
     result.insert(QStringLiteral("error"), runtime_.clientLifecycle_->exitError());
@@ -551,6 +553,8 @@ QVariantMap RuntimePresentationView::exits() const
     result.insert(QStringLiteral("planEntryCount"),
         static_cast<int>(planEntries.size()));
     result.insert(QStringLiteral("available"), true);
+    result.insert(QStringLiteral("source"), runtime_.clientLifecycle_->exitsFromCache() ? QStringLiteral("cache")
+        : exits->fromEntry ? QStringLiteral("entry") : QStringLiteral("operator"));
     result.insert(QStringLiteral("current"), QString::fromStdString(exits->current));
     result.insert(QStringLiteral("chooseEntry"), exits->chooseEntry);
     result.insert(QStringLiteral("chooseExit"), exits->chooseExit);

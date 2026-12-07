@@ -70,6 +70,10 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/GuiInstanceIdentity.h"
             "${CMAKE_CURRENT_LIST_DIR}/GuiInstanceHealth.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/GuiInstanceHealth.h"
+            "${CMAKE_CURRENT_LIST_DIR}/AgentMcp.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/AgentMcp.h"
+            "${CMAKE_CURRENT_LIST_DIR}/ModManager.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/ModManager.h"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.h"
             "${CMAKE_CURRENT_LIST_DIR}/AppPreferences.cpp"
@@ -99,6 +103,7 @@ if(NOT DEVOUR_TARGET_MOBILE)
         PRIVATE
             DEVOUR_DESKTOP_CLI=1
     )
+    target_link_libraries(Devour PRIVATE Qt6::Network)
     # devour-cli: the terminal front end of this application. No Qt and no
     # VPN state of its own; it runs the Devour binary next to it in command
     # mode (the binary the agent already trusts) and shows its output here.

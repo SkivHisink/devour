@@ -1148,6 +1148,14 @@
             <source>Keys and servers</source>
             <translation>कुंजियाँ और सर्वर</translation>
         </message>
+        <message>
+            <source>Servers</source>
+            <translation>सर्वर</translation>
+        </message>
+        <message>
+            <source>Keys</source>
+            <translation>कुंजियाँ</translation>
+        </message>
     </context>
     <context>
         <name>ConnectionButton</name>
@@ -8271,6 +8279,10 @@
             <source>Engine decision unavailable</source>
             <translation>इंजन का निर्णय उपलब्ध नहीं</translation>
         </message>
+        <message>
+            <source>Rule added at the top. It takes effect immediately.</source>
+            <translation>नियम सूची में सबसे ऊपर जोड़ दिया गया है और तुरंत लागू हो गया है।</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8293,6 +8305,40 @@
         <message>
             <source>Devour could not remove or verify these network objects: %1</source>
             <translation>Devour इन नेटवर्क ऑब्जेक्ट को हटा या सत्यापित नहीं कर सका: %1</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModsPage</name>
+        <message>
+            <source>MCP server</source>
+            <translation>MCP सर्वर</translation>
+        </message>
+        <message>
+            <source>MCP enabled · devour-cli mcp</source>
+            <translation>MCP चालू है · devour-cli mcp</translation>
+        </message>
+        <message>
+            <source>Enable MCP for %1</source>
+            <translation>%1 के लिए MCP चालू करें</translation>
+        </message>
+    </context>
+    <context>
+        <name>ServerDirectoryPage</name>
+        <message>
+            <source>Servers</source>
+            <translation>सर्वर</translation>
+        </message>
+        <message>
+            <source>Entries</source>
+            <translation>प्रवेश</translation>
+        </message>
+        <message>
+            <source>Exits</source>
+            <translation>निकास</translation>
+        </message>
+        <message>
+            <source>Saved</source>
+            <translation>सहेजे गए</translation>
         </message>
     </context>
 </TS>

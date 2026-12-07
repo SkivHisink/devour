@@ -76,7 +76,7 @@ TestCase {
         const settingsStack = findChild(shell.contentItem, "settingsStack")
         verify(settingsStack !== null)
         settingsStack.pop(null, StackView.Immediate)
-        shell.showTab(0)
+        shell.showTab(shell.homeTabIndex)
         shell.show()
         // The app pins its own fixed size; a short offscreen screen gets a
         // shorter window, exactly as on a real one.
@@ -134,7 +134,7 @@ TestCase {
     }
 
     function showSettings() {
-        shell.showTab(1)
+        shell.showTab(shell.settingsTabIndex)
         const stack = findChild(shell.contentItem, "settingsStack")
         verify(stack !== null)
         tryCompare(stack, "depth", 1)
@@ -258,7 +258,7 @@ TestCase {
     }
 
     function showKeys() {
-        shell.showTab(2)
+        shell.showTab(shell.keysTabIndex)
         const stack = findChild(shell.contentItem, "keysStack")
         verify(stack !== null)
         tryCompare(stack, "depth", 1)
