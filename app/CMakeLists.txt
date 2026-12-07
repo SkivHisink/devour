@@ -33,7 +33,15 @@ qt_add_qml_module(
         "${CMAKE_BINARY_DIR}"
     QML_FILES
         ${DEVOUR_QML_FILES}
+    SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/ServerPing.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/ServerPing.h"
 )
+target_include_directories(Devour PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+target_link_libraries(Devour PRIVATE Qt6::Network)
+if(WIN32)
+    target_link_libraries(Devour PRIVATE iphlpapi)
+endif()
 
 if(ANDROID)
     # Android finalizes the executable from qml/CMakeLists.txt before the
@@ -103,7 +111,6 @@ if(NOT DEVOUR_TARGET_MOBILE)
         PRIVATE
             DEVOUR_DESKTOP_CLI=1
     )
-    target_link_libraries(Devour PRIVATE Qt6::Network)
     # devour-cli: the terminal front end of this application. No Qt and no
     # VPN state of its own; it runs the Devour binary next to it in command
     # mode (the binary the agent already trusts) and shows its output here.

@@ -574,16 +574,21 @@ loadAgentEncryptionIdentity(
             .priority = static_cast<int>(candidate.priority),
             .faultDomain = candidate.faultDomain,
         });
-        if (!candidate.displayName.empty() || !candidate.city.empty() || !candidate.description.empty()) {
+        if (!candidate.displayName.empty() || !candidate.city.empty() || !candidate.description.empty() ||
+            !candidate.countryCode.empty() || !candidate.pingHost.empty()) {
             auto [label, inserted] = connectionEntryLabels.try_emplace(
                 candidate.entryCode,
                 EntryDisplayLabel{
                     .displayName = candidate.displayName,
                     .city = candidate.city,
                     .description = candidate.description,
+                    .countryCode = candidate.countryCode,
+                    .pingHost = candidate.pingHost,
                 });
-            if (!inserted && label->second.description.empty()) {
-                label->second.description = candidate.description;
+            if (!inserted) {
+                if (label->second.description.empty()) label->second.description = candidate.description;
+                if (label->second.countryCode.empty()) label->second.countryCode = candidate.countryCode;
+                if (label->second.pingHost.empty()) label->second.pingHost = candidate.pingHost;
             }
         }
     }

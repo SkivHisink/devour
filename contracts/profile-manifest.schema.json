@@ -256,6 +256,21 @@
         "description": {
           "$ref": "#/$defs/serverDescription",
           "description": "Entry description for a request proving client version 0.5.26 or newer."
+        },
+        "country_code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[a-z]{2}$",
+          "description": "Operator-supplied entry country code for clients 0.6.3 or newer."
+        },
+        "ping_host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "anyOf": [{"format": "hostname"}, {"format": "ipv4"}, {"format": "ipv6"}],
+          "pattern": "^[A-Za-z0-9.:-]+$",
+          "description": "Optional public ping target as a bare host for clients 0.6.3 or newer."
         }
       }
     },

@@ -552,6 +552,11 @@ Each candidate contains the following fields:
 | `probe_policy` | `tunnel-native+https204` or `tunnel-native+https204+connectivity-only` |
 | `config_envelope` | HPKE envelope from section 9 |
 | `display_name`, `city` | Optional display-only strings of 1–64 code points, without C0/DEL |
+| `country_code` | Optional operator-supplied entry country as a lowercase ISO 3166-1 alpha-2 code |
+| `ping_host` | Optional public ping target for this entry as a bare DNS name or IP literal |
+
+Operators may include `country_code` and `ping_host` when the client reports
+version 0.6.3 or newer. These fields do not affect tunnel selection or routing.
 
 The signature is verified **before** unsupported protocols are excluded.
 The device ID and recipient of every envelope, including those for
@@ -948,6 +953,10 @@ selected by `X-Devour-Client-Version`:
 before 0.3.23/unknown version → schema1, from 0.3.23 → schema2, from 0.3.26 →
 schema3.
 Schema1 MUST NOT contain entries/locked, and schema2 MUST NOT contain locked.
+For clients reporting 0.6.3 or newer, each option can include a `ping_host`
+when the operator advertises a public ping target for that exit. Its value is a
+bare DNS name or IP literal. The client's measurement uses its current network
+route. The existing `region` field provides the country for exit flags.
 
 POST contains only `{"exit":"de"}`. The server checks entitlements. A manual
 request MUST NOT bypass locked. The change applies to all of the device's

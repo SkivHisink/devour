@@ -57,11 +57,13 @@ struct ProfileCandidate {
     CandidateProbePolicy probePolicy{
         CandidateProbePolicy::TunnelNativeHttps204};
     CredentialEnvelope configEnvelope;
-    // Optional operator-supplied labels from the signed manifest. Display
-    // only; empty when the issuer did not provide them.
+    // Optional directory metadata from the signed manifest. It does not
+    // change the tunnel endpoint or failover policy.
     std::string displayName;
     std::string city;
     ServerDescription description;
+    std::string countryCode;
+    std::string pingHost;
 };
 
 struct ExitPolicy {

@@ -8420,14 +8420,6 @@
             <source>Region from your profile</source>
             <translation>Регион из профиля</translation>
         </message>
-        <message numerus="yes">
-            <source>%n saved key(s)</source>
-            <translation>
-                <numerusform>%n сохранённый ключ</numerusform>
-                <numerusform>%n сохранённых ключа</numerusform>
-                <numerusform>%n сохранённых ключей</numerusform>
-            </translation>
-        </message>
         <message>
             <source>Entry points</source>
             <translation>Точки входа</translation>
@@ -8435,18 +8427,6 @@
         <message>
             <source>Exit points</source>
             <translation>Точки выхода</translation>
-        </message>
-        <message>
-            <source>Saved servers</source>
-            <translation>Сохранённые серверы</translation>
-        </message>
-        <message>
-            <source>Subscription and saved servers</source>
-            <translation>Серверы подписки и сохранённые</translation>
-        </message>
-        <message>
-            <source>Find a server</source>
-            <translation>Найти сервер</translation>
         </message>
         <message>
             <source>No matching servers</source>
@@ -8471,6 +8451,37 @@
         <message>
             <source>Saved</source>
             <translation>Сохранённые</translation>
+        </message>
+        <message>
+            <source>Search by name or location</source>
+            <translation>Название или место</translation>
+        </message>
+        <message>
+            <source>Test ping</source>
+            <translation>Проверить пинг</translation>
+        </message>
+        <message>
+            <source>Pinging…</source>
+            <translation>Проверяем пинг…</translation>
+        </message>
+        <message>
+            <source>No ping reply</source>
+            <translation>Нет ответа</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 мс</translation>
+        </message>
+        <message>
+            <source>Ping is unavailable for these servers.</source>
+            <translation>Для этих серверов пинг недоступен.</translation>
+        </message>
+    </context>
+    <context>
+        <name>AppSearchField</name>
+        <message>
+            <source>Clear search</source>
+            <translation>Очистить поиск</translation>
         </message>
     </context>
 </TS>

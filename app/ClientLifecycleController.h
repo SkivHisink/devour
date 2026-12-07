@@ -66,11 +66,13 @@ public:
     ClientStorageUnavailable() : std::runtime_error("client account storage unavailable") {}
 };
 
-// Operator-supplied labels of one entry from the verified manifest.
+// Directory metadata of one entry from the verified manifest.
 struct EntryDisplayLabel {
     std::string displayName;
     std::string city;
     profile::ServerDescription description;
+    std::string countryCode;
+    std::string pingHost;
 
     [[nodiscard]] bool operator==(const EntryDisplayLabel&) const = default;
 };

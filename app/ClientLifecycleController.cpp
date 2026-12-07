@@ -4,6 +4,7 @@
 #include "app/ResponsiveTunnelAgent.h"
 #include "client/AccessKey.h"
 #include "diagnostics/DiagnosticLog.h"
+#include "profile/ServerDirectoryMetadata.h"
 #include "profile/StorageSupport.h"
 
 #include <QJsonArray>
@@ -2168,6 +2169,11 @@ std::optional<client::DeviceExits> ClientLifecycleController::loadCachedExits() 
         option.region = item.value(QStringLiteral("region")).toString().left(2).toStdString();
         option.label = item.value(QStringLiteral("label")).toString().left(64).toStdString();
         option.locked = item.value(QStringLiteral("locked")).toBool(false);
+        const auto pingHost = item.value(QStringLiteral("pingHost")).toString();
+        if (pingHost.size() <= 253) {
+            const auto hostname = pingHost.toStdString();
+            if (profile::isServerPingHost(hostname)) option.pingHost = hostname;
+        }
         for (const QJsonValue& entry : item.value(QStringLiteral("entries")).toArray()) {
             option.entries.push_back(entry.toString().left(64).toStdString());
         }
@@ -2200,13 +2206,17 @@ void ClientLifecycleController::storeCachedExits(
         for (const auto& entry : option.entries) {
             entries.append(QString::fromStdString(entry));
         }
-        options.append(QJsonObject{
+        QJsonObject cachedOption{
             {QStringLiteral("code"), QString::fromStdString(option.code)},
             {QStringLiteral("region"), QString::fromStdString(option.region)},
             {QStringLiteral("label"), QString::fromStdString(option.label)},
             {QStringLiteral("locked"), option.locked},
             {QStringLiteral("entries"), entries},
-        });
+        };
+        if (!option.pingHost.empty()) {
+            cachedOption.insert(QStringLiteral("pingHost"), QString::fromStdString(option.pingHost));
+        }
+        options.append(cachedOption);
     }
     const QJsonObject root{
         {QStringLiteral("current"), QString::fromStdString(exits->current)},

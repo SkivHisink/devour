@@ -3062,6 +3062,63 @@ void legacySubscriptionTrafficAndExactParserRemainCompatible()
     }
 }
 
+void optionalExitPingHostUsesCurrentVersion()
+{
+    LoopbackHttpServer server;
+    QtNetworkClientApi client({
+        .baseUrl = server.baseUrl(), .appVersion = "0.6.3", .allowInsecureLoopbackForTests = true,
+    });
+    const auto token = bytes(AccessToken);
+    const ClientRequestContext read{.requestId = std::string(RequestId)};
+    auto exits = Json::parse(R"({"schema":3,"current":"ams","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"ams","region":"nl","label":"Amsterdam","entries":["enx1"],"locked":false}]})");
+    server.enqueue(jsonResponse(200, "OK", exits.dump()));
+    const auto legacy = client.fetchExits(read, DeviceId, token, proof());
+    expect(legacy.succeeded() && legacy.value->options.front().pingHost.empty(),
+        "legacy exits acquired a fabricated ping target");
+
+    exits["options"][0]["ping_host"] = "exit.example.test";
+    for (const bool select : {false, true}) {
+        server.enqueue(jsonResponse(200, "OK", exits.dump()));
+        const auto result = select ? client.selectExit(mutationContext(), DeviceId, token, proof(), "ams")
+            : client.fetchExits(read, DeviceId, token, proof());
+        expect(result.succeeded() && result.value->options.front().pingHost == "exit.example.test",
+            "operator ping target was dropped");
+        expect(server.requests().back().headers.at("x-devour-client-version") == "0.6.3",
+            "directory metadata version header is missing");
+    }
+
+    for (const auto& invalid : std::vector<Json>{nullptr, false, "", "exit.example.test:443",
+             "https://exit.example.test", "[2001:db8::1]", std::string(254U, 'a')}) {
+        exits["options"][0]["ping_host"] = invalid;
+        server.enqueue(jsonResponse(200, "OK", exits.dump()));
+        expect(client.fetchExits(read, DeviceId, token, proof()).error == ClientApiError::InvalidResponse,
+            "malformed exit ping target was accepted");
+    }
+
+    std::string localizedText;
+    for (int i = 0; i < 48; ++i) localizedText += "\xf0\x9f\x8c\x8f";
+    const Json description = {{"en", localizedText}, {"ru", localizedText}, {"de", localizedText},
+        {"fr", localizedText}, {"hi", localizedText}, {"zh", localizedText}, {"es", localizedText},
+        {"ja", localizedText}};
+    auto options = Json::array();
+    for (int index = 0; index < 16; ++index) {
+        auto option = exits.at("options").at(0);
+        option["code"] = "exit" + std::to_string(index);
+        option["description"] = description;
+        option["ping_host"] = "exit.example.test";
+        options.push_back(std::move(option));
+    }
+    exits["current"] = "exit0";
+    exits["options"] = std::move(options);
+    const auto fullCatalog = exits.dump();
+    expect(fullCatalog.size() > 16U * 1024U, "large exit catalog did not exceed the old response bound");
+    server.enqueue(jsonResponse(200, "OK", fullCatalog));
+    const auto full = client.fetchExits(read, DeviceId, token, proof());
+    expect(full.succeeded() && full.value->options.size() == 16U,
+        "large provider exit catalog with descriptions and ping targets was rejected");
+}
+
 void serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag()
 {
     LoopbackHttpServer server;
@@ -4429,6 +4486,7 @@ int main(int argc, char* argv[])
             {"signed subscription strict conditional ETag binding", signedSubscriptionConditionalResponsesBindTheRequestedEtag},
             {"legacy subscription traffic and exact parser compatibility", legacySubscriptionTrafficAndExactParserRemainCompatible},
             {"server descriptions version and locations ETag", serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag},
+            {"optional exit ping target and version header", optionalExitPingHostUsesCurrentVersion},
             {"signed metadata resource wire and validators", signedMetadataUsesBoundedAuthenticatedResources},
             {"signed metadata resource-specific response limits", signedMetadataResponseLimitsAreResourceSpecific},
             {"SPKI authentication before credentials and key rotation", signedOriginsAuthenticateBeforeCredentials},

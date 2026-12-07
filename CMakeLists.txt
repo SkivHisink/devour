@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.2
+    VERSION 0.6.3
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -3217,6 +3217,7 @@ add_library(
         src/profile/ManifestCache.cpp
         src/profile/ManifestParser.cpp
         src/profile/ServerDescription.cpp
+        src/profile/ServerDirectoryMetadata.cpp
         src/profile/ManifestTrust.cpp
         src/profile/ManifestVersionAtomicStore.cpp
         src/profile/ManifestVersionRecordCodec.cpp
@@ -4330,6 +4331,7 @@ if(DEVOUR_BUILD_GUI)
         components/AppDialog.qml
         components/AppSwitch.qml
         components/AppRadioButton.qml
+        components/AppSearchField.qml
         components/AppIcon.qml
         components/BottomTabBar.qml
         components/ConnectionButton.qml

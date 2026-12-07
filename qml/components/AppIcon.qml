@@ -63,6 +63,8 @@ Item {
                 + "M9 11 H15 M9 15 H15"
         case "close":
             return "M6 6 L18 18 M18 6 L6 18"
+        case "search":
+            return "M15 15 L20 20 M17 10.5 A6.5 6.5 0 1 1 4 10.5 A6.5 6.5 0 1 1 17 10.5 Z"
         case "info":
             return "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z "
                 + "M12 11 V16.5 M12 7.6 V8"

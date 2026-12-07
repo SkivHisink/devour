@@ -2,6 +2,7 @@
 
 #include "profile/Encoding.h"
 #include "profile/ServerDescriptionJson.h"
+#include "profile/ServerDirectoryMetadata.h"
 
 #include <nlohmann/json.hpp>
 
@@ -393,10 +394,12 @@ bool parseCandidate(
                 "config_envelope",
                 "probe_policy",
             },
-            {"display_name", "city", "description"}) ||
+            {"display_name", "city", "description", "country_code", "ping_host"}) ||
         !readOptionalDisplayText(value, "display_name", candidate.displayName) ||
         !readOptionalDisplayText(value, "city", candidate.city) ||
         !readServerDescription(value, candidate.description) ||
+        !readOptionalServerCountry(value, candidate.countryCode) ||
+        !readOptionalServerPingHost(value, candidate.pingHost) ||
         !readString(value, "candidate_id", candidate.id) ||
         !isUuid(candidate.id) ||
         !readString(value, "entry_code", candidate.entryCode) ||

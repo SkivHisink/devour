@@ -9,7 +9,9 @@ AbstractButton {
     id: row
 
     property string iconName: ""
+    property url flagSource: ""
     property string value: ""
+    property string trailingText: ""
     property bool danger: false
     property bool showChevron: true
     property bool separatorVisible: true
@@ -20,7 +22,7 @@ AbstractButton {
     rightPadding: Theme.spacingLarge
     hoverEnabled: true
     Accessible.role: Accessible.Button
-    Accessible.name: value.length > 0 ? text + ", " + value : text
+    Accessible.name: [text, value, trailingText].filter(Boolean).join(", ")
 
     background: Rectangle {
         color: row.down
@@ -61,8 +63,19 @@ AbstractButton {
                 anchors.centerIn: parent
                 width: 20
                 height: 20
+                visible: flag.status !== Image.Ready
                 name: row.iconName
                 color: row.danger ? Theme.danger : Theme.primary
+            }
+
+            Image {
+                id: flag
+                anchors.centerIn: parent
+                width: 26
+                height: 18
+                source: row.flagSource
+                fillMode: Image.PreserveAspectFit
+                visible: status === Image.Ready
             }
         }
 
@@ -88,6 +101,14 @@ AbstractButton {
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap
             }
+        }
+
+        Label {
+            visible: row.trailingText.length > 0
+            text: row.trailingText
+            textFormat: Text.PlainText
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontCaption
         }
 
         AppIcon {

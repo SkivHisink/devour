@@ -125,7 +125,7 @@ TestCase {
         verify(!/S-1-5-|Windows users|Пользователи Windows|C:\\Users\\/i.test(text))
     }
 
-    function test_serversTabOwnsAllServerSections() {
+    function test_serversTabOwnsProviderSections() {
         const shell = createTemporaryObject(shellComponent, testCase)
         verify(shell !== null)
         const servers = findChild(shell.contentItem, "serversStack")
@@ -149,10 +149,13 @@ TestCase {
         tryCompare(servers, "depth", 1)
         tryCompare(servers, "busy", false)
 
-        const savedButton = findChild(servers.currentItem, "serverDirectorySaved")
-        savedButton.clicked()
-        tryCompare(servers, "depth", 2)
-        compare(servers.currentItem.showPool, true)
+        compare(findChild(servers.currentItem, "serverDirectorySaved"), null)
+
+        shell.showTab(shell.keysTabIndex)
+        const keysStack = findChild(shell.contentItem, "keysStack")
+        keysStack.currentItem.savedKeysRequested()
+        tryCompare(keysStack, "depth", 2)
+        compare(keysStack.currentItem.showPool, true)
 
         shell.showTab(shell.settingsTabIndex)
         const settingsStack = findChild(shell.contentItem, "settingsStack")

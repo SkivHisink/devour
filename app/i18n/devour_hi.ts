@@ -3696,6 +3696,38 @@
             <source>The connection comes back by itself when the switch finishes.</source>
             <translation>बदलाव पूरा होते ही कनेक्शन अपने आप लौट आएगा।</translation>
         </message>
+        <message>
+            <source>Loading exit points…</source>
+            <translation>निकास बिंदु लोड हो रहे हैं…</translation>
+        </message>
+        <message>
+            <source>The saved server handles both entry and exit.</source>
+            <translation>सहेजा गया सर्वर प्रवेश और निकास दोनों संभालता है।</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable for this profile.</source>
+            <translation>इस प्रोफ़ाइल के लिए निकास सूची उपलब्ध नहीं है।</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable. Showing the region from your profile.</source>
+            <translation>निकास सूची उपलब्ध नहीं है। आपकी प्रोफ़ाइल का क्षेत्र दिखाया जा रहा है।</translation>
+        </message>
+        <message>
+            <source>Showing the last downloaded exit list.</source>
+            <translation>पिछली डाउनलोड की गई निकास सूची दिखाई जा रही है।</translation>
+        </message>
+        <message>
+            <source>The current entry server provided this exit list.</source>
+            <translation>मौजूदा प्रवेश सर्वर ने यह निकास सूची दी है।</translation>
+        </message>
+        <message>
+            <source>Your provider returned one exit point for this device.</source>
+            <translation>आपके प्रदाता ने इस डिवाइस के लिए एक निकास बिंदु दिया है।</translation>
+        </message>
+        <message>
+            <source>Exit points (%1)</source>
+            <translation>निकास बिंदु (%1)</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4668,6 +4700,10 @@
     <message>
             <source>Language, devices and reset</source>
             <translation>भाषा, डिवाइस और रीसेट</translation>
+        </message>
+        <message>
+            <source>Mods</source>
+            <translation>मॉड</translation>
         </message>
 </context>
     <context>
@@ -8321,6 +8357,58 @@
             <source>Enable MCP for %1</source>
             <translation>%1 के लिए MCP चालू करें</translation>
         </message>
+        <message>
+            <source>Mods</source>
+            <translation>मॉड</translation>
+        </message>
+        <message>
+            <source>The local agent bridge could not start.</source>
+            <translation>स्थानीय एजेंट ब्रिज शुरू नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>GitHub repository URL</source>
+            <translation>GitHub रिपॉज़िटरी का URL</translation>
+        </message>
+        <message>
+            <source>Downloading…</source>
+            <translation>डाउनलोड हो रहा है…</translation>
+        </message>
+        <message>
+            <source>Install or update mod</source>
+            <translation>मॉड इंस्टॉल या अपडेट करें</translation>
+        </message>
+        <message>
+            <source>Enter the HTTPS URL of a GitHub repository.</source>
+            <translation>GitHub रिपॉज़िटरी का HTTPS URL दर्ज करें।</translation>
+        </message>
+        <message>
+            <source>The public repository or devour-mod.json could not be found.</source>
+            <translation>सार्वजनिक रिपॉज़िटरी या devour-mod.json नहीं मिला।</translation>
+        </message>
+        <message>
+            <source>GitHub refused the request or the rate limit was reached.</source>
+            <translation>GitHub ने अनुरोध अस्वीकार किया या अनुरोध सीमा पूरी हो गई।</translation>
+        </message>
+        <message>
+            <source>The mod could not be downloaded from GitHub.</source>
+            <translation>मॉड GitHub से डाउनलोड नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>This repository has an invalid or unsupported Devour mod manifest.</source>
+            <translation>इस रिपॉज़िटरी का Devour मॉड मैनिफ़ेस्ट अमान्य या असमर्थित है।</translation>
+        </message>
+        <message>
+            <source>Remove a mod before installing another one.</source>
+            <translation>दूसरा मॉड इंस्टॉल करने से पहले एक मॉड हटाएँ।</translation>
+        </message>
+        <message>
+            <source>Devour could not read or save your installed mods.</source>
+            <translation>Devour इंस्टॉल किए गए मॉड पढ़ या सहेज नहीं सका।</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>हटाएँ</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
@@ -8339,6 +8427,61 @@
         <message>
             <source>Saved</source>
             <translation>सहेजे गए</translation>
+        </message>
+        <message>
+            <source>Search by name or location</source>
+            <translation>नाम या स्थान से खोजें</translation>
+        </message>
+        <message>
+            <source>Test ping</source>
+            <translation>पिंग जाँचें</translation>
+        </message>
+        <message>
+            <source>Pinging…</source>
+            <translation>पिंग हो रहा है…</translation>
+        </message>
+        <message>
+            <source>No ping reply</source>
+            <translation>पिंग का जवाब नहीं</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 मि.से.</translation>
+        </message>
+        <message>
+            <source>Ping is unavailable for these servers.</source>
+            <translation>इन सर्वरों के लिए पिंग उपलब्ध नहीं है।</translation>
+        </message>
+        <message>
+            <source>Outside your plan</source>
+            <translation>आपकी योजना में नहीं</translation>
+        </message>
+        <message>
+            <source>Region from your profile</source>
+            <translation>आपकी प्रोफ़ाइल का क्षेत्र</translation>
+        </message>
+        <message>
+            <source>Entry points</source>
+            <translation>प्रवेश बिंदु</translation>
+        </message>
+        <message>
+            <source>Exit points</source>
+            <translation>निकास बिंदु</translation>
+        </message>
+        <message>
+            <source>No matching servers</source>
+            <translation>कोई मिलान वाला सर्वर नहीं</translation>
+        </message>
+        <message>
+            <source>No servers available for this device yet</source>
+            <translation>इस डिवाइस के लिए अभी कोई सर्वर उपलब्ध नहीं है</translation>
+        </message>
+    </context>
+    <context>
+        <name>AppSearchField</name>
+        <message>
+            <source>Clear search</source>
+            <translation>खोज साफ़ करें</translation>
         </message>
     </context>
 </TS>

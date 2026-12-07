@@ -3696,6 +3696,38 @@
             <source>The connection comes back by itself when the switch finishes.</source>
             <translation>The connection comes back by itself when the switch finishes.</translation>
         </message>
+        <message>
+            <source>Loading exit points…</source>
+            <translation>Loading exit points…</translation>
+        </message>
+        <message>
+            <source>The saved server handles both entry and exit.</source>
+            <translation>The saved server handles both entry and exit.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable for this profile.</source>
+            <translation>The exit list is unavailable for this profile.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable. Showing the region from your profile.</source>
+            <translation>The exit list is unavailable. Showing the region from your profile.</translation>
+        </message>
+        <message>
+            <source>Showing the last downloaded exit list.</source>
+            <translation>Showing the last downloaded exit list.</translation>
+        </message>
+        <message>
+            <source>The current entry server provided this exit list.</source>
+            <translation>The current entry server provided this exit list.</translation>
+        </message>
+        <message>
+            <source>Your provider returned one exit point for this device.</source>
+            <translation>Your provider returned one exit point for this device.</translation>
+        </message>
+        <message>
+            <source>Exit points (%1)</source>
+            <translation>Exit points (%1)</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4668,6 +4700,10 @@
     <message>
             <source>Language, devices and reset</source>
             <translation>Language, devices and reset</translation>
+        </message>
+        <message>
+            <source>Mods</source>
+            <translation>Mods</translation>
         </message>
 </context>
     <context>
@@ -8321,6 +8357,58 @@
             <source>Enable MCP for %1</source>
             <translation>Enable MCP for %1</translation>
         </message>
+        <message>
+            <source>Mods</source>
+            <translation>Mods</translation>
+        </message>
+        <message>
+            <source>The local agent bridge could not start.</source>
+            <translation>The local agent bridge could not start.</translation>
+        </message>
+        <message>
+            <source>GitHub repository URL</source>
+            <translation>GitHub repository URL</translation>
+        </message>
+        <message>
+            <source>Downloading…</source>
+            <translation>Downloading…</translation>
+        </message>
+        <message>
+            <source>Install or update mod</source>
+            <translation>Install or update mod</translation>
+        </message>
+        <message>
+            <source>Enter the HTTPS URL of a GitHub repository.</source>
+            <translation>Enter the HTTPS URL of a GitHub repository.</translation>
+        </message>
+        <message>
+            <source>The public repository or devour-mod.json could not be found.</source>
+            <translation>The public repository or devour-mod.json could not be found.</translation>
+        </message>
+        <message>
+            <source>GitHub refused the request or the rate limit was reached.</source>
+            <translation>GitHub refused the request or the rate limit was reached.</translation>
+        </message>
+        <message>
+            <source>The mod could not be downloaded from GitHub.</source>
+            <translation>The mod could not be downloaded from GitHub.</translation>
+        </message>
+        <message>
+            <source>This repository has an invalid or unsupported Devour mod manifest.</source>
+            <translation>This repository has an invalid or unsupported Devour mod manifest.</translation>
+        </message>
+        <message>
+            <source>Remove a mod before installing another one.</source>
+            <translation>Remove a mod before installing another one.</translation>
+        </message>
+        <message>
+            <source>Devour could not read or save your installed mods.</source>
+            <translation>Devour could not read or save your installed mods.</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>Remove</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
@@ -8339,6 +8427,61 @@
         <message>
             <source>Saved</source>
             <translation>Saved</translation>
+        </message>
+        <message>
+            <source>Search by name or location</source>
+            <translation>Search by name or location</translation>
+        </message>
+        <message>
+            <source>Test ping</source>
+            <translation>Test ping</translation>
+        </message>
+        <message>
+            <source>Pinging…</source>
+            <translation>Pinging…</translation>
+        </message>
+        <message>
+            <source>No ping reply</source>
+            <translation>No ping reply</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 ms</translation>
+        </message>
+        <message>
+            <source>Ping is unavailable for these servers.</source>
+            <translation>Ping is unavailable for these servers.</translation>
+        </message>
+        <message>
+            <source>Outside your plan</source>
+            <translation>Outside your plan</translation>
+        </message>
+        <message>
+            <source>Region from your profile</source>
+            <translation>Region from your profile</translation>
+        </message>
+        <message>
+            <source>Entry points</source>
+            <translation>Entry points</translation>
+        </message>
+        <message>
+            <source>Exit points</source>
+            <translation>Exit points</translation>
+        </message>
+        <message>
+            <source>No matching servers</source>
+            <translation>No matching servers</translation>
+        </message>
+        <message>
+            <source>No servers available for this device yet</source>
+            <translation>No servers available for this device yet</translation>
+        </message>
+    </context>
+    <context>
+        <name>AppSearchField</name>
+        <message>
+            <source>Clear search</source>
+            <translation>Clear search</translation>
         </message>
     </context>
 </TS>

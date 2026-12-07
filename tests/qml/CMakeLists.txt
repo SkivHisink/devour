@@ -255,7 +255,7 @@ add_test(NAME qml-home-main COMMAND devour_qml_tests
     HomePageApplicationController::test_unadoptedSessionDuringPendingDiscoveryKeepsStop)
 add_test(NAME qml-settings-simple COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SettingsPages.qml"
-    SimpleSettingsPages::test_serversTabOwnsAllServerSections
+    SimpleSettingsPages::test_serversTabOwnsProviderSections
     SimpleSettingsPages::test_settingsAndKeysStaySimpleBeforeActivation
     SimpleSettingsPages::test_connectionBeforeAndAfterActivation
     SimpleSettingsPages::test_applicationNormalHasMarginsAndNoAccounts

@@ -432,23 +432,24 @@ ClientUpdateDiscoveryOptions githubOptions(QTemporaryDir& directory, Clock& cloc
     return configuration;
 }
 
-void gitHubAutomaticallyChecksAndRestoresNewerRelease()
+void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion)
 {
     QTemporaryDir directory;
     Clock clock;
     std::atomic<unsigned> requests{0};
     auto configuration = githubOptions(directory, clock, requests, {});
-    configuration.fetch = [&requests](const devour::client::PolicyUpdateFeed& source, std::stop_token) {
+    configuration.fetch = [&requests, nextVersion](const devour::client::PolicyUpdateFeed& source, std::stop_token) {
         ++requests;
         if (source.url != "https://api.github.com/repos/SkivHisink/devour/releases/latest" ||
             !source.redirectOrigins.empty()) return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
         return UpdateFeedFetchResult{
-            R"({"tag_name":"v0.6.10","draft":false,"prerelease":false,"html_url":"https://unrelated.example.com"})"};
+            R"({"tag_name":"v)" + nextVersion.toStdString() +
+                R"(","draft":false,"prerelease":false,"html_url":"https://unrelated.example.com"})"};
     };
     unsigned opens = 0;
     configuration.openUrl = [&](const QUrl& url) {
         ++opens;
-        return url.toString() == "https://github.com/SkivHisink/devour/releases/tag/v0.6.10";
+        return url.toString() == QStringLiteral("https://github.com/SkivHisink/devour/releases/tag/v") + nextVersion;
     };
     {
         ClientUpdateDiscoveryController controller(configuration);
@@ -458,7 +459,7 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease()
             std::this_thread::sleep_for(1ms);
         }
         settle(controller);
-        expect(requests == 1 && controller.available() && controller.version() == "0.6.10" && opens == 0,
+        expect(requests == 1 && controller.available() && controller.version() == nextVersion && opens == 0,
             "anonymous automatic check offers a numerically newer stable GitHub release");
         bind(controller, clock, false);
         expect(controller.openReleasePage() && opens == 1, "GitHub page is fixed and only opened on explicit action");
@@ -467,10 +468,10 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease()
     {
         ClientUpdateDiscoveryController restarted(configuration);
         restarted.checkDue();
-        expect(requests == 1 && restarted.available() && restarted.version() == "0.6.10",
+        expect(requests == 1 && restarted.available() && restarted.version() == nextVersion,
             "restart restores the offer and retains the daily request interval");
     }
-    configuration.installedVersion = "0.6.10";
+    configuration.installedVersion = nextVersion.toStdString();
     ClientUpdateDiscoveryController upgraded(configuration);
     upgraded.checkDue();
     expect(requests == 1 && !upgraded.available(), "installed release suppresses the cached offer");
@@ -482,7 +483,7 @@ void gitHubRejectsDraftsPreviewsAndNoncanonicalTags()
         R"({"tag_name":"v0.6.1","draft":false,"prerelease":false})",
         R"({"tag_name":"v0.6.2","draft":false,"prerelease":false})",
         R"({"tag_name":"v0.7.0","draft":true,"prerelease":false})",
-        R"({"tag_name":"v0.7.0","draft":false,"prerelease":true})",
+        R"({"tag_name":"v0.6.3","draft":false,"prerelease":true})",
         R"({"tag_name":"v0.7.0","draft":0,"prerelease":false})",
         R"({"tag_name":"v0.7.0","draft":false})",
         R"({"tag_name":"v0.07.0","draft":false,"prerelease":false})",
@@ -586,7 +587,8 @@ int main(int argc, char* argv[])
         {"broken schedule and lock fail closed", brokenScheduleAndLockFailClosed},
         {"source and redirect URL validation", sourceAndRedirectValidationIsOffline},
         {"fresh worker dispatcher before transport admission", freshWorkerCreatesDispatcherBeforeTransportAdmission},
-        {"automatic GitHub discovery and cached offer", gitHubAutomaticallyChecksAndRestoresNewerRelease},
+        {"0.6.2 detects a stable 0.6.3 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.3")); }},
+        {"GitHub compares versions numerically", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.10")); }},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},

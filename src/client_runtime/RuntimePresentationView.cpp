@@ -475,6 +475,12 @@ QVariantList RuntimePresentationView::entryServers() const
                 server.insert(QStringLiteral("displayName"), QString::fromStdString(label->second.displayName));
                 server.insert(QStringLiteral("city"), cityNames::display(QString::fromStdString(label->second.city)));
                 addServerDescription(server, label->second.description);
+                if (!label->second.countryCode.empty()) {
+                    server.insert(QStringLiteral("countryCode"), QString::fromStdString(label->second.countryCode));
+                }
+                if (!label->second.pingHost.empty()) {
+                    server.insert(QStringLiteral("pingHost"), QString::fromStdString(label->second.pingHost));
+                }
             }
         }
         servers.append(std::move(server));
@@ -548,6 +554,9 @@ QVariantMap RuntimePresentationView::exits() const
             {QStringLiteral("locked"), option.locked},
         };
         addServerDescription(row, option.description);
+        if (!option.pingHost.empty()) {
+            row.insert(QStringLiteral("pingHost"), QString::fromStdString(option.pingHost));
+        }
         options.append(std::move(row));
     }
     result.insert(QStringLiteral("planEntryCount"),

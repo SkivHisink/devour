@@ -3,6 +3,7 @@
 #include "client_runtime/RuntimePresentationView.h"
 #include "client_runtime/ClientKeyPool.h"
 #include "profile/ServerDescriptionJson.h"
+#include "profile/ServerDirectoryMetadata.h"
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -262,6 +263,8 @@ constexpr Field Nested[]{
     {"entryServers","code","QString"},
     {"entryServers","displayName","QString"},
     {"entryServers","city","QString"},
+    {"entryServers","countryCode","serverCountryCode"},
+    {"entryServers","pingHost","serverPingHost"},
     {"entryServers","description","QString"},
     {"entryServers","descriptionTranslations","serverDescription"},
     {"entryServers","protocols","QStringList"},
@@ -291,6 +294,7 @@ constexpr Field Nested[]{
     {"exits","options","QVariantList"},
     {"exits.options","code","QString"},
     {"exits.options","region","QString"},
+    {"exits.options","pingHost","serverPingHost"},
     {"exits.options","label","QString"},
     {"exits.options","description","QString"},
     {"exits.options","descriptionTranslations","serverDescription"},
@@ -465,6 +469,15 @@ bool projectValue(const QJsonValue& input,const QString& type,const QString& sco
     if (type == "standbyProofKind") {
         const auto kind = input.toString();
         if (kind != "none" && kind != "https" && kind != "bound_udp_dns") return false;
+        *out = input;
+        return true;
+    }
+    if (type == "serverCountryCode" || type == "serverPingHost") {
+        if (!input.isString() || input.toString().size() > 253) return false;
+        const auto text = input.toString().toStdString();
+        const bool valid = type == "serverCountryCode" ? profile::isServerCountryCode(text)
+            : profile::isServerPingHost(text);
+        if (!valid) return false;
         *out = input;
         return true;
     }

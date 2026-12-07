@@ -537,7 +537,6 @@ ApplicationWindow {
             routeSettings: routeState
             onEntriesRequested: serversStack.push(serversPageComponent, { "showPool": false })
             onExitsRequested: serversStack.push(locationsPageComponent)
-            onSavedRequested: serversStack.push(serversPageComponent, { "showPool": true })
         }
     }
 

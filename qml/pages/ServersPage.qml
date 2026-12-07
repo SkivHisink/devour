@@ -462,32 +462,14 @@ Page {
             wrapMode: Text.WordWrap
         }
 
-        TextField {
+        AppSearchField {
             id: searchField
             objectName: "entrySearchInput"
 
             Layout.fillWidth: true
             visible: page.draftMode !== "auto" && serverModel.count > 0
             placeholderText: qsTr("Search by name, city, or code")
-            Accessible.name: placeholderText
-            color: Theme.textPrimary
-            placeholderTextColor: Theme.textSecondary
-            Binding { target: searchField; property: "font.pixelSize"; value: Theme.fontCaption; when: Theme.mobilePlatform }
-            Binding { target: searchField; property: "selectionColor"; value: Theme.primary; when: Theme.mobilePlatform }
-            Binding { target: searchField; property: "selectedTextColor"; value: Theme.background; when: Theme.mobilePlatform }
-            leftPadding: Theme.spacingMedium
-            rightPadding: Theme.spacingMedium
             onTextChanged: page.query = text.trim().toLowerCase()
-
-            background: Rectangle {
-                implicitHeight: Theme.controlHeight
-                radius: height / 2
-                color: Theme.surfaceElevated
-                border.width: 1
-                border.color: searchField.activeFocus
-                    ? Theme.primary
-                    : Theme.outline
-            }
         }
 
         Label {

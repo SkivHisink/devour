@@ -3696,6 +3696,38 @@
             <source>The connection comes back by itself when the switch finishes.</source>
             <translation>La connexion revient d'elle-même une fois le changement terminé.</translation>
         </message>
+        <message>
+            <source>Loading exit points…</source>
+            <translation>Chargement des points de sortie…</translation>
+        </message>
+        <message>
+            <source>The saved server handles both entry and exit.</source>
+            <translation>Le serveur enregistré gère l’entrée et la sortie.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable for this profile.</source>
+            <translation>La liste des sorties est indisponible pour ce profil.</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable. Showing the region from your profile.</source>
+            <translation>La liste des sorties est indisponible. La région de votre profil est affichée.</translation>
+        </message>
+        <message>
+            <source>Showing the last downloaded exit list.</source>
+            <translation>Affichage de la dernière liste de sorties téléchargée.</translation>
+        </message>
+        <message>
+            <source>The current entry server provided this exit list.</source>
+            <translation>Le serveur d’entrée actuel a fourni cette liste de sorties.</translation>
+        </message>
+        <message>
+            <source>Your provider returned one exit point for this device.</source>
+            <translation>Votre fournisseur a indiqué un point de sortie pour cet appareil.</translation>
+        </message>
+        <message>
+            <source>Exit points (%1)</source>
+            <translation>Points de sortie (%1)</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4668,6 +4700,10 @@
     <message>
             <source>Language, devices and reset</source>
             <translation>Langue, appareils et réinitialisation</translation>
+        </message>
+        <message>
+            <source>Mods</source>
+            <translation>Mods</translation>
         </message>
 </context>
     <context>
@@ -8321,6 +8357,58 @@
             <source>Enable MCP for %1</source>
             <translation>Activer MCP pour %1</translation>
         </message>
+        <message>
+            <source>Mods</source>
+            <translation>Mods</translation>
+        </message>
+        <message>
+            <source>The local agent bridge could not start.</source>
+            <translation>Le pont local vers l’agent n’a pas pu démarrer.</translation>
+        </message>
+        <message>
+            <source>GitHub repository URL</source>
+            <translation>URL du dépôt GitHub</translation>
+        </message>
+        <message>
+            <source>Downloading…</source>
+            <translation>Téléchargement…</translation>
+        </message>
+        <message>
+            <source>Install or update mod</source>
+            <translation>Installer ou mettre à jour le mod</translation>
+        </message>
+        <message>
+            <source>Enter the HTTPS URL of a GitHub repository.</source>
+            <translation>Saisissez l’URL HTTPS d’un dépôt GitHub.</translation>
+        </message>
+        <message>
+            <source>The public repository or devour-mod.json could not be found.</source>
+            <translation>Le dépôt public ou le fichier devour-mod.json est introuvable.</translation>
+        </message>
+        <message>
+            <source>GitHub refused the request or the rate limit was reached.</source>
+            <translation>GitHub a refusé la requête ou la limite de requêtes a été atteinte.</translation>
+        </message>
+        <message>
+            <source>The mod could not be downloaded from GitHub.</source>
+            <translation>Le mod n’a pas pu être téléchargé depuis GitHub.</translation>
+        </message>
+        <message>
+            <source>This repository has an invalid or unsupported Devour mod manifest.</source>
+            <translation>Le manifeste de mod Devour de ce dépôt est invalide ou non pris en charge.</translation>
+        </message>
+        <message>
+            <source>Remove a mod before installing another one.</source>
+            <translation>Supprimez un mod avant d’en installer un autre.</translation>
+        </message>
+        <message>
+            <source>Devour could not read or save your installed mods.</source>
+            <translation>Devour n’a pas pu lire ou enregistrer vos mods installés.</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>Supprimer</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
@@ -8339,6 +8427,61 @@
         <message>
             <source>Saved</source>
             <translation>Enregistrés</translation>
+        </message>
+        <message>
+            <source>Search by name or location</source>
+            <translation>Nom ou emplacement</translation>
+        </message>
+        <message>
+            <source>Test ping</source>
+            <translation>Tester le ping</translation>
+        </message>
+        <message>
+            <source>Pinging…</source>
+            <translation>Test en cours…</translation>
+        </message>
+        <message>
+            <source>No ping reply</source>
+            <translation>Aucune réponse</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 ms</translation>
+        </message>
+        <message>
+            <source>Ping is unavailable for these servers.</source>
+            <translation>Le ping est indisponible pour ces serveurs.</translation>
+        </message>
+        <message>
+            <source>Outside your plan</source>
+            <translation>Hors de votre forfait</translation>
+        </message>
+        <message>
+            <source>Region from your profile</source>
+            <translation>Région indiquée dans votre profil</translation>
+        </message>
+        <message>
+            <source>Entry points</source>
+            <translation>Points d’entrée</translation>
+        </message>
+        <message>
+            <source>Exit points</source>
+            <translation>Points de sortie</translation>
+        </message>
+        <message>
+            <source>No matching servers</source>
+            <translation>Aucun serveur correspondant</translation>
+        </message>
+        <message>
+            <source>No servers available for this device yet</source>
+            <translation>Aucun serveur disponible pour cet appareil</translation>
+        </message>
+    </context>
+    <context>
+        <name>AppSearchField</name>
+        <message>
+            <source>Clear search</source>
+            <translation>Effacer la recherche</translation>
         </message>
     </context>
 </TS>

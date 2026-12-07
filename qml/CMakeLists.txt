@@ -135,12 +135,20 @@ if(DEVOUR_BUILD_TESTS)
             "${CMAKE_BINARY_DIR}/test-qml/Devour"
         QML_FILES
             ${DEVOUR_QML_FILES}
+        SOURCES
+            "${CMAKE_SOURCE_DIR}/app/ServerPing.cpp"
+            "${CMAKE_SOURCE_DIR}/app/ServerPing.h"
     )
     target_link_libraries(
         devour_test_ui
         PRIVATE
+            Qt6::Network
             Qt6::Quick
             Qt6::QuickControls2
             ${DEVOUR_QT_QUICKSHAPES_LINK_TARGET}
     )
+    target_include_directories(devour_test_ui PRIVATE "${CMAKE_SOURCE_DIR}/app")
+    if(WIN32)
+        target_link_libraries(devour_test_ui PRIVATE iphlpapi)
+    endif()
 endif()

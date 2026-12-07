@@ -179,9 +179,10 @@ void propertyParity() {
     properties.insert("nameRulesDnsState",static_cast<int>(ClientOrchestrator::NameRulesDnsState::PausedDnsUnavailable));
     const QJsonObject description{{"en", "Google via EU"}, {"ru", "Google via Moscow"}};
     properties.insert("entryServers", QJsonArray{QJsonObject{
-        {"code", "fixture"}, {"descriptionTranslations", description}}});
+        {"code", "fixture"}, {"countryCode", "de"}, {"pingHost", "entry.example.test"},
+        {"descriptionTranslations", description}}});
     properties.insert("exits", QJsonObject{{"options", QJsonArray{QJsonObject{
-        {"code", "fixture"}, {"descriptionTranslations", description}}}}});
+        {"code", "fixture"}, {"pingHost", "2001:db8::1"}, {"descriptionTranslations", description}}}}});
     raw.insert("properties",properties);
     models.insert("localNetworkController",QJsonObject{{"available",false},{"invite","synthetic-bearer"},{"private_key","synthetic-secret"}});
     models.insert("devicesController",QJsonObject{{"devices",QJsonArray{QJsonObject{{"id","public-id"},{"name","Public name"},{"private_key","synthetic-secret"}}}}});
@@ -196,6 +197,12 @@ void propertyParity() {
     expect(runtimePresentationProperties(localizeRuntimePresentation(checked)).value("standbyErrorCode").toString()==
         QStringLiteral("observation_failure"),"standby error code changed in the remote presentation");
     const auto projected = runtimePresentationProperties(checked);
+    const auto entry = projected.value("entryServers").toList().value(0).toMap();
+    const auto exit = projected.value("exits").toMap().value("options").toList().value(0).toMap();
+    expect(entry.value("countryCode").toString() == "de" &&
+        entry.value("pingHost").toString() == "entry.example.test" &&
+        exit.value("pingHost").toString() == "2001:db8::1",
+        "server directory metadata did not reach the detached frontend");
     expect(projected.value("standbyProofKind").toString()==QStringLiteral("bound_udp_dns") &&
         projected.value("standbyProofAgeMilliseconds").toDouble()==175.0,
         "reserve proof kind and age were lost across presentation projection");
@@ -223,6 +230,11 @@ void propertyParity() {
     invalidProperties.insert("standbyProofKind",QStringLiteral("unknown"));
     invalidKind.insert("properties",invalidProperties);
     expect(!redactRuntimePresentation(invalidKind,&checked),"an unknown standby proof kind entered the presentation");
+    auto invalidDirectory = raw;
+    invalidProperties = properties;
+    invalidProperties.insert("entryServers", QJsonArray{QJsonObject{{"pingHost", "bad.invalid:443"}}});
+    invalidDirectory.insert("properties", invalidProperties);
+    expect(!redactRuntimePresentation(invalidDirectory, &checked), "invalid ping target entered the presentation");
     models.insert("devicesController",QJsonObject{{"busy","not-a-bool"}});raw.insert("models",models);
     expect(!redactRuntimePresentation(raw,&checked),"wrong typed presentation was partially accepted");
     std::cout<<"CHECK "<<count<<" root / "<<children<<" child Q_PROPERTY; public values, protected request, nested rows/date/uint/privacy and signal order\n";

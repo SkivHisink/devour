@@ -264,6 +264,7 @@ struct ExitOption {
     // Listed but not selectable: a higher plan would unlock it (schema 3).
     bool locked{false};
     profile::ServerDescription description;
+    std::string pingHost;
 };
 
 struct DeviceExits {

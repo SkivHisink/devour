@@ -3696,6 +3696,38 @@
             <source>The connection comes back by itself when the switch finishes.</source>
             <translation>切换完成后，连接会自动恢复。</translation>
         </message>
+        <message>
+            <source>Loading exit points…</source>
+            <translation>正在加载出口…</translation>
+        </message>
+        <message>
+            <source>The saved server handles both entry and exit.</source>
+            <translation>已保存的服务器同时处理入口和出口。</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable for this profile.</source>
+            <translation>此个人资料没有可用的出口列表。</translation>
+        </message>
+        <message>
+            <source>The exit list is unavailable. Showing the region from your profile.</source>
+            <translation>出口列表不可用。正在显示个人资料中的地区。</translation>
+        </message>
+        <message>
+            <source>Showing the last downloaded exit list.</source>
+            <translation>正在显示上次下载的出口列表。</translation>
+        </message>
+        <message>
+            <source>The current entry server provided this exit list.</source>
+            <translation>当前入口服务器提供了此出口列表。</translation>
+        </message>
+        <message>
+            <source>Your provider returned one exit point for this device.</source>
+            <translation>服务提供商为此设备返回了一个出口。</translation>
+        </message>
+        <message>
+            <source>Exit points (%1)</source>
+            <translation>出口（%1）</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4668,6 +4700,10 @@
     <message>
             <source>Language, devices and reset</source>
             <translation>语言、设备与重置</translation>
+        </message>
+        <message>
+            <source>Mods</source>
+            <translation>模组</translation>
         </message>
 </context>
     <context>
@@ -8321,6 +8357,58 @@
             <source>Enable MCP for %1</source>
             <translation>为 %1 启用 MCP</translation>
         </message>
+        <message>
+            <source>Mods</source>
+            <translation>模组</translation>
+        </message>
+        <message>
+            <source>The local agent bridge could not start.</source>
+            <translation>无法启动本地代理桥接。</translation>
+        </message>
+        <message>
+            <source>GitHub repository URL</source>
+            <translation>GitHub 仓库网址</translation>
+        </message>
+        <message>
+            <source>Downloading…</source>
+            <translation>正在下载…</translation>
+        </message>
+        <message>
+            <source>Install or update mod</source>
+            <translation>安装或更新模组</translation>
+        </message>
+        <message>
+            <source>Enter the HTTPS URL of a GitHub repository.</source>
+            <translation>请输入 GitHub 仓库的 HTTPS 网址。</translation>
+        </message>
+        <message>
+            <source>The public repository or devour-mod.json could not be found.</source>
+            <translation>找不到公开仓库或 devour-mod.json。</translation>
+        </message>
+        <message>
+            <source>GitHub refused the request or the rate limit was reached.</source>
+            <translation>GitHub 拒绝了请求，或已达到请求频率限制。</translation>
+        </message>
+        <message>
+            <source>The mod could not be downloaded from GitHub.</source>
+            <translation>无法从 GitHub 下载模组。</translation>
+        </message>
+        <message>
+            <source>This repository has an invalid or unsupported Devour mod manifest.</source>
+            <translation>此仓库的 Devour 模组清单无效或不受支持。</translation>
+        </message>
+        <message>
+            <source>Remove a mod before installing another one.</source>
+            <translation>请先移除一个模组，再安装其他模组。</translation>
+        </message>
+        <message>
+            <source>Devour could not read or save your installed mods.</source>
+            <translation>Devour 无法读取或保存已安装的模组。</translation>
+        </message>
+        <message>
+            <source>Remove</source>
+            <translation>移除</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
@@ -8339,6 +8427,61 @@
         <message>
             <source>Saved</source>
             <translation>已保存</translation>
+        </message>
+        <message>
+            <source>Search by name or location</source>
+            <translation>按名称或位置搜索</translation>
+        </message>
+        <message>
+            <source>Test ping</source>
+            <translation>测试延迟</translation>
+        </message>
+        <message>
+            <source>Pinging…</source>
+            <translation>正在测试延迟…</translation>
+        </message>
+        <message>
+            <source>No ping reply</source>
+            <translation>无响应</translation>
+        </message>
+        <message>
+            <source>%1 ms</source>
+            <translation>%1 毫秒</translation>
+        </message>
+        <message>
+            <source>Ping is unavailable for these servers.</source>
+            <translation>这些服务器无法测试延迟。</translation>
+        </message>
+        <message>
+            <source>Outside your plan</source>
+            <translation>当前套餐不包含</translation>
+        </message>
+        <message>
+            <source>Region from your profile</source>
+            <translation>个人资料中的地区</translation>
+        </message>
+        <message>
+            <source>Entry points</source>
+            <translation>入口</translation>
+        </message>
+        <message>
+            <source>Exit points</source>
+            <translation>出口</translation>
+        </message>
+        <message>
+            <source>No matching servers</source>
+            <translation>没有匹配的服务器</translation>
+        </message>
+        <message>
+            <source>No servers available for this device yet</source>
+            <translation>此设备尚无可用服务器</translation>
+        </message>
+    </context>
+    <context>
+        <name>AppSearchField</name>
+        <message>
+            <source>Clear search</source>
+            <translation>清除搜索</translation>
         </message>
     </context>
 </TS>

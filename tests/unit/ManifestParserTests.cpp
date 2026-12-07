@@ -123,6 +123,40 @@ void rejectsMalformedServerDescriptions()
     expect(!parse(document).parsed, "non-ASCII outside descriptions must fail");
 }
 
+void parsesOptionalServerDirectoryMetadata()
+{
+    auto document = schema2();
+    const auto legacy = parse(document);
+    expect(legacy.parsed.has_value() &&
+        legacy.parsed->manifest.candidates.front().countryCode.empty() &&
+        legacy.parsed->manifest.candidates.front().pingHost.empty(),
+        "legacy manifests must not acquire inferred directory metadata");
+
+    document["candidates"][0]["country_code"] = "nl";
+    for (const std::string_view host : {"entry.example.test", "192.0.2.10", "2001:db8::1"}) {
+        document["candidates"][0]["ping_host"] = host;
+        const auto result = parse(document);
+        expect(result.parsed.has_value(), "valid directory metadata did not parse");
+        const auto& candidate = result.parsed->manifest.candidates.front();
+        expect(candidate.countryCode == "nl" && candidate.pingHost == host,
+            "directory metadata was discarded or changed");
+        expect(result.parsed->canonicalUnsignedPayload != legacy.parsed->canonicalUnsignedPayload,
+            "directory metadata is absent from the signed canonical payload");
+    }
+
+    for (const auto& invalid : std::vector<Json>{nullptr, "NL", "nl ", "n1", "nld"}) {
+        document["candidates"][0]["country_code"] = invalid;
+        expect(parse(document).error == ManifestError::InvalidShape, "accepted malformed country code");
+    }
+    document["candidates"][0]["country_code"] = "nl";
+    for (const auto& invalid : std::vector<Json>{nullptr, "", "entry", "entry..test",
+             "https://entry.test", "entry.test:443", "[2001:db8::1]", "2001:::1", "2001::1%scope",
+             "256.0.0.1", std::string(254U, 'a')}) {
+        document["candidates"][0]["ping_host"] = invalid;
+        expect(parse(document).error == ManifestError::InvalidShape, "accepted malformed ping host: " + invalid.dump());
+    }
+}
+
 void parsesSignedBootIdentityIntoCanonicalPayload()
 {
     const auto parsed = parse(schema2());
@@ -312,6 +346,7 @@ int main()
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"server descriptions match the bot canonical UTF-8", parsesServerDescriptionsWithBotCanonicalBytes},
         {"malformed server descriptions fail closed", rejectsMalformedServerDescriptions},
+        {"optional server directory metadata", parsesOptionalServerDirectoryMetadata},
         {"boot identity is signed canonical payload", parsesSignedBootIdentityIntoCanonicalPayload},
         {"missing boot identity fails closed", rejectsMissingBootIdentity},
         {"noncanonical boot identity fails closed", rejectsNoncanonicalBootIdentity},

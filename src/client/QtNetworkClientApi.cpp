@@ -1,5 +1,6 @@
 #include "client/QtNetworkClientApi.h"
 #include "profile/ServerDescriptionJson.h"
+#include "profile/ServerDirectoryMetadata.h"
 
 #include "agent/LocalAgentContract.h"
 #include "client/AccessKey.h"
@@ -69,6 +70,8 @@ constexpr std::size_t MaximumEntityTagSize = 256U;
 constexpr std::size_t MaximumKeyIdSize = 64U;
 constexpr std::size_t MaximumNonceSize = 128U;
 constexpr std::size_t MaximumProblemTitleSize = 128U;
+// Matches the provider's limit with localized descriptions and ping hosts.
+constexpr qsizetype MaximumExitsResponseSize = 40 * 1024;
 
 // Stable diagnostic ordinals, never derived from URLs or caller text.
 enum class ApiOperation : std::uint64_t {
@@ -2214,7 +2217,7 @@ public:
         }
         if (normalizedContentType(response.contentType) !=
                 "application/json" ||
-            response.body.isEmpty() || response.body.size() > 8192) {
+            response.body.isEmpty() || response.body.size() > MaximumExitsResponseSize) {
             return {.error = ClientApiError::InvalidResponse};
         }
         const auto document =
@@ -2254,7 +2257,8 @@ public:
         for (const auto& item : options) {
             ExitOption option;
             const auto fields = (lockedExits ? 5U : perExitEntries ? 4U : 3U) +
-                (item.contains("description") ? 1U : 0U);
+                (item.contains("description") ? 1U : 0U) +
+                (item.contains("ping_host") ? 1U : 0U);
             if (item.size() != fields ||
                 !(lockedExits
                         ? hasRequiredKeys(item, {"code", "region", "label", "entries", "locked"})
@@ -2264,11 +2268,10 @@ public:
                 !readString(item, "code", 2U, 16U, option.code) ||
                 !isExitCode(option.code) ||
                 !readString(item, "region", 2U, 2U, option.region) ||
-                !std::ranges::all_of(option.region, [](const char character) {
-                    return character >= 'a' && character <= 'z';
-                }) ||
+                !profile::isServerCountryCode(option.region) ||
                 !readString(item, "label", 1U, 256U, option.label) ||
-                !profile::readServerDescription(item, option.description)) {
+                !profile::readServerDescription(item, option.description) ||
+                !profile::readOptionalServerPingHost(item, option.pingHost)) {
                 return {.error = ClientApiError::InvalidResponse};
             }
             const QString label = QString::fromUtf8(
