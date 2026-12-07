@@ -1986,12 +1986,12 @@ foreach(required_hysteria_security_contract IN ITEMS
             "Hysteria2 source-build security gate lost '${required_hysteria_security_contract}'")
     endif()
 endforeach()
-# Windows engines: offline vendored-source recipe, with explicit single-owner
-# receipts when reproducibility and symbol audits were not executed.
+# Windows engines: offline build from authenticated staged inputs, with
+# reproducibility and symbol audits required by the release receipts.
 foreach(required_windows_engine_source_contract IN ITEMS
-        RAWG0006
-        RHY20004
-        RXRY0004
+        RAWG0007
+        RHY20005
+        RXRY0005
         third_party/amneziawg-windows
         third_party/hysteria
         third_party/xray-core

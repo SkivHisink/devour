@@ -112,8 +112,7 @@ param(
     [string] $AmneziaWireGuardWintunLicensePath,
 
     [Parameter(ParameterSetName = 'Install')]
-    [string] $AmneziaWireGuardTunnelSha256 =
-        'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185',
+    [string] $AmneziaWireGuardTunnelSha256,
 
     # Hysteria2 is opt-in until an elevated live endpoint gate has passed on
     # the target Windows build. Only the exact RHY20004 reproducible source
@@ -2954,6 +2953,50 @@ function Install-WireGuardDll {
     return @{ Path = $target; Sha256 = $actual }
 }
 
+function Read-DevourWindowsEngineReleaseReceipt {
+    param([string] $Path, [string] $Contract)
+    $pinnedSha256 = switch -CaseSensitive ($Contract) {
+        'RAWG0007' { '35dc30ce3daa485a1ae73e3920c0ab4c044d37f0807032f14feeecc22759de79' }
+        'RHY20005' { 'dc44e690fbbbb97ff621e99659cf5883643fffa9a6601704775e1faee674ea6b' }
+        'RXRY0005' { '1d75568a064506e513ee2584ee06864d6878256eb32b10980f7c5cc1e57bb46d' }
+        default { throw "Unknown Windows engine release receipt '$Contract'." }
+    }
+    $receiptBytes = [IO.File]::ReadAllBytes($Path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $r11Final91005 = $null
+    try { $actualSha256 = [BitConverter]::ToString($sha256.ComputeHash($receiptBytes)).Replace('-', '').ToLowerInvariant() }
+    catch {$r11Final91005=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try { $sha256.Dispose() }
+        catch {Throw-DevourPrimaryFailure -Primary $r11Final91005 -Secondary $_ -Result 'FinalizerFailed'}
+    }
+    if ($actualSha256 -cne $pinnedSha256) { throw "$Contract Windows engine release receipt differs from the reviewed digest." }
+
+    $receipt = [Text.UTF8Encoding]::new($false, $true).GetString($receiptBytes) | ConvertFrom-Json
+    if ($receipt.contract -cne $Contract -or $receipt.platform -cne 'windows' -or
+        $receipt.goVersion -cne 'go1.26.11' -or
+        $receipt.goExecutableSha256 -cne 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af' -or
+        $receipt.goArchive -cne 'go1.26.11.windows-amd64.zip' -or $receipt.goArchiveBytes -ne 75074581 -or
+        $receipt.goArchiveSha256 -cne '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0' -or
+        $receipt.signature -cne 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD' -or
+        $receipt.authenticode -cne 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD' -or
+        $receipt.acceptance -cne 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or
+        $receipt.goOpenPgpLinked -isnot [bool] -or $receipt.goOpenPgpLinked -or
+        $receipt.reproducibilityVerified -isnot [bool] -or -not $receipt.reproducibilityVerified -or
+        $receipt.buildCount -ne 2) {
+        throw "$Contract Windows engine release requires its recorded reproducibility and symbol audit."
+    }
+    return $receipt
+}
+
+function Assert-DevourWindowsEngineReleaseFile {
+    param([string] $Path, [long] $ExpectedBytes, [string] $ExpectedSha256)
+    if ((Get-Item -LiteralPath $Path).Length -ne $ExpectedBytes -or
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256) {
+        throw "Windows engine release file does not match the reviewed receipt: '$Path'."
+    }
+}
+
 function Test-DevourAmneziaWireGuardBuildEvidence {
     param($Manifest,[switch]$AllowOwnerSingleEngineBuild)
     if($null -eq $Manifest){return $false}
@@ -3018,7 +3061,7 @@ function Test-AmneziaWireGuardBundle {
     if ([IO.Path]::GetFileName($LocalPath) -cne 'tunnel.dll') {
         throw "AmneziaWireGuard engine must be named exactly tunnel.dll: '$LocalPath'."
     }
-    if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    if ($ExpectedSha256 -and $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw 'AmneziaWireGuardTunnelSha256 must be exactly 64 hexadecimal characters.'
     }
     $bundleRoot = Split-Path -Parent (Resolve-Path -LiteralPath $LocalPath)
@@ -3049,10 +3092,8 @@ function Test-AmneziaWireGuardBundle {
     $actual = (Get-FileHash -LiteralPath $LocalPath `
         -Algorithm SHA256).Hash.ToLowerInvariant()
     $actualBytes = (Get-Item -LiteralPath $LocalPath).Length
-    if ($actual -ne $ExpectedSha256.ToLowerInvariant() -or
-        $actual -ne $PinnedAmneziaWireGuardTunnelSha256 -or
-        $actualBytes -ne $PinnedAmneziaWireGuardTunnelBytes) {
-        throw "tunnel.dll is $actualBytes bytes/$actual, expected $PinnedAmneziaWireGuardTunnelBytes bytes/$ExpectedSha256. Refusing an unpinned privileged engine."
+    if ($ExpectedSha256 -and $actual -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw "tunnel.dll SHA-256 is $actual, expected $ExpectedSha256. Refusing an unpinned privileged engine."
     }
     $wintunHash = (Get-FileHash -LiteralPath $LocalWintunPath `
         -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -3083,6 +3124,29 @@ function Test-AmneziaWireGuardBundle {
         throw (New-DevourInstallException -SourceFailure $_ -ContextMessage "AmneziaWireGuard manifest is not valid JSON: $($_.Exception.Message)")
     
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught28 -Secondary $_ -Result 'HandlingFailed'}
+    }
+    $contract = $manifest.PSObject.Properties['contract']
+    if ($contract -and $contract.Value -ceq 'RAWG0007') {
+        $manifest = Read-DevourWindowsEngineReleaseReceipt -Path $manifestPath -Contract RAWG0007
+        if ($actual -cne $manifest.sha256 -or $actualBytes -ne $manifest.bytes) {
+            throw 'AmneziaWireGuard RAWG0007 tunnel does not match the reviewed receipt.'
+        }
+        foreach ($kind in @('GoMod', 'GoSum')) {
+            $dependency = Join-Path $bundleRoot $manifest."dependency$kind"
+            Retain-DevourPrivilegedInput $dependency
+            Assert-DevourWindowsEngineReleaseFile -Path $dependency `
+                -ExpectedBytes $manifest."dependency${kind}Bytes" -ExpectedSha256 $manifest."dependency${kind}Sha256"
+        }
+        return @{
+            Tunnel = (Resolve-Path -LiteralPath $LocalPath).Path
+            Wintun = $LocalWintunPath
+            WintunLicense = $LocalWintunLicensePath
+            Sha256 = $actual
+            WintunSha256 = $wintunHash
+        }
+    }
+    if ($actual -cne $PinnedAmneziaWireGuardTunnelSha256 -or $actualBytes -ne $PinnedAmneziaWireGuardTunnelBytes) {
+        throw 'AmneziaWireGuard RAWG0006 tunnel failed the pinned byte/hash contract. Refusing an unpinned privileged engine.'
     }
     $expectedManifest = [ordered]@{
         contract = 'RAWG0006'
@@ -3243,11 +3307,9 @@ function Test-Hysteria2Bundle {
     $licenseHash = (Get-FileHash -LiteralPath $licensePath `
         -Algorithm SHA256).Hash.ToLowerInvariant()
     $licenseBytes = (Get-Item -LiteralPath $licensePath).Length
-    if ($actualHash -ne $PinnedHysteria2Sha256 -or
-        $actualBytes -ne $PinnedHysteria2Bytes -or
-        $licenseHash -ne $PinnedHysteria2LicenseSha256 -or
+    if ($licenseHash -ne $PinnedHysteria2LicenseSha256 -or
         $licenseBytes -ne $PinnedHysteria2LicenseBytes) {
-        throw 'Hysteria2 executable or license failed the exact RHY20004 byte/hash contract.'
+        throw 'Hysteria2 license failed its exact byte/hash contract.'
     }
     $signature = Get-AuthenticodeSignature -LiteralPath $LocalPath
     if ($signature.Status -ne 'NotSigned') {
@@ -3265,6 +3327,23 @@ function Test-Hysteria2Bundle {
         throw (New-DevourInstallException -SourceFailure $_ -ContextMessage "Hysteria2 manifest is not valid JSON: $($_.Exception.Message)")
     
         }catch {Throw-DevourPrimaryFailure -Primary $r11Caught29 -Secondary $_ -Result 'HandlingFailed'}
+    }
+    $contract = $manifest.PSObject.Properties['contract']
+    if ($contract -and $contract.Value -ceq 'RHY20005') {
+        $manifest = Read-DevourWindowsEngineReleaseReceipt -Path $LocalManifestPath -Contract RHY20005
+        if ($actualHash -cne $manifest.executableSha256 -or $actualBytes -ne $manifest.executableBytes -or
+            $licenseHash -cne $manifest.licenseSha256 -or $licenseBytes -ne $manifest.licenseBytes) {
+            throw 'Hysteria2 RHY20005 executable or license does not match the reviewed receipt.'
+        }
+        return @{
+            Executable = (Resolve-Path -LiteralPath $LocalPath).Path
+            Manifest = $LocalManifestPath
+            License = $licensePath
+            Sha256 = $actualHash
+        }
+    }
+    if ($actualHash -cne $PinnedHysteria2Sha256 -or $actualBytes -ne $PinnedHysteria2Bytes) {
+        throw 'Hysteria2 executable failed the exact RHY20004 byte/hash contract.'
     }
     $expectedManifest = [ordered]@{
         contract = 'RHY20004'
@@ -3309,6 +3388,7 @@ function Test-Hysteria2Bundle {
         Executable = (Resolve-Path -LiteralPath $LocalPath).Path
         Manifest = $LocalManifestPath
         License = $licensePath
+        Sha256 = $actualHash
     }
 }
 
@@ -3324,10 +3404,10 @@ function Install-Hysteria2Engine {
     Copy-FileIfDifferent -Source $Plan.License `
         -Destination (Join-Path $engineRoot 'hysteria-license.md')
     if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.
-            ToLowerInvariant() -ne $PinnedHysteria2Sha256) {
+            ToLowerInvariant() -ne $Plan.Sha256) {
         throw 'Installed Hysteria2 executable changed during copy.'
     }
-    return @{ Path = $target; Sha256 = $PinnedHysteria2Sha256 }
+    return @{ Path = $target; Sha256 = $Plan.Sha256 }
 }
 
 function Test-DevourXrayBuildEvidence {
@@ -3379,13 +3459,38 @@ function Test-XrayRealityBundle {
     if (-not $LocalManifestPath) {
         $LocalManifestPath = Join-Path $bundleRoot 'xray.manifest.json'
     }
+    Retain-DevourPrivilegedInput $LocalManifestPath
+    if (-not (Test-Path -LiteralPath $LocalManifestPath -PathType Leaf)) {
+        throw "Xray manifest is missing: '$LocalManifestPath'."
+    }
+    try {
+        $manifest = Get-Content -LiteralPath $LocalManifestPath -Raw `
+            -Encoding utf8 | ConvertFrom-Json
+    }
+    catch {
+        # R11 PRIMARY handler: original operations stay in this scope.
+        $r11Caught30=(Initialize-DevourPrimaryFailure -Failure $_)
+        try {
+        throw (New-DevourInstallException -SourceFailure $_ -ContextMessage "Xray manifest is not valid JSON: $($_.Exception.Message)")
+        }catch {Throw-DevourPrimaryFailure -Primary $r11Caught30 -Secondary $_ -Result 'HandlingFailed'}
+    }
+    $contract = $manifest.PSObject.Properties['contract']
+    $releaseReceipt = $contract -and $contract.Value -ceq 'RXRY0005'
+    $expectedBytes = $PinnedXrayBytes
+    $expectedSha256 = $PinnedXraySha256
+    $expectedGoMetadata = 'go1.26.6 windows/amd64'
+    if ($releaseReceipt) {
+        $manifest = Read-DevourWindowsEngineReleaseReceipt -Path $LocalManifestPath -Contract RXRY0005
+        $expectedBytes = $manifest.executableBytes
+        $expectedSha256 = $manifest.executableSha256
+        $expectedGoMetadata = "$($manifest.goVersion) windows/amd64"
+    }
     $bundle = [ordered]@{
-        executable = @{ Path = (Resolve-Path -LiteralPath $LocalPath).Path; Bytes = $PinnedXrayBytes; Sha256 = $PinnedXraySha256 }
+        executable = @{ Path = (Resolve-Path -LiteralPath $LocalPath).Path; Bytes = $expectedBytes; Sha256 = $expectedSha256 }
         wintun = @{ Path = (Join-Path $bundleRoot 'wintun.dll'); Bytes = $PinnedXrayWintunBytes; Sha256 = $PinnedXrayWintunSha256 }
         license = @{ Path = (Join-Path $bundleRoot 'xray-license.txt'); Bytes = $PinnedXrayLicenseBytes; Sha256 = $PinnedXrayLicenseSha256 }
         wintunLicense = @{ Path = (Join-Path $bundleRoot 'wintun-license.txt'); Bytes = $PinnedXrayWintunLicenseBytes; Sha256 = $PinnedXrayWintunLicenseSha256 }
     }
-    Retain-DevourPrivilegedInput $LocalManifestPath
     foreach($entry in $bundle.GetEnumerator()){Retain-DevourPrivilegedInput $entry.Value.Path}
     foreach ($entry in $bundle.GetEnumerator()) {
         $metadata = $entry.Value
@@ -3399,9 +3504,6 @@ function Test-XrayRealityBundle {
             $hash -ne $metadata.Sha256) {
             throw "Xray RXRY0004 bundle file '$($entry.Key)' failed its exact byte/hash contract."
         }
-    }
-    if (-not (Test-Path -LiteralPath $LocalManifestPath -PathType Leaf)) {
-        throw "Xray RXRY0004 manifest is missing: '$LocalManifestPath'."
     }
     $xraySignature = Get-AuthenticodeSignature -LiteralPath $LocalPath
     if ($xraySignature.Status -ne 'NotSigned') {
@@ -3419,21 +3521,10 @@ function Test-XrayRealityBundle {
     if ($versionResult.ExitCode -ne 0 -or
         $versionText -notmatch [regex]::Escape('Xray 26.3.27') -or
         $versionText -notmatch [regex]::Escape('d2758a0') -or
-        $versionText -notmatch [regex]::Escape('go1.26.6 windows/amd64')) {
+        $versionText -notmatch [regex]::Escape($expectedGoMetadata)) {
         throw 'Xray embedded version, commit, or Go toolchain does not match the stable pin.'
     }
-    try {
-        $manifest = Get-Content -LiteralPath $LocalManifestPath -Raw `
-            -Encoding utf8 | ConvertFrom-Json
-    }
-    catch {
-        # R11 PRIMARY handler: original operations stay in this scope.
-        $r11Caught30=(Initialize-DevourPrimaryFailure -Failure $_)
-        try {
-        throw (New-DevourInstallException -SourceFailure $_ -ContextMessage "Xray manifest is not valid JSON: $($_.Exception.Message)")
-    
-        }catch {Throw-DevourPrimaryFailure -Primary $r11Caught30 -Secondary $_ -Result 'HandlingFailed'}
-    }
+    if ($releaseReceipt) { return @{ Files = $bundle; Manifest = $LocalManifestPath } }
     $expectedManifest = [ordered]@{
         contract = 'RXRY0004'
         version = '26.3.27'
@@ -3507,14 +3598,14 @@ function Install-XrayRealityEngine {
     $target = Join-Path $engineRoot 'xray.exe'
     $wintunTarget = Join-Path $engineRoot 'wintun.dll'
     if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.
-            ToLowerInvariant() -ne $PinnedXraySha256 -or
+            ToLowerInvariant() -ne $Plan.Files.executable.Sha256 -or
         (Get-FileHash -LiteralPath $wintunTarget -Algorithm SHA256).Hash.
             ToLowerInvariant() -ne $PinnedXrayWintunSha256) {
         throw 'Installed Xray executable or Wintun changed during copy.'
     }
     return @{
         Path = $target
-        Sha256 = $PinnedXraySha256
+        Sha256 = $Plan.Files.executable.Sha256
         WintunPath = $wintunTarget
         WintunSha256 = $PinnedXrayWintunSha256
     }
@@ -7128,8 +7219,8 @@ Assert-DevourPrivilegedPathChain -Path $identityDirectory -CreateDirectory
 Invoke-DevourCutoverStage 'RB_CUTOVER_PREFLIGHT' {
     $candidateLibrary=@{Path=$wireGuardPlan.Source;Sha256=$WireGuardDllSha256}
     $candidateAwg=if($amneziaPlan){@{Path=$amneziaPlan.Tunnel;Sha256=$amneziaPlan.Sha256;WintunPath=$amneziaPlan.Wintun;WintunSha256=$amneziaPlan.WintunSha256}}else{$null}
-    $candidateHy=if($hysteria2Plan){@{Path=$hysteria2Plan.Executable;Sha256=$PinnedHysteria2Sha256}}else{$null}
-    $candidateXray=if($xrayPlan){@{Path=$xrayPlan.Files.executable.Path;Sha256=$PinnedXraySha256;WintunPath=$xrayPlan.Files.wintun.Path;WintunSha256=$PinnedXrayWintunSha256}}else{$null}
+    $candidateHy=if($hysteria2Plan){@{Path=$hysteria2Plan.Executable;Sha256=$hysteria2Plan.Sha256}}else{$null}
+    $candidateXray=if($xrayPlan){@{Path=$xrayPlan.Files.executable.Path;Sha256=$xrayPlan.Files.executable.Sha256;WintunPath=$xrayPlan.Files.wintun.Path;WintunSha256=$PinnedXrayWintunSha256}}else{$null}
     $candidateOpenVpn=$null
     if($EnableOpenVpn){
         # The read-only self-check cannot install a driver/MSI. Refuse before

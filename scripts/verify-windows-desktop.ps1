@@ -236,6 +236,45 @@ if ($ProductionRuntime) {
     }
 }
 
+function Read-DevourWindowsEngineReleaseReceipt {
+    param([string] $Path, [string] $Contract)
+    $pinnedSha256 = switch -CaseSensitive ($Contract) {
+        'RAWG0007' { '35dc30ce3daa485a1ae73e3920c0ab4c044d37f0807032f14feeecc22759de79' }
+        'RHY20005' { 'dc44e690fbbbb97ff621e99659cf5883643fffa9a6601704775e1faee674ea6b' }
+        'RXRY0005' { '1d75568a064506e513ee2584ee06864d6878256eb32b10980f7c5cc1e57bb46d' }
+        default { throw "Unknown Windows engine release receipt '$Contract'." }
+    }
+    $receiptBytes = [IO.File]::ReadAllBytes($Path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $actualSha256 = [BitConverter]::ToString($sha256.ComputeHash($receiptBytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+    if ($actualSha256 -cne $pinnedSha256) { throw "$Contract Windows engine release receipt differs from the reviewed digest." }
+
+    $receipt = [Text.UTF8Encoding]::new($false, $true).GetString($receiptBytes) | ConvertFrom-Json
+    if ($receipt.contract -cne $Contract -or $receipt.platform -cne 'windows' -or
+        $receipt.goVersion -cne 'go1.26.11' -or
+        $receipt.goExecutableSha256 -cne 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af' -or
+        $receipt.goArchive -cne 'go1.26.11.windows-amd64.zip' -or $receipt.goArchiveBytes -ne 75074581 -or
+        $receipt.goArchiveSha256 -cne '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0' -or
+        $receipt.signature -cne 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD' -or
+        $receipt.authenticode -cne 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD' -or
+        $receipt.acceptance -cne 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or
+        $receipt.goOpenPgpLinked -isnot [bool] -or $receipt.goOpenPgpLinked -or
+        $receipt.reproducibilityVerified -isnot [bool] -or -not $receipt.reproducibilityVerified -or
+        $receipt.buildCount -ne 2) {
+        throw "$Contract Windows engine release requires its recorded reproducibility and symbol audit."
+    }
+    return $receipt
+}
+
+function Assert-DevourWindowsEngineReleaseFile {
+    param([string] $Path, [long] $ExpectedBytes, [string] $ExpectedSha256)
+    if ((Get-Item -LiteralPath $Path).Length -ne $ExpectedBytes -or
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedSha256) {
+        throw "Windows engine release file does not match the reviewed receipt: '$Path'."
+    }
+}
+
 function Test-DevourAmneziaWireGuardBuildEvidence {
     param($Manifest,[switch]$AllowOwnerSingleEngineBuild)
     if($null -eq $Manifest){return $false}
@@ -1616,11 +1655,6 @@ if ($Package) {
         $amneziaWgHash = (Get-FileHash `
             -LiteralPath $packagedAmneziaWg[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($amneziaWgHash -cne
-            'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185' -or
-            $packagedAmneziaWg[0].Length -ne 5309952) {
-            throw 'Packaged AmneziaWG DLL failed the exact RAWG0006 byte/hash gate.'
-        }
         $amneziaWgRoot = $packagedAmneziaWg[0].DirectoryName
         $packagedAmneziaWgManifest = Resolve-RequiredFile `
             -Path (Join-Path $amneziaWgRoot 'tunnel.manifest.json') `
@@ -1634,7 +1668,21 @@ if ($Package) {
         $manifestContract = Get-Content `
             -LiteralPath $packagedAmneziaWgManifest -Raw -Encoding utf8 |
             ConvertFrom-Json
-        if ($manifestContract.contract -cne 'RAWG0006' -or
+        if ($manifestContract.contract -ceq 'RAWG0007') {
+            $receipt = Read-DevourWindowsEngineReleaseReceipt -Path $packagedAmneziaWgManifest -Contract RAWG0007
+            $packagedBin = Split-Path -Parent (Split-Path -Parent $amneziaWgRoot)
+            $wintun = Join-Path $packagedBin 'wintun.dll'
+            $wintunLicense = Join-Path $amneziaWgRoot 'wintun-license.txt'
+            Assert-DevourWindowsEngineReleaseFile $packagedAmneziaWg[0].FullName $receipt.bytes $receipt.sha256
+            Assert-DevourWindowsEngineReleaseFile $packagedAmneziaWgGoMod $receipt.dependencyGoModBytes $receipt.dependencyGoModSha256
+            Assert-DevourWindowsEngineReleaseFile $packagedAmneziaWgGoSum $receipt.dependencyGoSumBytes $receipt.dependencyGoSumSha256
+            Assert-DevourWindowsEngineReleaseFile $wintun $receipt.wintunBytes $receipt.wintunSha256
+            Assert-DevourWindowsEngineReleaseFile $wintunLicense $receipt.wintunLicenseBytes $receipt.wintunLicenseSha256
+        } elseif ($amneziaWgHash -cne
+            'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185' -or
+            $packagedAmneziaWg[0].Length -ne 5309952) {
+            throw 'Packaged AmneziaWG DLL failed the exact RAWG0006 byte/hash gate.'
+        } elseif ($manifestContract.contract -cne 'RAWG0006' -or
             $manifestContract.managedCapability -cne 'agent_managed_firewall_v1' -or
             $manifestContract.managedAbiSize -ne 40 -or $manifestContract.managedAbiVersion -ne 2 -or
             $manifestContract.managedCapabilityWord -ne 171798822913 -or
@@ -1681,11 +1729,6 @@ if ($Package) {
         $hysteriaHash = (Get-FileHash `
             -LiteralPath $packagedHysteria[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($hysteriaHash -ne
-            '628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2' -or
-            $packagedHysteria[0].Length -ne 23809536) {
-            throw 'Packaged Hysteria2 executable failed the exact RHY20004 byte/hash gate.'
-        }
         $hysteriaRoot = $packagedHysteria[0].DirectoryName
         $packagedHysteriaManifest = Resolve-RequiredFile `
             -Path (Join-Path $hysteriaRoot `
@@ -1698,7 +1741,15 @@ if ($Package) {
             -Raw -Encoding utf8 | ConvertFrom-Json
         # The overlay record (compress-v1.18.7-crypto-v0.56.0.patch) stays in
         # packaging/; only its review hash travels in the manifest.
-        if ($manifestContract.contract -cne 'RHY20004' -or
+        if ($manifestContract.contract -ceq 'RHY20005') {
+            $receipt = Read-DevourWindowsEngineReleaseReceipt -Path $packagedHysteriaManifest -Contract RHY20005
+            Assert-DevourWindowsEngineReleaseFile $packagedHysteria[0].FullName $receipt.executableBytes $receipt.executableSha256
+            Assert-DevourWindowsEngineReleaseFile $packagedHysteriaLicense $receipt.licenseBytes $receipt.licenseSha256
+        } elseif ($hysteriaHash -ne
+            '628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2' -or
+            $packagedHysteria[0].Length -ne 23809536) {
+            throw 'Packaged Hysteria2 executable failed the exact RHY20004 byte/hash gate.'
+        } elseif ($manifestContract.contract -cne 'RHY20004' -or
             $manifestContract.acceptance -cne
                 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or
             -not (Test-DevourHysteria2BuildEvidence -Manifest $manifestContract -AllowOwnerSingleEngineBuild:$AllowOwnerSingleEngineBuild) -or
@@ -1731,11 +1782,6 @@ if ($Package) {
         $xrayHash = (Get-FileHash `
             -LiteralPath $packagedXray[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($xrayHash -ne
-            '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35' -or
-            $packagedXray[0].Length -ne 36254720) {
-            throw 'Packaged Xray executable failed the exact RXRY0004 byte/hash gate.'
-        }
         $xrayRoot = $packagedXray[0].DirectoryName
         $packagedWintun = Resolve-RequiredFile `
             -Path (Join-Path $xrayRoot 'wintun.dll') `
@@ -1753,7 +1799,19 @@ if ($Package) {
             -Raw -Encoding utf8 | ConvertFrom-Json
         # go.mod/go.sum are part of the pinned third_party/xray-core tree;
         # only their review hashes travel in the manifest.
-        if ($manifestContract.contract -cne 'RXRY0004' -or
+        if ($manifestContract.contract -ceq 'RXRY0005') {
+            $receipt = Read-DevourWindowsEngineReleaseReceipt -Path $packagedXrayManifest -Contract RXRY0005
+            $packagedXrayLicense = Join-Path $xrayRoot 'xray-license.txt'
+            $packagedXrayWintunLicense = Join-Path $xrayRoot 'wintun-license.txt'
+            Assert-DevourWindowsEngineReleaseFile $packagedXray[0].FullName $receipt.executableBytes $receipt.executableSha256
+            Assert-DevourWindowsEngineReleaseFile $packagedWintun $receipt.wintunBytes $receipt.wintunSha256
+            Assert-DevourWindowsEngineReleaseFile $packagedXrayLicense $receipt.licenseBytes $receipt.licenseSha256
+            Assert-DevourWindowsEngineReleaseFile $packagedXrayWintunLicense $receipt.wintunLicenseBytes $receipt.wintunLicenseSha256
+        } elseif ($xrayHash -ne
+            '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35' -or
+            $packagedXray[0].Length -ne 36254720) {
+            throw 'Packaged Xray executable failed the exact RXRY0004 byte/hash gate.'
+        } elseif ($manifestContract.contract -cne 'RXRY0004' -or
             $manifestContract.acceptance -cne
                 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or
             -not (Test-DevourXrayBuildEvidence -Manifest $manifestContract) -or

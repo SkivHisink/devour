@@ -523,12 +523,13 @@ Other fields:
 
 ### Engines
 
-Engines are never taken from PATH or downloaded at configure time. Each one comes in as a binary-plus-manifest pair of cache variables. Configure checks the contract id, byte count, SHA-256, signer and license, and fails on any mismatch. Contract ids include RWGNT001, RAWG0006, RAWGL001, RHY20004, RXRY0004 and ROVPN001.
+Engines are never taken from PATH or downloaded at configure time. Each one comes in as a binary-plus-manifest pair of cache variables. Configure checks the contract id, byte count, SHA-256, signer and license, and fails on any mismatch. Contract ids include RWGNT001, RAWG0007, RAWGL001, RHY20005, RXRY0005 and ROVPN001.
 
 - **Pins:** `cmake/ProtocolEnginePins.cmake`. Versions: WireGuardNT 1.1, amneziawg-windows v3.0.2 plus a patch record, amneziawg-go, sing-box v1.13.12, Hysteria v2.12.1, Xray v26.3.27, OpenVPN v2.7.5.
 - **Producers:**
   - `scripts/fetch-windows-{wireguardnt,openvpn}-engine.ps1`;
-  - `scripts/build-windows-engines-from-source.ps1` (offline, builds from `third_party/`);
+  - `scripts/prepare-windows-engine-security-deps.py` uses Python 3.9 or later and the pinned Windows Go 1.26.11 compiler to stage the reviewed Windows Go module upgrades under `out/windows-engine-security/source`. It verifies downloaded archives and source digests, and keeps the Linux source inputs in `third_party/` intact.
+  - `scripts/build-windows-engines-from-source.ps1` builds the prepared Windows sources offline twice and checks the resulting SHA-256 and linked symbols. `-OwnerSingleBuild` produces a local diagnostic receipt for AmneziaWG or Hysteria2. Release packaging and provisioning require the reproducible build receipt.
   - Linux: `scripts/build-{xray,hysteria,linux-amneziawg}-engine.ps1`, `build-linux-l2-engines.sh`.
 - **Mobile:**
   - `cmake/MobileTunnelBackendPins.cmake` and `cmake/MobileOpenVpn3.cmake`;

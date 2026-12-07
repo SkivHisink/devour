@@ -588,6 +588,7 @@ int main(int argc, char* argv[])
         {"source and redirect URL validation", sourceAndRedirectValidationIsOffline},
         {"fresh worker dispatcher before transport admission", freshWorkerCreatesDispatcherBeforeTransportAdmission},
         {"0.6.2 detects a stable 0.6.3 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.3")); }},
+        {"0.6.2 detects a stable 0.6.4 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.4")); }},
         {"GitHub compares versions numerically", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.10")); }},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},

@@ -296,6 +296,7 @@ func perform(parent context.Context, p preparedRequest) Response {
 	}
 	quicTransport := &quic.Transport{Conn: socket, DisableGSO: true}
 	var dialed atomic.Bool
+	var handshakeComplete atomic.Bool
 	var pinVerified atomic.Bool
 	var finished atomic.Bool
 	tlsConfig := &tls.Config{
@@ -343,6 +344,8 @@ func perform(parent context.Context, p preparedRequest) Response {
 			connection, err := quicTransport.Dial(dialCtx, net.UDPAddrFromAddrPort(p.remote), tlsConfig, config)
 			if err != nil {
 				stats.fail(udpFailureDial)
+			} else {
+				handshakeComplete.Store(true)
 			}
 			return connection, err
 		},
@@ -380,7 +383,12 @@ func perform(parent context.Context, p preparedRequest) Response {
 	// cookie jar. This dedicated transport handles exactly one request.
 	response, err := transport.RoundTrip(request)
 	if err != nil {
-		stats.fail(udpFailureRoundTrip)
+		stage := udpFailureRoundTrip
+		// RoundTrip can return on cancellation before its Dial callback does.
+		if dialed.Load() && !handshakeComplete.Load() {
+			stage = udpFailureDial
+		}
+		stats.fail(stage)
 		return fail(transportError(ctx, err, socket))
 	}
 	defer response.Body.Close()

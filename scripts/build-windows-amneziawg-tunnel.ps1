@@ -39,7 +39,7 @@ Set-StrictMode -Version Latest
 
 # RAWG0002 (module-mode build of an external checkout) is superseded and no
 # Windows path calls this script any more.
-throw 'Windows AmneziaWG is built offline from third_party/amneziawg-windows as RAWG0006 (ABI V2): run scripts/build-windows-engines-from-source.ps1 -Engine amneziawg.'
+throw 'Windows AmneziaWG is built offline as RAWG0007 (ABI V2). Prepare inputs with scripts/prepare-windows-engine-security-deps.py and run scripts/build-windows-engines-from-source.ps1 -Engine amneziawg.'
 
 function Resolve-ExistingDirectory([string]$Path, [string]$Label) {
     $resolved = Resolve-Path -LiteralPath $Path -ErrorAction Stop

@@ -269,7 +269,9 @@ func TestHTTP3NoTCPFallbackAndDeadline(t *testing.T) {
 	if response.Schema != 2 || response.UDPSocketMode != uint32(udpSocketModeDirectConnected) ||
 		response.UDPSentDatagrams == 0 || response.UDPWriteAttempts < response.UDPSentDatagrams ||
 		response.UDPWriteErrors > response.UDPWriteAttempts || response.UDPFailureStage != uint32(udpFailureDial) {
-		t.Fatal("deadline diagnostics did not preserve socket counters")
+		t.Fatalf("unexpected deadline diagnostics: schema=%d mode=%d sent=%d attempts=%d errors=%d stage=%d",
+			response.Schema, response.UDPSocketMode, response.UDPSentDatagrams, response.UDPWriteAttempts,
+			response.UDPWriteErrors, response.UDPFailureStage)
 	}
 	if time.Since(started) > time.Second {
 		t.Fatal("request deadline not bounded")

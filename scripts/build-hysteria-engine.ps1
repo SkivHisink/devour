@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 
 if ($Platform -eq 'windows') {
     # RHY20003 (Docker build of the downloaded source archive) is superseded.
-    throw 'Windows Hysteria2 is built offline from third_party/hysteria as RHY20004: run scripts/build-windows-engines-from-source.ps1 -Engine hysteria. This script builds Linux (RHY2L002) only.'
+    throw 'Windows Hysteria2 is built offline as RHY20005. Prepare inputs with scripts/prepare-windows-engine-security-deps.py and run scripts/build-windows-engines-from-source.ps1 -Engine hysteria. This script builds Linux (RHY2L002) only.'
 }
 
 $version = '2.12.1'

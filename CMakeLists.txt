@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.3
+    VERSION 0.6.4
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -47,6 +47,7 @@ if(WIN32)
 endif()
 include(cmake/MobileTunnelBackendPins.cmake)
 include(cmake/ProtocolEnginePins.cmake)
+include(cmake/WindowsEngineReleaseReceipts.cmake)
 include(cmake/ReleaseMetadata.cmake)
 include(cmake/ReleaseSymbols.cmake)
 include(cmake/LinuxQtDeployment.cmake)
@@ -472,6 +473,24 @@ if(NOT DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE STREQUAL "")
     endif()
     file(READ "${DEVOUR_WINDOWS_HYSTERIA_MANIFEST}"
         hy2_candidate_manifest_json)
+    string(JSON hy2_contract GET "${hy2_candidate_manifest_json}" contract)
+    if(hy2_contract STREQUAL "RHY20005")
+        get_filename_component(hy2_manifest_name "${DEVOUR_WINDOWS_HYSTERIA_MANIFEST}" NAME)
+        if(NOT hy2_manifest_name STREQUAL "hysteria.manifest.json")
+            message(FATAL_ERROR "RHY20005 receipt must be named hysteria.manifest.json")
+        endif()
+        devour_verify_windows_engine_release_receipt("${hy2_candidate_manifest_json}" RHY20005)
+        string(JSON hy2_overlay_record GET "${hy2_candidate_manifest_json}" dependencyOverlayRecord)
+        devour_verify_windows_engine_release_file("${hy2_candidate_manifest_json}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${hy2_overlay_record}" dependencyOverlayRecordBytes dependencyOverlayRecordSha256)
+        devour_verify_windows_engine_release_file("${hy2_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE}" executableBytes executableSha256)
+        devour_verify_windows_engine_release_file("${hy2_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_HYSTERIA_LICENSE}" licenseBytes licenseSha256)
+        set(DEVOUR_WINDOWS_HYSTERIA_CONFIGURED 1)
+    endif()
+endif()
+if(NOT DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE STREQUAL "" AND NOT DEVOUR_WINDOWS_HYSTERIA_CONFIGURED)
     foreach(candidate_field IN ITEMS
             contract version tag sourceRepository sourceCommit sourceTree
             sourceDirectory sourceTreeDigest sourceTreeFiles
@@ -722,6 +741,29 @@ if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "")
     endforeach()
     file(READ "${DEVOUR_WINDOWS_XRAY_MANIFEST}"
         xray_candidate_manifest_json)
+    string(JSON xray_contract GET "${xray_candidate_manifest_json}" contract)
+    if(xray_contract STREQUAL "RXRY0005")
+        devour_verify_windows_engine_release_receipt("${xray_candidate_manifest_json}" RXRY0005)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xray-v26.3.27-security/windows/go.mod" goModBytes goModSha256)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/xray-v26.3.27-security/windows/go.sum" goSumBytes goSumSha256)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_XRAY_EXECUTABLE}" executableBytes executableSha256)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_XRAY_WINTUN}" wintunBytes wintunSha256)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_XRAY_LICENSE}" licenseBytes licenseSha256)
+        devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_XRAY_WINTUN_LICENSE}" wintunLicenseBytes wintunLicenseSha256)
+        set(DEVOUR_WINDOWS_XRAY_CONFIGURED 1)
+        string(JSON xray_application_routing GET "${xray_candidate_manifest_json}" applicationRouting)
+        if(xray_application_routing STREQUAL "XRAY_PROCESS_SPLIT_V1")
+            set(DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED 1)
+        endif()
+    endif()
+endif()
+if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "" AND NOT DEVOUR_WINDOWS_XRAY_CONFIGURED)
     foreach(candidate_field IN ITEMS
             contract version tag sourceRepository sourceCommit sourceTree
             sourceDirectory sourceTreeDigest sourceTreeFiles
@@ -1781,6 +1823,35 @@ if(NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY STREQUAL "")
     file(READ
         "${DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_MANIFEST}"
         awg_candidate_manifest_json)
+    string(JSON awg_contract GET "${awg_candidate_manifest_json}" contract)
+    if(awg_contract STREQUAL "RAWG0007")
+        get_filename_component(awg_manifest_name "${DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_MANIFEST}" NAME)
+        if(NOT awg_manifest_name STREQUAL "tunnel.manifest.json")
+            message(FATAL_ERROR "RAWG0007 receipt must be named tunnel.manifest.json")
+        endif()
+        devour_verify_windows_engine_release_receipt("${awg_candidate_manifest_json}" RAWG0007)
+        string(JSON awg_patch_record GET "${awg_candidate_manifest_json}" sourcePatchRecord)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${awg_patch_record}" sourcePatchRecordBytes sourcePatchRecordSha256)
+        set(awg_reviewed_overlay "${CMAKE_CURRENT_SOURCE_DIR}/packaging/amneziawg-windows-v3-security")
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${awg_reviewed_overlay}/security.mod" dependencyGoModBytes dependencyGoModSha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${awg_reviewed_overlay}/security.sum" dependencyGoSumBytes dependencyGoSumSha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY}" bytes sha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_AMNEZIAWG_WINTUN_LIBRARY}" wintunBytes wintunSha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_AMNEZIAWG_WINTUN_LICENSE}" wintunLicenseBytes wintunLicenseSha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_AMNEZIAWG_GO_MOD}" dependencyGoModBytes dependencyGoModSha256)
+        devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
+            "${DEVOUR_WINDOWS_AMNEZIAWG_GO_SUM}" dependencyGoSumBytes dependencyGoSumSha256)
+        set(DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_CONFIGURED 1)
+    endif()
+endif()
+if(NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY STREQUAL "" AND NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_CONFIGURED)
     foreach(candidate_field IN ITEMS
             contract version tag sourceRepository sourceCommit sourceTree
             sourceDirectory sourceTreeDigest sourceTreeFiles

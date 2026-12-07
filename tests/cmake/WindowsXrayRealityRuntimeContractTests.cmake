@@ -122,7 +122,7 @@ require_contains("${verifier_source}" "Windows Xray verifier"
     "'Xray-windows-64.zip',")
 
 require_contains("${fetch_source}" "Xray compatibility entry point"
-    RXRY0004
+    RXRY0005
     build-windows-engines-from-source.ps1
     "-Engine xray"
     "-FlatOutput")
@@ -132,13 +132,13 @@ if(NOT fetch_uses_docker_builder EQUAL -1)
         "Windows Xray entry point must not use the Docker/upstream-archive builder")
 endif()
 
-# Windows RXRY0004: offline build from the vendored source tree. The upstream
+# Windows RXRY0005: offline build from the vendored source tree. The upstream
 # Xray-windows-64.zip (with its prebuilt xray.exe) is never downloaded.
 read_required("scripts/build-windows-engines-from-source.ps1" build_source)
 require_contains("${build_source}" "Xray vendored source build"
-    RXRY0004
+    RXRY0005
     third_party/xray-core
-    008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35
+    da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d
     "'google.golang.org/grpc' = 'v1.83.2'"
     "-gcflags=all=-l=4"
     "core.build=$commitShort"

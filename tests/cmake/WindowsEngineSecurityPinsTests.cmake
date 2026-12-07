@@ -65,10 +65,12 @@ expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_VERSION "1.26.6")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_EXECUTABLE_SHA256 "5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_BYTES "5309952")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256 "c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185")
+set(awg_release_mod_sha "81f9a155663d1bdbe5f9fc544ddf6ab3a32bcea49b5e555198a58da9510fa909")
+set(awg_release_sum_sha "31dba04af549b2b3984ae3cf145e4825bfb1346f944112bb15bad458f8e5e6b0")
 expect_material("packaging/amneziawg-windows-v3-security/security.mod"
-    DEVOUR_AMNEZIAWG_WINDOWS_GO_MOD_BYTES DEVOUR_AMNEZIAWG_WINDOWS_GO_MOD_SHA256)
+    327 awg_release_mod_sha)
 expect_material("packaging/amneziawg-windows-v3-security/security.sum"
-    DEVOUR_AMNEZIAWG_WINDOWS_GO_SUM_BYTES DEVOUR_AMNEZIAWG_WINDOWS_GO_SUM_SHA256)
+    2340 awg_release_sum_sha)
 require_text("${provision_source}" "AWG provisioner" "${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256}")
 require_text("${verifier_source}" "AWG package verifier"
     "${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256}"
@@ -114,10 +116,12 @@ message(STATUS "PASS Windows Hysteria overlay isolated from Linux")
 
 expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES "36254720")
 expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35")
+set(xray_release_mod_sha "b091968ac9d4524dbc2277badd7f4980f6903cf5ce315adeca914b2417c9ac3d")
+set(xray_release_sum_sha "d979f5c2aaa2cade5db24305a02e23d2ee3242887a7dec541003942e57762d95")
 expect_material("packaging/xray-v26.3.27-security/windows/go.mod"
-    DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_BYTES DEVOUR_XRAY_WINDOWS_OVERLAY_GO_MOD_SHA256)
+    2073 xray_release_mod_sha)
 expect_material("packaging/xray-v26.3.27-security/windows/go.sum"
-    DEVOUR_XRAY_WINDOWS_OVERLAY_GO_SUM_BYTES DEVOUR_XRAY_WINDOWS_OVERLAY_GO_SUM_SHA256)
+    15338 xray_release_sum_sha)
 source_section("set(DEVOUR_WINDOWS_XRAY_CONFIGURED 0)"
     "set(\n    DEVOUR_LINUX_XRAY_EXECUTABLE" windows_xray)
 source_section("set(DEVOUR_LINUX_XRAY_CONFIGURED 0)"
@@ -150,10 +154,22 @@ file(READ "${DEVOUR_SOURCE_DIR}/packaging/xray-v26.3.27-security/windows/go.mod"
 file(READ "${DEVOUR_SOURCE_DIR}/transport/client-api-udp/go.mod" udp_modules)
 foreach(modules awg_modules xray_modules udp_modules)
     require_text("${${modules}}" "Windows dependency graph ${modules}"
-        "golang.org/x/crypto v0.56.0")
+        "golang.org/x/crypto v0.58.0")
 endforeach()
 require_text("${xray_modules}" "Windows Xray dependency graph" "google.golang.org/grpc v1.83.2")
 message(STATUS "PASS Windows-only security dependency floors")
+
+foreach(contract IN ITEMS RAWG0007 RHY20005 RXRY0005)
+    set(receipt_sha256 "${DEVOUR_WINDOWS_ENGINE_RELEASE_${contract}_RECEIPT_SHA256}")
+    string(LENGTH "${receipt_sha256}" receipt_digest_length)
+    if(NOT receipt_digest_length EQUAL 64 OR NOT receipt_sha256 MATCHES "^[a-f0-9]+$")
+        message(FATAL_ERROR "Reviewed Windows receipt SHA-256 is missing: ${contract}")
+    endif()
+    foreach(source IN ITEMS provision_source verifier_source)
+        require_text("${${source}}" "${contract} ${source}"
+            "'${contract}' { '${receipt_sha256}' }")
+    endforeach()
+endforeach()
 
 # Independent CMake implementation of the source tree digest defined in
 # scripts/build-windows-engines-from-source.ps1: SHA-256 over
@@ -164,13 +180,6 @@ function(expect_source_tree relative_root digest_pin files_pin)
         message(FATAL_ERROR "Vendored Windows engine source is missing: ${relative_root}")
     endif()
     file(GLOB_RECURSE entries LIST_DIRECTORIES false RELATIVE "${root}" "${root}/*")
-    set(excluded_test_fixtures "core/internal/integration_tests/test.key" "app/internal/http/test.key" "vendor/github.com/subosito/gotenv/.env")
-    if(relative_root STREQUAL "third_party/hysteria")
-        # These names represent exclusions, whether or not a sanitized copy
-        # retains the upstream fixtures. Never open or recreate their contents.
-        list(APPEND entries ${excluded_test_fixtures})
-        list(REMOVE_DUPLICATES entries)
-    endif()
     list(SORT entries COMPARE STRING CASE SENSITIVE ORDER ASCENDING)
     set(manifest_text "")
     set(count 0)
@@ -178,12 +187,7 @@ function(expect_source_tree relative_root digest_pin files_pin)
         if(IS_SYMLINK "${root}/${entry}")
             message(FATAL_ERROR "Vendored source contains a symlink: ${relative_root}/${entry}")
         endif()
-        if(relative_root STREQUAL "third_party/hysteria" AND entry IN_LIST excluded_test_fixtures)
-            string(APPEND manifest_text "${entry}\tEXCLUDED_TEST_FIXTURE\n")
-            math(EXPR count "${count} + 1")
-            continue()
-        endif()
-        if(entry MATCHES "(^|/)([.]env|secrets)(/|$)|[.](key|pem|pfx)$")
+        if(entry MATCHES "(^|/)([.]env[^/]*|secrets)(/|$)|[.](key|pem|pfx)$")
             message(FATAL_ERROR "Source digest refuses secret-like file without reading it: ${entry}")
         endif()
         file(SIZE "${root}/${entry}" entry_bytes)
@@ -201,23 +205,27 @@ endfunction()
 
 file(READ "${DEVOUR_SOURCE_DIR}/scripts/build-windows-engines-from-source.ps1"
     source_builder)
-foreach(engine AMNEZIAWG_WINDOWS HYSTERIA_WINDOWS XRAY_WINDOWS)
+foreach(engine AMNEZIAWG_WINDOWS XRAY_WINDOWS)
     expect_source_tree("${DEVOUR_${engine}_SOURCE_DIRECTORY}"
         DEVOUR_${engine}_SOURCE_TREE_DIGEST DEVOUR_${engine}_SOURCE_TREE_FILES)
-    require_text("${source_builder}" "Windows source builder ${engine}"
-        "${DEVOUR_${engine}_SOURCE_DIRECTORY}"
-        "${DEVOUR_${engine}_SOURCE_TREE_DIGEST}"
-        "SourceTreeFiles = ${DEVOUR_${engine}_SOURCE_TREE_FILES}")
 endforeach()
+# Hysteria's Windows tree is assembled independently. The build hashes its
+# staged inputs with name-only markers for the excluded upstream fixtures.
+set(hysteria_windows_overlay_sha "58209d82e17f9c1f3613763ac7d7aa445882971e0762284b89145d8c2e2bb861")
+expect_material("packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json"
+    6353 hysteria_windows_overlay_sha)
 require_text("${source_builder}" "Windows source builder"
-    RAWG0006 RHY20004 RXRY0004
-    "${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256}"
-    "Bytes = ${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_BYTES}"
-    "${DEVOUR_HYSTERIA_WINDOWS_AMD64_SHA256}"
-    "Bytes = ${DEVOUR_HYSTERIA_WINDOWS_AMD64_BYTES}"
-    "${DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256}"
-    "Bytes = ${DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES}"
-    "${DEVOUR_AMNEZIAWG_WINDOWS_GO_EXECUTABLE_SHA256}"
+    RAWG0007 RHY20005 RXRY0005
+    third_party/amneziawg-windows third_party/hysteria third_party/xray-core
+    "SourceTreeDigest = '858b511680e864778acff2c7df482e35dceb5897a52fbf2f2f670e0ce28cfa29'"
+    "SourceTreeDigest = 'c313c8324a45c0f8fad127a36d656f9b6d1426015e3f27e168e82b8440857918'"
+    "SourceTreeDigest = '2ddfbed4663167d6c3bcf2f1c685017427a395dd798eb8568a09562b79c41c6e'"
+    "SourceTreeFiles = 1020" "SourceTreeFiles = 3404" "SourceTreeFiles = 3907"
+    "Sha256 = '629c074c723f5748c499d74960c7510f961310ebbcda13ad8f29ca160994ca2a'"
+    "Sha256 = '9a3aab3079610e92b58c64ac9a1ab14aad6361ece630bdc423662a22fd4faccb'"
+    "Sha256 = 'da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d'"
+    "Bytes = 5311488" "Bytes = 23343616" "Bytes = 36457984"
+    "${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_EXECUTABLE_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_X64_WINTUN_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_WINTUN_LICENSE_SHA256}"
     "GOPROXY = 'off'" "GOTOOLCHAIN = 'local'" "-mod=vendor"
@@ -263,10 +271,13 @@ endforeach()
 # hash-checked and freshly extracted, the llvm-mingw tree digest is verified,
 # and no unchecked pre-extracted GOROOT can be supplied.
 require_text("${source_builder}" "Windows source builder toolchain"
-    "${DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE}"
-    "$goArchiveBytes = ${DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE_BYTES}"
-    "${DEVOUR_AMNEZIAWG_WINDOWS_GO_SHA256}"
-    "[IO.Compression.ZipFile]::ExtractToDirectory($GoArchive, $toolchainRoot)"
+    "${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE}"
+    "$goArchiveBytes = ${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE_BYTES}"
+    "${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE_SHA256}"
+    "Assert-ExactFile -Path $GoArchive -Bytes $goArchiveBytes"
+    "[IO.Compression.ZipFile]::OpenRead($GoArchive)"
+    "[IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)"
+    "$actualGoExecutableSha256 -cne $goExecutableSha256"
     "${DEVOUR_AMNEZIAWG_WINDOWS_LLVM_MINGW_TREE_DIGEST}"
     "$llvmMingwTreeFiles = ${DEVOUR_AMNEZIAWG_WINDOWS_LLVM_MINGW_TREE_FILES}"
     "Get-SourceTreeDigest -Root $llvmRootPath")
@@ -274,11 +285,11 @@ string(FIND "${source_builder}" "$GoRoot" unchecked_go_root)
 if(NOT unchecked_go_root EQUAL -1)
     message(FATAL_ERROR "Windows source builder must not accept an unchecked GOROOT")
 endif()
-if(EXISTS "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE}")
-    file(SIZE "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE}" go_archive_bytes)
-    file(SHA256 "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE}" go_archive_sha)
-    if(NOT go_archive_bytes EQUAL DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE_BYTES OR
-       NOT go_archive_sha STREQUAL DEVOUR_AMNEZIAWG_WINDOWS_GO_SHA256)
+if(EXISTS "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE}")
+    file(SIZE "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE}" go_archive_bytes)
+    file(SHA256 "${DEVOUR_SOURCE_DIR}/out/toolchains/${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE}" go_archive_sha)
+    if(NOT go_archive_bytes EQUAL DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE_BYTES OR
+       NOT go_archive_sha STREQUAL DEVOUR_WINDOWS_ENGINE_RELEASE_GO_ARCHIVE_SHA256)
         message(FATAL_ERROR "Local Go archive does not match the pinned release")
     endif()
 endif()

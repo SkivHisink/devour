@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$goImageSha256 = '116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36'
+$goImageSha256 = 'dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62'
 $goImage = "golang@sha256:$goImageSha256"
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $sourceRoot = Join-Path $repositoryRoot 'transport/client-api-udp'
@@ -192,7 +192,7 @@ $manifest = [ordered]@{
     helperBytes = (Get-Item -LiteralPath $executable).Length
     helperSha256 = $helperSha256
     platform = 'windows'; architecture = 'amd64'; goAmd64 = 'v1'; cgo = $false
-    goVersion = 'go1.26.6'; goImage = $goImage; goImageSha256 = $goImageSha256
+    goVersion = 'go1.26.11'; goImage = $goImage; goImageSha256 = $goImageSha256
     buildFlags = '-mod=readonly -trimpath -buildvcs=false -ldflags=-s -w -buildid='
     sourceArchive = 'client-api-udp-source.tar.gz'
     sourceArchiveSha256 = Get-Sha256 (Join-Path $materials 'client-api-udp-source.tar.gz')

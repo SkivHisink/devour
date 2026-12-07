@@ -58,7 +58,7 @@ or `Finished` checks. A full QUIC `Dial` (not `DialEarly`) must finish before
 application data can be sent. TLS session caching, resumption and 0-RTT are not
 used. The mode-specific post-handshake check requires the exact pin verification
 and completed authenticated handshake; it never fabricates `VerifiedChains`.
-See [Go tls.Config](https://pkg.go.dev/crypto/tls@go1.26.6#Config) and
+See [Go tls.Config](https://pkg.go.dev/crypto/tls@go1.26.11#Config) and
 [RFC 8446 section 4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3).
 
 Exact-leaf trust does **not** claim issuer-chain or revocation verification.

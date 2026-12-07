@@ -162,21 +162,14 @@ if(fetch_source MATCHES "build-hysteria-engine")
         "Windows Hysteria2 entry point must not use the Docker builder")
 endif()
 
-# Windows RHY20004 is built offline from the vendored source tree.
-# Compare with the canonical revision pin rather than duplicating an old digest.
-string(REGEX MATCH
-    "set\\(DEVOUR_HYSTERIA_WINDOWS_SOURCE_TREE_DIGEST[ \t\r\n]+\"([a-f0-9]+)\""
-    canonical_hy2_digest "${pins_source}")
-if(NOT canonical_hy2_digest)
-    message(FATAL_ERROR "Canonical Windows Hy2 source digest is missing")
-endif()
-set(contract_hy2_digest "${CMAKE_MATCH_1}")
+# Windows RHY20005 is built offline from the staged Windows source tree.
 foreach(required_windows_builder IN ITEMS
-        RHY20004
-        "${contract_hy2_digest}"
+        RHY20005
+        c313c8324a45c0f8fad127a36d656f9b6d1426015e3f27e168e82b8440857918
         third_party/hysteria
-        "'github[.]com/klauspost/compress' = 'v1[.]18[.]7'"
-        "'golang[.]org/x/crypto' = 'v0[.]56[.]0'"
+        "'github[.]com/klauspost/compress' = 'v1[.]20[.]2'"
+        "'github[.]com/pion/dtls/v3' = 'v3[.]1[.]14'"
+        "'golang[.]org/x/crypto' = 'v0[.]58[.]0'"
         "-mod=vendor"
         "GOPROXY = 'off'"
         goOpenPgpLinked

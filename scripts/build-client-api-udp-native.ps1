@@ -15,11 +15,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$goVersion = 'go1.26.6'
-$goArchiveName = 'go1.26.6.windows-amd64.zip'
-$goArchiveBytes = 74954710
-$goArchiveSha256 = '5b6c5b556525810463b5c897b50dc7a82d6a3dc0bfaf55d990a7e9f31d6b2318'
-$goExecutableSha256 = '5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103'
+$goVersion = 'go1.26.11'
+$goArchiveName = "$goVersion.windows-amd64.zip"
+$goArchiveBytes = 75074581
+$goArchiveSha256 = '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
+$goExecutableSha256 = 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af'
 $sourceDateEpoch = '1786233600'
 $repositoryRoot = if ($RepositoryRoot) {
     [IO.Path]::GetFullPath($RepositoryRoot)
@@ -30,7 +30,7 @@ $sourceRoot = Join-Path $repositoryRoot 'transport\client-api-udp'
 $vendorRoot = Join-Path $sourceRoot 'vendor'
 $diagTempRoot = Join-Path $repositoryRoot 'out\diag\tmp'
 if (-not $GoArchive) {
-    $GoArchive = Join-Path $repositoryRoot 'out\toolchains\go1.26.6.windows-amd64.zip'
+    $GoArchive = Join-Path (Join-Path $repositoryRoot 'out\toolchains') $goArchiveName
 }
 
 function Assert-NoReparseAncestor {
@@ -308,7 +308,7 @@ function Copy-LicenseFiles {
         'These are the license/notice texts distributed with the exact linked dependency modules.',
         'The source snapshot, vendor manifest, go.mod and go.sum identify the reviewed first-party source and dependency pins.',
         '',
-        'Go go1.26.6 standard library and runtime: licenses/go/LICENSE'
+        "Go $goVersion standard library and runtime: licenses/go/LICENSE"
     )
     foreach ($module in $Modules) {
         if ($module.Path -eq 'devour/client-api-udp') { continue }

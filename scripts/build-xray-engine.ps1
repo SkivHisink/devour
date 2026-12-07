@@ -14,7 +14,7 @@ Set-StrictMode -Version Latest
 if ($Platform -eq 'windows') {
     # RXRY0002 (Docker build plus the upstream Xray-windows-64.zip carrying a
     # prebuilt xray.exe) is superseded.
-    throw 'Windows Xray is built offline from third_party/xray-core as RXRY0004: run scripts/build-windows-engines-from-source.ps1 -Engine xray. This script builds Linux (RXRL0002) only.'
+    throw 'Windows Xray is built offline as RXRY0005. Prepare inputs with scripts/prepare-windows-engine-security-deps.py and run scripts/build-windows-engines-from-source.ps1 -Engine xray. This script builds Linux (RXRL0002) only.'
 }
 
 $version = '26.3.27'

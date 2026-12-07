@@ -1,21 +1,21 @@
 <#
 .SYNOPSIS
 Builds the Windows AmneziaWG, Hysteria2 and Xray engines from the sources
-vendored under third_party/.
+prepared by prepare-windows-engine-security-deps.py.
 
 .DESCRIPTION
-Produces the RAWG0006 (tunnel.dll), RHY20004 (hysteria.exe) and RXRY0004
+Produces the RAWG0007 (tunnel.dll), RHY20005 (hysteria.exe) and RXRY0005
 (xray.exe) bundles without network access, Docker or upstream prebuilt
 engine executables. For every selected engine the script, stopping at the
 first failure:
 
-  1. verifies the pinned official go1.26.6.windows-amd64.zip archive and
+  1. verifies the pinned official go1.26.11.windows-amd64.zip archive and
      extracts it afresh into a private work directory (compiler, linker,
      assembler, cgo and GOROOT sources all come from that archive); for
      AmneziaWG also verifies the pinned llvm-mingw tree digest and the
      signed Wintun files;
-  2. verifies the exact source tree digest, file count, reviewed module files
-     and license of third_party/<engine>;
+  2. verifies the exact digest, file count, reviewed module files and license
+     of the prepared source tree;
   3. builds twice with -mod=vendor, GOPROXY=off, GOTOOLCHAIN=local and
      separate empty build caches, and requires byte-identical results;
   4. requires the pinned output size/SHA-256;
@@ -27,18 +27,18 @@ first failure:
 Source tree digest (also used for the llvm-mingw tree): SHA-256 over the UTF-8
 text formed by, for every regular file under the tree sorted by ordinal
 relative path with forward slashes, the line "<relpath>`t<bytes>`t<sha256hex>`n".
-Reparse points and non-printable-ASCII paths are refused. The Windows Hy2
-build-input scope explicitly replaces three upstream secret-like test fixtures
-with name-only EXCLUDED_TEST_FIXTURE markers; their contents are never opened.
+Reparse points and non-printable-ASCII paths are refused. The Windows Hysteria
+input digest uses name-only markers for the protected upstream fixtures that
+the preparation step omits from the source stage.
 
 The only prebuilt runtime binary placed in a bundle is the official
 Authenticode-signed Wintun 0.14.1 driver library and its license.
 
--OwnerSingleBuild is an explicit AWG/Hy2 exception for an owner
-CPU limit: exactly one stripped build reusing the selected Go build cache,
-without the second build or an unstripped twin. Its manifest never claims
-reproducibility or the unexecuted symbol audit. The default release path above
-continues to require both clean-cache builds and the symbol-audit twin.
+.PARAMETER OwnerSingleBuild
+Builds one stripped AWG or Hysteria2 binary for local diagnostics using the
+selected Go build cache. Its receipt records the skipped reproducibility and
+symbol audits. Release packaging and provisioning reject this diagnostic
+receipt. Run without this switch to produce an admissible release bundle.
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +51,9 @@ param(
     # The pinned official Go archive. It is hash-checked and freshly extracted
     # into this run's private work directory; no pre-extracted GOROOT is used.
     [string] $GoArchive,
+
+    # Read-only source trees produced by prepare-windows-engine-security-deps.py.
+    [string] $PreparedSourceRoot,
 
     [string] $LlvmMingwRoot,
 
@@ -65,9 +68,8 @@ param(
     # Required in owner mode; an existing cache is reused, never cleaned.
     [string] $OwnerBuildCacheDirectory,
 
-    # Explicit bootstrap for the first build of the newly pinned source.
-    # Record its observed output digest, then pin that digest before accepting
-    # the bundle. Subsequent invocations omit this switch and enforce the pin.
+    # Record a candidate output digest during an owner diagnostic build. A
+    # subsequent full reproducible build must enforce the reviewed output pin.
     [switch] $OwnerRecordNewOutputPin,
 
     # A dependency-free named-file test; never loads the native DLL or changes
@@ -88,6 +90,7 @@ if ($OwnerSingleBuild) {
         throw '-OwnerSingleBuild requires a single -Engine amneziawg/hysteria and an existing -OwnerBuildCacheDirectory.'
     }
     if ($OwnerRunRouteChoiceTest -and $Engine -cne 'amneziawg') { throw '-OwnerRunRouteChoiceTest is AWG-only.' }
+    Write-Warning 'Owner single-build output is for local diagnostics. Release packaging and provisioning reject its receipt.'
 }
 elseif ($OwnerBuildCacheDirectory -or $OwnerRecordNewOutputPin -or $OwnerRunRouteChoiceTest) {
     throw 'Owner build parameters require -OwnerSingleBuild.'
@@ -102,7 +105,10 @@ if ($RecordNewXrayOutputPin -and ($Engine -cne 'xray' -or $OwnerSingleBuild)) {
 
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $GoArchive) {
-    $GoArchive = Join-Path $repositoryRoot 'out\toolchains\go1.26.6.windows-amd64.zip'
+    $GoArchive = Join-Path $repositoryRoot 'out\toolchains\go1.26.11.windows-amd64.zip'
+}
+if (-not $PreparedSourceRoot) {
+    $PreparedSourceRoot = Join-Path $repositoryRoot 'out\windows-engine-security\source'
 }
 if (-not $LlvmMingwRoot) {
     $LlvmMingwRoot = Join-Path $repositoryRoot `
@@ -113,14 +119,14 @@ if (-not $WintunDirectory) {
         'out\deps\amneziawg-windows-src\.deps\wintun'
 }
 
-$goVersion = 'go1.26.6'
+$goVersion = 'go1.26.11'
 $goExecutableSha256 =
-    '5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103'
+    'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af'
 # DEVOUR_AMNEZIAWG_WINDOWS_GO_ARCHIVE/_SHA256 (official go.dev release).
-$goArchiveName = 'go1.26.6.windows-amd64.zip'
-$goArchiveBytes = 74954710
+$goArchiveName = 'go1.26.11.windows-amd64.zip'
+$goArchiveBytes = 75074581
 $goArchiveSha256 =
-    '5b6c5b556525810463b5c897b50dc7a82d6a3dc0bfaf55d990a7e9f31d6b2318'
+    '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
 # The pinned llvm-mingw-20201020-msvcrt-x86_64.zip archive
 # (DEVOUR_AMNEZIAWG_WINDOWS_LLVM_MINGW_SHA256) is not available locally; the
 # extracted tree is pinned instead with the same digest as the source trees.
@@ -129,7 +135,11 @@ $llvmMingwTreeDigest =
 $llvmMingwTreeFiles = 5171
 $buildSignature =
     'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD'
-$acceptance = 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED'
+$acceptance = if ($OwnerSingleBuild) {
+    'LOCAL_DIAGNOSTIC_ONLY_NOT_PACKAGE_ADMISSIBLE'
+} else {
+    'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED'
+}
 
 $wintunVersion = '0.14.1'
 $wintunBytes = 427552
@@ -140,18 +150,19 @@ $wintunLicenseBytes = 5431
 $wintunLicenseSha256 =
     '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2'
 
-# RAWG0006: amnezia-vpn/amneziawg-windows v3.0.2 git archive with go.mod/go.sum
-# replaced by packaging/amneziawg-windows-v3-security and `go mod vendor`, plus
-# the Devour fix of the root (embeddable) package: defaultroutemonitor.go and
+# RAWG0007: amnezia-vpn/amneziawg-windows v3.0.2 source with staged dependencies.
+# The prepared source includes the pinned go.mod/go.sum and vendored Go
+# dependency overlay plus the Devour fix of the root (embeddable) package:
+# defaultroutemonitor.go and
 # its use in interfacewatcher.go (sockets bound to the default-route interface,
 # as tunnel/ does) and the interface DNS in addressconfig.go. The neutral
 # agent-managed V2 helper binds only the routed underlay selected by the agent.
 $amneziaWgPin = @{
-    Contract = 'RAWG0006'
+    Contract = 'RAWG0007'
     Directory = 'amneziawg'
     SourceDirectory = 'third_party/amneziawg-windows'
-    SourceTreeDigest = 'eec7feb45b19d0722f0aa24f0500921b292b8e2fc53655fd803679a77b730d3f'
-    SourceTreeFiles = 951
+    SourceTreeDigest = '858b511680e864778acff2c7df482e35dceb5897a52fbf2f2f670e0ce28cfa29'
+    SourceTreeFiles = 1020
     SourcePatchRecord = 'packaging/amneziawg-windows-v3-standby/physical-underlay-only.patch'
     SourcePatchRecordBytes = 7687
     SourcePatchRecordSha256 = 'ec7908c8c10a87ed7447f9c95b65564d42f91a61e5b7c25ecc7f333927dd1e2a'
@@ -161,49 +172,54 @@ $amneziaWgPin = @{
     Commit = '575626d8f8aa5b64114cf378a08e54bf852d909b'
     Tree = '9e5013072c6b16267f465202e5bb6c4eb3f9b24c'
     Output = 'tunnel.dll'
-    Bytes = 5309952
-    Sha256 = 'c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185'
+    Bytes = 5311488
+    Sha256 = '629c074c723f5748c499d74960c7510f961310ebbcda13ad8f29ca160994ca2a'
     # go.mod/go.sum in the vendored tree must be the reviewed overlay bytes.
     ModuleFiles = [ordered]@{
-        'go.mod' = @(327, 'd333001f2f6fce3fddcbcfe8f1fdd7746ff8da818bc848bbfc8ac2c806b53284')
-        'go.sum' = @(1720, '4058419c3f5c8a71eb7ffa796aaccf45f80f70feaf9998a67b7642560bb3abc9')
+        'go.mod' = @(327, '81f9a155663d1bdbe5f9fc544ddf6ab3a32bcea49b5e555198a58da9510fa909')
+        'go.sum' = @(2340, '31dba04af549b2b3984ae3cf145e4825bfb1346f944112bb15bad458f8e5e6b0')
     }
     Dependencies = [ordered]@{
-        'golang.org/x/crypto' = 'v0.56.0'
-        'golang.org/x/sys' = 'v0.47.0'
-        'golang.org/x/text' = 'v0.41.0'
+        'golang.org/x/crypto' = 'v0.58.0'
+        'golang.org/x/net' = 'v0.62.0'
+        'golang.org/x/sys' = 'v0.49.0'
+        'golang.org/x/text' = 'v0.43.0'
     }
 }
 
-# RHY20004: apernet/hysteria app/v2.12.1 pinned tarball with the reviewed
-# compress-v1.18.7-crypto-v0.56.0.patch applied and `go work vendor`.
+# RHY20005: apernet/hysteria app/v2.12.1 with the Windows dependency overlay.
 $hysteriaPin = @{
-    Contract = 'RHY20004'
+    Contract = 'RHY20005'
     Directory = 'hysteria2'
     SourceDirectory = 'third_party/hysteria'
-    SourceTreeDigest = '8d800af21f22d4b54827f43d20f4672e06b18a52b859a378d5b6f624b6ed4c24'
-    SourceTreeFiles = 3292
+    SourceTreeDigest = 'c313c8324a45c0f8fad127a36d656f9b6d1426015e3f27e168e82b8440857918'
+    SourceTreeFiles = 3404
     # These public upstream test fixtures are never read, compiled or packaged.
     # The build-input digest uses a name-only marker for each, rather than
     # claiming to verify secret-like file contents forbidden in this workspace.
     SourceTreeDigestScope = 'BUILD_INPUTS_EXCLUDING_SECRET_TEST_FIXTURES_V1'
     SourceTreeExcludedFiles = @('core/internal/integration_tests/test.key',
-        'app/internal/http/test.key', 'vendor/github.com/subosito/gotenv/.env')
+        'app/internal/http/test.key', 'vendor/github.com/subosito/gotenv/.env',
+        'vendor/github.com/subosito/gotenv/.env.invalid',
+        'vendor/github.com/go-viper/mapstructure/v2/.envrc',
+        'vendor/github.com/libdns/porkbun/.env_template',
+        'vendor/github.com/sagikazarmark/locafero/.envrc',
+        'vendor/github.com/spf13/viper/.envrc')
     Version = '2.12.1'
     Tag = 'app/v2.12.1'
     Repository = 'https://github.com/apernet/hysteria.git'
     Commit = '14e9fff1d972ab0187ac7fcf75b9514dc8664065'
     Tree = '39ad00e06933ebcc3077e825cc0ac969875a03cd'
     Output = 'hysteria.exe'
-    Bytes = 23809536
-    Sha256 = '628481e52efc862a748272966d42744bd6c14acf64c286f5009d197451914bb2'
+    Bytes = 23343616
+    Sha256 = '9a3aab3079610e92b58c64ac9a1ab14aad6361ece630bdc423662a22fd4faccb'
     ModuleFiles = [ordered]@{
-        'app/go.mod' = @(4231, '4167062b3d1c73aca7e69251e9a73ee8bc811de4c8f1ed659c5e467eab3af0dc')
-        'app/go.sum' = @(23102, '52772a38058ba5b0a9da802b19493d25808fb2d5c4d74431fb397968a74a611f')
-        'core/go.mod' = @(921, 'a549dc906715c5f4e56bd8fb98740b236b5ebccd5ae5a93ba701319219f40c40')
-        'core/go.sum' = @(4479, '5154a5084b4c987d30a5e4528727d0e86cdfa782379cac273bb72881c1cde511')
-        'extras/go.mod' = @(1925, 'bb815379eddd943d39089c1ab425d0f85542caecd486ae7d971569cf8386f85d')
-        'extras/go.sum' = @(12316, '01dd277c22d9925944b7c3199733231528d294c37435501bdc84e9757ddccb2e')
+        'app/go.mod' = @(4269, 'd5aada2d1121f91e854aeabbe3b155e5a8e8d947e1429454d55b2af252cf131a')
+        'app/go.sum' = @(24905, '64361176ce00cbafac0ad1528d000a8a03d75124509d59a231e1c17ae5e6145c')
+        'core/go.mod' = @(921, 'a98be475f722014aa32525b1b879a8420e63760410f40ba905a394dc5b6eba08')
+        'core/go.sum' = @(5630, '25c146409d730e8103a3ad43a85fd38c19b97e89c75a585425a83fac18d70970')
+        'extras/go.mod' = @(1926, '7fe6e1121ce2ea43db6181a60130b2601bfe09cc818fcd83a0ca3ce72ad80b36')
+        'extras/go.sum' = @(13634, 'f29c984d357532aa7cc1626df2d1413e2716b8ac5e5baa5cd02d2ad5a0154b06')
         'go.work' = @(44, '2451048e14e479be34575510fafafb2560dbeb2b735e5b7dcbec01876d569850')
         # The reviewed overlay leaves go.work.sum at the exact upstream bytes.
         'go.work.sum' = @(42736, 'e3caf68a97eaf6477b31b8d90dbe7ecf64e9b742c08aadb0ff3062f762198f44')
@@ -225,37 +241,40 @@ $hysteriaPin = @{
     LicenseBytes = 1052
     LicenseSha256 = 'b279cfdac4db4b077f0660b5d8156d50a8bc7bd410036dc356499af43c4e84f5'
     # The applied overlay stays in the repository as the review record.
-    OverlayRecord = 'packaging/hysteria-v2.12.1-security/compress-v1.18.7-crypto-v0.56.0.patch'
-    OverlayRecordBytes = 15274
-    OverlayRecordSha256 = 'fac18dc1ef7dfc6b51577125761b1e5626178541be3e1414c1f14ed0c8dfb767'
+    OverlayRecord = 'packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json'
+    OverlayRecordBytes = 6353
+    OverlayRecordSha256 = '58209d82e17f9c1f3613763ac7d7aa445882971e0762284b89145d8c2e2bb861'
     BuildDate = '2026-08-09T01:58:23Z'
     QuicGoVersion = 'v0.61.1-0.20260806010916-184d081eef3e'
     Dependencies = [ordered]@{
-        'github.com/klauspost/compress' = 'v1.18.7'
-        'golang.org/x/crypto' = 'v0.56.0'
-        'golang.org/x/text' = 'v0.41.0'
+        'github.com/andybalholm/brotli' = 'v1.2.7'
+        'github.com/klauspost/compress' = 'v1.20.2'
+        'github.com/pion/dtls/v3' = 'v3.1.14'
+        'golang.org/x/crypto' = 'v0.58.0'
+        'golang.org/x/net' = 'v0.62.0'
+        'golang.org/x/text' = 'v0.43.0'
     }
 }
 
-# RXRY0004: XTLS/Xray-core v26.3.27 pinned tarball with go.mod/go.sum replaced
+# RXRY0005: XTLS/Xray-core v26.3.27 source with staged dependencies.
 # by packaging/xray-v26.3.27-security/windows and `go mod vendor`.
 $xrayPin = @{
-    Contract = 'RXRY0004'
+    Contract = 'RXRY0005'
     Directory = 'xray'
     SourceDirectory = 'third_party/xray-core'
-    SourceTreeDigest = 'bbc00a2a7e2158d3492cfd8abdd9e4a0b04dad81f264a75aa0b19471fbb314a3'
-    SourceTreeFiles = 3815
+    SourceTreeDigest = '2ddfbed4663167d6c3bcf2f1c685017427a395dd798eb8568a09562b79c41c6e'
+    SourceTreeFiles = 3907
     Version = '26.3.27'
     Tag = 'v26.3.27'
     Repository = 'https://github.com/XTLS/Xray-core.git'
     Commit = 'd2758a023cd7f4174a5a5fa4ff66e487d4342ba0'
     Tree = 'dbcb1d31713edfcf5860cf35feee0632e9117893'
     Output = 'xray.exe'
-    Bytes = 36254720
-    Sha256 = '008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35'
+    Bytes = 36457984
+    Sha256 = 'da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d'
     ModuleFiles = [ordered]@{
-        'go.mod' = @(2073, '1539aee97266902f76407439a8e5ba04bd9a012f4e96bfe3f180606b53f75ef3')
-        'go.sum' = @(14362, '4342f460b89baf4148e183025dc08282b4f9b0865b434a30aff697787a54e04c')
+        'go.mod' = @(2073, 'b091968ac9d4524dbc2277badd7f4980f6903cf5ce315adeca914b2417c9ac3d')
+        'go.sum' = @(15338, 'd979f5c2aaa2cade5db24305a02e23d2ee3242887a7dec541003942e57762d95')
     }
     UpstreamGoModSha256 = '59b6bcc54671552945b07780021177a137a1e85d4c32b374e9a49a68ae018749'
     UpstreamGoSumSha256 = '73b6160af7e1cc8769d5a5911fb931e8f0659e967314e2748c83fe315c922d14'
@@ -266,11 +285,13 @@ $xrayPin = @{
     LicenseSha256 = '1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5'
     Dependencies = [ordered]@{
         'google.golang.org/grpc' = 'v1.83.2'
-        'golang.org/x/crypto' = 'v0.56.0'
-        'golang.org/x/net' = 'v0.58.0'
-        'golang.org/x/sys' = 'v0.47.0'
+        'github.com/andybalholm/brotli' = 'v1.2.7'
+        'github.com/klauspost/compress' = 'v1.20.2'
+        'golang.org/x/crypto' = 'v0.58.0'
+        'golang.org/x/net' = 'v0.62.0'
+        'golang.org/x/sys' = 'v0.49.0'
         'github.com/amnezia-vpn/amneziawg-go/v3' = 'v3.0.1'
-        'golang.org/x/text' = 'v0.41.0'
+        'golang.org/x/text' = 'v0.43.0'
     }
 }
 
@@ -355,7 +376,7 @@ function Get-SourceTreeDigest {
                 if ($ExcludedTestFixtures -ccontains $relative) {
                     continue
                 }
-                if ($relative -match '(^|/)(\.env|secrets)(/|$)' -or
+                if ($relative -match '(^|/)(\.env[^/]*|secrets)(/|$)' -or
                     $relative -match '\.(key|pem|pfx)$') {
                     throw "Source digest refuses a secret-like file: $relative"
                 }
@@ -900,7 +921,7 @@ function Publish-Bundle {
     $manifestPath = Join-Path $destination $ManifestName
     [IO.File]::WriteAllText(
         $manifestPath,
-        ($Manifest | ConvertTo-Json -Depth 4) + "`n",
+        ($Manifest | ConvertTo-Json -Depth 4 -Compress),
         [Text.UTF8Encoding]::new($false))
     $actualNames = @(Get-ChildItem -LiteralPath $destination -Force |
         Where-Object { $ownWorkNames -cnotcontains $_.Name } |
@@ -935,7 +956,12 @@ function New-CommonManifest {
         sourceTreeFiles = $Pin.SourceTreeFiles
         goVersion = $goVersion
         goExecutableSha256 = $goExecutableSha256
+        goArchive = $goArchiveName
+        goArchiveBytes = $goArchiveBytes
+        goArchiveSha256 = $goArchiveSha256
         goOpenPgpLinked = $Build.GoOpenPgpLinked
+        reproducibilityVerified = -not $OwnerSingleBuild
+        buildCount = if ($OwnerSingleBuild) { 1 } else { 2 }
     }
     return $manifest
 }
@@ -943,7 +969,7 @@ function New-CommonManifest {
 function Build-AmneziaWireGuard {
     $pin = $amneziaWgPin
     $source = Resolve-ExistingDirectory `
-        -Path (Join-Path $repositoryRoot $pin.SourceDirectory) `
+        -Path (Join-Path $preparedSourcePath 'amneziawg-windows') `
         -Label 'AmneziaWG source directory'
     Write-Host "$($pin.Contract) AmneziaWG $($pin.Tag) from $($pin.SourceDirectory)"
     Assert-SourceTree -Pin $pin -Root $source -Stage 'before build'
@@ -977,7 +1003,7 @@ function Build-AmneziaWireGuard {
                 -Environment $testEnvironment -Arguments @('test', '-p=1',
                     '-mod=vendor', '-v', 'defaultroutechoice.go',
                     'defaultroutechoice_test.go') `
-                -FailureMessage 'RAWG0006 pure-Go route-choice test failed'
+                -FailureMessage "$($pin.Contract) pure-Go route-choice test failed"
             Write-Host ($testOutput -join [Environment]::NewLine)
         }
         # The DLL export table embeds the output file name: always tunnel.dll.
@@ -1025,8 +1051,11 @@ function Build-AmneziaWireGuard {
         $manifest.dependencyGoSumBytes = $pin.ModuleFiles['go.sum'][0]
         $manifest.dependencyGoSumSha256 = $pin.ModuleFiles['go.sum'][1]
         $manifest.dependencyCryptoVersion = $pin.Dependencies['golang.org/x/crypto']
+        $manifest.dependencyNetVersion = $pin.Dependencies['golang.org/x/net']
         $manifest.dependencySysVersion = $pin.Dependencies['golang.org/x/sys']
         $manifest.dependencyTextVersion = $pin.Dependencies['golang.org/x/text']
+        $manifest.llvmMingwTreeDigest = $llvmMingwTreeDigest
+        $manifest.llvmMingwTreeFiles = $llvmMingwTreeFiles
         $manifest.buildFlags =
             'CGO_ENABLED=1 GOTOOLCHAIN=local GOPROXY=off -mod=vendor -buildmode=c-shared -trimpath -buildvcs=false -ldflags=-w_-s_-buildid='
         $manifest.signature = $buildSignature
@@ -1081,7 +1110,7 @@ function Build-AmneziaWireGuard {
 function Build-Hysteria2 {
     $pin = $hysteriaPin
     $source = Resolve-ExistingDirectory `
-        -Path (Join-Path $repositoryRoot $pin.SourceDirectory) `
+        -Path (Join-Path $preparedSourcePath 'hysteria') `
         -Label 'Hysteria2 source directory'
     Write-Host "$($pin.Contract) Hysteria2 $($pin.Tag) from $($pin.SourceDirectory)"
     Assert-SourceTree -Pin $pin -Root $source -Stage 'before build'
@@ -1142,9 +1171,13 @@ function Build-Hysteria2 {
         $manifest.sourceTreeExcludedFiles = $pin.SourceTreeExcludedFiles
         $manifest.dependencyCompressVersion =
             $pin.Dependencies['github.com/klauspost/compress']
+        $manifest.dependencyBrotliVersion = $pin.Dependencies['github.com/andybalholm/brotli']
+        $manifest.dependencyDtlsVersion = $pin.Dependencies['github.com/pion/dtls/v3']
         $manifest.dependencyCryptoVersion = $pin.Dependencies['golang.org/x/crypto']
+        $manifest.dependencyNetVersion = $pin.Dependencies['golang.org/x/net']
         $manifest.dependencyTextVersion = $pin.Dependencies['golang.org/x/text']
         $manifest.dependencyOverlayRecord = $pin.OverlayRecord
+        $manifest.dependencyOverlayRecordBytes = $pin.OverlayRecordBytes
         $manifest.dependencyOverlayRecordSha256 = $pin.OverlayRecordSha256
         $manifest.buildFlags =
             'CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off -mod=vendor -trimpath -buildvcs=false -ldflags=PINNED_METADATA_-s_-w_-buildid='
@@ -1202,7 +1235,7 @@ function Build-Hysteria2 {
 function Build-Xray {
     $pin = $xrayPin
     $source = Resolve-ExistingDirectory `
-        -Path (Join-Path $repositoryRoot $pin.SourceDirectory) `
+        -Path (Join-Path $preparedSourcePath 'xray-core') `
         -Label 'Xray source directory'
     Write-Host "$($pin.Contract) Xray $($pin.Tag) from $($pin.SourceDirectory)"
     Assert-SourceTree -Pin $pin -Root $source -Stage 'before build'
@@ -1256,6 +1289,8 @@ function Build-Xray {
         $manifest.goSumBytes = $pin.ModuleFiles['go.sum'][0]
         $manifest.goSumSha256 = $pin.ModuleFiles['go.sum'][1]
         $manifest.dependencyGrpcVersion = $pin.Dependencies['google.golang.org/grpc']
+        $manifest.dependencyBrotliVersion = $pin.Dependencies['github.com/andybalholm/brotli']
+        $manifest.dependencyCompressVersion = $pin.Dependencies['github.com/klauspost/compress']
         $manifest.dependencyCryptoVersion = $pin.Dependencies['golang.org/x/crypto']
         $manifest.dependencyNetVersion = $pin.Dependencies['golang.org/x/net']
         $manifest.dependencyTextVersion = $pin.Dependencies['golang.org/x/text']
@@ -1349,6 +1384,8 @@ $selectedEngines = if ($Engine -eq 'all') {
 else {
     @($Engine)
 }
+$preparedSourcePath = Resolve-ExistingDirectory -Path $PreparedSourceRoot `
+    -Label 'Pinned Windows source stages from prepare-windows-engine-security-deps.py'
 # The compiler (compile/link/asm/cgo) and GOROOT sources are trusted only as
 # the exact pinned archive, freshly extracted for this run.
 if ([IO.Path]::GetFileName($GoArchive) -cne $goArchiveName) {
@@ -1380,12 +1417,22 @@ try {
                 $name.Contains(':')) {
                 throw "Go archive contains an unexpected entry: $name"
             }
+            if ($name -match '(^|/)(\.env[^/]*|secrets)(/|$)|\.(key|pem|pfx)$') {
+                continue
+            }
+            $destination = Join-Path $toolchainRoot $name
+            if ($name.EndsWith('/')) {
+                [IO.Directory]::CreateDirectory($destination) | Out-Null
+            }
+            else {
+                [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+            }
         }
     }
     finally {
         $goZip.Dispose()
     }
-    [IO.Compression.ZipFile]::ExtractToDirectory($GoArchive, $toolchainRoot)
     $goRootPath = Join-Path $toolchainRoot 'go'
     $goExecutable = Join-Path $goRootPath 'bin\go.exe'
     $actualGoExecutableSha256 = Get-Sha256Hex -Path $goExecutable

@@ -87,8 +87,11 @@ function(devour_configure_client_api_udp_transport)
     get_filename_component(helper_name "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}" NAME)
     if(NOT is_absolute OR
        DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE MATCHES "^[Ww]:|^[/\\\\][/\\\\]" OR
-       NOT helper_name STREQUAL "devour-client-api-udp.exe" OR
-       NOT EXISTS "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}" OR
+       NOT helper_name STREQUAL "devour-client-api-udp.exe")
+        message(FATAL_ERROR "HTTP/3 Client API helper must be an existing regular local Windows executable")
+    endif()
+    # CMake does not short-circuit OR. Reject remote paths before probing the filesystem.
+    if(NOT EXISTS "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}" OR
        IS_DIRECTORY "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}" OR
        IS_SYMLINK "${DEVOUR_CLIENT_API_UDP_HELPER_EXECUTABLE}")
         message(FATAL_ERROR "HTTP/3 Client API helper must be an existing regular local Windows executable")

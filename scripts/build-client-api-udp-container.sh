@@ -5,7 +5,7 @@ export LC_ALL=C
 export TZ=UTC
 umask 022
 
-if [ "$(go version)" != 'go version go1.26.6 linux/amd64' ]; then
+if [ "$(go version)" != 'go version go1.26.11 linux/amd64' ]; then
     echo 'Unexpected Go toolchain; refusing helper build.' >&2
     exit 1
 fi
@@ -41,7 +41,7 @@ case "${1:-}" in
             printf '%s\n' 'Devour Client API UDP helper — third-party notices' \
                 'These are the license/notice texts distributed with the exact linked dependency modules.' \
                 'The source snapshot and go.mod/go.sum identify the reviewed first-party source and dependency pins.' \
-                '' 'Go go1.26.6 standard library and runtime: licenses/go/LICENSE'
+                '' 'Go go1.26.11 standard library and runtime: licenses/go/LICENSE'
         } > /materials/THIRD_PARTY_NOTICES.txt
         while IFS='|' read -r module version directory; do
             [ "$module" != 'devour/client-api-udp' ] || continue
