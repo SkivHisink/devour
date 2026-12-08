@@ -3,6 +3,7 @@
 #include "app/ModManager.h"
 
 #include <QCryptographicHash>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,9 +26,21 @@ const QJsonObject Manifest{{"schema", 1}, {"name", "Fixture"}, {"version", "1.0.
 
 QJsonObject mcpManifest()
 {
-    QFile file(QStringLiteral(DEVOUR_MCP_MOD_MANIFEST));
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    return QJsonDocument::fromJson(file.readAll()).object();
+    return {{"schema", 1}, {"name", "MCP fixture"}, {"version", "1.0.0"}, {"provides", "mcp"},
+        {"tools", QJsonObject{{"status", "status"}, {"catalog", "catalog"},
+            {"exit_check", "exit_check"}, {"open_catalog", "open_catalog"}}}};
+}
+
+QJsonObject externalManifest(const QByteArray& payload, const QString& version = QStringLiteral("1.0.0"))
+{
+    const auto sha = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
+    const QJsonObject asset{{"tag", QStringLiteral("v") + version}, {"asset", "fixture.exe"},
+        {"sha256", QString::fromLatin1(sha)}};
+    QJsonObject platforms;
+    for (const auto* platform : {"windows-x64", "windows-arm64", "linux-x64", "linux-arm64",
+             "macos-x64", "macos-arm64"})
+        platforms.insert(QString::fromLatin1(platform), asset);
+    return {{"schema", 3}, {"name", "External fixture"}, {"version", version}, {"companion", platforms}};
 }
 
 QString toolNamed(const QJsonArray& tools, const QString& suffix)
@@ -77,11 +90,14 @@ public:
     QUrl calledUrl;
     bool corrupt{false};
     QJsonObject manifest{Manifest};
+    QByteArray payload;
 
 protected:
     QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
     {
         calledUrl = request.url();
+        if (calledUrl.host() == QStringLiteral("github.com"))
+            return new FixtureReply(request, payload, this);
         const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
         const auto blob = QByteArrayLiteral("blob ") + QByteArray::number(bytes.size()) + '\0' + bytes;
         const auto sha = corrupt ? QByteArray(40, 'b') :
@@ -97,9 +113,11 @@ class ModsMcpTests final : public QObject {
     Q_OBJECT
 private slots:
     void validatesAndKeepsLastGoodInstall();
-    void installsZapretWithoutChangingMcp();
+    void installsExternalCompanionsWithoutChangingMcp();
+    void migratesLegacyExternalRecordWhenUpdated();
     void bridgesStdioToRunningController();
     void installsPublicGitHubMods();
+    void installsPublicCompanion();
 };
 
 void ModsMcpTests::validatesAndKeepsLastGoodInstall()
@@ -166,20 +184,23 @@ void ModsMcpTests::validatesAndKeepsLastGoodInstall()
     QVERIFY(afterRemoval.mcpProvider().isEmpty());
 }
 
-void ModsMcpTests::installsZapretWithoutChangingMcp()
+void ModsMcpTests::installsExternalCompanionsWithoutChangingMcp()
 {
-    QFile manifestFile(QStringLiteral(DEVOUR_ZAPRET_MOD_MANIFEST));
-    QVERIFY(manifestFile.open(QIODevice::ReadOnly));
-    const auto zapret = QJsonDocument::fromJson(manifestFile.readAll()).object();
-    QVERIFY(ModManager::validManifest(zapret));
-    auto invalid = zapret;
+    const QByteArray payload = "digest-verified fixture bytes";
+    const auto companion = externalManifest(payload);
+    QVERIFY(ModManager::validManifest(companion));
+    auto invalid = companion;
     invalid.insert("command", "example");
     QVERIFY(!ModManager::validManifest(invalid));
-    invalid = zapret;
+    invalid = companion;
     invalid.insert("schema", 1);
     QVERIFY(!ModManager::validManifest(invalid));
-    invalid = zapret;
-    invalid.insert("tools", Manifest.value("tools"));
+    invalid = companion;
+    auto assets = invalid.value("companion").toObject();
+    auto unsafe = assets.value("windows-x64").toObject();
+    unsafe.insert("asset", "../fixture.exe");
+    assets.insert("windows-x64", unsafe);
+    invalid.insert("companion", assets);
     QVERIFY(!ModManager::validManifest(invalid));
 
     QTemporaryDir directory;
@@ -187,7 +208,6 @@ void ModsMcpTests::installsZapretWithoutChangingMcp()
     const auto storePath = directory.filePath("mods.json");
     FixtureGitHub github;
     ModManager mods(storePath, true, &github);
-    QVERIFY(!mods.zapretModInstalled());
     github.manifest = mcpManifest();
     mods.install("https://github.com/owner/mcp");
     QTRY_VERIFY(!mods.busy());
@@ -195,34 +215,85 @@ void ModsMcpTests::installsZapretWithoutChangingMcp()
     const auto priorTools = mods.tools();
     QVERIFY(!priorTools.isEmpty());
 
-    github.manifest = zapret;
-    mods.install("https://github.com/owner/zapret");
+    github.manifest = companion;
+    github.payload = payload;
+    mods.install("https://github.com/owner/external");
     QTRY_VERIFY(!mods.busy());
     QVERIFY2(mods.error().isEmpty(), qPrintable(mods.error()));
-    QVERIFY(mods.zapretModInstalled());
     QCOMPARE(mods.installed().size(), 2);
-    QVERIFY(mods.installed().back().toMap().value("providesZapret").toBool());
+    const auto record = mods.installed().back().toMap();
+    QVERIFY(record.value("external").toBool());
+    if (record.value("canLaunch").toBool()) {
+        QCOMPARE(github.calledUrl, QUrl("https://github.com/owner/external/releases/download/v1.0.0/fixture.exe"));
+        QDirIterator cached(directory.path(), {"fixture.exe"}, QDir::Files, QDirIterator::Subdirectories);
+        QVERIFY(cached.hasNext());
+        QFile binary(cached.next());
+        QVERIFY(binary.open(QIODevice::ReadOnly));
+        QCOMPARE(binary.readAll(), payload);
+        QVERIFY(!cached.hasNext());
+
+        github.manifest = externalManifest("different verified bytes", "1.1.0");
+        mods.install("https://github.com/owner/external");
+        QTRY_VERIFY(!mods.busy());
+        QCOMPARE(mods.error(), "integrity");
+        QCOMPARE(mods.installed().back().toMap(), record);
+    }
     QCOMPARE(mods.tools(), priorTools);
-    mods.setMcpProvider("owner/zapret", true);
+    mods.setMcpProvider("owner/external", true);
     QCOMPARE(mods.mcpProvider(), "owner/mcp");
 
-    mods.install("https://github.com/owner/other-zapret");
+    github.manifest = companion;
+    mods.install("https://github.com/owner/other");
     QTRY_VERIFY(!mods.busy());
-    QCOMPARE(mods.error(), "zapret_already_installed");
-    QCOMPARE(mods.installed().size(), 2);
+    QCOMPARE(mods.error(), "");
+    QCOMPARE(mods.installed().size(), 3);
 
     QFile store(storePath);
     QVERIFY(store.open(QIODevice::ReadOnly));
     const auto json = QJsonDocument::fromJson(store.readAll()).object();
     store.close();
     QCOMPARE(json.value("mods").toArray().size(), 1);
-    QCOMPARE(json.value("zapretMod").toObject().value("manifest").toObject(), zapret);
+    QCOMPARE(json.value("companions").toArray().size(), 2);
     ModManager restored(storePath, true, &github);
-    QVERIFY(restored.zapretModInstalled());
+    QCOMPARE(restored.installed(), mods.installed());
     QCOMPARE(restored.tools(), priorTools);
-    restored.remove("owner/zapret");
-    QVERIFY(!restored.zapretModInstalled());
+    restored.remove("owner/external");
+    QCOMPARE(restored.installed().size(), 2);
     QCOMPARE(restored.tools(), priorTools);
+}
+
+void ModsMcpTests::migratesLegacyExternalRecordWhenUpdated()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto storagePath = directory.filePath("mods.json");
+    const QJsonObject legacyManifest{{"schema", 2}, {"name", "Legacy fixture"},
+        {"version", "1.0.0"}, {"provides", "legacy_utility"}};
+    const QJsonObject legacyRecord{{"repository", "owner/legacy"}, {"revision", QString(40, u'0')},
+        {"manifest", legacyManifest}};
+    const QJsonObject raw{{"schema", 1}, {"mods", QJsonArray{}}, {"mcpProvider", ""},
+        {"legacyExtension", legacyRecord}};
+    QFile storage(storagePath);
+    QVERIFY(storage.open(QIODevice::WriteOnly));
+    QVERIFY(storage.write(QJsonDocument(raw).toJson()) > 0);
+    storage.close();
+
+    FixtureGitHub github;
+    ModManager mods(storagePath, true, &github);
+    QCOMPARE(mods.installed().size(), 1);
+    QVERIFY(mods.installed().front().toMap().value("external").toBool());
+    QVERIFY(!mods.installed().front().toMap().value("canLaunch").toBool());
+    github.payload = "upgraded fixture payload";
+    github.manifest = externalManifest(github.payload, "1.1.0");
+    mods.install("https://github.com/owner/legacy");
+    QTRY_VERIFY(!mods.busy());
+    QCOMPARE(mods.error(), "");
+    QCOMPARE(mods.installed().size(), 1);
+    QCOMPARE(mods.installed().front().toMap().value("version"), "1.1.0");
+    QVERIFY(storage.open(QIODevice::ReadOnly));
+    const auto current = QJsonDocument::fromJson(storage.readAll()).object();
+    QVERIFY(!current.contains("legacyExtension"));
+    QCOMPARE(current.value("companions").toArray().size(), 1);
 }
 
 void ModsMcpTests::bridgesStdioToRunningController()
@@ -338,6 +409,36 @@ void ModsMcpTests::installsPublicGitHubMods()
     QVERIFY(!toolNamed(mods.tools(), "_check_route").isEmpty());
     mods.remove(provider);
     QVERIFY(mods.tools().isEmpty());
+}
+
+void ModsMcpTests::installsPublicCompanion()
+{
+    const auto repository = qEnvironmentVariable("DEVOUR_TEST_PUBLIC_COMPANION_URL");
+    const auto expectedHash = qgetenv("DEVOUR_TEST_PUBLIC_COMPANION_SHA256");
+    if (repository.isEmpty() || expectedHash.isEmpty())
+        QSKIP("Set the public companion repository and expected executable digest for a live check.");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto storagePath = directory.filePath("mods.json");
+    ModManager mods(storagePath, true);
+    mods.install(repository);
+    QTRY_VERIFY_WITH_TIMEOUT(!mods.busy(), 120000);
+    QVERIFY2(mods.error().isEmpty(), qPrintable(mods.error()));
+    QCOMPARE(mods.installed().size(), 1);
+    const auto installed = mods.installed().front().toMap();
+    QVERIFY(installed.value("external").toBool());
+    QVERIFY(installed.value("canLaunch").toBool());
+    QVERIFY(mods.tools().isEmpty());
+
+    QDirIterator cached(directory.filePath("mod-assets"), QDir::Files, QDirIterator::Subdirectories);
+    QVERIFY(cached.hasNext());
+    QFile binary(cached.next());
+    QVERIFY(binary.open(QIODevice::ReadOnly));
+    QCryptographicHash sha(QCryptographicHash::Sha256);
+    QVERIFY(sha.addData(&binary));
+    QCOMPARE(sha.result().toHex(), expectedHash);
+    QVERIFY(!cached.hasNext());
 }
 
 } // namespace

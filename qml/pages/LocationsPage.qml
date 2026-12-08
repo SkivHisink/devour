@@ -424,10 +424,11 @@ Page {
                         Image {
                             Layout.preferredWidth: 38
                             Layout.preferredHeight: 24
+                            Layout.fillWidth: false
+                            Layout.fillHeight: false
                             visible: row.flag.length > 0 && !row.child
                             source: row.flag
-                            fillMode: Image.PreserveAspectFit
-                            horizontalAlignment: Image.AlignRight
+                            fillMode: Image.Stretch
                             smooth: true
                             mipmap: true
                         }

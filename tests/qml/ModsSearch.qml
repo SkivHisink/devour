@@ -17,7 +17,9 @@ TestCase {
         readonly property bool agentAvailable: true
         readonly property string mcpProvider: ""
         property string requestedUrl: ""
+        property string launchedRepository: ""
         function install(url) { requestedUrl = url }
+        function launch(repository) { launchedRepository = repository }
     }
 
     ModsPage {
@@ -33,6 +35,7 @@ TestCase {
             { name: "Diagnostics", repository: "devour/mcp", version: "1.1.0", revision: "00112233", providesMcp: true },
         ]
         manager.requestedUrl = ""
+        manager.launchedRepository = ""
         findChild(page, "modRepositoryUrl").text = ""
         findChild(page, "installedModsSearch").text = ""
     }
@@ -71,5 +74,24 @@ TestCase {
         manager.installed = []
         verify(!search.visible)
         compare(findChild(page, "installedModsEmptyState").text, "No mods installed")
+    }
+
+    function test_externalModActionsDependOnLaunchAvailability() {
+        manager.installed = [
+            { name: "Desktop Tools", repository: "owner/desktop", version: "2.0.0",
+                revision: "aabbccdd", external: true, canLaunch: true },
+            { name: "Unavailable Tools", repository: "owner/unsupported", version: "1.1.0",
+                revision: "00112233", external: true, canLaunch: false },
+        ]
+        compare(manager.launchedRepository, "")
+        const openMod = findChild(page, "openExternalModButton")
+        verify(openMod.visible)
+        verify(openMod.enabled)
+        compare(openMod.text, "Open mod")
+        const openRepository = findChild(page, "openModRepositoryButton")
+        verify(openRepository.visible)
+        compare(openRepository.text, "Open repository")
+        openMod.clicked()
+        compare(manager.launchedRepository, "owner/desktop")
     }
 }

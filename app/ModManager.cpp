@@ -10,6 +10,7 @@
 #include <QNetworkCookieJar>
 #include <QNetworkCookie>
 #include <QNetworkReply>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -17,6 +18,13 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <memory>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#elif defined(Q_OS_UNIX)
+#include <unistd.h>
+#endif
 
 namespace devour::app {
 namespace {
@@ -24,6 +32,7 @@ namespace {
 constexpr qint64 ManifestLimit = 8192;
 constexpr qint64 ResponseLimit = 16384;
 constexpr qint64 StoreLimit = 256 * 1024;
+constexpr qint64 CompanionLimit = 100 * 1024 * 1024;
 constexpr int ModLimit = 32;
 
 const QJsonObject Operations{
@@ -36,13 +45,109 @@ const QJsonObject Operations{
 
 bool providesMcp(const QJsonObject& manifest)
 {
-    return manifest.value("provides") == QStringLiteral("mcp");
+    return manifest.value("schema") == 1 && manifest.value("provides") == QStringLiteral("mcp");
 }
 
-bool providesZapret(const QJsonObject& manifest)
+QString companionPlatform()
 {
-    return manifest.value("provides") == QStringLiteral("zapret");
+#if defined(Q_PROCESSOR_X86_64)
+    const auto architecture = QStringLiteral("x64");
+#elif defined(Q_PROCESSOR_ARM_64)
+    const auto architecture = QStringLiteral("arm64");
+#else
+    return {};
+#endif
+#if (defined(Q_PROCESSOR_X86_64) || defined(Q_PROCESSOR_ARM_64)) && defined(Q_OS_WIN)
+    return QStringLiteral("windows-") + architecture;
+#elif (defined(Q_PROCESSOR_X86_64) || defined(Q_PROCESSOR_ARM_64)) && defined(Q_OS_MACOS)
+    return QStringLiteral("macos-") + architecture;
+#elif (defined(Q_PROCESSOR_X86_64) || defined(Q_PROCESSOR_ARM_64)) && defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    return QStringLiteral("linux-") + architecture;
+#else
+    return {};
+#endif
 }
+
+QJsonObject companionAsset(const QJsonObject& manifest)
+{
+    return manifest.value("companion").toObject().value(companionPlatform()).toObject();
+}
+
+bool validCompanion(const QJsonObject& manifest)
+{
+    const auto assets = manifest.value("companion").toObject();
+    if (manifest.size() != 4 || assets.isEmpty() || assets.size() > 6) return false;
+    static const QRegularExpression platform(QStringLiteral(R"(\A(windows|linux|macos)-(x64|arm64)\z)"));
+    static const QRegularExpression assetName(QStringLiteral(R"(\A[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\z)"));
+    static const QRegularExpression digest(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+    const auto tag = QStringLiteral("v") + manifest.value("version").toString();
+    for (auto item = assets.constBegin(); item != assets.constEnd(); ++item) {
+        const auto asset = item.value().toObject();
+        const auto name = asset.value("asset").toString();
+        if (!platform.match(item.key()).hasMatch() || asset.size() != 3 || asset.value("tag") != tag ||
+            !assetName.match(name).hasMatch() || name.contains(QStringLiteral("..")) || name.endsWith(u'.') ||
+            (item.key().startsWith(QStringLiteral("windows-")) && !name.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) ||
+            !digest.match(asset.value("sha256").toString()).hasMatch())
+            return false;
+    }
+    return true;
+}
+
+bool trustedAssetHost(const QUrl& url)
+{
+    return url.scheme() == QStringLiteral("https") && url.userInfo().isEmpty() && url.port() == -1 &&
+        (url.host() == QStringLiteral("github.com") || url.host() == QStringLiteral("release-assets.githubusercontent.com") ||
+            url.host() == QStringLiteral("objects.githubusercontent.com"));
+}
+
+bool userPrivileges()
+{
+#ifdef Q_OS_WIN
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD length{};
+    const bool success = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &length);
+    CloseHandle(token);
+    return success && !elevation.TokenIsElevated;
+#elif defined(Q_OS_UNIX)
+    return geteuid() != 0;
+#else
+    return false;
+#endif
+}
+
+bool matchesCompanion(const QString& path, const QJsonObject& asset)
+{
+    const QFileInfo metadata(path);
+    if (!metadata.isFile() || metadata.isSymLink() || metadata.size() <= 0 ||
+        metadata.size() > CompanionLimit) return false;
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return file.open(QIODevice::ReadOnly) && hash.addData(&file) &&
+        hash.result().toHex() == asset.value("sha256").toString().toLatin1();
+}
+
+struct CompanionDownload {
+    explicit CompanionDownload(const QString& destination) : file(destination) {}
+    QSaveFile file;
+    QCryptographicHash hash{QCryptographicHash::Sha256};
+    qint64 size = 0;
+    bool failed = false;
+
+    void read(QNetworkReply* reply)
+    {
+        const auto bytes = reply->readAll();
+        if (failed || bytes.isEmpty()) return;
+        if (bytes.size() > CompanionLimit - size || file.write(bytes) != bytes.size()) {
+            failed = true;
+            reply->abort();
+            return;
+        }
+        size += bytes.size();
+        hash.addData(bytes);
+    }
+};
 
 bool hasMcpProvider(const QJsonArray& mods, const QString& repository)
 {
@@ -55,7 +160,7 @@ bool hasMcpProvider(const QJsonArray& mods, const QString& repository)
 bool exposesTools(const QJsonObject& record, const QString& provider)
 {
     const auto manifest = record.value("manifest").toObject();
-    return !providesZapret(manifest) && (!providesMcp(manifest) || record.value("repository") == provider);
+    return manifest.value("schema") == 1 && (!providesMcp(manifest) || record.value("repository") == provider);
 }
 
 class NoCookies final : public QNetworkCookieJar {
@@ -96,22 +201,25 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     const auto root = QJsonDocument::fromJson(bytes).object();
     auto records = root.value("mods").toArray();
-    const auto zapretRecord = root.value("zapretMod");
-    if (!zapretRecord.isUndefined()) records.append(zapretRecord);
+    const auto companions = root.value("companions");
+    for (const auto& value : companions.toArray()) records.append(value);
+    // Older releases stored a schema-2 descriptor in a separate field.
+    for (auto field = root.constBegin(); field != root.constEnd(); ++field) {
+        const auto record = field.value().toObject();
+        if (record.value("manifest").toObject().value("schema") == 2) records.append(record);
+    }
     QSet<QString> repositories;
     const auto provider = root.value("mcpProvider");
     const bool legacy = provider.isUndefined() && root.value("agent").isBool();
     storeReadable_ = root.value("schema") == 1 && root.value("mods").isArray() &&
-        (legacy || provider.isString()) && records.size() <= ModLimit;
-    if (!zapretRecord.isUndefined() && !providesZapret(zapretRecord.toObject().value("manifest").toObject()))
-        storeReadable_ = false;
+        (legacy || provider.isString()) && (companions.isUndefined() || companions.isArray()) &&
+        records.size() <= ModLimit;
     for (const auto& value : records) {
         const auto record = value.toObject();
         const auto name = record.value("repository").toString();
         const auto manifest = record.value("manifest").toObject();
         if (name.isEmpty() || repositoryName(QStringLiteral("https://github.com/") + name) != name ||
             repositories.contains(name) || !validManifest(manifest) ||
-            (providesZapret(manifest) && value != zapretRecord) ||
             !QRegularExpression(QStringLiteral("^[0-9a-f]{40}$")).match(record.value("revision").toString()).hasMatch()) {
             storeReadable_ = false;
             break;
@@ -149,7 +257,11 @@ bool ModManager::validManifest(const QJsonObject& manifest)
     static const QRegularExpression controls(QStringLiteral(R"([\p{Cc}\p{Cf}])"));
     if (name.trimmed().isEmpty() || name.toUcs4().size() > 80 || controls.match(name).hasMatch() ||
         !versionPattern.match(version).hasMatch()) return false;
-    if (providesZapret(manifest)) return manifest.value("schema") == 2 && manifest.size() == 4;
+    if (manifest.value("schema") == 3) return validCompanion(manifest);
+    if (manifest.value("schema") == 2) {
+        static const QRegularExpression legacyProvider(QStringLiteral(R"(\A[a-z][a-z0-9_-]{0,31}\z)"));
+        return manifest.size() == 4 && legacyProvider.match(manifest.value("provides").toString()).hasMatch();
+    }
     if (manifest.size() != (providesMcp(manifest) ? 5 : 4) || manifest.value("schema") != 1 ||
         tools.isEmpty() || tools.size() > 8) return false;
     for (auto item = tools.constBegin(); item != tools.constEnd(); ++item) {
@@ -168,17 +280,10 @@ QVariantList ModManager::installed() const
         result.append(QVariantMap{{"repository", record.value("repository").toString()},
             {"revision", record.value("revision").toString()}, {"name", manifest.value("name").toString()},
             {"version", manifest.value("version").toString()}, {"providesMcp", providesMcp(manifest)},
-            {"providesZapret", providesZapret(manifest)},
+            {"external", manifest.value("schema") != 1}, {"canLaunch", !companionAsset(manifest).isEmpty()},
             {"toolCount", manifest.value("tools").toObject().size()}});
     }
     return result;
-}
-
-bool ModManager::zapretModInstalled() const
-{
-    return std::ranges::any_of(mods_, [](const QJsonValue& value) {
-        return providesZapret(value.toObject().value("manifest").toObject());
-    });
 }
 
 QJsonArray ModManager::tools() const
@@ -257,22 +362,93 @@ void ModManager::install(const QString& repositoryUrl)
             !validManifest(manifest)) { finish(QStringLiteral("manifest")); return; }
 
         const QJsonObject record{{"repository", repository}, {"revision", revision}, {"manifest", manifest}};
-        QJsonArray next;
-        for (const auto& value : mods_) {
-            const auto existing = value.toObject();
-            if (existing.value("repository") == repository) continue;
-            if (providesZapret(manifest) && providesZapret(existing.value("manifest").toObject())) {
-                finish(QStringLiteral("zapret_already_installed"));
-                return;
-            }
-            next.append(value);
-        }
-        next.append(record);
-        finish(save(next, mcpProvider_) ? QString{} : QStringLiteral("storage"));
+        const auto executable = companionAsset(manifest);
+        if (executable.isEmpty()) finishInstall(record);
+        else installCompanion(record, executable);
     });
     busy_ = true;
     error_.clear();
     emit changed();
+}
+
+QString ModManager::companionPath(const QString& repository, const QJsonObject& asset) const
+{
+    const auto repositoryHash = QCryptographicHash::hash(repository.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QDir(QFileInfo(storagePath_).absolutePath()).filePath(QStringLiteral("mod-assets/%1/%2/%3")
+        .arg(QString::fromLatin1(repositoryHash), asset.value("sha256").toString(), asset.value("asset").toString()));
+}
+
+void ModManager::installCompanion(const QJsonObject& record, const QJsonObject& asset)
+{
+    const auto repository = record.value("repository").toString();
+    const auto path = companionPath(repository, asset);
+    if (matchesCompanion(path, asset)) { finishInstall(record); return; }
+    if (storagePath_.isEmpty() || !QDir().mkpath(QFileInfo(path).absolutePath())) {
+        finish(QStringLiteral("storage"));
+        return;
+    }
+    auto transfer = std::make_shared<CompanionDownload>(path);
+    if (!transfer->file.open(QIODevice::WriteOnly)) { finish(QStringLiteral("storage")); return; }
+#ifdef Q_OS_UNIX
+    if (!transfer->file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner)) {
+        finish(QStringLiteral("storage"));
+        return;
+    }
+#endif
+    QNetworkRequest request(QUrl(QStringLiteral("https://github.com/%1/releases/download/%2/%3")
+        .arg(repository, asset.value("tag").toString(), asset.value("asset").toString())));
+    request.setRawHeader("User-Agent", "Devour-Mods");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
+    request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+    request.setMaximumRedirectsAllowed(3);
+    auto* reply = downloads_.get(request);
+    reply->setReadBufferSize(64 * 1024);
+    QTimer::singleShot(180000, reply, [reply] { if (reply->isRunning()) reply->abort(); });
+    connect(reply, &QNetworkReply::redirected, reply, [reply](const QUrl& redirect) {
+        if (trustedAssetHost(redirect)) reply->redirectAllowed();
+        else reply->abort();
+    });
+    connect(reply, &QNetworkReply::readyRead, reply, [reply, transfer] { transfer->read(reply); });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, transfer, record, asset] {
+        reply->deleteLater();
+        transfer->read(reply);
+        if (transfer->failed || reply->error() != QNetworkReply::NoError ||
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) {
+            finish(QStringLiteral("asset"));
+            return;
+        }
+        if (transfer->size <= 0 || transfer->hash.result().toHex() != asset.value("sha256").toString().toLatin1()) {
+            finish(QStringLiteral("integrity"));
+            return;
+        }
+        if (!transfer->file.commit()) { finish(QStringLiteral("storage")); return; }
+        finishInstall(record);
+    });
+}
+
+void ModManager::finishInstall(const QJsonObject& record)
+{
+    QJsonArray next;
+    for (const auto& value : mods_) {
+        if (value.toObject().value("repository") != record.value("repository")) next.append(value);
+    }
+    next.append(record);
+    finish(save(next, mcpProvider_) ? QString{} : QStringLiteral("storage"));
+}
+
+void ModManager::launch(const QString& repository)
+{
+    if (busy_) return;
+    const auto installed = std::ranges::find_if(mods_, [&](const QJsonValue& value) {
+        return value.toObject().value("repository") == repository;
+    });
+    if (installed == mods_.end()) return;
+    const auto asset = companionAsset(installed->toObject().value("manifest").toObject());
+    if (asset.isEmpty()) { finish(QStringLiteral("launch")); return; }
+    if (!userPrivileges()) { finish(QStringLiteral("launch_privileged")); return; }
+    const auto path = companionPath(repository, asset);
+    if (!matchesCompanion(path, asset)) { finish(QStringLiteral("integrity")); return; }
+    finish(QProcess::startDetached(path, {}, QFileInfo(path).absolutePath()) ? QString{} : QStringLiteral("launch"));
 }
 
 void ModManager::remove(const QString& repository)
@@ -318,14 +494,16 @@ bool ModManager::save(const QJsonArray& mods, QString mcpProvider)
     }
     QSaveFile file(storagePath_);
     if (!hasMcpProvider(mods, mcpProvider)) mcpProvider.clear();
-    // Keep the new manifest out of the v1 array so older clients can still read their mods.
+    // Older clients read the v1 array for MCP mods and tool packs.
     QJsonObject store{{"schema", 1}, {"mcpProvider", mcpProvider}};
     QJsonArray toolMods;
+    QJsonArray companions;
     for (const auto& value : mods) {
-        if (providesZapret(value.toObject().value("manifest").toObject())) store.insert("zapretMod", value);
-        else toolMods.append(value);
+        if (value.toObject().value("manifest").toObject().value("schema") == 1) toolMods.append(value);
+        else companions.append(value);
     }
     store.insert("mods", toolMods);
+    if (!companions.isEmpty()) store.insert("companions", companions);
     const auto bytes = QJsonDocument(store).toJson(QJsonDocument::Compact);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);

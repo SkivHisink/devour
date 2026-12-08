@@ -18,7 +18,6 @@ ApplicationWindow {
     // failed and which OpenVPN is on the machine; null elsewhere.
     property var openVpnComponent: null
     property var mods: null
-    property var zapret: null
     property bool suppressAutoConnect: false
     readonly property int homeTabIndex: 0
     readonly property int serversTabIndex: 1
@@ -528,7 +527,6 @@ ApplicationWindow {
         id: modsPageComponent
         ModsPage {
             mods: window.mods
-            zapret: window.zapret
             onBackRequested: StackView.view.pop()
         }
     }

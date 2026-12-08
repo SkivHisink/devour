@@ -69,7 +69,30 @@
             "maxLength": 253,
             "anyOf": [{"format": "hostname"}, {"format": "ipv4"}, {"format": "ipv6"}],
             "pattern": "^[A-Za-z0-9.:-]+$",
-            "description": "Optional public ping target as a bare host for clients 0.6.3 or newer."
+            "description": "Legacy public ping target as a bare host for clients 0.6.3 through 0.6.5."
+          },
+          "entry_pings": {
+            "type": "array",
+            "description": "Fresh ICMP round trips from the entries listed for this exit. Each entry occurs at most once.",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["entry", "rtt_ms"],
+              "properties": {
+                "entry": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_]{2,16}$"
+                },
+                "rtt_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 5000
+                }
+              }
+            }
           },
           "entries": {
             "type": "array",
@@ -85,6 +108,17 @@
           "locked": {
             "type": "boolean",
             "description": "schema 3: listed but not selectable on this plan"
+          }
+        },
+        "dependentSchemas": {
+          "entry_pings": {
+            "required": ["entries"],
+            "not": {
+              "anyOf": [
+                {"required": ["ping_host"]},
+                {"required": ["locked"], "properties": {"locked": {"const": true}}}
+              ]
+            }
           }
         }
       }

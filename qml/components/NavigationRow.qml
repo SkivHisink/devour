@@ -83,7 +83,7 @@ AbstractButton {
                 width: 38
                 height: 24
                 source: row.flagSource
-                fillMode: Image.PreserveAspectFit
+                fillMode: Image.Stretch
                 visible: status === Image.Ready
             }
         }

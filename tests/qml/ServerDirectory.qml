@@ -67,6 +67,8 @@ TestCase {
         }
         controller.entryServers = controller.defaultEntryServers
         controller.exits = { available: false, source: "profile" }
+        route.entryMode = "auto"
+        route.poolCodes = []
         findChild(catalog, "serverDirectorySearch").text = ""
         catalogTab.visible = true
     }
@@ -97,7 +99,7 @@ TestCase {
         ]
         controller.exits = { available: true, source: "operator", chooseExit: true,
             current: "dk1", options: [{ code: "dk1", region: "dk", label: "Copenhagen",
-                pingHost: "192.0.2.2" }] }
+                pingHost: "192.0.2.2", entryPings: [{ entry: "entry_a", rttMs: 42 }] }] }
         const list = findChild(catalog, "serverDirectoryList")
         tryCompare(list, "count", 3)
         tryVerify(() => list.itemAtIndex(0) && list.itemAtIndex(1) && list.itemAtIndex(2))
@@ -112,7 +114,7 @@ TestCase {
             verify(!findChild(row, "navigationRowIconBackground").visible)
         }
         verify(findChild(list.itemAtIndex(1), "navigationRowIconBackground").visible)
-        compare(catalog.pingHosts.join(","), "192.0.2.1,192.0.2.2")
+        compare(catalog.pingHosts.join(","), "192.0.2.1")
         compare(catalog.formatPing(17), "17 ms")
         compare(catalog.formatPing(0), "0 ms")
         compare(catalog.formatPing(-1), "No ping reply")
@@ -124,8 +126,45 @@ TestCase {
         }
         const search = findChild(catalog, "serverDirectorySearch")
         search.text = "Paris"
-        compare(catalog.pingHosts.length, 2)
+        compare(catalog.pingHosts.length, 1)
         verify(!findChild(catalog, "serverDirectoryPing"))
+    }
+
+    function test_legacyExitHostDoesNotScheduleADirectPing() {
+        controller.exits = { available: true, source: "operator", chooseExit: true,
+            current: "dk1", options: [{ code: "dk1", region: "dk", label: "Copenhagen",
+                pingHost: "192.0.2.2" }] }
+        const list = findChild(catalog, "serverDirectoryList")
+        tryCompare(list, "count", 3)
+        tryVerify(() => list.itemAtIndex(2) !== null)
+        compare(list.itemAtIndex(2).trailingText, "—")
+        verify(!catalog.pingHosts.includes("192.0.2.2"))
+    }
+
+    function test_exitUsesClosestEnabledEntryAndMarksPoolExclusions() {
+        catalogTab.visible = false
+        controller.entryServers = [
+            { code: "entry_a", displayName: "Entry A", pingHost: "192.0.2.1" },
+            { code: "entry_b", displayName: "Entry B", pingHost: "192.0.2.2" }
+        ]
+        controller.exits = { available: true, source: "operator", chooseExit: true,
+            current: "dk1", options: [{ code: "dk1", region: "dk", label: "Copenhagen",
+                entryPings: [{ entry: "entry_a", rttMs: 75 }, { entry: "entry_b", rttMs: 20 }] }] }
+        catalog.pingMeasuredAt = { "192.0.2.1": Date.now(), "192.0.2.2": Date.now() }
+        catalog.pingResults = { "192.0.2.1": 4, "192.0.2.2": 18 }
+        catalogTab.visible = true
+        const list = findChild(catalog, "serverDirectoryList")
+        tryCompare(list, "count", 3)
+        tryVerify(() => list.itemAtIndex(2) && list.itemAtIndex(2).trailingText === "75 ms")
+        verify(list.itemAtIndex(2).value.includes("Via Entry A"))
+        route.poolCodes = ["entry_b"]
+        route.entryMode = "pool"
+        tryVerify(() => list.itemAtIndex(2) && list.itemAtIndex(2).trailingText === "20 ms")
+        verify(list.itemAtIndex(2).value.includes("Via Entry B"))
+        verify(list.itemAtIndex(0).value.includes("Excluded from pool"))
+        verify(list.itemAtIndex(0).opacity < list.itemAtIndex(1).opacity)
+        compare(catalog.pingHosts.join(","), "192.0.2.2")
+        compare(catalog.pingResults["192.0.2.2"], 18)
     }
 
     function test_pingsAllTargetsOnlyWhenTheDirectoryIsShown() {
@@ -149,7 +188,7 @@ TestCase {
 
         catalogTab.visible = true
         const list = findChild(catalog, "serverDirectoryList")
-        tryVerify(() => Object.keys(catalog.pingResults).length === 65)
+        tryVerify(() => catalog.pingHosts.every(host => catalog.pingResults[host] !== undefined))
         tryVerify(() => list.itemAtIndex(0) && list.itemAtIndex(0).trailingText === "No ping reply")
         compare(catalog.pingResults["192.0.2.10"], -1)
     }

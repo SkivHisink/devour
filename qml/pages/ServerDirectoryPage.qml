@@ -17,9 +17,10 @@ Page {
         const all = []
         for (const entry of routeSettings.entryServers) {
             const countryCode = entry.countryCode || ""
+            const excluded = routeSettings.entryMode === "pool" && !routeSettings.poolCodes.includes(entry.code)
             all.push({ kind: "entry", code: entry.code, name: entry.displayName || entry.code,
                 countryCode, country: page.countryName(countryCode), city: entry.city || "",
-                detail: (entry.protocols || []).join(", "), pingHost: entry.pingHost || "" })
+                detail: (entry.protocols || []).join(", "), pingHost: entry.pingHost || "", excluded })
         }
         const exits = routeSettings.deviceExits.options || []
         for (const exit of exits) {
@@ -27,13 +28,13 @@ Page {
             const country = page.countryName(countryCode)
             all.push({ kind: "exit", code: exit.code, name: exit.label || country || exit.code,
                 countryCode, country, city: "", detail: exit.locked ? qsTr("Outside your plan") : "",
-                pingHost: exit.pingHost || "" })
+                entryPings: exit.locked ? [] : exit.entryPings || [] })
         }
         if (exits.length === 0 && routeSettings.profileExitRegion.length > 0) {
             const region = routeSettings.profileExitRegion
             const country = page.countryName(region)
             all.push({ kind: "exit", code: region, name: country || region,
-                countryCode: region, country, city: "", detail: qsTr("Region from your profile"), pingHost: "" })
+                countryCode: region, country, city: "", detail: qsTr("Region from your profile") })
         }
         return all
     }
@@ -43,12 +44,13 @@ Page {
         return servers.filter(row => search.matches([row.name, row.code, row.countryCode, row.country, row.city, row.detail]))
     }
 
-    readonly property var pingHosts: [...new Set(servers.map(row => row.pingHost).filter(Boolean))].sort()
+    readonly property var eligibleEntries: servers.filter(row => row.kind === "entry" && !row.excluded
+        && (routeSettings.entryMode !== "server" || row.code === routeSettings.serverCode))
+    readonly property var pingHosts: [...new Set(eligibleEntries.map(row => row.pingHost).filter(Boolean))].sort()
     readonly property string pingTargetKey: pingHosts.join("\n")
-    property string pingCycleKey: ""
-    property var pendingPingHosts: []
     property var pingResults: ({})
-    property double lastPingTime: 0
+    property var pingMeasuredAt: ({})
+    readonly property int pingInterval: 120000
 
     onPingTargetKeyChanged: schedulePing()
     onVisibleChanged: {
@@ -78,42 +80,58 @@ Page {
 
     function pingLabel(host) {
         if (!probe.available || host.length === 0) return formatPing(undefined)
-        const milliseconds = pingCycleKey === pingTargetKey ? pingResults[host] : undefined
+        const milliseconds = pingResults[host]
         if (milliseconds === undefined && (probe.running || pingDelay.running)) return qsTr("Pinging…")
         return formatPing(milliseconds)
     }
 
+    function exitMeasurement(samples) {
+        let best
+        let lowest = Infinity
+        for (const sample of samples) {
+            const entry = eligibleEntries.find(row => row.code === sample.entry)
+            const rtt = entry ? pingResults[entry.pingHost] : undefined
+            if (Number.isFinite(rtt) && rtt >= 0 &&
+                (rtt < lowest || (rtt === lowest && sample.entry < best.entry))) {
+                best = sample
+                lowest = rtt
+            }
+        }
+        return best
+    }
+
     function schedulePing() {
+        pingDelay.stop()
         if (!visible || !probe.available || probe.running || pingHosts.length === 0) return
-        if (pingCycleKey !== pingTargetKey || pendingPingHosts.length > 0 || Date.now() - lastPingTime >= 60000)
-            pingDelay.restart()
+        const oldest = Math.min(...pingHosts.map(host => pingMeasuredAt[host] || 0))
+        pingDelay.interval = Math.max(200, oldest + pingInterval - Date.now())
+        pingDelay.start()
     }
 
     Timer {
         id: pingDelay
-        interval: 200
         onTriggered: {
-            if (!page.visible || probe.running || page.pingHosts.length === 0) return
-            const now = Date.now()
-            if (page.pingCycleKey !== page.pingTargetKey || page.pendingPingHosts.length === 0
-                    || now - page.lastPingTime >= 60000) {
-                page.pingCycleKey = page.pingTargetKey
-                page.pendingPingHosts = page.pingHosts
-                page.pingResults = ({})
-            }
+            if (!page.visible || probe.running) return
+            const due = Date.now() - page.pingInterval
             // ServerPing limits each request to 64 targets. Continue in batches.
-            const batch = page.pendingPingHosts.slice(0, 64)
-            page.pendingPingHosts = page.pendingPingHosts.slice(batch.length)
-            page.lastPingTime = now
-            probe.measure(batch)
+            const batch = page.pingHosts.filter(host => (page.pingMeasuredAt[host] || 0) <= due).slice(0, 64)
+            if (batch.length > 0) probe.measure(batch)
+            else page.schedulePing()
         }
     }
 
     ServerPing {
         id: probe
         objectName: "serverDirectoryProbe"
-        onResultsChanged: page.pingResults = Object.assign({}, page.pingResults, results)
-        onRunningChanged: if (!running) page.schedulePing()
+        onRunningChanged: {
+            if (running) return
+            const now = Date.now()
+            const measuredAt = Object.assign({}, page.pingMeasuredAt)
+            for (const host of Object.keys(results)) measuredAt[host] = now
+            page.pingMeasuredAt = measuredAt
+            page.pingResults = Object.assign({}, page.pingResults, results)
+            page.schedulePing()
+        }
     }
 
     background: Rectangle { color: Theme.background }
@@ -177,15 +195,24 @@ Page {
 
             delegate: NavigationRow {
                 required property var modelData
-                readonly property bool pingUnavailable: !probe.available || modelData.pingHost.length === 0
+                readonly property var measurement: modelData.kind === "exit"
+                    ? page.exitMeasurement(modelData.entryPings || []) : undefined
+                readonly property bool pingUnavailable: modelData.kind === "entry"
+                    ? !probe.available || !page.pingHosts.includes(modelData.pingHost) || modelData.excluded
+                    : measurement === undefined
+                readonly property string routeDetail: modelData.excluded ? qsTr("Excluded from pool")
+                    : measurement ? qsTr("Via %1").arg(page.routeSettings.serverLabel(measurement.entry)) : ""
                 width: list.width
+                opacity: modelData.excluded ? 0.62 : 1
                 iconName: modelData.kind === "exit" ? "pin" : "servers"
                 flagSource: modelData.countryCode.length > 0 ? page.controller.flagSource(modelData.countryCode) : ""
                 text: modelData.name
-                value: [...new Set([modelData.city, modelData.country, modelData.code, modelData.detail])]
+                value: [...new Set([modelData.city, modelData.country, modelData.code, modelData.detail, routeDetail])]
                     .filter(detail => detail.length > 0 && detail !== modelData.name).join(" · ")
-                trailingText: page.pingLabel(modelData.pingHost)
-                Accessible.description: pingUnavailable ? qsTr("Ping is unavailable for these servers.") : ""
+                trailingText: modelData.kind === "entry" && !pingUnavailable ? page.pingLabel(modelData.pingHost)
+                    : page.formatPing(measurement?.rttMs)
+                Accessible.description: modelData.excluded ? routeDetail
+                    : pingUnavailable ? qsTr("Ping is unavailable for these servers.") : ""
                 ToolTip.visible: hovered && pingUnavailable
                 ToolTip.text: Accessible.description
                 onClicked: page.openSection(modelData.kind)

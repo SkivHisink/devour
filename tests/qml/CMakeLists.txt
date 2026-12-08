@@ -163,9 +163,7 @@ add_test(NAME qml-server-directory COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/ServerDirectory.qml")
 add_test(NAME qml-mods-search COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/ModsSearch.qml")
-add_test(NAME qml-zapret-mod COMMAND devour_qml_language_tests
-    -input "${CMAKE_CURRENT_SOURCE_DIR}/ZapretMod.qml")
-set_tests_properties(qml-server-directory qml-mods-search qml-zapret-mod PROPERTIES
+set_tests_properties(qml-server-directory qml-mods-search PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 30)
 add_test(NAME qml-own-network-import-languages COMMAND devour_qml_language_tests

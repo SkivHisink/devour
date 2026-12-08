@@ -182,7 +182,9 @@ void propertyParity() {
         {"code", "fixture"}, {"countryCode", "de"}, {"pingHost", "entry.example.test"},
         {"descriptionTranslations", description}}});
     properties.insert("exits", QJsonObject{{"options", QJsonArray{QJsonObject{
-        {"code", "fixture"}, {"pingHost", "2001:db8::1"}, {"descriptionTranslations", description}}}}});
+        {"code", "fixture"}, {"pingHost", "2001:db8::1"},
+        {"entryPings", QJsonArray{QJsonObject{{"entry", "fixture"}, {"rttMs", 42}}}},
+        {"descriptionTranslations", description}}}}});
     raw.insert("properties",properties);
     models.insert("localNetworkController",QJsonObject{{"available",false},{"invite","synthetic-bearer"},{"private_key","synthetic-secret"}});
     models.insert("devicesController",QJsonObject{{"devices",QJsonArray{QJsonObject{{"id","public-id"},{"name","Public name"},{"private_key","synthetic-secret"}}}}});
@@ -199,9 +201,11 @@ void propertyParity() {
     const auto projected = runtimePresentationProperties(checked);
     const auto entry = projected.value("entryServers").toList().value(0).toMap();
     const auto exit = projected.value("exits").toMap().value("options").toList().value(0).toMap();
+    const auto sample = exit.value("entryPings").toList().value(0).toMap();
     expect(entry.value("countryCode").toString() == "de" &&
         entry.value("pingHost").toString() == "entry.example.test" &&
-        exit.value("pingHost").toString() == "2001:db8::1",
+        sample.value("entry").toString() == "fixture" &&
+        sample.value("rttMs").toInt() == 42 && !exit.contains("pingHost"),
         "server directory metadata did not reach the detached frontend");
     expect(projected.value("standbyProofKind").toString()==QStringLiteral("bound_udp_dns") &&
         projected.value("standbyProofAgeMilliseconds").toDouble()==175.0,

@@ -669,10 +669,12 @@ Page {
                     Image {
                         Layout.preferredWidth: 38
                         Layout.preferredHeight: 24
+                        Layout.fillWidth: false
+                        Layout.fillHeight: false
                         source: serverRow.countryCode.length > 0
                             ? page.applicationController.flagSource(serverRow.countryCode) : ""
                         visible: status === Image.Ready
-                        fillMode: Image.PreserveAspectFit
+                        fillMode: Image.Stretch
                     }
 
                     ColumnLayout {

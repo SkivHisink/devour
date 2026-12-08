@@ -952,11 +952,16 @@ label is 1–64 characters without control characters. Schema2 adds `entries`
 selected by `X-Devour-Client-Version`:
 before 0.3.23/unknown version → schema1, from 0.3.23 → schema2, from 0.3.26 →
 schema3.
-Schema1 MUST NOT contain entries/locked, and schema2 MUST NOT contain locked.
-For clients reporting 0.6.3 or newer, each option can include a `ping_host`
-when the operator advertises a public ping target for that exit. Its value is a
-bare DNS name or IP literal. The client's measurement uses its current network
-route. The existing `region` field provides the country for exit flags.
+Schema 1 omits `entries`, `locked` and `entry_pings`. Schema 2 omits `locked`.
+Clients reporting 0.6.3 through 0.6.5 can receive a legacy direct `ping_host`.
+From 0.6.6, an unlocked option can include `entry_pings` with the operator's
+cached entry-to-exit ICMP round trips, for example
+`[{"entry":"entry_a","rtt_ms":45}]`. Each sample must identify a distinct
+member of that option's `entries` and carry an integer from 0 to 5000.
+Devour ranks the measured, eligible entries by its own round-trip time to
+each entry, subject to the configured entry selection or pool. It displays
+the chosen entry's reported RTT to the exit. The `region` field provides the
+country for exit flags.
 
 POST contains only `{"exit":"de"}`. The server checks entitlements. A manual
 request MUST NOT bypass locked. The change applies to all of the device's

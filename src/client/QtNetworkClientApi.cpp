@@ -2258,7 +2258,8 @@ public:
             ExitOption option;
             const auto fields = (lockedExits ? 5U : perExitEntries ? 4U : 3U) +
                 (item.contains("description") ? 1U : 0U) +
-                (item.contains("ping_host") ? 1U : 0U);
+                (item.contains("ping_host") ? 1U : 0U) +
+                (item.contains("entry_pings") ? 1U : 0U);
             if (item.size() != fields ||
                 !(lockedExits
                         ? hasRequiredKeys(item, {"code", "region", "label", "entries", "locked"})
@@ -2305,6 +2306,30 @@ public:
                     return {.error = ClientApiError::InvalidResponse};
                 }
                 option.locked = locked.get<bool>();
+            }
+            if (const auto pings = item.find("entry_pings"); pings != item.end()) {
+                if (!perExitEntries || option.locked || item.contains("ping_host") ||
+                    !pings->is_array() || pings->empty() ||
+                    pings->size() > option.entries.size()) {
+                    return {.error = ClientApiError::InvalidResponse};
+                }
+                for (const auto& ping : *pings) {
+                    ExitEntryPing measurement{};
+                    if (!ping.is_object() || ping.size() != 2U ||
+                        !readString(ping, "entry", 2U, 16U, measurement.entry) ||
+                        std::ranges::find(option.entries, measurement.entry) == option.entries.end() ||
+                        std::ranges::find(option.entryPings, measurement.entry, &ExitEntryPing::entry) !=
+                            option.entryPings.end()) {
+                        return {.error = ClientApiError::InvalidResponse};
+                    }
+                    const auto milliseconds = ping.find("rtt_ms");
+                    if (milliseconds == ping.end() || !milliseconds->is_number_unsigned() ||
+                        milliseconds->get<std::uint64_t>() > 5000U) {
+                        return {.error = ClientApiError::InvalidResponse};
+                    }
+                    measurement.milliseconds = milliseconds->get<int>();
+                    option.entryPings.push_back(std::move(measurement));
+                }
             }
             exits.options.push_back(std::move(option));
         }

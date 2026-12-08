@@ -254,6 +254,11 @@ struct SubscriptionStatus {
 
 // GET/POST /v1/exits, an optional operator capability: the exits this device
 // may switch to and the one it uses now. `available` is false on HTTP 404.
+struct ExitEntryPing {
+    std::string entry;
+    int milliseconds;
+};
+
 struct ExitOption {
     std::string code;
     std::string region;
@@ -265,6 +270,7 @@ struct ExitOption {
     bool locked{false};
     profile::ServerDescription description;
     std::string pingHost;
+    std::vector<ExitEntryPing> entryPings;
 };
 
 struct DeviceExits {

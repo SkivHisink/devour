@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QVariantList>
@@ -23,12 +24,12 @@ public:
     [[nodiscard]] QString mcpProvider() const { return mcpProvider_; }
     [[nodiscard]] bool agentEnabled() const { return agentAvailable_ && !mcpProvider_.isEmpty(); }
     [[nodiscard]] bool agentAvailable() const { return agentAvailable_; }
-    [[nodiscard]] bool zapretModInstalled() const;
     [[nodiscard]] QJsonArray tools() const;
     [[nodiscard]] QString operation(const QString& tool) const;
     void setAgentAvailable(bool available);
 
     Q_INVOKABLE void install(const QString& repositoryUrl);
+    Q_INVOKABLE void launch(const QString& repository);
     Q_INVOKABLE void remove(const QString& repository);
     Q_INVOKABLE void setMcpProvider(const QString& repository, bool enabled);
 
@@ -40,6 +41,9 @@ signals:
     void openCatalogRequested();
 
 private:
+    void installCompanion(const QJsonObject& record, const QJsonObject& asset);
+    void finishInstall(const QJsonObject& record);
+    [[nodiscard]] QString companionPath(const QString& repository, const QJsonObject& asset) const;
     bool save(const QJsonArray& mods, QString mcpProvider);
     void finish(QString error = {});
 

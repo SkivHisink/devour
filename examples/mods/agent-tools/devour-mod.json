@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "name": "Devour route checks",
-  "version": "1.0.0",
-  "tools": {
-    "check_route": "route_smoke"
-  }
-}

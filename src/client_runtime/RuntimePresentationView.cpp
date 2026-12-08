@@ -554,8 +554,17 @@ QVariantMap RuntimePresentationView::exits() const
             {QStringLiteral("locked"), option.locked},
         };
         addServerDescription(row, option.description);
-        if (!option.pingHost.empty()) {
-            row.insert(QStringLiteral("pingHost"), QString::fromStdString(option.pingHost));
+        QVariantList entryPings;
+        for (const auto& sample : option.entryPings) {
+            if (planEntries.contains(sample.entry)) {
+                entryPings.append(QVariantMap{
+                    {QStringLiteral("entry"), QString::fromStdString(sample.entry)},
+                    {QStringLiteral("rttMs"), sample.milliseconds},
+                });
+            }
+        }
+        if (!entryPings.isEmpty()) {
+            row.insert(QStringLiteral("entryPings"), entryPings);
         }
         options.append(std::move(row));
     }

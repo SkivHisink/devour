@@ -8346,174 +8346,6 @@
     <context>
         <name>ModsPage</name>
         <message>
-            <source>HTTPS connection check</source>
-            <translation>HTTPS 连接检查</translation>
-        </message>
-        <message>
-            <source>Enter an HTTPS address without credentials or a fragment.</source>
-            <translation>请输入不包含凭据或片段的 HTTPS 地址。</translation>
-        </message>
-        <message>
-            <source>HTTPS check address</source>
-            <translation>HTTPS 检查地址</translation>
-        </message>
-        <message>
-            <source>Save</source>
-            <translation>保存</translation>
-        </message>
-        <message>
-            <source>HTTPS check pending</source>
-            <translation>等待 HTTPS 检查</translation>
-        </message>
-        <message>
-            <source>HTTPS check is off</source>
-            <translation>HTTPS 检查已关闭</translation>
-        </message>
-        <message>
-            <source>Configure check</source>
-            <translation>配置检查</translation>
-        </message>
-        <message>
-            <source>Edit Zapret profile</source>
-            <translation>编辑 Zapret 配置</translation>
-        </message>
-        <message>
-            <source>New Zapret profile</source>
-            <translation>新建 Zapret 配置</translation>
-        </message>
-        <message>
-            <source>Profile name</source>
-            <translation>配置名称</translation>
-        </message>
-        <message>
-            <source>winws arguments</source>
-            <translation>winws 参数</translation>
-        </message>
-        <message>
-            <source>Cancel</source>
-            <translation>取消</translation>
-        </message>
-        <message>
-            <source>Save profile</source>
-            <translation>保存配置</translation>
-        </message>
-        <message>
-            <source>Devour could not save this profile.</source>
-            <translation>Devour 无法保存此配置。</translation>
-        </message>
-        <message>
-            <source>Enter a valid, unique profile name.</source>
-            <translation>请输入有效且唯一的配置名称。</translation>
-        </message>
-        <message>
-            <source>The custom profile limit has been reached.</source>
-            <translation>已达到自定义配置数量上限。</translation>
-        </message>
-        <message>
-            <source>The new profile could not start. The previous profile was restored.</source>
-            <translation>无法启动新配置。已恢复上一个配置。</translation>
-        </message>
-        <message>
-            <source>Zapret could not switch profiles and is now stopped.</source>
-            <translation>Zapret 无法切换配置，现已停止。</translation>
-        </message>
-        <message>
-            <source>Updating Zapret…</source>
-            <translation>正在更新 Zapret…</translation>
-        </message>
-        <message>
-            <source>Active profile · %1</source>
-            <translation>当前配置 · %1</translation>
-        </message>
-        <message>
-            <source>Apply profile</source>
-            <translation>应用配置</translation>
-        </message>
-        <message>
-            <source>New profile</source>
-            <translation>新建配置</translation>
-        </message>
-        <message>
-            <source>Edit profile</source>
-            <translation>编辑配置</translation>
-        </message>
-        <message>
-            <source>Zapret is already running. Stop the other instance before starting it from Devour.</source>
-            <translation>Zapret 已在运行。请先停止其他实例，再从 Devour 启动。</translation>
-        </message>
-        <message>
-            <source>Choose the local Zapret folder</source>
-            <translation>选择本地 Zapret 文件夹</translation>
-        </message>
-        <message>
-            <source>Choose the unpacked Zapret folder that contains bin/winws.exe.</source>
-            <translation>请选择包含 bin/winws.exe 的已解压 Zapret 文件夹。</translation>
-        </message>
-        <message>
-            <source>Choose a supported Zapret config.</source>
-            <translation>请选择受支持的 Zapret 配置。</translation>
-        </message>
-        <message>
-            <source>This Zapret config could not be loaded.</source>
-            <translation>无法加载此 Zapret 配置。</translation>
-        </message>
-        <message>
-            <source>The Windows permission prompt was cancelled.</source>
-            <translation>已取消 Windows 权限请求。</translation>
-        </message>
-        <message>
-            <source>Zapret could not start.</source>
-            <translation>无法启动 Zapret。</translation>
-        </message>
-        <message>
-            <source>Zapret could not stop.</source>
-            <translation>无法停止 Zapret。</translation>
-        </message>
-        <message>
-            <source>Devour could not save your Zapret settings.</source>
-            <translation>Devour 无法保存 Zapret 设置。</translation>
-        </message>
-        <message>
-            <source>Remove the installed Zapret mod before installing another one.</source>
-            <translation>请先移除已安装的 Zapret 模组，再安装其他模组。</translation>
-        </message>
-        <message>
-            <source>Zapret config</source>
-            <translation>Zapret 配置</translation>
-        </message>
-        <message>
-            <source>Zapret is available on Windows.</source>
-            <translation>Zapret 适用于 Windows。</translation>
-        </message>
-        <message>
-            <source>Zapret is running.</source>
-            <translation>Zapret 正在运行。</translation>
-        </message>
-        <message>
-            <source>Zapret is stopped.</source>
-            <translation>Zapret 已停止。</translation>
-        </message>
-        <message>
-            <source>Choose Zapret folder</source>
-            <translation>选择 Zapret 文件夹</translation>
-        </message>
-        <message>
-            <source>Choose a config</source>
-            <translation>选择配置</translation>
-        </message>
-        <message>
-            <source>No supported configs found in this folder.</source>
-            <translation>此文件夹中没有受支持的配置。</translation>
-        </message>
-        <message>
-            <source>Start Zapret</source>
-            <translation>启动 Zapret</translation>
-        </message>
-        <message>
-            <source>Stop Zapret</source>
-            <translation>停止 Zapret</translation>
-        </message>
-        <message>
             <source>Search installed mods</source>
             <translation>搜索已安装的模组</translation>
         </message>
@@ -8590,68 +8422,40 @@
             <translation>移除</translation>
         </message>
         <message>
-            <source>Devour uses this address to check the connection and compare profiles. Clear it to turn off checks.</source>
-            <translation>Devour 使用此地址检查连接并比较配置。清空地址即可关闭检查。</translation>
+            <source>Open mod</source>
+            <translation>打开模组</translation>
         </message>
         <message>
-            <source>Checking HTTPS · %1/%2 complete</source>
-            <translation>正在检查 HTTPS · 已完成 %1/%2</translation>
+            <source>Open repository</source>
+            <translation>打开仓库</translation>
         </message>
         <message>
-            <source>HTTPS stable · %1/%2 succeeded</source>
-            <translation>HTTPS 稳定 · %1/%2 次成功</translation>
+            <source>The mod application could not be downloaded.</source>
+            <translation>无法下载模组应用。</translation>
         </message>
         <message>
-            <source>HTTPS intermittent · %1/%2 succeeded</source>
-            <translation>HTTPS 时断时续 · %1/%2 次成功</translation>
+            <source>The mod application failed its integrity check.</source>
+            <translation>模组应用未通过完整性检查。</translation>
         </message>
         <message>
-            <source>HTTPS · %1/%2 succeeded · HTTP %3</source>
-            <translation>HTTPS · %1/%2 次成功 · HTTP %3</translation>
+            <source>The mod application could not be opened.</source>
+            <translation>无法打开模组应用。</translation>
         </message>
         <message>
-            <source>Site unavailable · %1/%2 succeeded</source>
-            <translation>网站无法访问 · %1/%2 次成功</translation>
-        </message>
-        <message>
-            <source>Profile applied · %1/%2 checks passed</source>
-            <translation>已应用配置 · 通过 %1/%2 次检查</translation>
-        </message>
-        <message>
-            <source>No profile passed enough checks.</source>
-            <translation>没有配置通过足够次数的检查。</translation>
-        </message>
-        <message>
-            <source>Profile search cancelled.</source>
-            <translation>已取消查找配置。</translation>
-        </message>
-        <message>
-            <source>Profile search could not finish.</source>
-            <translation>无法完成配置查找。</translation>
-        </message>
-        <message>
-            <source>Checking profile %1 of %2</source>
-            <translation>正在检查第 %1 个配置，共 %2 个</translation>
-        </message>
-        <message>
-            <source>Cancel profile search</source>
-            <translation>取消查找配置</translation>
-        </message>
-        <message>
-            <source>Find stable profile</source>
-            <translation>查找稳定的配置</translation>
-        </message>
-        <message>
-            <source>Set an HTTPS address to compare profiles.</source>
-            <translation>设置 HTTPS 地址以比较配置。</translation>
-        </message>
-        <message>
-            <source>Run Devour as administrator to compare profiles.</source>
-            <translation>以管理员身份运行 Devour 以比较配置。</translation>
+            <source>Open this mod from a standard user session.</source>
+            <translation>请在标准用户会话中打开此模组。</translation>
         </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
+        <message>
+            <source>Excluded from pool</source>
+            <translation>已从服务器池排除</translation>
+        </message>
+        <message>
+            <source>Via %1</source>
+            <translation>经由 %1</translation>
+        </message>
         <message>
             <source>Servers</source>
             <translation>服务器</translation>

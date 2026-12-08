@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/devour-companion-mod.schema.json",
+  "title": "Devour external desktop mod manifest v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "version", "companion"],
+  "properties": {
+    "schema": { "const": 3 },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "\\S",
+      "description": "Devour also rejects control and format characters (Unicode Cc and Cf)."
+    },
+    "version": { "$ref": "#/$defs/version" },
+    "companion": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 6,
+      "propertyNames": {
+        "enum": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
+      },
+      "additionalProperties": { "$ref": "#/$defs/releaseAsset" },
+      "patternProperties": {
+        "^windows-": { "properties": { "asset": { "pattern": "\\.[Ee][Xx][Ee]$(?![\\s\\S])" } } }
+      }
+    }
+  },
+  "$defs": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$(?![\\s\\S])"
+    },
+    "releaseAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tag", "asset", "sha256"],
+      "properties": {
+        "tag": {
+          "type": "string",
+          "pattern": "^v[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$(?![\\s\\S])",
+          "description": "Devour requires the tag to equal v followed by the manifest version."
+        },
+        "asset": {
+          "type": "string",
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,94}[A-Za-z0-9_-])?$(?![\\s\\S])"
+        },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$(?![\\s\\S])" }
+      }
+    }
+  }
+}

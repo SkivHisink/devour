@@ -3119,6 +3119,44 @@ void optionalExitPingHostUsesCurrentVersion()
         "large provider exit catalog with descriptions and ping targets was rejected");
 }
 
+void exitPingMustComeFromAnEligibleEntry()
+{
+    LoopbackHttpServer server;
+    QtNetworkClientApi client({
+        .baseUrl = server.baseUrl(), .appVersion = "0.6.6", .allowInsecureLoopbackForTests = true,
+    });
+    const auto token = bytes(AccessToken);
+    const ClientRequestContext read{.requestId = std::string(RequestId)};
+    auto exits = Json::parse(R"({"schema":3,"current":"ams","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"ams","region":"nl","label":"Amsterdam","entries":["enx1","enx2"],"locked":false,
+        "entry_pings":[{"entry":"enx1","rtt_ms":42},{"entry":"enx2","rtt_ms":37}]}]})");
+    for (const bool select : {false, true}) {
+        server.enqueue(jsonResponse(200, "OK", exits.dump()));
+        const auto result = select ? client.selectExit(mutationContext(), DeviceId, token, proof(), "ams")
+            : client.fetchExits(read, DeviceId, token, proof());
+        expect(result.succeeded() && result.value->options.front().entryPings.size() == 2U,
+            "provider entry-to-exit measurements were dropped");
+        const auto& ping = result.value->options.front().entryPings.front();
+        expect(ping.entry == "enx1" && ping.milliseconds == 42 &&
+            server.requests().back().headers.at("x-devour-client-version") == "0.6.6",
+            "entry-to-exit measurement or version header changed");
+    }
+
+    for (const auto& invalid : std::vector<Json>{nullptr, {{"entry", "enx1"}},
+             {{"entry", "other"}, {"rtt_ms", 42}}, {{"entry", "enx1"}, {"rtt_ms", -1}},
+             {{"entry", "enx1"}, {"rtt_ms", 1.5}}, {{"entry", "enx1"}, {"rtt_ms", 5001}}}) {
+        exits["options"][0]["entry_pings"] = Json::array({invalid});
+        server.enqueue(jsonResponse(200, "OK", exits.dump()));
+        expect(client.fetchExits(read, DeviceId, token, proof()).error == ClientApiError::InvalidResponse,
+            "invalid entry-to-exit measurement was accepted");
+    }
+    const Json duplicate = {{"entry", "enx1"}, {"rtt_ms", 42}};
+    exits["options"][0]["entry_pings"] = Json::array({duplicate, duplicate});
+    server.enqueue(jsonResponse(200, "OK", exits.dump()));
+    expect(client.fetchExits(read, DeviceId, token, proof()).error == ClientApiError::InvalidResponse,
+        "duplicate entry-to-exit measurements were accepted");
+}
+
 void serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag()
 {
     LoopbackHttpServer server;
@@ -4487,6 +4525,7 @@ int main(int argc, char* argv[])
             {"legacy subscription traffic and exact parser compatibility", legacySubscriptionTrafficAndExactParserRemainCompatible},
             {"server descriptions version and locations ETag", serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag},
             {"optional exit ping target and version header", optionalExitPingHostUsesCurrentVersion},
+            {"exit ping must come from an eligible entry", exitPingMustComeFromAnEligibleEntry},
             {"signed metadata resource wire and validators", signedMetadataUsesBoundedAuthenticatedResources},
             {"signed metadata resource-specific response limits", signedMetadataResponseLimitsAreResourceSpecific},
             {"SPKI authentication before credentials and key rotation", signedOriginsAuthenticateBeforeCredentials},
