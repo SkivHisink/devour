@@ -13,7 +13,7 @@ Page {
     property var routingRules: null
     readonly property bool available: Boolean(routingRules) && routingRules.journalAvailable === true
     property string filter: "all"
-    property string search: ""
+    property alias search: searchField.text
     // A run of consecutive connections to the same target with the same
     // protocol, engine, decision and rule is shown once with a count. Only
     // neighbours merge: A, B, B, C, A shows as A, 2×B, C, A. Off shows every record.
@@ -267,26 +267,13 @@ Page {
                 }
             }
         }
-        TextField {
+        AppSearchField {
             id: searchField
             Layout.fillWidth: true
             Layout.leftMargin: Theme.spacingLarge
             Layout.rightMargin: Theme.spacingLarge
             visible: page.available
             placeholderText: qsTr("Search: site or address")
-            color: Theme.textPrimary
-            placeholderTextColor: Theme.textSecondary
-            font.pixelSize: Theme.fontLabel
-            leftPadding: Theme.spacingMedium
-            rightPadding: Theme.spacingMedium
-            onTextEdited: page.search = text
-            background: Rectangle {
-                implicitHeight: Theme.controlHeight
-                radius: height / 2
-                color: Theme.surfaceElevated
-                border.width: 1
-                border.color: searchField.activeFocus ? Theme.primary : Theme.outline
-            }
         }
         RowLayout {
             Layout.fillWidth: true

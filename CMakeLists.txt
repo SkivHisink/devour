@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.4
+    VERSION 0.6.5
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -370,6 +370,7 @@ set(
 option(DEVOUR_WINDOWS_OWNER_SINGLE_ENGINE_BUILD
     "Explicit owner CPU-limit exception for exact pinned AWG/Hy2/Xray single builds" OFF)
 set(DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_CONFIGURED 0)
+set(devour_windows_amneziawg_runtime_sha256 "${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256}")
 if((DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY STREQUAL "" AND
     NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_MANIFEST STREQUAL "") OR
    (NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY STREQUAL "" AND
@@ -435,6 +436,7 @@ set(
     "Manifest emitted beside the RHY20004 Hysteria candidate"
 )
 set(DEVOUR_WINDOWS_HYSTERIA_CONFIGURED 0)
+set(devour_windows_hysteria_runtime_sha256 "${DEVOUR_HYSTERIA_WINDOWS_AMD64_SHA256}")
 if((DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE STREQUAL "" AND
     NOT DEVOUR_WINDOWS_HYSTERIA_MANIFEST STREQUAL "") OR
    (NOT DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE STREQUAL "" AND
@@ -487,6 +489,7 @@ if(NOT DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE STREQUAL "")
             "${DEVOUR_WINDOWS_HYSTERIA_EXECUTABLE}" executableBytes executableSha256)
         devour_verify_windows_engine_release_file("${hy2_candidate_manifest_json}"
             "${DEVOUR_WINDOWS_HYSTERIA_LICENSE}" licenseBytes licenseSha256)
+        string(JSON devour_windows_hysteria_runtime_sha256 GET "${hy2_candidate_manifest_json}" executableSha256)
         set(DEVOUR_WINDOWS_HYSTERIA_CONFIGURED 1)
     endif()
 endif()
@@ -689,6 +692,7 @@ set(
     "Manifest emitted beside the RXRY0004 Xray candidate"
 )
 set(DEVOUR_WINDOWS_XRAY_CONFIGURED 0)
+set(devour_windows_xray_runtime_sha256 "${DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256}")
 set(DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED 0)
 if((DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "" AND
     NOT DEVOUR_WINDOWS_XRAY_MANIFEST STREQUAL "") OR
@@ -756,6 +760,7 @@ if(NOT DEVOUR_WINDOWS_XRAY_EXECUTABLE STREQUAL "")
             "${DEVOUR_WINDOWS_XRAY_LICENSE}" licenseBytes licenseSha256)
         devour_verify_windows_engine_release_file("${xray_candidate_manifest_json}"
             "${DEVOUR_WINDOWS_XRAY_WINTUN_LICENSE}" wintunLicenseBytes wintunLicenseSha256)
+        string(JSON devour_windows_xray_runtime_sha256 GET "${xray_candidate_manifest_json}" executableSha256)
         set(DEVOUR_WINDOWS_XRAY_CONFIGURED 1)
         string(JSON xray_application_routing GET "${xray_candidate_manifest_json}" applicationRouting)
         if(xray_application_routing STREQUAL "XRAY_PROCESS_SPLIT_V1")
@@ -1848,6 +1853,7 @@ if(NOT DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_LIBRARY STREQUAL "")
             "${DEVOUR_WINDOWS_AMNEZIAWG_GO_MOD}" dependencyGoModBytes dependencyGoModSha256)
         devour_verify_windows_engine_release_file("${awg_candidate_manifest_json}"
             "${DEVOUR_WINDOWS_AMNEZIAWG_GO_SUM}" dependencyGoSumBytes dependencyGoSumSha256)
+        string(JSON devour_windows_amneziawg_runtime_sha256 GET "${awg_candidate_manifest_json}" sha256)
         set(DEVOUR_WINDOWS_AMNEZIAWG_TUNNEL_CONFIGURED 1)
     endif()
 endif()
@@ -3655,10 +3661,10 @@ if(WIN32)
     target_compile_definitions(
         devour-vpn-agent
         PRIVATE
-            DEVOUR_AMNEZIAWG_WINDOWS_TUNNEL_SHA256="${DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256}"
+            DEVOUR_AMNEZIAWG_WINDOWS_TUNNEL_SHA256="${devour_windows_amneziawg_runtime_sha256}"
             DEVOUR_AMNEZIAWG_WINDOWS_WINTUN_SHA256="${DEVOUR_AMNEZIAWG_WINDOWS_X64_WINTUN_SHA256}"
-            DEVOUR_HYSTERIA_WINDOWS_SHA256="${DEVOUR_HYSTERIA_WINDOWS_AMD64_SHA256}"
-            DEVOUR_XRAY_WINDOWS_SHA256="${DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256}"
+            DEVOUR_HYSTERIA_WINDOWS_SHA256="${devour_windows_hysteria_runtime_sha256}"
+            DEVOUR_XRAY_WINDOWS_SHA256="${devour_windows_xray_runtime_sha256}"
             DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED=${DEVOUR_WINDOWS_XRAY_APPLICATION_SPLIT_CONFIGURED}
             DEVOUR_XRAY_WINDOWS_WINTUN_SHA256="${DEVOUR_AMNEZIAWG_WINDOWS_X64_WINTUN_SHA256}"
             DEVOUR_OPENVPN_WINDOWS_SHA256="${DEVOUR_OPENVPN_WINDOWS_EXECUTABLE_SHA256}"
@@ -8816,13 +8822,27 @@ if(DEVOUR_BUILD_TESTS)
             WIN32_EXECUTABLE FALSE QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
         target_link_libraries(devour_mods_mcp_tests PRIVATE devour_application Qt6::Network Qt6::Test)
         target_compile_definitions(devour_mods_mcp_tests PRIVATE
-            DEVOUR_MCP_MOD_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/devour-mod.json")
+            DEVOUR_MCP_MOD_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/devour-mod.json"
+            DEVOUR_ZAPRET_MOD_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/examples/mods/zapret/devour-mod.json")
         if(WIN32)
             target_link_libraries(devour_mods_mcp_tests PRIVATE advapi32)
         endif()
         devour_enable_warnings(devour_mods_mcp_tests)
         add_test(NAME mods-mcp COMMAND devour_mods_mcp_tests)
         set_tests_properties(mods-mcp PROPERTIES TIMEOUT 30)
+
+        qt_add_executable(devour_zapret_controller_tests
+            tests/qt/ZapretControllerTests.cpp app/ZapretController.cpp app/ZapretController.h)
+        set_target_properties(devour_zapret_controller_tests PROPERTIES WIN32_EXECUTABLE FALSE)
+        target_include_directories(devour_zapret_controller_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(devour_zapret_controller_tests PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+        if(WIN32)
+            target_link_libraries(devour_zapret_controller_tests PRIVATE shell32)
+        endif()
+        target_compile_features(devour_zapret_controller_tests PRIVATE cxx_std_20)
+        devour_enable_warnings(devour_zapret_controller_tests)
+        add_test(NAME zapret-controller COMMAND devour_zapret_controller_tests)
+        set_tests_properties(zapret-controller PROPERTIES TIMEOUT 45)
 
         qt_add_executable(devour_split_tunnel_controller_tests
             tests/qt/SplitTunnelControllerTests.cpp

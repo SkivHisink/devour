@@ -8346,6 +8346,186 @@
     <context>
         <name>ModsPage</name>
         <message>
+            <source>HTTPS connection check</source>
+            <translation>HTTPS कनेक्शन की जाँच</translation>
+        </message>
+        <message>
+            <source>Enter an HTTPS address without credentials or a fragment.</source>
+            <translation>लॉगिन जानकारी या फ़्रैगमेंट के बिना HTTPS पता डालें।</translation>
+        </message>
+        <message>
+            <source>HTTPS check address</source>
+            <translation>जाँच के लिए HTTPS पता</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>सहेजें</translation>
+        </message>
+        <message>
+            <source>HTTPS check pending</source>
+            <translation>HTTPS जाँच बाकी है</translation>
+        </message>
+        <message>
+            <source>HTTPS check is off</source>
+            <translation>HTTPS जाँच बंद है</translation>
+        </message>
+        <message>
+            <source>Configure check</source>
+            <translation>जाँच सेट करें</translation>
+        </message>
+        <message>
+            <source>Edit Zapret profile</source>
+            <translation>Zapret प्रोफ़ाइल संपादित करें</translation>
+        </message>
+        <message>
+            <source>New Zapret profile</source>
+            <translation>नई Zapret प्रोफ़ाइल</translation>
+        </message>
+        <message>
+            <source>Profile name</source>
+            <translation>प्रोफ़ाइल का नाम</translation>
+        </message>
+        <message>
+            <source>winws arguments</source>
+            <translation>winws के पैरामीटर</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>रद्द करें</translation>
+        </message>
+        <message>
+            <source>Save profile</source>
+            <translation>प्रोफ़ाइल सहेजें</translation>
+        </message>
+        <message>
+            <source>Devour could not save this profile.</source>
+            <translation>Devour इस प्रोफ़ाइल को सहेज नहीं सका।</translation>
+        </message>
+        <message>
+            <source>Enter a valid, unique profile name.</source>
+            <translation>प्रोफ़ाइल के लिए मान्य और अलग नाम दर्ज करें।</translation>
+        </message>
+        <message>
+            <source>The custom profile limit has been reached.</source>
+            <translation>कस्टम प्रोफ़ाइल की सीमा पूरी हो गई है।</translation>
+        </message>
+        <message>
+            <source>The new profile could not start. The previous profile was restored.</source>
+            <translation>नई प्रोफ़ाइल शुरू नहीं हो सकी। पिछली प्रोफ़ाइल बहाल कर दी गई है।</translation>
+        </message>
+        <message>
+            <source>Zapret could not switch profiles and is now stopped.</source>
+            <translation>Zapret प्रोफ़ाइल बदल नहीं सका और अब बंद है।</translation>
+        </message>
+        <message>
+            <source>Updating Zapret…</source>
+            <translation>Zapret अपडेट हो रहा है…</translation>
+        </message>
+        <message>
+            <source>Active profile · %1</source>
+            <translation>सक्रिय प्रोफ़ाइल · %1</translation>
+        </message>
+        <message>
+            <source>Apply profile</source>
+            <translation>प्रोफ़ाइल लागू करें</translation>
+        </message>
+        <message>
+            <source>New profile</source>
+            <translation>नई प्रोफ़ाइल</translation>
+        </message>
+        <message>
+            <source>Edit profile</source>
+            <translation>प्रोफ़ाइल संपादित करें</translation>
+        </message>
+        <message>
+            <source>Zapret is already running. Stop the other instance before starting it from Devour.</source>
+            <translation>Zapret पहले से चल रहा है। Devour से शुरू करने से पहले उसका दूसरा इंस्टेंस बंद करें।</translation>
+        </message>
+        <message>
+            <source>Choose the local Zapret folder</source>
+            <translation>स्थानीय Zapret फ़ोल्डर चुनें</translation>
+        </message>
+        <message>
+            <source>Choose the unpacked Zapret folder that contains bin/winws.exe.</source>
+            <translation>अनज़िप किया हुआ Zapret फ़ोल्डर चुनें जिसमें bin/winws.exe मौजूद हो।</translation>
+        </message>
+        <message>
+            <source>Choose a supported Zapret config.</source>
+            <translation>समर्थित Zapret कॉन्फ़िगरेशन चुनें।</translation>
+        </message>
+        <message>
+            <source>This Zapret config could not be loaded.</source>
+            <translation>यह Zapret कॉन्फ़िगरेशन लोड नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>The Windows permission prompt was cancelled.</source>
+            <translation>Windows का अनुमति अनुरोध रद्द कर दिया गया।</translation>
+        </message>
+        <message>
+            <source>Zapret could not start.</source>
+            <translation>Zapret शुरू नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>Zapret could not stop.</source>
+            <translation>Zapret बंद नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>Devour could not save your Zapret settings.</source>
+            <translation>Devour आपकी Zapret सेटिंग सहेज नहीं सका।</translation>
+        </message>
+        <message>
+            <source>Remove the installed Zapret mod before installing another one.</source>
+            <translation>दूसरा Zapret मॉड इंस्टॉल करने से पहले मौजूदा मॉड हटाएँ।</translation>
+        </message>
+        <message>
+            <source>Zapret config</source>
+            <translation>Zapret कॉन्फ़िगरेशन</translation>
+        </message>
+        <message>
+            <source>Zapret is available on Windows.</source>
+            <translation>Zapret Windows पर उपलब्ध है।</translation>
+        </message>
+        <message>
+            <source>Zapret is running.</source>
+            <translation>Zapret चल रहा है।</translation>
+        </message>
+        <message>
+            <source>Zapret is stopped.</source>
+            <translation>Zapret बंद है।</translation>
+        </message>
+        <message>
+            <source>Choose Zapret folder</source>
+            <translation>Zapret फ़ोल्डर चुनें</translation>
+        </message>
+        <message>
+            <source>Choose a config</source>
+            <translation>कॉन्फ़िगरेशन चुनें</translation>
+        </message>
+        <message>
+            <source>No supported configs found in this folder.</source>
+            <translation>इस फ़ोल्डर में कोई समर्थित कॉन्फ़िगरेशन नहीं मिला।</translation>
+        </message>
+        <message>
+            <source>Start Zapret</source>
+            <translation>Zapret शुरू करें</translation>
+        </message>
+        <message>
+            <source>Stop Zapret</source>
+            <translation>Zapret बंद करें</translation>
+        </message>
+        <message>
+            <source>Search installed mods</source>
+            <translation>इंस्टॉल किए गए मॉड खोजें</translation>
+        </message>
+        <message>
+            <source>No mods installed</source>
+            <translation>कोई मॉड इंस्टॉल नहीं है</translation>
+        </message>
+        <message>
+            <source>No matching mods</source>
+            <translation>कोई मिलता-जुलता मॉड नहीं मिला</translation>
+        </message>
+        <message>
             <source>MCP server</source>
             <translation>MCP सर्वर</translation>
         </message>
@@ -8408,6 +8588,66 @@
         <message>
             <source>Remove</source>
             <translation>हटाएँ</translation>
+        </message>
+        <message>
+            <source>Devour uses this address to check the connection and compare profiles. Clear it to turn off checks.</source>
+            <translation>Devour इस पते से कनेक्शन की जाँच करता है और प्रोफ़ाइलों की तुलना करता है। जाँच बंद करने के लिए पता हटाएँ।</translation>
+        </message>
+        <message>
+            <source>Checking HTTPS · %1/%2 complete</source>
+            <translation>HTTPS की जाँच जारी है · %1/%2 पूरी हुईं</translation>
+        </message>
+        <message>
+            <source>HTTPS stable · %1/%2 succeeded</source>
+            <translation>HTTPS स्थिर है · %1/%2 सफल</translation>
+        </message>
+        <message>
+            <source>HTTPS intermittent · %1/%2 succeeded</source>
+            <translation>HTTPS अस्थिर है · %1/%2 सफल</translation>
+        </message>
+        <message>
+            <source>HTTPS · %1/%2 succeeded · HTTP %3</source>
+            <translation>HTTPS · %1/%2 सफल · HTTP %3</translation>
+        </message>
+        <message>
+            <source>Site unavailable · %1/%2 succeeded</source>
+            <translation>साइट उपलब्ध नहीं है · %1/%2 सफल</translation>
+        </message>
+        <message>
+            <source>Profile applied · %1/%2 checks passed</source>
+            <translation>प्रोफ़ाइल लागू हो गई है · %1/%2 जाँचें सफल</translation>
+        </message>
+        <message>
+            <source>No profile passed enough checks.</source>
+            <translation>किसी प्रोफ़ाइल ने पर्याप्त जाँचें पास नहीं कीं।</translation>
+        </message>
+        <message>
+            <source>Profile search cancelled.</source>
+            <translation>प्रोफ़ाइल की खोज रद्द कर दी गई।</translation>
+        </message>
+        <message>
+            <source>Profile search could not finish.</source>
+            <translation>प्रोफ़ाइल की खोज पूरी नहीं हो सकी।</translation>
+        </message>
+        <message>
+            <source>Checking profile %1 of %2</source>
+            <translation>प्रोफ़ाइल %1/%2 की जाँच जारी है</translation>
+        </message>
+        <message>
+            <source>Cancel profile search</source>
+            <translation>प्रोफ़ाइल की खोज रद्द करें</translation>
+        </message>
+        <message>
+            <source>Find stable profile</source>
+            <translation>स्थिर प्रोफ़ाइल खोजें</translation>
+        </message>
+        <message>
+            <source>Set an HTTPS address to compare profiles.</source>
+            <translation>प्रोफ़ाइलों की तुलना करने के लिए HTTPS पता सेट करें।</translation>
+        </message>
+        <message>
+            <source>Run Devour as administrator to compare profiles.</source>
+            <translation>प्रोफ़ाइलों की तुलना करने के लिए Devour को व्यवस्थापक के रूप में चलाएँ।</translation>
         </message>
     </context>
     <context>

@@ -323,7 +323,7 @@ ColumnLayout {
         objectName: "applicationSplitRunningDialog"
 
         property var choices: []
-        property string filter: ""
+        property alias filter: filterInput.text
         readonly property var shownChoices: {
             const wanted = filter.trim().toLowerCase()
             if (wanted.length === 0) return choices
@@ -343,28 +343,12 @@ ColumnLayout {
         contentItem: ColumnLayout {
             spacing: Theme.spacingSmall
 
-            TextField {
+            AppSearchField {
                 id: filterInput
                 objectName: "applicationSplitRunningFilter"
                 Layout.fillWidth: true
-                text: runningPrograms.filter
                 placeholderText: qsTr("Search by name or folder")
                 Accessible.name: qsTr("Search running programs")
-                color: Theme.textPrimary
-                placeholderTextColor: Theme.textSecondary
-                selectionColor: Theme.primary
-                selectedTextColor: Theme.background
-                font.pixelSize: Theme.fontLabel
-                leftPadding: Theme.spacingMedium
-                rightPadding: Theme.spacingMedium
-                onTextEdited: runningPrograms.filter = text
-                background: Rectangle {
-                    implicitHeight: Theme.controlHeight
-                    radius: height / 2
-                    color: Theme.surfaceElevated
-                    border.width: 1
-                    border.color: filterInput.activeFocus ? Theme.primary : Theme.outline
-                }
             }
 
             Label {

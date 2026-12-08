@@ -39,6 +39,11 @@ bool providesMcp(const QJsonObject& manifest)
     return manifest.value("provides") == QStringLiteral("mcp");
 }
 
+bool providesZapret(const QJsonObject& manifest)
+{
+    return manifest.value("provides") == QStringLiteral("zapret");
+}
+
 bool hasMcpProvider(const QJsonArray& mods, const QString& repository)
 {
     return !repository.isEmpty() && std::ranges::any_of(mods, [&](const QJsonValue& value) {
@@ -49,7 +54,8 @@ bool hasMcpProvider(const QJsonArray& mods, const QString& repository)
 
 bool exposesTools(const QJsonObject& record, const QString& provider)
 {
-    return !providesMcp(record.value("manifest").toObject()) || record.value("repository") == provider;
+    const auto manifest = record.value("manifest").toObject();
+    return !providesZapret(manifest) && (!providesMcp(manifest) || record.value("repository") == provider);
 }
 
 class NoCookies final : public QNetworkCookieJar {
@@ -89,17 +95,23 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     const auto bytes = file.read(StoreLimit + 1);
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     const auto root = QJsonDocument::fromJson(bytes).object();
-    const auto records = root.value("mods").toArray();
+    auto records = root.value("mods").toArray();
+    const auto zapretRecord = root.value("zapretMod");
+    if (!zapretRecord.isUndefined()) records.append(zapretRecord);
     QSet<QString> repositories;
     const auto provider = root.value("mcpProvider");
     const bool legacy = provider.isUndefined() && root.value("agent").isBool();
     storeReadable_ = root.value("schema") == 1 && root.value("mods").isArray() &&
         (legacy || provider.isString()) && records.size() <= ModLimit;
+    if (!zapretRecord.isUndefined() && !providesZapret(zapretRecord.toObject().value("manifest").toObject()))
+        storeReadable_ = false;
     for (const auto& value : records) {
         const auto record = value.toObject();
         const auto name = record.value("repository").toString();
+        const auto manifest = record.value("manifest").toObject();
         if (name.isEmpty() || repositoryName(QStringLiteral("https://github.com/") + name) != name ||
-            repositories.contains(name) || !validManifest(record.value("manifest").toObject()) ||
+            repositories.contains(name) || !validManifest(manifest) ||
+            (providesZapret(manifest) && value != zapretRecord) ||
             !QRegularExpression(QStringLiteral("^[0-9a-f]{40}$")).match(record.value("revision").toString()).hasMatch()) {
             storeReadable_ = false;
             break;
@@ -135,9 +147,10 @@ bool ModManager::validManifest(const QJsonObject& manifest)
     static const QRegularExpression versionPattern(QStringLiteral(R"(\A[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z)"));
     static const QRegularExpression toolPattern(QStringLiteral(R"(\A[a-z][a-z0-9_]{0,31}\z)"));
     static const QRegularExpression controls(QStringLiteral(R"([\p{Cc}\p{Cf}])"));
-    const bool mcp = providesMcp(manifest);
-    if (manifest.size() != (mcp ? 5 : 4) || manifest.value("schema") != 1 || name.trimmed().isEmpty() ||
-        name.toUcs4().size() > 80 || controls.match(name).hasMatch() || !versionPattern.match(version).hasMatch() ||
+    if (name.trimmed().isEmpty() || name.toUcs4().size() > 80 || controls.match(name).hasMatch() ||
+        !versionPattern.match(version).hasMatch()) return false;
+    if (providesZapret(manifest)) return manifest.value("schema") == 2 && manifest.size() == 4;
+    if (manifest.size() != (providesMcp(manifest) ? 5 : 4) || manifest.value("schema") != 1 ||
         tools.isEmpty() || tools.size() > 8) return false;
     for (auto item = tools.constBegin(); item != tools.constEnd(); ++item) {
         if (!toolPattern.match(item.key()).hasMatch() || !Operations.contains(item.value().toString()))
@@ -155,9 +168,17 @@ QVariantList ModManager::installed() const
         result.append(QVariantMap{{"repository", record.value("repository").toString()},
             {"revision", record.value("revision").toString()}, {"name", manifest.value("name").toString()},
             {"version", manifest.value("version").toString()}, {"providesMcp", providesMcp(manifest)},
+            {"providesZapret", providesZapret(manifest)},
             {"toolCount", manifest.value("tools").toObject().size()}});
     }
     return result;
+}
+
+bool ModManager::zapretModInstalled() const
+{
+    return std::ranges::any_of(mods_, [](const QJsonValue& value) {
+        return providesZapret(value.toObject().value("manifest").toObject());
+    });
 }
 
 QJsonArray ModManager::tools() const
@@ -238,7 +259,13 @@ void ModManager::install(const QString& repositoryUrl)
         const QJsonObject record{{"repository", repository}, {"revision", revision}, {"manifest", manifest}};
         QJsonArray next;
         for (const auto& value : mods_) {
-            if (value.toObject().value("repository") != repository) next.append(value);
+            const auto existing = value.toObject();
+            if (existing.value("repository") == repository) continue;
+            if (providesZapret(manifest) && providesZapret(existing.value("manifest").toObject())) {
+                finish(QStringLiteral("zapret_already_installed"));
+                return;
+            }
+            next.append(value);
         }
         next.append(record);
         finish(save(next, mcpProvider_) ? QString{} : QStringLiteral("storage"));
@@ -291,8 +318,15 @@ bool ModManager::save(const QJsonArray& mods, QString mcpProvider)
     }
     QSaveFile file(storagePath_);
     if (!hasMcpProvider(mods, mcpProvider)) mcpProvider.clear();
-    const auto bytes = QJsonDocument(QJsonObject{{"schema", 1}, {"mcpProvider", mcpProvider}, {"mods", mods}})
-                           .toJson(QJsonDocument::Compact);
+    // Keep the new manifest out of the v1 array so older clients can still read their mods.
+    QJsonObject store{{"schema", 1}, {"mcpProvider", mcpProvider}};
+    QJsonArray toolMods;
+    for (const auto& value : mods) {
+        if (providesZapret(value.toObject().value("manifest").toObject())) store.insert("zapretMod", value);
+        else toolMods.append(value);
+    }
+    store.insert("mods", toolMods);
+    const auto bytes = QJsonDocument(store).toJson(QJsonDocument::Compact);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     mods_ = mods;

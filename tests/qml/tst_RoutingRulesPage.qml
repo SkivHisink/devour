@@ -413,6 +413,27 @@ TestCase {
         compare(page.shownRules[0].index, 1)
     }
 
+    function test_searchKeepsFocusWhenResultsChange() {
+        const search = findChild(page, "routingRulesSearch")
+        verify(search !== null)
+        mouseClick(search)
+        tryCompare(search, "activeFocus", true)
+        keyClick(Qt.Key_A)
+        keyClick(Qt.Key_D)
+        tryCompare(page, "search", "ad")
+        compare(page.shownRules.length, 1)
+        tryCompare(search, "activeFocus", true)
+        keyClick(Qt.Key_S)
+        tryCompare(page, "search", "ads")
+
+        const clearButton = findChild(search, "clearSearchButton")
+        verify(clearButton !== null && clearButton.visible)
+        mouseClick(clearButton)
+        tryCompare(page, "search", "")
+        compare(page.shownRules.length, 2)
+        tryCompare(search, "activeFocus", true)
+    }
+
     function test_manyRulesScrollInsideTheList() {
         const list = findChild(page, "routingRulesList")
         const rules = []

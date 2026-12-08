@@ -39,20 +39,23 @@ Page {
     }
 
     readonly property var rows: {
-        const query = fold(search.text).trim()
-        if (query.length === 0) return servers
-        const terms = query.split(/\s+/)
-        return servers.filter(row => {
-            const text = fold([row.name, row.code, row.countryCode, row.country, row.city, row.detail].join(" "))
-            return terms.every(term => text.includes(term))
-        })
+        if (search.terms.length === 0) return servers
+        return servers.filter(row => search.matches([row.name, row.code, row.countryCode, row.country, row.city, row.detail]))
     }
 
-    readonly property var pingHosts: [...new Set(rows.map(row => row.pingHost).filter(Boolean))]
+    readonly property var pingHosts: [...new Set(servers.map(row => row.pingHost).filter(Boolean))].sort()
+    readonly property string pingTargetKey: pingHosts.join("\n")
+    property string pingCycleKey: ""
+    property var pendingPingHosts: []
+    property var pingResults: ({})
+    property double lastPingTime: 0
 
-    function fold(text) {
-        return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    onPingTargetKeyChanged: schedulePing()
+    onVisibleChanged: {
+        if (visible) schedulePing()
+        else pingDelay.stop()
     }
+    Component.onCompleted: schedulePing()
 
     function countryName(code) {
         void controller.translationRevision
@@ -69,11 +72,49 @@ Page {
     }
 
     function formatPing(milliseconds) {
-        if (milliseconds === undefined) return ""
+        if (milliseconds === undefined) return "—"
         return milliseconds < 0 ? qsTr("No ping reply") : qsTr("%1 ms").arg(milliseconds)
     }
 
-    ServerPing { id: probe }
+    function pingLabel(host) {
+        if (!probe.available || host.length === 0) return formatPing(undefined)
+        const milliseconds = pingCycleKey === pingTargetKey ? pingResults[host] : undefined
+        if (milliseconds === undefined && (probe.running || pingDelay.running)) return qsTr("Pinging…")
+        return formatPing(milliseconds)
+    }
+
+    function schedulePing() {
+        if (!visible || !probe.available || probe.running || pingHosts.length === 0) return
+        if (pingCycleKey !== pingTargetKey || pendingPingHosts.length > 0 || Date.now() - lastPingTime >= 60000)
+            pingDelay.restart()
+    }
+
+    Timer {
+        id: pingDelay
+        interval: 200
+        onTriggered: {
+            if (!page.visible || probe.running || page.pingHosts.length === 0) return
+            const now = Date.now()
+            if (page.pingCycleKey !== page.pingTargetKey || page.pendingPingHosts.length === 0
+                    || now - page.lastPingTime >= 60000) {
+                page.pingCycleKey = page.pingTargetKey
+                page.pendingPingHosts = page.pingHosts
+                page.pingResults = ({})
+            }
+            // ServerPing limits each request to 64 targets. Continue in batches.
+            const batch = page.pendingPingHosts.slice(0, 64)
+            page.pendingPingHosts = page.pendingPingHosts.slice(batch.length)
+            page.lastPingTime = now
+            probe.measure(batch)
+        }
+    }
+
+    ServerPing {
+        id: probe
+        objectName: "serverDirectoryProbe"
+        onResultsChanged: page.pingResults = Object.assign({}, page.pingResults, results)
+        onRunningChanged: if (!running) page.schedulePing()
+    }
 
     background: Rectangle { color: Theme.background }
     header: PageHeader {
@@ -85,22 +126,11 @@ Page {
         anchors.fill: parent
         anchors.margins: Theme.spacingLarge
         spacing: Theme.spacingMedium
-        RowLayout {
+        AppSearchField {
+            id: search
+            objectName: "serverDirectorySearch"
             Layout.fillWidth: true
-
-            AppSearchField {
-                id: search
-                objectName: "serverDirectorySearch"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Search by name or location")
-            }
-            AppButton {
-                objectName: "serverDirectoryPing"
-                visible: probe.available
-                enabled: !probe.running && page.pingHosts.length > 0
-                text: probe.running ? qsTr("Pinging…") : qsTr("Test ping")
-                onClicked: probe.measure(page.pingHosts)
-            }
+            placeholderText: qsTr("Search by name or location")
         }
         RowLayout {
             Layout.fillWidth: true
@@ -122,14 +152,7 @@ Page {
             objectName: "serverDirectoryEmptyState"
             Layout.fillWidth: true
             visible: page.rows.length === 0
-            text: search.text.trim().length > 0 ? qsTr("No matching servers") : qsTr("No servers available for this device yet")
-            color: Theme.textSecondary
-            wrapMode: Text.WordWrap
-        }
-        Label {
-            Layout.fillWidth: true
-            visible: probe.available && page.rows.length > 0 && page.pingHosts.length === 0
-            text: qsTr("Ping is unavailable for these servers.")
+            text: search.terms.length > 0 ? qsTr("No matching servers") : qsTr("No servers available for this device yet")
             color: Theme.textSecondary
             wrapMode: Text.WordWrap
         }
@@ -154,13 +177,17 @@ Page {
 
             delegate: NavigationRow {
                 required property var modelData
+                readonly property bool pingUnavailable: !probe.available || modelData.pingHost.length === 0
                 width: list.width
                 iconName: modelData.kind === "exit" ? "pin" : "servers"
                 flagSource: modelData.countryCode.length > 0 ? page.controller.flagSource(modelData.countryCode) : ""
                 text: modelData.name
                 value: [...new Set([modelData.city, modelData.country, modelData.code, modelData.detail])]
                     .filter(detail => detail.length > 0 && detail !== modelData.name).join(" · ")
-                trailingText: page.formatPing(probe.results[modelData.pingHost])
+                trailingText: page.pingLabel(modelData.pingHost)
+                Accessible.description: pingUnavailable ? qsTr("Ping is unavailable for these servers.") : ""
+                ToolTip.visible: hovered && pingUnavailable
+                ToolTip.text: Accessible.description
                 onClicked: page.openSection(modelData.kind)
             }
         }

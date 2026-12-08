@@ -82,6 +82,8 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/AgentMcp.h"
             "${CMAKE_CURRENT_LIST_DIR}/ModManager.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/ModManager.h"
+            "${CMAKE_CURRENT_LIST_DIR}/ZapretController.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/ZapretController.h"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.h"
             "${CMAKE_CURRENT_LIST_DIR}/AppPreferences.cpp"
@@ -104,7 +106,7 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/WindowsGuiProcessHardening.cpp")
         # Rounded window corners on Windows 11 (DwmSetWindowAttribute);
         # file version of the machine-wide openvpn.exe (GetFileVersionInfoW).
-        target_link_libraries(Devour PRIVATE dwmapi version advapi32 dbghelp)
+        target_link_libraries(Devour PRIVATE dwmapi version advapi32 dbghelp shell32)
     endif()
     target_compile_definitions(
         Devour

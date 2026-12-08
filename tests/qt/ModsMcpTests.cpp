@@ -97,6 +97,7 @@ class ModsMcpTests final : public QObject {
     Q_OBJECT
 private slots:
     void validatesAndKeepsLastGoodInstall();
+    void installsZapretWithoutChangingMcp();
     void bridgesStdioToRunningController();
     void installsPublicGitHubMods();
 };
@@ -163,6 +164,65 @@ void ModsMcpTests::validatesAndKeepsLastGoodInstall()
     ModManager afterRemoval(path, true);
     QCOMPARE(afterRemoval.installed().size(), 1);
     QVERIFY(afterRemoval.mcpProvider().isEmpty());
+}
+
+void ModsMcpTests::installsZapretWithoutChangingMcp()
+{
+    QFile manifestFile(QStringLiteral(DEVOUR_ZAPRET_MOD_MANIFEST));
+    QVERIFY(manifestFile.open(QIODevice::ReadOnly));
+    const auto zapret = QJsonDocument::fromJson(manifestFile.readAll()).object();
+    QVERIFY(ModManager::validManifest(zapret));
+    auto invalid = zapret;
+    invalid.insert("command", "example");
+    QVERIFY(!ModManager::validManifest(invalid));
+    invalid = zapret;
+    invalid.insert("schema", 1);
+    QVERIFY(!ModManager::validManifest(invalid));
+    invalid = zapret;
+    invalid.insert("tools", Manifest.value("tools"));
+    QVERIFY(!ModManager::validManifest(invalid));
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto storePath = directory.filePath("mods.json");
+    FixtureGitHub github;
+    ModManager mods(storePath, true, &github);
+    QVERIFY(!mods.zapretModInstalled());
+    github.manifest = mcpManifest();
+    mods.install("https://github.com/owner/mcp");
+    QTRY_VERIFY(!mods.busy());
+    mods.setMcpProvider("owner/mcp", true);
+    const auto priorTools = mods.tools();
+    QVERIFY(!priorTools.isEmpty());
+
+    github.manifest = zapret;
+    mods.install("https://github.com/owner/zapret");
+    QTRY_VERIFY(!mods.busy());
+    QVERIFY2(mods.error().isEmpty(), qPrintable(mods.error()));
+    QVERIFY(mods.zapretModInstalled());
+    QCOMPARE(mods.installed().size(), 2);
+    QVERIFY(mods.installed().back().toMap().value("providesZapret").toBool());
+    QCOMPARE(mods.tools(), priorTools);
+    mods.setMcpProvider("owner/zapret", true);
+    QCOMPARE(mods.mcpProvider(), "owner/mcp");
+
+    mods.install("https://github.com/owner/other-zapret");
+    QTRY_VERIFY(!mods.busy());
+    QCOMPARE(mods.error(), "zapret_already_installed");
+    QCOMPARE(mods.installed().size(), 2);
+
+    QFile store(storePath);
+    QVERIFY(store.open(QIODevice::ReadOnly));
+    const auto json = QJsonDocument::fromJson(store.readAll()).object();
+    store.close();
+    QCOMPARE(json.value("mods").toArray().size(), 1);
+    QCOMPARE(json.value("zapretMod").toObject().value("manifest").toObject(), zapret);
+    ModManager restored(storePath, true, &github);
+    QVERIFY(restored.zapretModInstalled());
+    QCOMPARE(restored.tools(), priorTools);
+    restored.remove("owner/zapret");
+    QVERIFY(!restored.zapretModInstalled());
+    QCOMPARE(restored.tools(), priorTools);
 }
 
 void ModsMcpTests::bridgesStdioToRunningController()

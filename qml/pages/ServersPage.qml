@@ -83,7 +83,6 @@ Page {
 
     property string draftMode: "auto"
     property string draftServerCode: ""
-    property string query: ""
     property bool applyRejected: false
 
     // ListModel.setProperty() does not re-evaluate bindings that read the
@@ -190,6 +189,7 @@ Page {
                     ? server.displayName
                     : server.code.toUpperCase(),
                 "detail": details.join("  -  "),
+                "countryCode": server.countryCode || "",
                 "description": server.description || "",
                 "selectable": true,
                 "selected": initiallySelected(server.code)
@@ -202,7 +202,6 @@ Page {
         rebuildModel()
         draftMode = currentMode
         draftServerCode = currentServerCode
-        query = ""
         applyRejected = false
         searchField.clear()
     }
@@ -469,7 +468,6 @@ Page {
             Layout.fillWidth: true
             visible: page.draftMode !== "auto" && serverModel.count > 0
             placeholderText: qsTr("Search by name, city, or code")
-            onTextChanged: page.query = text.trim().toLowerCase()
         }
 
         Label {
@@ -577,14 +575,12 @@ Page {
                 required property string code
                 required property string displayName
                 required property string detail
+                required property string countryCode
                 required property string description
                 required property bool selectable
                 required property bool selected
 
-                readonly property bool matchesQuery:
-                    page.query.length === 0
-                    || (displayName + " " + code + " " + detail)
-                        .toLowerCase().includes(page.query)
+                readonly property bool matchesQuery: searchField.matches([displayName, code, detail, countryCode])
                 readonly property bool poolMode: page.draftMode === "pool"
                 readonly property bool marked: poolMode
                     ? selected
@@ -668,6 +664,15 @@ Page {
                             visible: serverRow.marked && !serverRow.poolMode
                             color: Theme.primary
                         }
+                    }
+
+                    Image {
+                        Layout.preferredWidth: 38
+                        Layout.preferredHeight: 24
+                        source: serverRow.countryCode.length > 0
+                            ? page.applicationController.flagSource(serverRow.countryCode) : ""
+                        visible: status === Image.Ready
+                        fillMode: Image.PreserveAspectFit
                     }
 
                     ColumnLayout {

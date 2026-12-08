@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devour.invalid/contracts/devour-zapret-mod.schema.json",
+  "title": "Devour Zapret mod manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "version", "provides"],
+  "properties": {
+    "schema": { "const": 2 },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "\\S",
+      "description": "Devour also rejects control and format characters (Unicode Cc and Cf)."
+    },
+    "version": { "type": "string", "pattern": "^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$(?![\\s\\S])" },
+    "provides": { "const": "zapret" }
+  }
+}

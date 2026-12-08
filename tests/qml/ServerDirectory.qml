@@ -16,11 +16,12 @@ TestCase {
 
     QtObject {
         id: controller
-        property var entryServers: [
+        readonly property var defaultEntryServers: [
             { code: "entry_a", displayName: "Entry A", city: "München", countryCode: "de",
-              protocols: ["wireguard"], pingHost: "entry.example.com" },
+              protocols: ["wireguard"], pingHost: "192.0.2.1" },
             { code: "entry_b", displayName: "Entry B", city: "Paris", protocols: ["hysteria2"] },
         ]
+        property var entryServers: defaultEntryServers
         property string exitRegion: "de"
         property var exits: ({ available: false })
         property var subscription: ({ available: false })
@@ -33,7 +34,9 @@ TestCase {
                                 { serverId: "a", serverLabel: "Lab router" }]
         }
         function countryName(code) { return code === "de" ? "Germany" : code }
-        function flagSource(code) { return code === "de" ? Qt.resolvedUrl("../../app/flags/de.png") : "" }
+        function flagSource(code) {
+            return ["de", "dk", "ru"].includes(code) ? Qt.resolvedUrl("../../app/flags/" + code + ".png") : ""
+        }
     }
 
     RouteSettings {
@@ -41,10 +44,14 @@ TestCase {
         applicationController: controller
     }
 
-    ServerDirectoryPage {
-        id: catalog
+    Item {
+        id: catalogTab
         anchors.fill: parent
-        routeSettings: route
+        ServerDirectoryPage {
+            id: catalog
+            anchors.fill: parent
+            routeSettings: route
+        }
     }
 
     Component {
@@ -58,8 +65,10 @@ TestCase {
             tryCompare(applicationUiFont, "status", FontLoader.Ready)
             catalog.font.family = applicationUiFont.name
         }
+        controller.entryServers = controller.defaultEntryServers
         controller.exits = { available: false, source: "profile" }
         findChild(catalog, "serverDirectorySearch").text = ""
+        catalogTab.visible = true
     }
 
     function test_searchCoversPlacesCodesAndProtocolsAndCanBeCleared() {
@@ -81,28 +90,68 @@ TestCase {
     }
 
     function test_flagsAndPingTargetsComeFromPublishedMetadata() {
+        controller.entryServers = [
+            { code: "entry_a", displayName: "Entry A", city: "Moscow", countryCode: "ru",
+              protocols: ["wireguard"], pingHost: "192.0.2.1" },
+            controller.defaultEntryServers[1]
+        ]
         controller.exits = { available: true, source: "operator", chooseExit: true,
-            current: "de1", options: [{ code: "de1", region: "de", label: "Berlin",
-                pingHost: "exit.example.com" }] }
+            current: "dk1", options: [{ code: "dk1", region: "dk", label: "Copenhagen",
+                pingHost: "192.0.2.2" }] }
         const list = findChild(catalog, "serverDirectoryList")
         tryCompare(list, "count", 3)
         tryVerify(() => list.itemAtIndex(0) && list.itemAtIndex(1) && list.itemAtIndex(2))
-        compare(String(list.itemAtIndex(0).flagSource), String(controller.flagSource("de")))
+        compare(String(list.itemAtIndex(0).flagSource), String(controller.flagSource("ru")))
         compare(String(list.itemAtIndex(1).flagSource), "")
-        compare(String(list.itemAtIndex(2).flagSource), String(controller.flagSource("de")))
-        compare(catalog.pingHosts.join(","), "entry.example.com,exit.example.com")
+        compare(String(list.itemAtIndex(2).flagSource), String(controller.flagSource("dk")))
+        for (const index of [0, 2]) {
+            const row = list.itemAtIndex(index)
+            const flag = findChild(row, "navigationRowFlag")
+            tryCompare(flag, "status", Image.Ready)
+            verify(flag.visible && flag.width > flag.height)
+            verify(!findChild(row, "navigationRowIconBackground").visible)
+        }
+        verify(findChild(list.itemAtIndex(1), "navigationRowIconBackground").visible)
+        compare(catalog.pingHosts.join(","), "192.0.2.1,192.0.2.2")
         compare(catalog.formatPing(17), "17 ms")
         compare(catalog.formatPing(0), "0 ms")
         compare(catalog.formatPing(-1), "No ping reply")
-        compare(catalog.formatPing(undefined), "")
+        compare(catalog.formatPing(undefined), "—")
+        compare(list.itemAtIndex(1).trailingText, "—")
         if (languageTestDriver.screenshotsEnabled()) {
             wait(250)
             verify(languageTestDriver.saveScreenshot(catalog, "servers.png"))
         }
         const search = findChild(catalog, "serverDirectorySearch")
         search.text = "Paris"
-        compare(catalog.pingHosts.length, 0)
-        compare(findChild(catalog, "serverDirectoryPing").enabled, false)
+        compare(catalog.pingHosts.length, 2)
+        verify(!findChild(catalog, "serverDirectoryPing"))
+    }
+
+    function test_pingsAllTargetsOnlyWhenTheDirectoryIsShown() {
+        const probe = findChild(catalog, "serverDirectoryProbe")
+        if (!probe.available) skip("Server ping is unavailable on this build.")
+        catalogTab.visible = false
+        compare(catalog.visible, false)
+        // Documentation addresses are rejected before sending ICMP, so the real
+        // probe exercises batch completion without external network access.
+        controller.entryServers = Array.from({length: 65}, (_, index) => ({
+            code: "auto_" + (index + 10), displayName: "Auto " + (index + 10),
+            pingHost: "192.0.2." + (index + 10), protocols: ["wireguard"]
+        }))
+        const search = findChild(catalog, "serverDirectorySearch")
+        search.text = "auto_74"
+        compare(catalog.rows.length, 1)
+        compare(catalog.pingHosts.length, 65)
+        wait(300)
+        compare(probe.running, false)
+        compare(catalog.pingResults["192.0.2.74"], undefined)
+
+        catalogTab.visible = true
+        const list = findChild(catalog, "serverDirectoryList")
+        tryVerify(() => Object.keys(catalog.pingResults).length === 65)
+        tryVerify(() => list.itemAtIndex(0) && list.itemAtIndex(0).trailingText === "No ping reply")
+        compare(catalog.pingResults["192.0.2.10"], -1)
     }
 
     function test_locationsDistinguishFallbackFromOperatorList() {

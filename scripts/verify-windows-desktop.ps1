@@ -1655,6 +1655,10 @@ if ($Package) {
         $amneziaWgHash = (Get-FileHash `
             -LiteralPath $packagedAmneziaWg[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ProductionRuntime -and (Get-AsciiTokenCount `
+                -Path $packagedAgents[0].FullName -Token $amneziaWgHash) -lt 1) {
+            throw 'The packaged VPN agent does not trust the packaged AmneziaWG engine digest.'
+        }
         $amneziaWgRoot = $packagedAmneziaWg[0].DirectoryName
         $packagedAmneziaWgManifest = Resolve-RequiredFile `
             -Path (Join-Path $amneziaWgRoot 'tunnel.manifest.json') `
@@ -1729,6 +1733,10 @@ if ($Package) {
         $hysteriaHash = (Get-FileHash `
             -LiteralPath $packagedHysteria[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ProductionRuntime -and (Get-AsciiTokenCount `
+                -Path $packagedAgents[0].FullName -Token $hysteriaHash) -lt 1) {
+            throw 'The packaged VPN agent does not trust the packaged Hysteria2 engine digest.'
+        }
         $hysteriaRoot = $packagedHysteria[0].DirectoryName
         $packagedHysteriaManifest = Resolve-RequiredFile `
             -Path (Join-Path $hysteriaRoot `
@@ -1782,6 +1790,10 @@ if ($Package) {
         $xrayHash = (Get-FileHash `
             -LiteralPath $packagedXray[0].FullName `
             -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ProductionRuntime -and (Get-AsciiTokenCount `
+                -Path $packagedAgents[0].FullName -Token $xrayHash) -lt 1) {
+            throw 'The packaged VPN agent does not trust the packaged Xray engine digest.'
+        }
         $xrayRoot = $packagedXray[0].DirectoryName
         $packagedWintun = Resolve-RequiredFile `
             -Path (Join-Path $xrayRoot 'wintun.dll') `

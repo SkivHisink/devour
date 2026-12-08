@@ -23,6 +23,7 @@ public:
     [[nodiscard]] QString mcpProvider() const { return mcpProvider_; }
     [[nodiscard]] bool agentEnabled() const { return agentAvailable_ && !mcpProvider_.isEmpty(); }
     [[nodiscard]] bool agentAvailable() const { return agentAvailable_; }
+    [[nodiscard]] bool zapretModInstalled() const;
     [[nodiscard]] QJsonArray tools() const;
     [[nodiscard]] QString operation(const QString& tool) const;
     void setAgentAvailable(bool available);

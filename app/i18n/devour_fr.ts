@@ -8346,6 +8346,186 @@
     <context>
         <name>ModsPage</name>
         <message>
+            <source>HTTPS connection check</source>
+            <translation>Vérification de la connexion HTTPS</translation>
+        </message>
+        <message>
+            <source>Enter an HTTPS address without credentials or a fragment.</source>
+            <translation>Saisissez une adresse HTTPS sans identifiants ni fragment.</translation>
+        </message>
+        <message>
+            <source>HTTPS check address</source>
+            <translation>Adresse HTTPS de vérification</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>Enregistrer</translation>
+        </message>
+        <message>
+            <source>HTTPS check pending</source>
+            <translation>Vérification HTTPS en attente</translation>
+        </message>
+        <message>
+            <source>HTTPS check is off</source>
+            <translation>Vérification HTTPS désactivée</translation>
+        </message>
+        <message>
+            <source>Configure check</source>
+            <translation>Configurer la vérification</translation>
+        </message>
+        <message>
+            <source>Edit Zapret profile</source>
+            <translation>Modifier le profil Zapret</translation>
+        </message>
+        <message>
+            <source>New Zapret profile</source>
+            <translation>Nouveau profil Zapret</translation>
+        </message>
+        <message>
+            <source>Profile name</source>
+            <translation>Nom du profil</translation>
+        </message>
+        <message>
+            <source>winws arguments</source>
+            <translation>Arguments winws</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Annuler</translation>
+        </message>
+        <message>
+            <source>Save profile</source>
+            <translation>Enregistrer le profil</translation>
+        </message>
+        <message>
+            <source>Devour could not save this profile.</source>
+            <translation>Devour n’a pas pu enregistrer ce profil.</translation>
+        </message>
+        <message>
+            <source>Enter a valid, unique profile name.</source>
+            <translation>Saisissez un nom de profil valide et unique.</translation>
+        </message>
+        <message>
+            <source>The custom profile limit has been reached.</source>
+            <translation>La limite de profils personnalisés est atteinte.</translation>
+        </message>
+        <message>
+            <source>The new profile could not start. The previous profile was restored.</source>
+            <translation>Le nouveau profil n’a pas pu démarrer. Le profil précédent a été rétabli.</translation>
+        </message>
+        <message>
+            <source>Zapret could not switch profiles and is now stopped.</source>
+            <translation>Zapret n’a pas pu changer de profil et est maintenant arrêté.</translation>
+        </message>
+        <message>
+            <source>Updating Zapret…</source>
+            <translation>Mise à jour de Zapret…</translation>
+        </message>
+        <message>
+            <source>Active profile · %1</source>
+            <translation>Profil actif · %1</translation>
+        </message>
+        <message>
+            <source>Apply profile</source>
+            <translation>Appliquer le profil</translation>
+        </message>
+        <message>
+            <source>New profile</source>
+            <translation>Nouveau profil</translation>
+        </message>
+        <message>
+            <source>Edit profile</source>
+            <translation>Modifier le profil</translation>
+        </message>
+        <message>
+            <source>Zapret is already running. Stop the other instance before starting it from Devour.</source>
+            <translation>Zapret est déjà en cours d’exécution. Arrêtez l’autre instance avant de le lancer depuis Devour.</translation>
+        </message>
+        <message>
+            <source>Choose the local Zapret folder</source>
+            <translation>Choisir le dossier local de Zapret</translation>
+        </message>
+        <message>
+            <source>Choose the unpacked Zapret folder that contains bin/winws.exe.</source>
+            <translation>Choisissez le dossier Zapret décompressé qui contient bin/winws.exe.</translation>
+        </message>
+        <message>
+            <source>Choose a supported Zapret config.</source>
+            <translation>Choisissez une configuration Zapret prise en charge.</translation>
+        </message>
+        <message>
+            <source>This Zapret config could not be loaded.</source>
+            <translation>Impossible de charger cette configuration Zapret.</translation>
+        </message>
+        <message>
+            <source>The Windows permission prompt was cancelled.</source>
+            <translation>La demande d’autorisation Windows a été annulée.</translation>
+        </message>
+        <message>
+            <source>Zapret could not start.</source>
+            <translation>Impossible de démarrer Zapret.</translation>
+        </message>
+        <message>
+            <source>Zapret could not stop.</source>
+            <translation>Impossible d’arrêter Zapret.</translation>
+        </message>
+        <message>
+            <source>Devour could not save your Zapret settings.</source>
+            <translation>Devour n’a pas pu enregistrer vos réglages Zapret.</translation>
+        </message>
+        <message>
+            <source>Remove the installed Zapret mod before installing another one.</source>
+            <translation>Supprimez le mod Zapret installé avant d’en installer un autre.</translation>
+        </message>
+        <message>
+            <source>Zapret config</source>
+            <translation>Configuration Zapret</translation>
+        </message>
+        <message>
+            <source>Zapret is available on Windows.</source>
+            <translation>Zapret est disponible sous Windows.</translation>
+        </message>
+        <message>
+            <source>Zapret is running.</source>
+            <translation>Zapret est en cours d’exécution.</translation>
+        </message>
+        <message>
+            <source>Zapret is stopped.</source>
+            <translation>Zapret est arrêté.</translation>
+        </message>
+        <message>
+            <source>Choose Zapret folder</source>
+            <translation>Choisir le dossier Zapret</translation>
+        </message>
+        <message>
+            <source>Choose a config</source>
+            <translation>Choisir une configuration</translation>
+        </message>
+        <message>
+            <source>No supported configs found in this folder.</source>
+            <translation>Ce dossier ne contient aucune configuration prise en charge.</translation>
+        </message>
+        <message>
+            <source>Start Zapret</source>
+            <translation>Démarrer Zapret</translation>
+        </message>
+        <message>
+            <source>Stop Zapret</source>
+            <translation>Arrêter Zapret</translation>
+        </message>
+        <message>
+            <source>Search installed mods</source>
+            <translation>Rechercher dans les mods installés</translation>
+        </message>
+        <message>
+            <source>No mods installed</source>
+            <translation>Aucun mod installé</translation>
+        </message>
+        <message>
+            <source>No matching mods</source>
+            <translation>Aucun mod correspondant</translation>
+        </message>
+        <message>
             <source>MCP server</source>
             <translation>Serveur MCP</translation>
         </message>
@@ -8408,6 +8588,66 @@
         <message>
             <source>Remove</source>
             <translation>Supprimer</translation>
+        </message>
+        <message>
+            <source>Devour uses this address to check the connection and compare profiles. Clear it to turn off checks.</source>
+            <translation>Devour utilise cette adresse pour vérifier la connexion et comparer les profils. Effacez-la pour désactiver les vérifications.</translation>
+        </message>
+        <message>
+            <source>Checking HTTPS · %1/%2 complete</source>
+            <translation>Vérification HTTPS · %1/%2 terminées</translation>
+        </message>
+        <message>
+            <source>HTTPS stable · %1/%2 succeeded</source>
+            <translation>HTTPS stable · %1/%2 réussies</translation>
+        </message>
+        <message>
+            <source>HTTPS intermittent · %1/%2 succeeded</source>
+            <translation>HTTPS intermittent · %1/%2 réussies</translation>
+        </message>
+        <message>
+            <source>HTTPS · %1/%2 succeeded · HTTP %3</source>
+            <translation>HTTPS · %1/%2 réussies · HTTP %3</translation>
+        </message>
+        <message>
+            <source>Site unavailable · %1/%2 succeeded</source>
+            <translation>Site inaccessible · %1/%2 réussies</translation>
+        </message>
+        <message>
+            <source>Profile applied · %1/%2 checks passed</source>
+            <translation>Profil appliqué · %1/%2 vérifications réussies</translation>
+        </message>
+        <message>
+            <source>No profile passed enough checks.</source>
+            <translation>Aucun profil n’a réussi assez de vérifications.</translation>
+        </message>
+        <message>
+            <source>Profile search cancelled.</source>
+            <translation>Recherche de profil annulée.</translation>
+        </message>
+        <message>
+            <source>Profile search could not finish.</source>
+            <translation>La recherche de profil n’a pas pu aboutir.</translation>
+        </message>
+        <message>
+            <source>Checking profile %1 of %2</source>
+            <translation>Vérification du profil %1 sur %2</translation>
+        </message>
+        <message>
+            <source>Cancel profile search</source>
+            <translation>Annuler la recherche de profil</translation>
+        </message>
+        <message>
+            <source>Find stable profile</source>
+            <translation>Trouver un profil stable</translation>
+        </message>
+        <message>
+            <source>Set an HTTPS address to compare profiles.</source>
+            <translation>Renseignez une adresse HTTPS pour comparer les profils.</translation>
+        </message>
+        <message>
+            <source>Run Devour as administrator to compare profiles.</source>
+            <translation>Exécutez Devour en tant qu’administrateur pour comparer les profils.</translation>
         </message>
     </context>
     <context>

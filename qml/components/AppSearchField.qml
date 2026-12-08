@@ -7,6 +7,22 @@ import Devour
 TextField {
     id: field
 
+    readonly property var terms: {
+        const query = fold(text).trim()
+        return query.length > 0 ? query.split(/\s+/) : []
+    }
+
+    function fold(value: string): string {
+        return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    }
+
+    function matches(values: var): bool {
+        if (terms.length === 0) return true
+        const searchable = fold(values.join(" "))
+        return terms.every(term => searchable.includes(term))
+    }
+
+
     color: Theme.textPrimary
     placeholderTextColor: Theme.textSecondary
     selectionColor: Theme.primary
@@ -15,7 +31,10 @@ TextField {
     leftPadding: Theme.controlHeight
     rightPadding: clearButton.visible ? Theme.controlHeight : Theme.spacingMedium
     Accessible.name: placeholderText
-    Keys.onEscapePressed: clear()
+    Keys.onEscapePressed: event => {
+        event.accepted = field.text.length > 0
+        if (event.accepted) field.clear()
+    }
 
     background: Rectangle {
         implicitHeight: Theme.controlHeight

@@ -36,7 +36,7 @@ AbstractButton {
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.leftMargin: row.leftPadding
-                + (row.iconName.length > 0 ? 36 + Theme.spacingMedium : 0)
+                + (leading.visible ? leading.implicitWidth + Theme.spacingMedium : 0)
             anchors.rightMargin: row.rightPadding
             height: 1
             visible: row.separatorVisible
@@ -50,29 +50,38 @@ AbstractButton {
         spacing: Theme.spacingMedium
         opacity: row.enabled ? 1.0 : 0.5
 
-        Rectangle {
-            visible: row.iconName.length > 0
-            implicitWidth: 36
+        Item {
+            id: leading
+            visible: row.iconName.length > 0 || flag.status === Image.Ready
+            implicitWidth: flag.status === Image.Ready ? 38 : 36
             implicitHeight: 36
-            radius: Theme.radiusSmall
-            color: row.danger
-                ? Qt.alpha(Theme.danger, 0.14)
-                : Theme.surfaceElevated
 
-            AppIcon {
+            Rectangle {
+                objectName: "navigationRowIconBackground"
                 anchors.centerIn: parent
-                width: 20
-                height: 20
-                visible: flag.status !== Image.Ready
-                name: row.iconName
-                color: row.danger ? Theme.danger : Theme.primary
+                width: 36
+                height: 36
+                visible: row.iconName.length > 0 && flag.status !== Image.Ready
+                radius: Theme.radiusSmall
+                color: row.danger
+                    ? Qt.alpha(Theme.danger, 0.14)
+                    : Theme.surfaceElevated
+
+                AppIcon {
+                    anchors.centerIn: parent
+                    width: 20
+                    height: 20
+                    name: row.iconName
+                    color: row.danger ? Theme.danger : Theme.primary
+                }
             }
 
             Image {
                 id: flag
+                objectName: "navigationRowFlag"
                 anchors.centerIn: parent
-                width: 26
-                height: 18
+                width: 38
+                height: 24
                 source: row.flagSource
                 fillMode: Image.PreserveAspectFit
                 visible: status === Image.Ready

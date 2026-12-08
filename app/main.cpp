@@ -21,6 +21,7 @@
 #include "app/GuiInstanceIdentity.h"
 #include "app/GuiInstanceHealth.h"
 #include "app/ModManager.h"
+#include "app/ZapretController.h"
 #include "app/OpenVpnComponentReport.h"
 #include "app/SplitTunnelController.h"
 #include "app/RoutingRulesController.h"
@@ -740,6 +741,11 @@ int main(int argc, char* argv[])
     const auto modsPath = metadataDirectory.isEmpty() ? QString{} :
         QDir(metadataDirectory).filePath(QStringLiteral("mods-v1.json"));
     devour::app::ModManager mods(modsPath, instanceScope.enabled());
+    devour::app::ZapretController zapret(metadataDirectory.isEmpty() ? QString{} :
+        QDir(metadataDirectory).filePath(QStringLiteral("zapret.ini")));
+    const auto synchronizeZapretMod = [&] { zapret.setEnabled(mods.zapretModInstalled()); };
+    QObject::connect(&mods, &devour::app::ModManager::changed, &zapret, synchronizeZapretMod);
+    synchronizeZapretMod();
     devour::app::AgentMcp agentMcp(instanceScope.serverName, mods, applicationController);
     mods.setAgentAvailable(agentMcp.isListening());
 #endif
@@ -907,6 +913,10 @@ int main(int argc, char* argv[])
         {
             QStringLiteral("mods"),
             QVariant::fromValue(static_cast<QObject*>(&mods)),
+        },
+        {
+            QStringLiteral("zapret"),
+            QVariant::fromValue(static_cast<QObject*>(&zapret)),
         },
         {
             QStringLiteral("preferences"),

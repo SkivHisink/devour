@@ -8346,6 +8346,186 @@
     <context>
         <name>ModsPage</name>
         <message>
+            <source>HTTPS connection check</source>
+            <translation>Проверка HTTPS-соединения</translation>
+        </message>
+        <message>
+            <source>Enter an HTTPS address without credentials or a fragment.</source>
+            <translation>Введите HTTPS-адрес без учётных данных и фрагмента.</translation>
+        </message>
+        <message>
+            <source>HTTPS check address</source>
+            <translation>HTTPS-адрес для проверки</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>Сохранить</translation>
+        </message>
+        <message>
+            <source>HTTPS check pending</source>
+            <translation>Ожидание HTTPS-проверки</translation>
+        </message>
+        <message>
+            <source>HTTPS check is off</source>
+            <translation>HTTPS-проверка выключена</translation>
+        </message>
+        <message>
+            <source>Configure check</source>
+            <translation>Настроить проверку</translation>
+        </message>
+        <message>
+            <source>Edit Zapret profile</source>
+            <translation>Редактировать профиль Zapret</translation>
+        </message>
+        <message>
+            <source>New Zapret profile</source>
+            <translation>Новый профиль Zapret</translation>
+        </message>
+        <message>
+            <source>Profile name</source>
+            <translation>Имя профиля</translation>
+        </message>
+        <message>
+            <source>winws arguments</source>
+            <translation>Параметры winws</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Отмена</translation>
+        </message>
+        <message>
+            <source>Save profile</source>
+            <translation>Сохранить профиль</translation>
+        </message>
+        <message>
+            <source>Devour could not save this profile.</source>
+            <translation>Devour не удалось сохранить этот профиль.</translation>
+        </message>
+        <message>
+            <source>Enter a valid, unique profile name.</source>
+            <translation>Введите допустимое имя, которое ещё не занято.</translation>
+        </message>
+        <message>
+            <source>The custom profile limit has been reached.</source>
+            <translation>Достигнут лимит пользовательских профилей.</translation>
+        </message>
+        <message>
+            <source>The new profile could not start. The previous profile was restored.</source>
+            <translation>Новый профиль не запустился. Предыдущий профиль восстановлен.</translation>
+        </message>
+        <message>
+            <source>Zapret could not switch profiles and is now stopped.</source>
+            <translation>Не удалось переключить профиль. Zapret остановлен.</translation>
+        </message>
+        <message>
+            <source>Updating Zapret…</source>
+            <translation>Обновление Zapret…</translation>
+        </message>
+        <message>
+            <source>Active profile · %1</source>
+            <translation>Активный профиль · %1</translation>
+        </message>
+        <message>
+            <source>Apply profile</source>
+            <translation>Применить профиль</translation>
+        </message>
+        <message>
+            <source>New profile</source>
+            <translation>Новый профиль</translation>
+        </message>
+        <message>
+            <source>Edit profile</source>
+            <translation>Редактировать профиль</translation>
+        </message>
+        <message>
+            <source>Zapret is already running. Stop the other instance before starting it from Devour.</source>
+            <translation>Zapret уже запущен. Остановите другой экземпляр перед запуском из Devour.</translation>
+        </message>
+        <message>
+            <source>Choose the local Zapret folder</source>
+            <translation>Выберите локальную папку Zapret</translation>
+        </message>
+        <message>
+            <source>Choose the unpacked Zapret folder that contains bin/winws.exe.</source>
+            <translation>Выберите распакованную папку Zapret с файлом bin/winws.exe.</translation>
+        </message>
+        <message>
+            <source>Choose a supported Zapret config.</source>
+            <translation>Выберите поддерживаемый конфиг Zapret.</translation>
+        </message>
+        <message>
+            <source>This Zapret config could not be loaded.</source>
+            <translation>Не удалось загрузить этот конфиг Zapret.</translation>
+        </message>
+        <message>
+            <source>The Windows permission prompt was cancelled.</source>
+            <translation>Запрос разрешения Windows был отменён.</translation>
+        </message>
+        <message>
+            <source>Zapret could not start.</source>
+            <translation>Не удалось запустить Zapret.</translation>
+        </message>
+        <message>
+            <source>Zapret could not stop.</source>
+            <translation>Не удалось остановить Zapret.</translation>
+        </message>
+        <message>
+            <source>Devour could not save your Zapret settings.</source>
+            <translation>Devour не удалось сохранить настройки Zapret.</translation>
+        </message>
+        <message>
+            <source>Remove the installed Zapret mod before installing another one.</source>
+            <translation>Удалите установленный мод Zapret перед установкой другого.</translation>
+        </message>
+        <message>
+            <source>Zapret config</source>
+            <translation>Конфиг Zapret</translation>
+        </message>
+        <message>
+            <source>Zapret is available on Windows.</source>
+            <translation>Zapret доступен в Windows.</translation>
+        </message>
+        <message>
+            <source>Zapret is running.</source>
+            <translation>Zapret запущен.</translation>
+        </message>
+        <message>
+            <source>Zapret is stopped.</source>
+            <translation>Zapret остановлен.</translation>
+        </message>
+        <message>
+            <source>Choose Zapret folder</source>
+            <translation>Выбрать папку Zapret</translation>
+        </message>
+        <message>
+            <source>Choose a config</source>
+            <translation>Выберите конфиг</translation>
+        </message>
+        <message>
+            <source>No supported configs found in this folder.</source>
+            <translation>В этой папке нет поддерживаемых конфигов.</translation>
+        </message>
+        <message>
+            <source>Start Zapret</source>
+            <translation>Запустить Zapret</translation>
+        </message>
+        <message>
+            <source>Stop Zapret</source>
+            <translation>Остановить Zapret</translation>
+        </message>
+        <message>
+            <source>Search installed mods</source>
+            <translation>Поиск установленных модов</translation>
+        </message>
+        <message>
+            <source>No mods installed</source>
+            <translation>Нет установленных модов</translation>
+        </message>
+        <message>
+            <source>No matching mods</source>
+            <translation>Моды не найдены</translation>
+        </message>
+        <message>
             <source>Mods</source>
             <translation>Моды</translation>
         </message>
@@ -8408,6 +8588,66 @@
         <message>
             <source>Enable MCP for %1</source>
             <translation>Включить MCP для %1</translation>
+        </message>
+        <message>
+            <source>Devour uses this address to check the connection and compare profiles. Clear it to turn off checks.</source>
+            <translation>Devour проверяет соединение и сравнивает профили по этому адресу. Чтобы отключить проверки, очисти поле.</translation>
+        </message>
+        <message>
+            <source>Checking HTTPS · %1/%2 complete</source>
+            <translation>Проверка HTTPS · завершено %1 из %2</translation>
+        </message>
+        <message>
+            <source>HTTPS stable · %1/%2 succeeded</source>
+            <translation>HTTPS стабилен · успешно %1 из %2</translation>
+        </message>
+        <message>
+            <source>HTTPS intermittent · %1/%2 succeeded</source>
+            <translation>HTTPS нестабилен · успешно %1 из %2</translation>
+        </message>
+        <message>
+            <source>HTTPS · %1/%2 succeeded · HTTP %3</source>
+            <translation>HTTPS · успешно %1 из %2 · HTTP %3</translation>
+        </message>
+        <message>
+            <source>Site unavailable · %1/%2 succeeded</source>
+            <translation>Сайт недоступен · успешно %1 из %2</translation>
+        </message>
+        <message>
+            <source>Profile applied · %1/%2 checks passed</source>
+            <translation>Профиль применён · пройдено %1 из %2 проверок</translation>
+        </message>
+        <message>
+            <source>No profile passed enough checks.</source>
+            <translation>Ни один профиль не прошёл достаточно проверок.</translation>
+        </message>
+        <message>
+            <source>Profile search cancelled.</source>
+            <translation>Подбор профиля отменён.</translation>
+        </message>
+        <message>
+            <source>Profile search could not finish.</source>
+            <translation>Не удалось завершить подбор профиля.</translation>
+        </message>
+        <message>
+            <source>Checking profile %1 of %2</source>
+            <translation>Проверяем профиль %1 из %2</translation>
+        </message>
+        <message>
+            <source>Cancel profile search</source>
+            <translation>Отменить подбор</translation>
+        </message>
+        <message>
+            <source>Find stable profile</source>
+            <translation>Подобрать стабильный профиль</translation>
+        </message>
+        <message>
+            <source>Set an HTTPS address to compare profiles.</source>
+            <translation>Укажи HTTPS-адрес для сравнения профилей.</translation>
+        </message>
+        <message>
+            <source>Run Devour as administrator to compare profiles.</source>
+            <translation>Запусти Devour от имени администратора, чтобы сравнить профили.</translation>
         </message>
     </context>
     <context>

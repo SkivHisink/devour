@@ -402,23 +402,18 @@ Page {
                         Layout.rightMargin: Theme.spacingLarge
                         visible: page.available
                         spacing: Theme.spacingSmall
-                        TextField {
+                        AppSearchField {
                             id: searchField
                             objectName: "routingRulesSearch"
                             Layout.fillWidth: true
+                            text: page.search
                             placeholderText: qsTr("Search rules: site, list or address")
-                            color: Theme.textPrimary
-                            placeholderTextColor: Theme.textSecondary
-                            font.pixelSize: Theme.fontLabel
-                            leftPadding: Theme.spacingMedium
-                            rightPadding: Theme.spacingMedium
-                            onTextEdited: page.search = text
-                            background: Rectangle {
-                                implicitHeight: Theme.controlHeight
-                                radius: height / 2
-                                color: Theme.surfaceElevated
-                                border.width: 1
-                                border.color: searchField.activeFocus ? Theme.primary : Theme.outline
+                            onTextChanged: {
+                                if (page.search === text) return
+                                const hadFocus = activeFocus
+                                page.search = text
+                                // Resetting the list model can focus its first result.
+                                if (hadFocus && !activeFocus) searchField.forceActiveFocus()
                             }
                         }
                         AppButton {
