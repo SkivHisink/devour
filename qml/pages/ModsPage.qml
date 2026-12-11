@@ -10,6 +10,7 @@ Page {
 
     required property var mods
     signal backRequested()
+    signal panelRequested(string repository, string modName)
 
     readonly property var installedRows: {
         const installed = mods.installed
@@ -132,7 +133,8 @@ Page {
                     required property var modelData
                     readonly property bool providesMcp: modelData.providesMcp === true
                     readonly property bool external: modelData.external === true
-                    readonly property bool canLaunch: modelData.canLaunch === true
+                    readonly property bool canOpenPanel: modelData.canOpenPanel === true
+                    readonly property bool requiresPanelUpdate: modelData.requiresPanelUpdate === true
                     readonly property bool active: providesMcp && page.mods.agentAvailable
                         && page.mods.mcpProvider === modelData.repository
                     Layout.fillWidth: true
@@ -185,18 +187,38 @@ Page {
                             onClicked: page.mods.remove(installedMod.modelData.repository)
                         }
                     }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: installedMod.requiresPanelUpdate
+                        objectName: "modPanelUpdateNotice"
+                        text: qsTr("Update this mod to open it in Devour.")
+                        textFormat: Text.PlainText
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
                     AppButton {
                         objectName: !installedMod.external ? ""
-                            : installedMod.canLaunch ? "openExternalModButton" : "openModRepositoryButton"
+                            : installedMod.canOpenPanel ? "openModPanelButton"
+                            : installedMod.requiresPanelUpdate ? "updateLegacyModButton" : "openModRepositoryButton"
                         Layout.alignment: Qt.AlignRight
                         visible: installedMod.external
                         enabled: !page.mods.busy
-                        text: installedMod.canLaunch ? qsTr("Open mod") : qsTr("Open repository")
+                        text: installedMod.canOpenPanel ? qsTr("Open mod")
+                            : installedMod.requiresPanelUpdate ? qsTr("Update mod") : qsTr("Open repository")
                         onClicked: {
-                            if (installedMod.canLaunch) {
-                                page.mods.launch(installedMod.modelData.repository)
+                            const repository = installedMod.modelData.repository
+                            if (installedMod.canOpenPanel) {
+                                if (page.mods.openPanel(repository))
+                                    page.panelRequested(repository, installedMod.modelData.name)
                             } else {
-                                Qt.openUrlExternally("https://github.com/" + installedMod.modelData.repository)
+                                const url = "https://github.com/" + repository
+                                if (installedMod.requiresPanelUpdate) {
+                                    urlField.text = url
+                                    page.mods.install(url)
+                                } else {
+                                    Qt.openUrlExternally(url)
+                                }
                             }
                         }
                     }

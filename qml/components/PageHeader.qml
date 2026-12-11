@@ -87,6 +87,7 @@ Item {
             Label {
                 Layout.fillWidth: true
                 text: header.title
+                textFormat: Text.PlainText
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontDisplay
                 font.bold: true

@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>Open this mod from a standard user session.</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>Update this mod to open it in Devour.</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>Update mod</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>Opening mod…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>The mod application failed its integrity check.</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>Open this mod from a standard user session.</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>The mod did not respond. Open it again to retry.</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>This mod sent an invalid panel.</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>The mod stopped. Open it again to restart.</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>The mod panel could not be opened.</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>Use at most %1 characters.</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

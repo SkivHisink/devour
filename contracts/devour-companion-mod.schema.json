@@ -1,12 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://devour.invalid/contracts/devour-companion-mod.schema.json",
-  "title": "Devour external desktop mod manifest v3",
+  "title": "Devour desktop mod manifest with an embedded panel",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "name", "version", "companion"],
   "properties": {
-    "schema": { "const": 3 },
+    "schema": {
+      "enum": [3, 4],
+      "description": "Use v4 for new embedded panels. Devour reads v3 installations so they can be updated."
+    },
     "name": {
       "type": "string",
       "minLength": 1,

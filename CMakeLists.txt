@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.6
+    VERSION 0.6.7
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -4443,6 +4443,7 @@ if(DEVOUR_BUILD_GUI)
         pages/HomePage.qml
         pages/LocationsPage.qml
         pages/ModsPage.qml
+        pages/ModPanelPage.qml
         pages/ServerDirectoryPage.qml
         pages/SplitTunnelingPage.qml
         pages/RoutingRulesPage.qml
@@ -8817,7 +8818,8 @@ if(DEVOUR_BUILD_TESTS)
         set_tests_properties(gui-instance-health PROPERTIES TIMEOUT 20)
 
         qt_add_executable(devour_mods_mcp_tests
-            tests/qt/ModsMcpTests.cpp app/AgentMcp.cpp app/ModManager.cpp app/ModManager.h)
+            tests/qt/ModsMcpTests.cpp app/AgentMcp.cpp app/ModManager.cpp app/ModManager.h
+            app/ModPanelSession.cpp app/ModPanelSession.h)
         set_target_properties(devour_mods_mcp_tests PROPERTIES
             WIN32_EXECUTABLE FALSE QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
         target_link_libraries(devour_mods_mcp_tests PRIVATE devour_application Qt6::Network Qt6::Test)

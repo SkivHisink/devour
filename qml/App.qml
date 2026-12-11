@@ -528,6 +528,17 @@ ApplicationWindow {
         ModsPage {
             mods: window.mods
             onBackRequested: StackView.view.pop()
+            onPanelRequested: (repository, modName) => StackView.view.push(
+                modPanelPageComponent, { "repository": repository, "modName": modName })
+        }
+    }
+
+    Component {
+        id: modPanelPageComponent
+
+        ModPanelPage {
+            mods: window.mods
+            onBackRequested: StackView.view.pop()
         }
     }
 

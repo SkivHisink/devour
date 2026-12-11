@@ -1,5 +1,7 @@
 #include "app/ModManager.h"
 
+#include "app/ModPanelSession.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -10,7 +12,6 @@
 #include <QNetworkCookieJar>
 #include <QNetworkCookie>
 #include <QNetworkReply>
-#include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -34,6 +35,7 @@ constexpr qint64 ResponseLimit = 16384;
 constexpr qint64 StoreLimit = 256 * 1024;
 constexpr qint64 CompanionLimit = 100 * 1024 * 1024;
 constexpr int ModLimit = 32;
+constexpr int PanelSchema = 4;
 
 const QJsonObject Operations{
     {"catalog", "List entry points, exit points and saved server groups visible in Devour."},
@@ -203,6 +205,8 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     auto records = root.value("mods").toArray();
     const auto companions = root.value("companions");
     for (const auto& value : companions.toArray()) records.append(value);
+    const auto panels = root.value("panels");
+    for (const auto& value : panels.toArray()) records.append(value);
     // Older releases stored a schema-2 descriptor in a separate field.
     for (auto field = root.constBegin(); field != root.constEnd(); ++field) {
         const auto record = field.value().toObject();
@@ -213,7 +217,7 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     const bool legacy = provider.isUndefined() && root.value("agent").isBool();
     storeReadable_ = root.value("schema") == 1 && root.value("mods").isArray() &&
         (legacy || provider.isString()) && (companions.isUndefined() || companions.isArray()) &&
-        records.size() <= ModLimit;
+        (panels.isUndefined() || panels.isArray()) && records.size() <= ModLimit;
     for (const auto& value : records) {
         const auto record = value.toObject();
         const auto name = record.value("repository").toString();
@@ -232,6 +236,12 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     }
     mods_ = records;
     if (hasMcpProvider(mods_, provider.toString())) mcpProvider_ = provider.toString();
+}
+
+ModManager::~ModManager()
+{
+    for (auto* session : std::as_const(panelSessions_)) session->closeInput();
+    for (auto* session : std::as_const(panelSessions_)) session->shutdown();
 }
 
 QString ModManager::repositoryName(const QString& url)
@@ -257,7 +267,7 @@ bool ModManager::validManifest(const QJsonObject& manifest)
     static const QRegularExpression controls(QStringLiteral(R"([\p{Cc}\p{Cf}])"));
     if (name.trimmed().isEmpty() || name.toUcs4().size() > 80 || controls.match(name).hasMatch() ||
         !versionPattern.match(version).hasMatch()) return false;
-    if (manifest.value("schema") == 3) return validCompanion(manifest);
+    if (manifest.value("schema") == 3 || manifest.value("schema") == PanelSchema) return validCompanion(manifest);
     if (manifest.value("schema") == 2) {
         static const QRegularExpression legacyProvider(QStringLiteral(R"(\A[a-z][a-z0-9_-]{0,31}\z)"));
         return manifest.size() == 4 && legacyProvider.match(manifest.value("provides").toString()).hasMatch();
@@ -280,9 +290,20 @@ QVariantList ModManager::installed() const
         result.append(QVariantMap{{"repository", record.value("repository").toString()},
             {"revision", record.value("revision").toString()}, {"name", manifest.value("name").toString()},
             {"version", manifest.value("version").toString()}, {"providesMcp", providesMcp(manifest)},
-            {"external", manifest.value("schema") != 1}, {"canLaunch", !companionAsset(manifest).isEmpty()},
+            {"external", manifest.value("schema") != 1}, {"requiresPanelUpdate", manifest.value("schema") == 3},
+            {"canOpenPanel", manifest.value("schema") == PanelSchema && !companionAsset(manifest).isEmpty()},
             {"toolCount", manifest.value("tools").toObject().size()}});
     }
+    return result;
+}
+
+QVariantMap ModManager::panel() const
+{
+    if (activePanel_.isEmpty()) return {};
+
+    QVariantMap result{{"status", QStringLiteral("error")}, {"message", panelError_}};
+    if (const auto* session = panelSessions_.value(activePanel_)) result = session->snapshot();
+    result.insert(QStringLiteral("repository"), activePanel_);
     return result;
 }
 
@@ -362,7 +383,7 @@ void ModManager::install(const QString& repositoryUrl)
             !validManifest(manifest)) { finish(QStringLiteral("manifest")); return; }
 
         const QJsonObject record{{"repository", repository}, {"revision", revision}, {"manifest", manifest}};
-        const auto executable = companionAsset(manifest);
+        const auto executable = manifest.value("schema") == PanelSchema ? companionAsset(manifest) : QJsonObject{};
         if (executable.isEmpty()) finishInstall(record);
         else installCompanion(record, executable);
     });
@@ -428,27 +449,83 @@ void ModManager::installCompanion(const QJsonObject& record, const QJsonObject& 
 
 void ModManager::finishInstall(const QJsonObject& record)
 {
+    const auto repository = record.value("repository").toString();
     QJsonArray next;
+    bool changedAsset = false;
+    const auto newManifest = record.value("manifest").toObject();
     for (const auto& value : mods_) {
-        if (value.toObject().value("repository") != record.value("repository")) next.append(value);
+        const auto previous = value.toObject();
+        if (previous.value("repository") != repository) {
+            next.append(value);
+            continue;
+        }
+        const auto oldManifest = previous.value("manifest").toObject();
+        changedAsset = oldManifest.value("schema") != newManifest.value("schema") ||
+            companionAsset(oldManifest) != companionAsset(newManifest);
     }
     next.append(record);
-    finish(save(next, mcpProvider_) ? QString{} : QStringLiteral("storage"));
+    if (!save(next, mcpProvider_)) { finish(QStringLiteral("storage")); return; }
+    if (changedAsset) stopPanel(repository);
+    finish();
 }
 
-void ModManager::launch(const QString& repository)
+bool ModManager::openPanel(const QString& repository)
 {
-    if (busy_) return;
+    if (busy_) return false;
     const auto installed = std::ranges::find_if(mods_, [&](const QJsonValue& value) {
         return value.toObject().value("repository") == repository;
     });
-    if (installed == mods_.end()) return;
-    const auto asset = companionAsset(installed->toObject().value("manifest").toObject());
-    if (asset.isEmpty()) { finish(QStringLiteral("launch")); return; }
-    if (!userPrivileges()) { finish(QStringLiteral("launch_privileged")); return; }
+    if (installed == mods_.end()) return false;
+    const auto manifest = installed->toObject().value("manifest").toObject();
+    const auto asset = companionAsset(manifest);
+    if (manifest.value("schema") != PanelSchema || asset.isEmpty()) return false;
+
+    if (const auto* existing = panelSessions_.value(repository)) {
+        if (!existing->failed()) {
+            activePanel_ = repository;
+            emit panelChanged();
+            return true;
+        }
+        stopPanel(repository);
+    }
+
+    activePanel_ = repository;
+    panelError_.clear();
     const auto path = companionPath(repository, asset);
-    if (!matchesCompanion(path, asset)) { finish(QStringLiteral("integrity")); return; }
-    finish(QProcess::startDetached(path, {}, QFileInfo(path).absolutePath()) ? QString{} : QStringLiteral("launch"));
+    if (!userPrivileges()) {
+        panelError_ = QStringLiteral("launch_privileged");
+    } else if (!matchesCompanion(path, asset)) {
+        panelError_ = QStringLiteral("integrity");
+    } else {
+        auto* session = new ModPanelSession(this);
+        panelSessions_.insert(repository, session);
+        connect(session, &ModPanelSession::changed, this, [this, repository] {
+            if (activePanel_ == repository) emit panelChanged();
+        });
+        session->start(path);
+    }
+    emit panelChanged();
+    return true;
+}
+
+void ModManager::panelEvent(const QString& repository, const QString& id, const QVariant& value)
+{
+    if (repository != activePanel_) return;
+    if (auto* session = panelSessions_.value(repository)) session->sendEvent(id, value);
+}
+
+void ModManager::stopPanel(const QString& repository)
+{
+    if (auto* session = panelSessions_.take(repository)) {
+        disconnect(session, nullptr, this, nullptr);
+        session->shutdown();
+        session->deleteLater();
+    }
+    if (activePanel_ == repository) {
+        activePanel_.clear();
+        panelError_.clear();
+        emit panelChanged();
+    }
 }
 
 void ModManager::remove(const QString& repository)
@@ -458,8 +535,10 @@ void ModManager::remove(const QString& repository)
     for (const auto& value : mods_) {
         if (value.toObject().value("repository") != repository) next.append(value);
     }
-    if (next.size() != mods_.size())
-        finish(save(next, mcpProvider_) ? QString{} : QStringLiteral("storage"));
+    if (next.size() == mods_.size()) return;
+    if (!save(next, mcpProvider_)) { finish(QStringLiteral("storage")); return; }
+    stopPanel(repository);
+    finish();
 }
 
 void ModManager::setMcpProvider(const QString& repository, const bool enabled)
@@ -498,12 +577,16 @@ bool ModManager::save(const QJsonArray& mods, QString mcpProvider)
     QJsonObject store{{"schema", 1}, {"mcpProvider", mcpProvider}};
     QJsonArray toolMods;
     QJsonArray companions;
+    QJsonArray panels;
     for (const auto& value : mods) {
-        if (value.toObject().value("manifest").toObject().value("schema") == 1) toolMods.append(value);
+        const auto schema = value.toObject().value("manifest").toObject().value("schema");
+        if (schema == 1) toolMods.append(value);
+        else if (schema == PanelSchema) panels.append(value);
         else companions.append(value);
     }
     store.insert("mods", toolMods);
     if (!companions.isEmpty()) store.insert("companions", companions);
+    if (!panels.isEmpty()) store.insert("panels", panels);
     const auto bytes = QJsonDocument(store).toJson(QJsonDocument::Compact);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);

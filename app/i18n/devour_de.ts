@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>Öffnen Sie diese Mod in einer Sitzung als Standardbenutzer.</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>Aktualisieren Sie den Mod, um ihn in Devour zu öffnen.</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>Mod aktualisieren</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>Mod wird geöffnet…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>Die Integritätsprüfung der Mod-Anwendung ist fehlgeschlagen.</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>Öffnen Sie diesen Mod in einer normalen Benutzersitzung.</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>Der Mod antwortet nicht. Öffnen Sie ihn erneut.</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>Der Mod hat ein ungültiges Bedienfeld gesendet.</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>Der Mod wurde beendet. Öffnen Sie ihn erneut, um ihn neu zu starten.</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>Das Bedienfeld des Mods konnte nicht geöffnet werden.</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>Verwenden Sie höchstens %1 Zeichen.</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

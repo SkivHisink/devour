@@ -55,6 +55,7 @@ Button {
         id: buttonLabel
 
         text: control.text
+        textFormat: Text.PlainText
         font: control.font
         opacity: control.enabled ? 1.0 : 0.6
         color: control.highlighted ? Theme.background

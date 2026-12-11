@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>请在标准用户会话中打开此模组。</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>请更新此模组以在 Devour 中打开。</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>更新模组</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>正在打开模组…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>模组应用未通过完整性检查。</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>请在普通用户会话中打开此模组。</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>模组未响应。请重新打开并重试。</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>此模组发送了无效的面板。</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>模组已停止。请重新打开以重启。</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>无法打开模组面板。</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>最多可输入 %1 个字符。</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

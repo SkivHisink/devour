@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include <QDirIterator>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
@@ -16,6 +17,8 @@
 #include <QUuid>
 
 #include <cstring>
+#include <iostream>
+#include <string>
 
 namespace {
 
@@ -31,16 +34,17 @@ QJsonObject mcpManifest()
             {"exit_check", "exit_check"}, {"open_catalog", "open_catalog"}}}};
 }
 
-QJsonObject externalManifest(const QByteArray& payload, const QString& version = QStringLiteral("1.0.0"))
+QJsonObject externalManifest(const QByteArray& payload, const QString& version = QStringLiteral("1.0.0"),
+    const QString& fileName = QStringLiteral("fixture.exe"))
 {
     const auto sha = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
-    const QJsonObject asset{{"tag", QStringLiteral("v") + version}, {"asset", "fixture.exe"},
+    const QJsonObject asset{{"tag", QStringLiteral("v") + version}, {"asset", fileName},
         {"sha256", QString::fromLatin1(sha)}};
     QJsonObject platforms;
     for (const auto* platform : {"windows-x64", "windows-arm64", "linux-x64", "linux-arm64",
              "macos-x64", "macos-arm64"})
         platforms.insert(QString::fromLatin1(platform), asset);
-    return {{"schema", 3}, {"name", "External fixture"}, {"version", version}, {"companion", platforms}};
+    return {{"schema", 4}, {"name", "External fixture"}, {"version", version}, {"companion", platforms}};
 }
 
 QString toolNamed(const QJsonArray& tools, const QString& suffix)
@@ -113,7 +117,9 @@ class ModsMcpTests final : public QObject {
     Q_OBJECT
 private slots:
     void validatesAndKeepsLastGoodInstall();
-    void installsExternalCompanionsWithoutChangingMcp();
+    void installsPanelsWithoutChangingMcp();
+    void readsLegacyCompanionsWithoutLaunching();
+    void exchangesPanelEventsWithVerifiedWorker();
     void migratesLegacyExternalRecordWhenUpdated();
     void bridgesStdioToRunningController();
     void installsPublicGitHubMods();
@@ -184,7 +190,7 @@ void ModsMcpTests::validatesAndKeepsLastGoodInstall()
     QVERIFY(afterRemoval.mcpProvider().isEmpty());
 }
 
-void ModsMcpTests::installsExternalCompanionsWithoutChangingMcp()
+void ModsMcpTests::installsPanelsWithoutChangingMcp()
 {
     const QByteArray payload = "digest-verified fixture bytes";
     const auto companion = externalManifest(payload);
@@ -223,7 +229,7 @@ void ModsMcpTests::installsExternalCompanionsWithoutChangingMcp()
     QCOMPARE(mods.installed().size(), 2);
     const auto record = mods.installed().back().toMap();
     QVERIFY(record.value("external").toBool());
-    if (record.value("canLaunch").toBool()) {
+    if (record.value("canOpenPanel").toBool()) {
         QCOMPARE(github.calledUrl, QUrl("https://github.com/owner/external/releases/download/v1.0.0/fixture.exe"));
         QDirIterator cached(directory.path(), {"fixture.exe"}, QDir::Files, QDirIterator::Subdirectories);
         QVERIFY(cached.hasNext());
@@ -253,13 +259,98 @@ void ModsMcpTests::installsExternalCompanionsWithoutChangingMcp()
     const auto json = QJsonDocument::fromJson(store.readAll()).object();
     store.close();
     QCOMPARE(json.value("mods").toArray().size(), 1);
-    QCOMPARE(json.value("companions").toArray().size(), 2);
+    QCOMPARE(json.value("panels").toArray().size(), 2);
     ModManager restored(storePath, true, &github);
     QCOMPARE(restored.installed(), mods.installed());
     QCOMPARE(restored.tools(), priorTools);
     restored.remove("owner/external");
     QCOMPARE(restored.installed().size(), 2);
     QCOMPARE(restored.tools(), priorTools);
+}
+
+void ModsMcpTests::readsLegacyCompanionsWithoutLaunching()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath("mods.json");
+    FixtureGitHub github;
+    github.manifest = externalManifest("legacy");
+    github.manifest.insert("schema", 3);
+    ModManager mods(path, false, &github);
+    mods.install("https://github.com/owner/legacy");
+    QTRY_VERIFY(!mods.busy());
+    QCOMPARE(mods.error(), "");
+    QCOMPARE(github.calledUrl, QUrl("https://api.github.com/repos/owner/legacy/contents/devour-mod.json"));
+    const auto card = mods.installed().front().toMap();
+    QVERIFY(card.value("requiresPanelUpdate").toBool());
+    QVERIFY(!card.value("canOpenPanel").toBool());
+    QVERIFY(!mods.openPanel("owner/legacy"));
+    QVERIFY(mods.panel().isEmpty());
+    ModManager restored(path, false);
+    QCOMPARE(restored.installed(), mods.installed());
+}
+
+void ModsMcpTests::exchangesPanelEventsWithVerifiedWorker()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QFile executable(QCoreApplication::applicationFilePath());
+    QVERIFY(executable.open(QIODevice::ReadOnly));
+    const auto payload = executable.readAll();
+    FixtureGitHub github;
+    github.payload = payload;
+    const auto path = directory.filePath("mods.json");
+    ModManager mods(path, false, &github);
+    github.manifest = externalManifest(payload);
+    mods.install("https://github.com/owner/panel");
+    QTRY_VERIFY(!mods.busy());
+    QCOMPARE(mods.error(), "");
+    if (!mods.installed().front().toMap().value("canOpenPanel").toBool())
+        QSKIP("No shipped worker platform for this host.");
+
+    QVERIFY(mods.panel().isEmpty());
+    QVERIFY(mods.openPanel("owner/panel"));
+    if (mods.panel().value("message") == "launch_privileged")
+        QSKIP("External panel processes must run from an ordinary user session.");
+    QTRY_COMPARE(mods.panel().value("status"), "ready");
+    QCOMPARE(mods.panel().value("repository"), "owner/panel");
+    QCOMPARE(mods.panel().value("title"), "Fixture panel");
+    const auto rowValue = [&](const QString& id) {
+        return mods.panel().value("state").toMap().value(id).toMap().value("value").toString();
+    };
+    const auto output = [&] { return rowValue(QStringLiteral("status")); };
+    QCOMPARE(output(), "idle");
+    mods.panelEvent("owner/other", "start", {});
+    mods.panelEvent("owner/panel", "action_hidden", {});
+    mods.panelEvent("owner/panel", "profile", QStringLiteral("invalid"));
+    mods.panelEvent("owner/panel", "start", {});
+    QTRY_COMPARE(output(), "started");
+    mods.panelEvent("owner/panel", "profile", QStringLiteral("alternate"));
+    QTRY_COMPARE(output(), "alternate");
+
+    const QString singleLine(4096, u'x');
+    const auto multiline = QString(2500, u'a') + u'\n' + QString(2499, u'b');
+    mods.panelEvent("owner/panel", "single", singleLine);
+    QTRY_COMPARE(rowValue(QStringLiteral("single")), singleLine);
+    mods.panelEvent("owner/panel", "single", singleLine + u'x');
+    mods.panelEvent("owner/panel", "arguments", multiline);
+    QTRY_COMPARE(rowValue(QStringLiteral("arguments")), multiline);
+    QCOMPARE(rowValue(QStringLiteral("single")), singleLine);
+
+    github.manifest = externalManifest(payload, QStringLiteral("1.0.0"), QStringLiteral("malformed-worker.exe"));
+    mods.install("https://github.com/owner/invalid");
+    QTRY_VERIFY(!mods.busy());
+    QVERIFY(mods.openPanel("owner/invalid"));
+    QTRY_COMPARE(mods.panel().value("status"), "error");
+    QCOMPARE(mods.panel().value("message"), "protocol");
+    QVERIFY(mods.openPanel("owner/panel"));
+    QCOMPARE(mods.panel().value("status"), "ready");
+    QCOMPARE(output(), "alternate");
+
+    mods.remove("owner/panel");
+    QVERIFY(mods.panel().isEmpty());
+    QDirIterator marker(directory.path(), {"panel-closed"}, QDir::Files, QDirIterator::Subdirectories);
+    QVERIFY(marker.hasNext());
 }
 
 void ModsMcpTests::migratesLegacyExternalRecordWhenUpdated()
@@ -282,7 +373,7 @@ void ModsMcpTests::migratesLegacyExternalRecordWhenUpdated()
     ModManager mods(storagePath, true, &github);
     QCOMPARE(mods.installed().size(), 1);
     QVERIFY(mods.installed().front().toMap().value("external").toBool());
-    QVERIFY(!mods.installed().front().toMap().value("canLaunch").toBool());
+    QVERIFY(!mods.installed().front().toMap().value("canOpenPanel").toBool());
     github.payload = "upgraded fixture payload";
     github.manifest = externalManifest(github.payload, "1.1.0");
     mods.install("https://github.com/owner/legacy");
@@ -293,7 +384,7 @@ void ModsMcpTests::migratesLegacyExternalRecordWhenUpdated()
     QVERIFY(storage.open(QIODevice::ReadOnly));
     const auto current = QJsonDocument::fromJson(storage.readAll()).object();
     QVERIFY(!current.contains("legacyExtension"));
-    QCOMPARE(current.value("companions").toArray().size(), 1);
+    QCOMPARE(current.value("panels").toArray().size(), 1);
 }
 
 void ModsMcpTests::bridgesStdioToRunningController()
@@ -428,10 +519,15 @@ void ModsMcpTests::installsPublicCompanion()
     QCOMPARE(mods.installed().size(), 1);
     const auto installed = mods.installed().front().toMap();
     QVERIFY(installed.value("external").toBool());
-    QVERIFY(installed.value("canLaunch").toBool());
     QVERIFY(mods.tools().isEmpty());
 
     QDirIterator cached(directory.filePath("mod-assets"), QDir::Files, QDirIterator::Subdirectories);
+    if (installed.value("requiresPanelUpdate").toBool()) {
+        QVERIFY(!installed.value("canOpenPanel").toBool());
+        QVERIFY(!cached.hasNext());
+        return;
+    }
+    QVERIFY(installed.value("canOpenPanel").toBool());
     QVERIFY(cached.hasNext());
     QFile binary(cached.next());
     QVERIFY(binary.open(QIODevice::ReadOnly));
@@ -441,6 +537,46 @@ void ModsMcpTests::installsPublicCompanion()
     QVERIFY(!cached.hasNext());
 }
 
+int runPanelFixture()
+{
+    const auto writeFrame = [](const QByteArray& frame) {
+        std::cout << frame.constData() << '\n' << std::flush;
+    };
+    const auto writeValue = [&writeFrame](const QString& id, const QString& value) {
+        writeFrame(QJsonDocument(QJsonObject{{"type", "state"}, {"rows",
+            QJsonObject{{id, QJsonObject{{"value", value}}}}}}).toJson(QJsonDocument::Compact));
+    };
+    writeFrame(R"({"type":"panel","title":"Fixture panel","rows":[{"id":"status","kind":"text","label":""},)"
+        R"({"id":"start","kind":"action","label":"Start"},{"id":"action_hidden","kind":"action","label":"Invisible"},)"
+        R"({"id":"profile","kind":"select","label":"Profile"},{"id":"single","kind":"input","label":"Input"},)"
+        R"({"id":"arguments","kind":"multiline","label":"Arguments"}]})");
+    const auto fileName = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+    if (fileName == QStringLiteral("malformed-worker.exe")) {
+        writeValue(QStringLiteral("single"), QString(4097, u'x'));
+    } else {
+        writeFrame(R"({"type":"state","rows":{"status":{"value":"idle"},"action_hidden":{"visible":false},"profile":{"value":"standard","options":[{"value":"standard","label":"Standard"},{"value":"alternate","label":"Alternate"}]}}})");
+    }
+    for (std::string line; std::getline(std::cin, line);) {
+        const auto event = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+        const auto id = event.value("id").toString();
+        if (id == QStringLiteral("arguments") || id == QStringLiteral("single")) {
+            writeValue(id, event.value("value").toString());
+            continue;
+        }
+        QString value;
+        if (id == QStringLiteral("start") && event.value("value").isNull()) value = QStringLiteral("started");
+        else if (id == QStringLiteral("profile") && event.value("value") == QStringLiteral("alternate"))
+            value = QStringLiteral("alternate");
+        else return 1;
+        writeValue(QStringLiteral("status"), value);
+    }
+    if (fileName != QStringLiteral("malformed-worker.exe")) {
+        QFile marker(QStringLiteral("panel-closed"));
+        if (!marker.open(QIODevice::WriteOnly) || marker.write("closed") != 6) return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -448,6 +584,7 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     if (args.size() == 3 && args[1] == "--fixture-mcp") return devour::app::runAgentMcp(args[2], "test");
+    if (args.size() == 2 && args[1] == "--devour-panel-v1") return runPanelFixture();
     ModsMcpTests tests;
     return QTest::qExec(&tests, argc, argv);
 }

@@ -33,10 +33,11 @@ ComboBox {
         height: implicitHeight
         padding: Theme.spacingSmall
         text: control.textRole.length > 0
-            ? model[control.textRole] : modelData
+            ? (model[control.textRole] ?? control.textAt(index)) : modelData
         highlighted: control.highlightedIndex === index
         contentItem: Text {
             text: option.text
+            textFormat: Text.PlainText
             width: option.availableWidth
             font: control.font
             color: Theme.textPrimary
@@ -65,6 +66,7 @@ ComboBox {
         leftPadding: Theme.spacingMedium
         rightPadding: control.indicator.width + Theme.spacingMedium
         text: control.displayText
+        textFormat: Text.PlainText
         font: control.font
         color: Theme.textPrimary
         opacity: control.enabled ? 1.0 : 0.6

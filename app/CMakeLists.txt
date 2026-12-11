@@ -82,6 +82,8 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/AgentMcp.h"
             "${CMAKE_CURRENT_LIST_DIR}/ModManager.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/ModManager.h"
+            "${CMAKE_CURRENT_LIST_DIR}/ModPanelSession.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/ModPanelSession.h"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.h"
             "${CMAKE_CURRENT_LIST_DIR}/AppPreferences.cpp"

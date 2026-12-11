@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>Ouvrez ce mod depuis une session utilisateur standard.</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>Mettez ce module à jour pour l’ouvrir dans Devour.</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>Mettre à jour le module</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>Ouverture du module…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>L’application du module a échoué à la vérification d’intégrité.</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>Ouvrez ce module depuis une session utilisateur standard.</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>Le module n’a pas répondu. Ouvrez-le à nouveau pour réessayer.</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>Ce module a envoyé un panneau non valide.</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>Le module s’est arrêté. Ouvrez-le à nouveau pour le relancer.</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>Impossible d’ouvrir le panneau du module.</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>Utilisez au maximum %1 caractères.</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

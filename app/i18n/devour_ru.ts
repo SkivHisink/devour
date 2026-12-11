@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>Откройте мод из сеанса обычного пользователя.</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>Обновите мод, чтобы открыть его в Devour.</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>Обновить мод</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>Открываем мод…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>Приложение мода не прошло проверку целостности.</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>Откройте мод из сеанса обычного пользователя.</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>Мод не ответил. Откройте его снова.</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>Мод передал недопустимое описание панели.</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>Мод остановился. Откройте его снова.</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>Не удалось открыть интерфейс мода.</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>Введите не более %1 символов.</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

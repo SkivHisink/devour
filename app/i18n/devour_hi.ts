@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>इस मॉड को सामान्य उपयोगकर्ता सत्र से खोलें।</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>इस मॉड को Devour में खोलने के लिए अपडेट करें।</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>मॉड अपडेट करें</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>मॉड खुल रहा है…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>मॉड ऐप की अखंडता जाँच विफल रही।</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>इस मॉड को सामान्य उपयोगकर्ता सत्र से खोलें।</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>मॉड ने जवाब नहीं दिया। दोबारा कोशिश करने के लिए इसे फिर खोलें।</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>मॉड ने अमान्य पैनल भेजा।</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>मॉड रुक गया। फिर से शुरू करने के लिए इसे खोलें।</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>मॉड पैनल नहीं खुल सका।</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>अधिकतम %1 वर्णों का उपयोग करें।</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>

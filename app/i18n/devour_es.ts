@@ -8445,6 +8445,49 @@
             <source>Open this mod from a standard user session.</source>
             <translation>Abre este mod desde una sesión de usuario estándar.</translation>
         </message>
+        <message>
+            <source>Update this mod to open it in Devour.</source>
+            <translation>Actualiza este mod para abrirlo en Devour.</translation>
+        </message>
+        <message>
+            <source>Update mod</source>
+            <translation>Actualizar mod</translation>
+        </message>
+    </context>
+    <context>
+        <name>ModPanelPage</name>
+        <message>
+            <source>Opening mod…</source>
+            <translation>Abriendo mod…</translation>
+        </message>
+        <message>
+            <source>The mod application failed its integrity check.</source>
+            <translation>La aplicación del mod no superó la comprobación de integridad.</translation>
+        </message>
+        <message>
+            <source>Open this mod from a standard user session.</source>
+            <translation>Abre este mod desde una sesión de usuario estándar.</translation>
+        </message>
+        <message>
+            <source>The mod did not respond. Open it again to retry.</source>
+            <translation>El mod no respondió. Vuelve a abrirlo para reintentar.</translation>
+        </message>
+        <message>
+            <source>This mod sent an invalid panel.</source>
+            <translation>El mod envió un panel no válido.</translation>
+        </message>
+        <message>
+            <source>The mod stopped. Open it again to restart.</source>
+            <translation>El mod se detuvo. Vuelve a abrirlo para reiniciarlo.</translation>
+        </message>
+        <message>
+            <source>The mod panel could not be opened.</source>
+            <translation>No se pudo abrir el panel del mod.</translation>
+        </message>
+        <message>
+            <source>Use at most %1 characters.</source>
+            <translation>Usa un máximo de %1 caracteres.</translation>
+        </message>
     </context>
     <context>
         <name>ServerDirectoryPage</name>
