@@ -71,6 +71,7 @@ TestCase {
 
     function init() {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
+        catalogTab.visible = false
         if (Qt.platform.os === "windows") {
             tryCompare(applicationUiFont, "status", FontLoader.Ready)
             catalog.font.family = applicationUiFont.name
@@ -85,8 +86,111 @@ TestCase {
         route.serverCode = ""
         route.protocolPinned = false
         route.protocolIndex = 0
+        catalog.pingResults = {}
+        catalog.pingMeasuredAt = {}
+        findChild(catalog, "serverDirectoryType").currentIndex = 0
+        findChild(catalog, "serverDirectoryFastest").checked = false
         findChild(catalog, "serverDirectorySearch").text = ""
         catalogTab.visible = true
+    }
+
+    function rowCodes() {
+        return catalog.rows.map(row => row.code).join(",")
+    }
+
+    function test_roleFilterCombinesWithSearchAndCanBeCleared() {
+        const type = findChild(catalog, "serverDirectoryType")
+        const search = findChild(catalog, "serverDirectorySearch")
+        const clear = findChild(catalog, "serverDirectoryClearFilters")
+        const targets = catalog.pingTargetKey
+        compare(type.currentText, "All servers")
+        type.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        compare(rowCodes(), "entry_a,entry_b")
+        search.text = "Germany"
+        compare(rowCodes(), "entry_a")
+        keyClick(Qt.Key_Down)
+        compare(rowCodes(), "de")
+        compare(catalog.pingTargetKey, targets)
+        search.text = "Paris"
+        compare(catalog.rows.length, 0)
+        compare(findChild(catalog, "serverDirectoryEmptyState").text, "No matching servers")
+        verify(waitForPolish(catalog.Window.window))
+        verify(clear.visible)
+        mouseClick(clear)
+        compare(type.currentIndex, 0)
+        compare(search.text, "")
+        verify(!clear.visible)
+        compare(rowCodes(), "entry_a,entry_b,de")
+    }
+
+    function test_narrowFilterBarStacksControls() {
+        const type = findChild(catalog, "serverDirectoryType")
+        const fastest = findChild(catalog, "serverDirectoryFastest")
+        const originalWidth = width
+        try {
+            width = 300
+            verify(waitForPolish(catalog.Window.window))
+            verify(fastest.y >= type.y + type.height)
+            verify(fastest.x + fastest.width <= fastest.parent.width + 1)
+            verify(type.x + type.width <= type.parent.width + 1)
+        } finally {
+            width = originalWidth
+        }
+    }
+
+    function test_fastestFirstKeepsTiesAndUnavailableEntriesInCatalogOrder() {
+        if (!findChild(catalog, "serverDirectoryProbe").available) skip("Server ping is unavailable on this build.")
+        catalogTab.visible = false
+        controller.entryServers = [
+            { code: "missing" },
+            { code: "first", pingHost: "192.0.2.1" },
+            { code: "failed", pingHost: "192.0.2.2" },
+            { code: "second", pingHost: "192.0.2.3" },
+            { code: "fast", pingHost: "192.0.2.4" }
+        ]
+        const targets = catalog.pingTargetKey
+        const now = Date.now()
+        catalog.pingMeasuredAt = { "192.0.2.1": now, "192.0.2.2": now, "192.0.2.3": now, "192.0.2.4": now }
+        catalog.pingResults = { "192.0.2.1": 10, "192.0.2.2": -1, "192.0.2.3": 10, "192.0.2.4": 0 }
+        catalogTab.visible = true
+        const fastest = findChild(catalog, "serverDirectoryFastest")
+        const original = "missing,first,failed,second,fast,de"
+        compare(rowCodes(), original)
+        verify(waitForPolish(catalog.Window.window))
+        mouseClick(fastest)
+        compare(rowCodes(), "fast,first,second,missing,failed,de")
+        compare(catalog.pingTargetKey, targets)
+        catalog.pingResults = { "192.0.2.1": 10, "192.0.2.2": -1, "192.0.2.3": 3 }
+        compare(rowCodes(), "second,first,missing,failed,fast,de")
+        route.poolCodes = ["first"]
+        route.entryMode = "pool"
+        compare(rowCodes(), "first,missing,failed,second,fast,de")
+        mouseClick(fastest)
+        compare(rowCodes(), original)
+    }
+
+    function test_fastestFirstKeepsExitsSeparateAndFollowsTheEligibleEntry() {
+        catalogTab.visible = false
+        controller.entryServers = [
+            { code: "entry_a", pingHost: "192.0.2.1" },
+            { code: "entry_b", pingHost: "192.0.2.2" }
+        ]
+        controller.exits = { available: true, source: "operator", chooseExit: true, current: "x", options: [
+            { code: "locked", locked: true, region: "de", label: "Berlin", entryPings: [{ entry: "entry_a", rttMs: 0 }] },
+            { code: "x", region: "dk", label: "Copenhagen", entryPings: [{ entry: "entry_a", rttMs: 50 }, { entry: "entry_b", rttMs: 2 }] },
+            { code: "y", region: "fr", label: "Paris", entryPings: [{ entry: "entry_a", rttMs: 1 }, { entry: "entry_b", rttMs: 20 }] }
+        ] }
+        catalog.pingResults = { "192.0.2.1": 15, "192.0.2.2": 18 }
+        findChild(catalog, "serverDirectoryFastest").checked = true
+        compare(rowCodes(), "entry_a,entry_b,y,x,locked")
+        findChild(catalog, "serverDirectoryType").currentIndex = 2
+        compare(rowCodes(), "y,x,locked")
+        route.serverCode = "entry_b"
+        route.entryMode = "server"
+        compare(rowCodes(), "x,y,locked")
+        catalog.pingResults = { "192.0.2.2": -1 }
+        compare(rowCodes(), "locked,x,y")
     }
 
     function test_searchCoversPlacesCodesAndProtocolsAndCanBeCleared() {

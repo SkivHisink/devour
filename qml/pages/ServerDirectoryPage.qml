@@ -40,9 +40,22 @@ Page {
         return all
     }
 
+    readonly property string kindFilter: serverType.currentValue || ""
+    readonly property bool filtering: kindFilter.length > 0 || search.terms.length > 0
     readonly property var rows: {
-        if (search.terms.length === 0) return servers
-        return servers.filter(row => search.matches([row.name, row.code, row.countryCode, row.country, row.city, row.detail]))
+        const matches = filtering ? servers.filter(row =>
+            (!kindFilter || row.kind === kindFilter)
+            && search.matches([row.name, row.code, row.countryCode, row.country, row.city, row.detail])) : servers
+        if (!fastestFirst.checked) return matches
+
+        // Compute the displayed ping once per row. Entry and exit measurements
+        // describe different legs of the route, so keep the two sections intact.
+        const ranked = matches.map((row, index) => ({ row, index, ping: page.sortPing(row) }))
+        ranked.sort((a, b) => {
+            if (a.row.kind !== b.row.kind) return a.row.kind === "entry" ? -1 : 1
+            return a.ping === b.ping ? a.index - b.index : a.ping - b.ping
+        })
+        return ranked.map(item => item.row)
     }
 
     readonly property var eligibleEntries: servers.filter(row => row.kind === "entry" && !row.excluded
@@ -83,8 +96,18 @@ Page {
     }
 
     function formatPing(milliseconds) {
-        if (milliseconds === undefined) return "—"
+        if (!Number.isFinite(milliseconds)) return "—"
         return milliseconds < 0 ? qsTr("No ping reply") : qsTr("%1 ms").arg(milliseconds)
+    }
+
+    function entryPingAvailable(row) {
+        return probe.available && !!row.pingHost && pingHostByEntryCode[row.code] === row.pingHost
+    }
+
+    function sortPing(row) {
+        const milliseconds = row.kind === "exit" ? exitMeasurement(row.entryPings || [])?.rttMs
+            : entryPingAvailable(row) ? pingResults[row.pingHost] : undefined
+        return Number.isFinite(milliseconds) && milliseconds >= 0 ? milliseconds : Infinity
     }
 
     function pingLabel(host) {
@@ -159,6 +182,37 @@ Page {
             Layout.fillWidth: true
             placeholderText: qsTr("Search by name or location")
         }
+        GridLayout {
+            Layout.fillWidth: true
+            columnSpacing: Theme.spacingMedium
+            rowSpacing: Theme.spacingTiny
+            columns: width >= serverType.implicitWidth + columnSpacing + fastestFirst.implicitWidth ? 2 : 1
+
+            AppComboBox {
+                id: serverType
+                objectName: "serverDirectoryType"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Server type")
+                textRole: "label"
+                valueRole: "kind"
+                model: [
+                    { kind: "", label: qsTr("All servers") },
+                    { kind: "entry", label: qsTr("Entries only") },
+                    { kind: "exit", label: qsTr("Exits only") }
+                ]
+            }
+            AppSwitch {
+                id: fastestFirst
+                objectName: "serverDirectoryFastest"
+                Layout.minimumHeight: Theme.controlHeight
+                text: qsTr("Fastest first")
+                Accessible.name: text
+                Accessible.description: qsTr("Sort each group by ping")
+                ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
+                ToolTip.text: Accessible.description
+                ToolTip.delay: 400
+            }
+        }
         RowLayout {
             Layout.fillWidth: true
 
@@ -179,9 +233,20 @@ Page {
             objectName: "serverDirectoryEmptyState"
             Layout.fillWidth: true
             visible: page.rows.length === 0
-            text: search.terms.length > 0 ? qsTr("No matching servers") : qsTr("No servers available for this device yet")
+            text: page.filtering ? qsTr("No matching servers") : qsTr("No servers available for this device yet")
             color: Theme.textSecondary
             wrapMode: Text.WordWrap
+        }
+        AppButton {
+            objectName: "serverDirectoryClearFilters"
+            Layout.fillWidth: true
+            visible: page.rows.length === 0 && page.filtering
+            text: qsTr("Clear filters")
+            onClicked: {
+                serverType.currentIndex = 0
+                search.clear()
+                search.forceActiveFocus()
+            }
         }
         ListView {
             id: list
@@ -207,7 +272,7 @@ Page {
                 readonly property var measurement: modelData.kind === "exit"
                     ? page.exitMeasurement(modelData.entryPings || []) : undefined
                 readonly property bool pingUnavailable: modelData.kind === "entry"
-                    ? !probe.available || !page.pingHostByEntryCode[modelData.code]
+                    ? !page.entryPingAvailable(modelData)
                     : measurement === undefined
                 readonly property string routeDetail: modelData.excluded ? qsTr("Excluded from pool")
                     : measurement ? qsTr("Via %1").arg(page.routeSettings.serverLabel(measurement.entry)) : ""

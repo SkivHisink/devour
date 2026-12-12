@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>La regla se añadió al principio de la lista y se aplica de inmediato.</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>Pausar vista</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>Reanudar vista</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>Reanudar (%1 nuevas)</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>Vista en pausa. La grabación continúa.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>No servers available for this device yet</source>
             <translation>Aún no hay servidores disponibles para este dispositivo</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>Todos los servidores</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>Solo entradas</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>Solo salidas</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>Tipo de servidor</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>Más rápidos primero</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>Ordenar cada grupo por latencia</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>Borrar filtros</translation>
         </message>
     </context>
     <context>

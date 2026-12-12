@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>规则已添加到列表顶部，即时生效。</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>暂停显示</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>恢复显示</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>恢复（新增 %1 条）</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>显示已暂停，仍在记录。</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>No servers available for this device yet</source>
             <translation>此设备尚无可用服务器</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>全部服务器</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>仅入口</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>仅出口</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>服务器类型</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>速度优先</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>按延迟对每组进行排序</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>清除筛选条件</translation>
         </message>
     </context>
     <context>

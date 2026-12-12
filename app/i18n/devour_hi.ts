@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>नियम सूची में सबसे ऊपर जोड़ दिया गया है और तुरंत लागू हो गया है।</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>दृश्य रोकें</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>दृश्य फिर शुरू करें</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>फिर शुरू करें (%1 नए)</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>दृश्य रुका हुआ है। रिकॉर्डिंग जारी है।</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>No servers available for this device yet</source>
             <translation>इस डिवाइस के लिए अभी कोई सर्वर उपलब्ध नहीं है</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>सभी सर्वर</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>केवल प्रवेश</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>केवल निकास</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>सर्वर का प्रकार</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>सबसे तेज़ पहले</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>हर समूह को पिंग के अनुसार क्रम में लगाएँ</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>फ़िल्टर हटाएँ</translation>
         </message>
     </context>
     <context>

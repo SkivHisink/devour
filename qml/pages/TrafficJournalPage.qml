@@ -34,11 +34,12 @@ Page {
     }
 
     // The service is polled every few seconds and every poll hands over a new
-    // list. The rows on screen follow it only while the user is at the very
-    // top; further down they stay put and a button offers the new ones.
-    readonly property var liveJournal: available ? routingRules.journal : []
+    // list. Scrolling or opening a menu holds the rows temporarily. An explicit
+    // pause lasts until the user resumes, even when a filter returns to the top.
+    readonly property var liveJournal: available && routingRules.journalEnabled ? routingRules.journal : []
     property var shownJournal: []
-    readonly property bool followingJournal: list.atYBeginning && !list.moving && !rowMenu.visible
+    property bool viewPaused: false
+    readonly property bool followingJournal: !viewPaused && list.atYBeginning && !list.moving && !rowMenu.visible
     // New records above the top shown record, using the same filter as the view.
     readonly property int newJournalRows: {
         const live = liveJournal
@@ -56,13 +57,41 @@ Page {
         return count
     }
     onLiveJournalChanged: {
-        if (liveJournal.length === 0) expandedGroups = ({})
+        if (liveJournal.length === 0) resetJournalView()
         if (followingJournal || liveJournal.length === 0) syncJournal()
+        else if (viewPaused) {
+            // A pause cannot extend the controller's retention period. Keep
+            // the list model untouched until a displayed record really expires.
+            const retained = new Set(liveJournal.map(row => journalKey(row)))
+            const kept = shownJournal.filter(row => retained.has(journalKey(row)))
+            if (kept.length !== shownJournal.length) {
+                closeRowMenu()
+                shownJournal = kept
+            }
+        }
     }
     onFollowingJournalChanged: if (followingJournal) syncJournal()
+    onRoutingRulesChanged: {
+        if (viewPaused || (shownJournal && shownJournal.length > 0)) {
+            resetJournalView()
+            shownJournal = liveJournal.slice()
+        }
+    }
+
+    function closeRowMenu() {
+        if (rowMenu && rowMenu.row) {
+            rowMenu.row = null
+            rowMenu.close()
+        }
+    }
+    function resetJournalView() {
+        closeRowMenu()
+        expandedGroups = ({})
+        viewPaused = false
+    }
 
     function journalKey(row) {
-        return row.sequence !== undefined ? String(row.sequence)
+        return row.sequence !== undefined ? String(row.sequence) + "|" + String(row.unixMilliseconds || "")
             : [row.time, row.network, row.destination, row.app, row.outbound].join("|")
     }
     function syncJournal() {
@@ -73,10 +102,11 @@ Page {
                 || (journalKey(live[0]) === journalKey(shown[0])
                     && journalKey(live[live.length - 1]) === journalKey(shown[shown.length - 1]))))
             return
-        shownJournal = live
+        shownJournal = live.slice()
     }
     function showNewRows() {
-        shownJournal = liveJournal
+        shownJournal = liveJournal.slice()
+        viewPaused = false
         list.positionViewAtBeginning()
     }
 
@@ -195,12 +225,13 @@ Page {
         if (journalStatus === "off") return qsTr("Turn the journal on to see where new connections go.")
         if (journalStatus === "not-connected") return qsTr("Connect the VPN: the journal records connections while it is on.")
         if (journalStatus === "unavailable") return qsTr("The journal could not start on this device.")
+        if (viewPaused && shownJournal.length === 0) return qsTr("View paused. Recording continues.")
         if (search.trim().length > 0 || filter !== "all") return qsTr("Nothing matches the filter")
         return qsTr("Recording. New connections appear here within a few seconds.")
     }
 
     Component.onCompleted: {
-        shownJournal = liveJournal
+        shownJournal = liveJournal.slice()
         if (available) routingRules.setJournalActive(true)
     }
     Component.onDestruction: if (available) routingRules.setJournalActive(false)
@@ -436,7 +467,7 @@ Page {
                 anchors.top: parent.top
                 anchors.topMargin: Theme.spacingTiny
                 anchors.horizontalCenter: parent.horizontalCenter
-                visible: !list.atYBeginning && page.newJournalRows > 0
+                visible: !page.viewPaused && !list.atYBeginning && page.newJournalRows > 0
                 highlighted: true
                 text: qsTr("Show new connections: %1").arg(page.newJournalRows)
                 onClicked: page.showNewRows()
@@ -453,13 +484,34 @@ Page {
                 wrapMode: Text.WordWrap
             }
         }
-        AppButton {
-            objectName: "trafficJournalClear"
+        GridLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.spacingLarge
             visible: page.available
-            text: qsTr("Clear the list")
-            onClicked: page.routingRules.clearJournal()
+            rowSpacing: Theme.spacingSmall
+            columnSpacing: Theme.spacingSmall
+            columns: width >= pauseView.implicitWidth + columnSpacing + clearList.implicitWidth ? 2 : 1
+            AppButton {
+                id: pauseView
+                objectName: "trafficJournalPause"
+                Layout.fillWidth: true
+                enabled: page.liveJournal.length > 0
+                highlighted: page.viewPaused
+                text: !page.viewPaused ? qsTr("Pause view")
+                    : page.newJournalRows > 0 ? qsTr("Resume (%1 new)").arg(page.newJournalRows)
+                    : qsTr("Resume view")
+                onClicked: {
+                    if (page.viewPaused) page.showNewRows()
+                    else page.viewPaused = true
+                }
+            }
+            AppButton {
+                id: clearList
+                objectName: "trafficJournalClear"
+                Layout.fillWidth: true
+                text: qsTr("Clear the list")
+                onClicked: page.routingRules.clearJournal()
+            }
         }
     }
 

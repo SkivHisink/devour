@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>Правило добавлено в начало списка и уже действует.</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>Приостановить просмотр</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>Возобновить просмотр</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>Возобновить (новых — %1)</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>Просмотр приостановлен. Запись продолжается.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>Ping is unavailable for these servers.</source>
             <translation>Для этих серверов пинг недоступен.</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>Все серверы</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>Только входы</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>Только выходы</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>Тип сервера</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>Сначала быстрые</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>Сортировать каждую группу по пингу</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>Сбросить фильтры</translation>
         </message>
     </context>
     <context>

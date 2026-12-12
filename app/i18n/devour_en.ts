@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>Rule added at the top. It takes effect immediately.</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>Pause view</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>Resume view</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>Resume (%1 new)</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>View paused. Recording continues.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>No servers available for this device yet</source>
             <translation>No servers available for this device yet</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>All servers</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>Entries only</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>Exits only</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>Server type</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>Fastest first</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>Sort each group by ping</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>Clear filters</translation>
         </message>
     </context>
     <context>

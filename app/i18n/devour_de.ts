@@ -8331,6 +8331,22 @@
             <source>Rule added at the top. It takes effect immediately.</source>
             <translation>Die Regel wurde an den Anfang gesetzt und gilt sofort.</translation>
         </message>
+        <message>
+            <source>Pause view</source>
+            <translation>Ansicht pausieren</translation>
+        </message>
+        <message>
+            <source>Resume view</source>
+            <translation>Ansicht fortsetzen</translation>
+        </message>
+        <message>
+            <source>Resume (%1 new)</source>
+            <translation>Fortsetzen (%1 neu)</translation>
+        </message>
+        <message>
+            <source>View paused. Recording continues.</source>
+            <translation>Ansicht pausiert. Die Aufzeichnung läuft weiter.</translation>
+        </message>
     </context>
     <context>
         <name>devour::app::ClientOrchestrator</name>
@@ -8574,6 +8590,34 @@
         <message>
             <source>No servers available for this device yet</source>
             <translation>Für dieses Gerät sind noch keine Server verfügbar</translation>
+        </message>
+        <message>
+            <source>All servers</source>
+            <translation>Alle Server</translation>
+        </message>
+        <message>
+            <source>Entries only</source>
+            <translation>Nur Eingänge</translation>
+        </message>
+        <message>
+            <source>Exits only</source>
+            <translation>Nur Ausgänge</translation>
+        </message>
+        <message>
+            <source>Server type</source>
+            <translation>Servertyp</translation>
+        </message>
+        <message>
+            <source>Fastest first</source>
+            <translation>Schnellste zuerst</translation>
+        </message>
+        <message>
+            <source>Sort each group by ping</source>
+            <translation>Jede Gruppe nach Ping sortieren</translation>
+        </message>
+        <message>
+            <source>Clear filters</source>
+            <translation>Filter zurücksetzen</translation>
         </message>
     </context>
     <context>

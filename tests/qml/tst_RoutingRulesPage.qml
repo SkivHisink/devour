@@ -35,7 +35,7 @@ TestCase {
         property string lastImport: ""
         function setJournalActive(active) {}
         function setJournalEnabled(value) { journalEnabled = value; journalState = value ? "recording" : "off" }
-        function clearJournal() { lastAction = "clear" }
+        function clearJournal() { lastAction = "clear"; journal = [] }
         function addRuleForTarget(target, action) { lastAction = "target:" + target + ":" + action; return "" }
         function setEnabled(value) { enabled = value; return "" }
         function applyPreset(id) { preset = id; return "" }
@@ -85,7 +85,7 @@ TestCase {
         }
     }
 
-    // Hidden: inspected only, so it never takes the routing page's pointer events.
+    // The journal only takes pointer events during its own interaction tests.
     TrafficJournalPage {
         id: journalPage
         anchors.fill: parent
@@ -678,7 +678,7 @@ TestCase {
     function test_journalButtonsAreAlwaysOutlined() {
         for (const name of ["trafficJournalFilter_all", "trafficJournalFilter_proxy",
                             "trafficJournalFilter_direct", "trafficJournalFilter_block",
-                            "trafficJournalClear"]) {
+                            "trafficJournalPause", "trafficJournalClear"]) {
             const button = findChild(journalPage, name)
             verify(button !== null, name)
             verify(button.highlighted || button.background.border.width >= 1, name + " has no outline")
@@ -983,6 +983,150 @@ TestCase {
             fakeRules.lastAction = ""
             fakeRules.journal = []
             setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalPauseKeepsRecordingAndFiltersPendingConnections() {
+        const pause = findChild(journalPage, "trafficJournalPause")
+        const list = findChild(journalPage, "trafficJournalList")
+        const showNew = findChild(journalPage, "trafficJournalShowNew")
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            verify(!pause.enabled)
+            const old = journalRows(1, 60)
+            old[0].app = "curl.exe"
+            fakeRules.journal = old
+            tryVerify(() => pause.enabled && list.contentHeight > list.height + 400)
+            mouseClick(pause)
+            verify(journalPage.viewPaused && pause.highlighted)
+            verify(fakeRules.journalEnabled)
+            compare(pause.text, "Resume view")
+            const snapshot = journalPage.shownJournal
+            const repeat = Object.assign({}, old[0], {sequence: 61, app: "chrome.exe"})
+            const direct = Object.assign({}, journalRows(62, 62)[0], {outbound: "direct"})
+            fakeRules.journal = [repeat].concat(old)
+            compare(journalPage.newJournalRows, 1)
+            fakeRules.journal = [direct, repeat].concat(old)
+            verify(journalPage.shownJournal === snapshot)
+            compare(journalPage.rows[0].sequence, 60)
+            compare(pause.text, "Resume (2 new)")
+
+            list.contentY = list.originY + 400
+            verify(!list.atYBeginning && !showNew.visible)
+            list.positionViewAtBeginning()
+            tryVerify(() => list.atYBeginning)
+            verify(!journalPage.followingJournal)
+            journalPage.filter = "direct"
+            compare(journalPage.rows.length, 0)
+            compare(journalPage.newJournalRows, 1)
+            journalPage.filter = "proxy"
+            journalPage.search = "curl"
+            compare(journalPage.rows.length, 1)
+            // A new connection joins a matching run, but does not match by itself.
+            compare(journalPage.newJournalRows, 1)
+            journalPage.groupRepeats = false
+            compare(journalPage.newJournalRows, 0)
+            compare(pause.text, "Resume view")
+            journalPage.groupRepeats = true
+            pause.forceActiveFocus()
+            keyClick(Qt.Key_Space)
+            tryVerify(() => journalPage.followingJournal)
+            compare(journalPage.search, "curl")
+            compare(journalPage.filter, "proxy")
+            compare(journalPage.rows.length, 1)
+            compare(journalPage.rows[0].count, 2)
+            compare(journalPage.rows[0].sequence, 61)
+            compare(journalPage.newJournalRows, 0)
+            compare(pause.text, "Pause view")
+            journalPage.filter = "all"
+            journalPage.search = ""
+            compare(journalPage.rows[0].sequence, 62)
+        } finally {
+            journalPage.search = ""
+            journalPage.filter = "all"
+            journalPage.groupRepeats = true
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalPauseCounterFitsNarrowView() {
+        const pause = findChild(journalPage, "trafficJournalPause")
+        const clear = findChild(journalPage, "trafficJournalClear")
+        const originalWidth = testCase.width
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            fakeRules.journal = journalRows(1, 1)
+            tryVerify(() => pause.visible && pause.enabled)
+            mouseClick(pause)
+            fakeRules.journal = journalRows(1, 101)
+            compare(pause.text, "Resume (100 new)")
+            testCase.width = 260
+            tryVerify(() => clear.y >= pause.y + pause.height)
+            verify(pause.width >= pause.implicitWidth - 1)
+            verify(pause.x + pause.width <= pause.parent.width + 1)
+            verify(clear.x + clear.width <= clear.parent.width + 1)
+            compare(journalPage.rows.length, 1)
+        } finally {
+            testCase.width = originalWidth
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalPauseRespectsExpiryClearAndDisable() {
+        const pause = findChild(journalPage, "trafficJournalPause")
+        const clear = findChild(journalPage, "trafficJournalClear")
+        try {
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            fakeRules.journal = journalRows(1, 3)
+            tryVerify(() => pause.enabled && pause.visible)
+            mouseClick(pause)
+            fakeRules.journal = journalRows(2, 4)
+            compare(journalPage.rows.map(row => row.sequence).join(","), "3,2")
+            compare(journalPage.newJournalRows, 1)
+            fakeRules.journal = journalRows(4, 5)
+            compare(journalPage.rows.length, 0)
+            compare(journalPage.newJournalRows, 2)
+            verify(journalPage.viewPaused)
+            compare(journalPage.emptyText, "View paused. Recording continues.")
+
+            mouseClick(clear)
+            compare(fakeRules.lastAction, "clear")
+            verify(!journalPage.viewPaused && !pause.enabled)
+            compare(journalPage.newJournalRows, 0)
+            fakeRules.journal = journalRows(6, 8)
+            compare(journalPage.rows[0].sequence, 8)
+            mouseClick(pause)
+            verify(journalPage.viewPaused)
+            setJournal(false, "off", "")
+            verify(!journalPage.viewPaused && !pause.enabled)
+            compare(journalPage.shownJournal.length, 0)
+            compare(journalPage.newJournalRows, 0)
+
+            fakeRules.journal = journalRows(1, 2)
+            setJournal(true, "recording", "")
+            mouseClick(pause)
+            verify(journalPage.viewPaused)
+            const menu = findChild(journalPage, "trafficJournalRowMenu")
+            tryVerify(() => findChild(journalPage, "trafficJournalRow0") !== null)
+            findChild(journalPage, "trafficJournalRow0").pressAndHold()
+            tryVerify(() => menu.opened)
+            fakeRules.journalAvailable = false
+            tryVerify(() => !menu.visible)
+            compare(menu.row, null)
+            verify(!journalPage.viewPaused)
+            compare(journalPage.shownJournal.length, 0)
+        } finally {
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            fakeRules.journalAvailable = true
             journalPage.visible = false
         }
     }
