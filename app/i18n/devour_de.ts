@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>Wählen Sie für diesen Ausgang einen anderen Eingang oder ein anderes Protokoll.</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>Ausgang nicht übernommen</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>Websites, Listen und Netze für die Regel</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>Einträge mit Kommas trennen. Eine Website schließt ihre Subdomains ein. Außerdem: full:exakter.name, keyword:text, regexp:..., geosite:liste, geoip:land, IPv4/IPv6-Netze.</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Trennen Sie Einträge durch Kommas oder Zeilenumbrüche. Schreiben Sie jedes regexp:-Muster in eine eigene Zeile. Eine Website umfasst ihre Subdomains. Sie können auch full:genauer.name, keyword:text, geosite:liste, geoip:land und IPv4/IPv6-Netze verwenden.</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>Die Regel konnte nicht vollständig geladen werden. Zum Schutz der ursprünglichen Regel ist das Speichern deaktiviert.</translation>
         </message>
         <message>
             <source>Save rule</source>

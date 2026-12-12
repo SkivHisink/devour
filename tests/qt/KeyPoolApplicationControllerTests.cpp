@@ -4750,6 +4750,131 @@ private slots:
         QVERIFY(!controller.poolSourceActive());
     }
 
+#if defined(_WIN32) || defined(WIN32)
+    void desktopPoolConnectionIntent_data()
+    {
+        QTest::addColumn<bool>("switchServer");
+        QTest::addColumn<bool>("serviceOutage");
+        QTest::addColumn<bool>("stopBeforeRetry");
+        QTest::newRow("switch") << true << false << false;
+        QTest::newRow("retry_switch") << true << true << false;
+        QTest::newRow("stop_before_retry") << true << true << true;
+        QTest::newRow("home_start_and_restore") << false << false << false;
+    }
+
+    void desktopPoolConnectionIntent()
+    {
+        QFETCH(bool, switchServer);
+        QFETCH(bool, serviceOutage);
+        QFETCH(bool, stopBeforeRetry);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = directory.filePath(QStringLiteral("intent.ini"));
+        const auto intent = [&] {
+            return QSettings(path, QSettings::IniFormat).value(QStringLiteral("runtime/desktopConnectionIntent")).toMap();
+        };
+        auto state = std::make_shared<State>();
+        state->typedProtection = true;
+        state->modeledProtectionTransitions = true;
+        state->typedPhase = agent::protection::ProtectionPhase::IdleOpen;
+        state->admitFreshConnectAfterOwnerRelease = true;
+        const auto client = [state] { return std::make_unique<LocalClient>(state); };
+        QString first;
+        {
+            Fixture fixture(false, state);
+            auto& controller = fixture.controller;
+            controller.setSessionControlClientFactory(client);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.canStart() && !controller.clientLifecycleBusy(), 5000);
+            auto* lifecycle = controller.findChild<app::ClientLifecycleController*>();
+            auto* protection = qobject_cast<app::ProtectionController*>(controller.protectionController());
+            QVERIFY(lifecycle && protection);
+            QVERIFY(protection->applyStatus(LocalClient(state).protectionStatus(), lifecycle->subscriptionGeneration(), 100U));
+            QCOMPARE(protection->mode(), QStringLiteral("normal"));
+            controller.enableDesktopConnectionIntent(path);
+            first = fixture.add(ServerA);
+            const auto second = fixture.add(ServerB);
+            QVERIFY(!first.isEmpty() && !second.isEmpty() && first != second);
+            bool admitted = false;
+            QTRY_VERIFY_WITH_TIMEOUT(admitted || (admitted = controller.connectPoolKey(first)), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 5000);
+            QCOMPARE(controller.activeCandidateId(), first);
+            QCOMPARE(intent().value("poolKey").toString(), first);
+            controller.stop();
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect() && !controller.stopping() && controller.canStart(), 5000);
+            QVERIFY(intent().isEmpty());
+            QCOMPARE(controller.selectedPoolKeyId(), first);
+
+            if (switchServer) {
+                // A is still prepared. Lose the service only during the explicit request for B.
+                { const std::lock_guard lock(state->mutex); state->ownerReleaseStatusUnavailable = serviceOutage; }
+                const bool accepted = controller.connectPoolKey(second);
+                { const std::lock_guard lock(state->mutex); state->ownerReleaseStatusUnavailable = false; }
+                QVERIFY(accepted);
+                QCOMPARE(intent().value("poolKey").toString(), second);
+                if (serviceOutage) {
+                    QVERIFY(controller.connectionRequestedForTesting());
+                    QVERIFY(!controller.online());
+                    QCOMPARE(state->localStages.load(), 1);
+                }
+                if (stopBeforeRetry) {
+                    controller.stop();
+                    QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect() && !controller.stopping(), 5000);
+                    // Cross the two-second retry boundary and check transient attempts as well.
+                    QTest::qWait(2500);
+                    QVERIFY(!controller.connectionRequestedForTesting() && !controller.online());
+                    QVERIFY(intent().isEmpty());
+                    QCOMPARE(state->localStages.load(), 1);
+                    const std::lock_guard lock(state->mutex);
+                    QCOMPARE(state->attempted, std::vector<std::string>{first.toStdString()});
+                    return;
+                }
+                QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 8000);
+                QCOMPARE(controller.selectedPoolKeyId(), second);
+                QCOMPARE(controller.activeCandidateId(), second);
+                QCOMPARE(intent().value("poolKey").toString(), second);
+                QCOMPARE(intent().value("profile").toString(), ServerB);
+                QCOMPARE(state->localStages.load(), 2);
+                {
+                    const std::lock_guard lock(state->mutex);
+                    QCOMPARE(state->stagedServerId, ServerB.toStdString());
+                    QCOMPARE(state->stagedIds, std::vector<std::string>{second.toStdString()});
+                    const std::vector<std::string> expected{first.toStdString(), second.toStdString()};
+                    QCOMPARE(state->attempted, expected);
+                }
+                controller.stop();
+                return;
+            }
+
+            // Home starts the existing selection, without a second connectPoolKey call.
+            controller.start();
+            QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 5000);
+            QCOMPARE(controller.activeCandidateId(), first);
+            QCOMPARE(intent().value("poolKey").toString(), first);
+            QCOMPARE(intent().value("profile").toString(), ServerA);
+        }
+
+        // A fresh controller starts on the operator profile with no surviving tunnel.
+        Fixture restarted(false, state);
+        auto& controller = restarted.controller;
+        controller.enableDesktopConnectionIntent(path);
+        controller.setSessionControlClientFactory(client);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 9000);
+        QVERIFY(controller.poolSourceActive());
+        QCOMPARE(controller.selectedPoolKeyId(), first);
+        QCOMPARE(controller.activeCandidateId(), first);
+        controller.stop();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect() && !controller.stopping() && controller.canStart(), 5000);
+        QVERIFY(controller.useOperatorProfile());
+        QTRY_VERIFY_WITH_TIMEOUT(controller.canStart() && !controller.clientLifecycleBusy(), 5000);
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 5000);
+        QCOMPARE(controller.activeCandidateId(), QStringLiteral("operator-key"));
+        QCOMPARE(intent().value("profile").toString(), QString::fromLatin1(OperatorProfile));
+        QVERIFY(intent().value("poolKey").toString().isEmpty());
+        controller.stop();
+    }
+#endif
+
     void connectsOnlySelectedServerAndPreservesOperatorControls()
     {
         Fixture fixture;

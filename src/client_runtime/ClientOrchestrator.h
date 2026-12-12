@@ -542,6 +542,9 @@ protected:
     [[nodiscard]] const failover::Candidate* activeCandidate() const noexcept;
     void rebuildCore();
     [[nodiscard]] bool disconnectForReconnect();
+    [[nodiscard]] bool matchesEntryPreferences(const failover::Candidate& candidate,
+        const std::string& protocol) const;
+    [[nodiscard]] bool exitMatchesRoute(const client::ExitOption& option) const;
     [[nodiscard]] bool eligibleCandidateIdsForConstraints(
         const QString& publicCatalogCode,
         std::unordered_set<std::string>& candidateIds,
@@ -578,6 +581,7 @@ protected:
     [[nodiscard]] bool protectionBlocksConnectionWork() const;
     void updateConnectionIntentRetry();
     void retryConnectionIntent();
+    [[nodiscard]] bool requestedPoolKeyNeedsStaging() const;
     void rememberDesktopConnectionIntent(const QString& pendingPoolKey = {});
     void clearDesktopConnectionIntent();
     void setDesktopOwnerStopPending(bool pending, bool cleanupAccepted = false, bool acknowledged = false);

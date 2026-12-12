@@ -18,9 +18,10 @@ Page {
         for (const entry of routeSettings.entryServers) {
             const countryCode = entry.countryCode || ""
             const excluded = routeSettings.entryMode === "pool" && !routeSettings.poolCodes.includes(entry.code)
+            const protocols = entry.protocols || []
             all.push({ kind: "entry", code: entry.code, name: entry.displayName || entry.code,
                 countryCode, country: page.countryName(countryCode), city: entry.city || "",
-                detail: (entry.protocols || []).join(", "), pingHost: entry.pingHost || "", excluded })
+                protocols, detail: protocols.join(", "), pingHost: entry.pingHost || "", excluded })
         }
         const exits = routeSettings.deviceExits.options || []
         for (const exit of exits) {
@@ -45,7 +46,15 @@ Page {
     }
 
     readonly property var eligibleEntries: servers.filter(row => row.kind === "entry" && !row.excluded
-        && (routeSettings.entryMode !== "server" || row.code === routeSettings.serverCode))
+        && (routeSettings.entryMode !== "server" || row.code === routeSettings.serverCode)
+        && (!routeSettings.selectedProtocolCatalogCode || row.protocols.includes(routeSettings.selectedProtocolCatalogCode)))
+    readonly property var pingHostByEntryCode: {
+        const hosts = Object.create(null)
+        for (const entry of eligibleEntries) {
+            if (hosts[entry.code] === undefined) hosts[entry.code] = entry.pingHost
+        }
+        return hosts
+    }
     readonly property var pingHosts: [...new Set(eligibleEntries.map(row => row.pingHost).filter(Boolean))].sort()
     readonly property string pingTargetKey: pingHosts.join("\n")
     property var pingResults: ({})
@@ -89,8 +98,8 @@ Page {
         let best
         let lowest = Infinity
         for (const sample of samples) {
-            const entry = eligibleEntries.find(row => row.code === sample.entry)
-            const rtt = entry ? pingResults[entry.pingHost] : undefined
+            const host = pingHostByEntryCode[sample.entry]
+            const rtt = host === undefined ? undefined : pingResults[host]
             if (Number.isFinite(rtt) && rtt >= 0 &&
                 (rtt < lowest || (rtt === lowest && sample.entry < best.entry))) {
                 best = sample
@@ -198,7 +207,7 @@ Page {
                 readonly property var measurement: modelData.kind === "exit"
                     ? page.exitMeasurement(modelData.entryPings || []) : undefined
                 readonly property bool pingUnavailable: modelData.kind === "entry"
-                    ? !probe.available || !page.pingHosts.includes(modelData.pingHost) || modelData.excluded
+                    ? !probe.available || !page.pingHostByEntryCode[modelData.code]
                     : measurement === undefined
                 readonly property string routeDetail: modelData.excluded ? qsTr("Excluded from pool")
                     : measurement ? qsTr("Via %1").arg(page.routeSettings.serverLabel(measurement.entry)) : ""

@@ -158,10 +158,9 @@ public:
     // Recover from a withdrawn preference using the current eligible signed
     // plan while an existing request or active path is still owned.
     void clearRecoveryCandidateConstraint() noexcept { eligibleCandidateIds_.reset(); }
-    // The one live exception: a choice that keeps the tunnel in use (pinning
-    // its own protocol, or dropping a pin). Accepted only while settled
-    // Online/Degraded with no selection in flight, and only if the active
-    // candidate stays eligible; nullopt widens to the whole signed plan.
+    // Live updates keep a settled Online/Degraded tunnel eligible. They can
+    // also adjust a pending offline recovery before its next selection.
+    // No selection may be in flight. nullopt widens to the whole signed plan.
     // Later failover and recovery then honour the new scope at once.
     [[nodiscard]] bool setEligibleCandidateIdsKeepingActive(
         std::optional<std::unordered_set<std::string>> candidateIds);

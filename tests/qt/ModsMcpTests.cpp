@@ -117,6 +117,8 @@ class ModsMcpTests final : public QObject {
     Q_OBJECT
 private slots:
     void validatesAndKeepsLastGoodInstall();
+    void preservesPanelsAndUnknownFields();
+    void validatesWindowsCompanionAssets();
     void installsPanelsWithoutChangingMcp();
     void readsLegacyCompanionsWithoutLaunching();
     void exchangesPanelEventsWithVerifiedWorker();
@@ -188,6 +190,84 @@ void ModsMcpTests::validatesAndKeepsLastGoodInstall()
     ModManager afterRemoval(path, true);
     QCOMPARE(afterRemoval.installed().size(), 1);
     QVERIFY(afterRemoval.mcpProvider().isEmpty());
+}
+
+void ModsMcpTests::preservesPanelsAndUnknownFields()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath("mods.json");
+    const auto record = [](const QString& repository, const QJsonObject& manifest) {
+        return QJsonObject{{"repository", repository}, {"revision", QString(40, u'a')}, {"manifest", manifest}};
+    };
+    auto legacy = externalManifest("legacy");
+    legacy.insert("schema", 3);
+    const QJsonArray companions{record("owner/legacy", legacy)};
+    const QJsonArray panels{record("owner/panel", externalManifest("panel"))};
+    const QJsonArray tools{record("owner/mcp", mcpManifest()), record("owner/tool", Manifest)};
+    const QJsonObject extra{{"options", QJsonArray{"one", "two"}}, {"enabled", true},
+        {"manifest", QJsonObject{{"schema", 2}}}};
+    const QJsonObject raw{{"schema", 1}, {"mcpProvider", ""}, {"mods", tools}, {"panels", panels},
+        {"companions", companions}, {"futureSettings", extra}, {"futureList", QJsonArray{1, 2}}};
+    QFile storage(path);
+    QVERIFY(storage.open(QIODevice::WriteOnly));
+    QVERIFY(storage.write(QJsonDocument(raw).toJson()) > 0);
+    storage.close();
+
+    FixtureGitHub github;
+    ModManager mods(path, true, &github);
+    QCOMPARE(mods.installed().size(), 4);
+    mods.setMcpProvider("owner/mcp", true);
+    QCOMPARE(mods.error(), "");
+    mods.remove("owner/tool");
+    QCOMPARE(mods.error(), "");
+    QVERIFY(storage.open(QIODevice::ReadOnly));
+    const auto saved = QJsonDocument::fromJson(storage.readAll()).object();
+    storage.close();
+    QCOMPARE(saved.value("panels").toArray(), panels);
+    QCOMPARE(saved.value("companions").toArray(), companions);
+    QCOMPARE(saved.value("futureSettings").toObject(), extra);
+    QCOMPARE(saved.value("futureList"), raw.value("futureList"));
+
+    ModManager restored(path, true, &github);
+    QCOMPARE(restored.installed(), mods.installed());
+    QCOMPARE(restored.mcpProvider(), "owner/mcp");
+    restored.remove("owner/panel");
+    QCOMPARE(restored.error(), "");
+    QVERIFY(storage.open(QIODevice::ReadOnly));
+    const auto afterRemoval = QJsonDocument::fromJson(storage.readAll()).object();
+    QVERIFY(!afterRemoval.contains("panels"));
+    QCOMPARE(afterRemoval.value("companions").toArray(), companions);
+    QCOMPARE(afterRemoval.value("futureSettings").toObject(), extra);
+}
+
+void ModsMcpTests::validatesWindowsCompanionAssets()
+{
+    for (const int version : {3, 4}) {
+        for (const auto& platform : {QStringLiteral("windows-x64"), QStringLiteral("windows-arm64")}) {
+            auto manifest = externalManifest("asset");
+            manifest.insert("schema", version);
+            const auto asset = manifest.value("companion").toObject().value(platform).toObject();
+            const auto accepts = [&](const QJsonObject& candidate) {
+                manifest.insert("companion", QJsonObject{{platform, candidate}});
+                return ModManager::validManifest(manifest);
+            };
+            QVERIFY(accepts(asset));
+            for (const auto* field : {"asset", "tag", "sha256"}) {
+                auto incomplete = asset;
+                incomplete.remove(field);
+                QVERIFY(!accepts(incomplete));
+            }
+            QVERIFY(!accepts(QJsonObject{{"asset", "fixture.exe"}}));
+            auto other = asset;
+            other.insert("asset", "fixture.bin");
+            QVERIFY(!accepts(other));
+            other.insert("asset", "fixture.ExE");
+            QVERIFY(accepts(other));
+            other.insert("sha256", "too-short");
+            QVERIFY(!accepts(other));
+        }
+    }
 }
 
 void ModsMcpTests::installsPanelsWithoutChangingMcp()

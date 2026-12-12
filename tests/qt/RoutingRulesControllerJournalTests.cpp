@@ -272,6 +272,74 @@ void waitForPublication(RoutingRulesController& rules)
     expect(!rules.applyPending(), "rules publication did not settle");
 }
 
+void editingPreservesCompleteRules()
+{
+    QSettings().clear();
+    RoutingRulesController controller(RoutingRulesController::Publisher([](const auto&) { return true; }), {}, {});
+    const auto direct = QStringLiteral("direct");
+    const auto editorText = [&controller](const RoutingRulesDocument& document) {
+        const auto json = QString::fromStdString(exportRoutingRulesJson(document));
+        expect(controller.importJson(json).value(QStringLiteral("error")).toString().isEmpty() &&
+            controller.rules().size() == 1 && controller.exportJson() == json, "rule changed on import");
+        return controller.rules().front().toMap().value(QStringLiteral("text")).toString();
+    };
+    for (const auto count : {256U, 257U, 512U}) {
+        RoutingRule rule{.action = RoutingRuleAction::Direct};
+        const auto width = count == 512U ? MaximumRoutingMatcherBytes - 8U : 246U;
+        for (auto i = 0U; i < count; ++i) {
+            const auto digits = std::to_string(i);
+            rule.domains.push_back("keyword:" + std::string(width - digits.size(), 'a') + digits);
+        }
+        const auto text = editorText({.rules = {rule}});
+        const auto original = controller.exportJson();
+        expect(controller.updateRule(0, direct, text).isEmpty() && controller.exportJson() == original,
+            "editing a long rule discarded matchers");
+        if (count == 257U) {
+            // The old single-line field stopped just after the 256th comma.
+            expect(text.size() > 65536 && !controller.updateRule(0, direct, text.left(65536)).isEmpty() &&
+                controller.exportJson() == original, "a clipped list replaced the complete rule");
+        }
+        if (count == 512U) {
+            expect(controller.updateRule(0, direct, text + QStringLiteral(", extra.example")) == QStringLiteral("limits") &&
+                controller.exportJson() == original, "oversized edit silently stored a prefix");
+        }
+        expect(controller.updateRule(0, direct, text.section(QStringLiteral(", "), 0, 0)).isEmpty() &&
+            controller.rules().front().toMap().value(QStringLiteral("matchers")).toStringList().size() == 1,
+            "intentional shortening of a complete list was refused");
+    }
+
+    RoutingRulesDocument mixed{.rules = {{.action = RoutingRuleAction::Direct,
+        .domains = {"regexp:^node[0-9]{1,3}$", "domain:example.org", "regexp:^foo bar, baz;qux$", "regexp:abc\\ "},
+        .ips = {"10.0.0.0/8"}}}};
+    auto text = editorText(mixed);
+    expect(text == QStringLiteral("regexp:^node[0-9]{1,3}$\ndomain:example.org\nregexp:^foo bar, baz;qux$\nregexp:abc\\ \n10.0.0.0/8") &&
+        controller.updateRule(0, direct, text).isEmpty() &&
+        controller.exportJson() == QString::fromStdString(exportRoutingRulesJson(mixed)),
+        "saving an unchanged rule split a regexp or swallowed adjacent matchers");
+    text.replace(QStringLiteral("{1,3}"), QStringLiteral("{2,4}"));
+    mixed.rules.front().domains.front() = "regexp:^node[0-9]{2,4}$";
+    expect(controller.updateRule(0, direct, text).isEmpty() &&
+        controller.exportJson() == QString::fromStdString(exportRoutingRulesJson(mixed)),
+        "editing a regexp changed other matchers");
+}
+
+void emptyRulesRoundTripWithoutClearingOnUnsupportedImports()
+{
+    QSettings().clear();
+    RoutingRulesController controller(RoutingRulesController::Publisher([](const auto&) { return true; }), {}, {});
+    expect(controller.applyPreset(QStringLiteral("all-vpn")).isEmpty() &&
+        controller.setFinalAction(QStringLiteral("direct")).isEmpty(), "could not prepare an empty policy");
+    const auto empty = controller.exportJson();
+    expect(controller.addRule(QStringLiteral("block"), QStringLiteral("example.org")).isEmpty() &&
+        controller.setFinalAction(QStringLiteral("proxy")).isEmpty(), "could not prepare rules before import");
+    const auto original = controller.exportJson();
+    expect(controller.importJson(QStringLiteral(R"({"rules":[]})")).value(QStringLiteral("error")) == QStringLiteral("empty") &&
+        controller.exportJson() == original, "an unknown empty list cleared rules");
+    expect(controller.importJson(empty).value(QStringLiteral("error")).toString().isEmpty() &&
+        controller.rules().isEmpty() && controller.finalAction() == QStringLiteral("direct") &&
+        controller.exportJson() == empty, "own empty export failed to restore the complete policy");
+}
+
 void publishesLiveAndCoalescesEdits()
 {
     QSettings settings;
@@ -483,6 +551,8 @@ int main(int argc, char** argv)
         restartsFromTheBeginning();
         legacyAndReentrantDisable();
         quickReenableClearsTheSource();
+        editingPreservesCompleteRules();
+        emptyRulesRoundTripWithoutClearingOnUnsupportedImports();
         publishesLiveAndCoalescesEdits();
         oldAgentNeedsReconnect();
         savedRulesOwnStartupPublication();

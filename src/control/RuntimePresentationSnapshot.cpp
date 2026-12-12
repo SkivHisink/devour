@@ -303,6 +303,7 @@ constexpr Field Nested[]{
     {"exits.options","entryCount","int"},
     {"exits.options","limited","bool"},
     {"exits.options","locked","bool"},
+    {"exits.options","compatible","bool"},
     {"subscription","available","bool"},
     {"subscription","signed","bool"},
     {"subscription","fresh","bool"},

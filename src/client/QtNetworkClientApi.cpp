@@ -70,8 +70,10 @@ constexpr std::size_t MaximumEntityTagSize = 256U;
 constexpr std::size_t MaximumKeyIdSize = 64U;
 constexpr std::size_t MaximumNonceSize = 128U;
 constexpr std::size_t MaximumProblemTitleSize = 128U;
-// Matches the provider's limit with localized descriptions and ping hosts.
-constexpr qsizetype MaximumExitsResponseSize = 40 * 1024;
+// A full catalog can have 16 exits, each with 16 RTTs and 8 localized
+// descriptions. The descriptions alone can take 72 KiB when non-BMP
+// characters are escaped as UTF-16 surrogate pairs in compact JSON.
+constexpr qsizetype MaximumExitsResponseSize = 128 * 1024;
 
 // Stable diagnostic ordinals, never derived from URLs or caller text.
 enum class ApiOperation : std::uint64_t {
@@ -1118,6 +1120,16 @@ private:
         (value >> 16U) == ((192U << 8U) | 168U);
 }
 
+[[nodiscard]] bool readExitLabel(const Json& item, std::string& label)
+{
+    if (!readString(item, "label", 1U, 256U, label)) return false;
+    // Both exit services limit Unicode code points, including supplementary characters.
+    const auto points = QString::fromStdString(label).toUcs4();
+    return points.size() <= 64 && std::ranges::none_of(points, [](const char32_t point) {
+        return point < 0x20U || point == 0x7FU;
+    });
+}
+
 // The entry service's answer: {schema 1, source "entry", entry, current,
 // options[{code, label, region}]}. Strict, as for the Client API's exits.
 [[nodiscard]] std::optional<DeviceExits> entryControlExitsFromJson(const Json& document)
@@ -1146,14 +1158,8 @@ private:
             !readString(item, "code", 2U, 16U, option.code) || !isEntryControlCode(option.code) ||
             !readString(item, "region", 2U, 2U, option.region) ||
             !std::ranges::all_of(option.region, [](const char c) { return c >= 'a' && c <= 'z'; }) ||
-            !readString(item, "label", 1U, 256U, option.label) ||
+            !readExitLabel(item, option.label) ||
             std::ranges::any_of(exits.options, [&](const ExitOption& seen) { return seen.code == option.code; })) {
-            return std::nullopt;
-        }
-        const QString label = QString::fromUtf8(option.label.data(), static_cast<qsizetype>(option.label.size()));
-        if (label.size() > 64 || std::ranges::any_of(label, [](const QChar c) {
-                return c.unicode() < 0x20U || c.unicode() == 0x7FU;
-            })) {
             return std::nullopt;
         }
         exits.options.push_back(std::move(option));
@@ -2270,19 +2276,9 @@ public:
                 !isExitCode(option.code) ||
                 !readString(item, "region", 2U, 2U, option.region) ||
                 !profile::isServerCountryCode(option.region) ||
-                !readString(item, "label", 1U, 256U, option.label) ||
+                !readExitLabel(item, option.label) ||
                 !profile::readServerDescription(item, option.description) ||
                 !profile::readOptionalServerPingHost(item, option.pingHost)) {
-                return {.error = ClientApiError::InvalidResponse};
-            }
-            const QString label = QString::fromUtf8(
-                option.label.data(),
-                static_cast<qsizetype>(option.label.size()));
-            if (label.size() > 64 ||
-                std::ranges::any_of(label, [](const QChar character) {
-                    return character.unicode() < 0x20U ||
-                        character.unicode() == 0x7FU;
-                })) {
                 return {.error = ClientApiError::InvalidResponse};
             }
             if (perExitEntries) {

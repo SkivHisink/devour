@@ -83,6 +83,9 @@ Page {
 
     property string draftMode: "auto"
     property string draftServerCode: ""
+    // Null follows the saved pool. Once edited, only explicitly selected
+    // codes may be applied, even if a refresh adds or reorders entries.
+    property var editedPoolCodes: null
     property bool applyRejected: false
 
     // ListModel.setProperty() does not re-evaluate bindings that read the
@@ -143,6 +146,7 @@ Page {
     // No saved pool means every entry is in use, so that is what the pool
     // starts from - not an empty list the user has to tick back one by one.
     function initiallySelected(code) {
+        if (editedPoolCodes !== null) return editedPoolCodes.has(code)
         return currentPoolCodes.length === 0
             || containsCode(currentPoolCodes, code)
     }
@@ -153,12 +157,14 @@ Page {
                 serverModel.setProperty(index, "selected", selected)
             }
         }
+        editedPoolCodes = new Set(selectedCodes())
         ++selectionRevision
     }
 
     function toggleSelected(index) {
         serverModel.setProperty(
             index, "selected", !serverModel.get(index).selected)
+        editedPoolCodes = new Set(selectedCodes())
         ++selectionRevision
     }
 
@@ -199,6 +205,7 @@ Page {
     }
 
     function resetDraft() {
+        editedPoolCodes = null
         rebuildModel()
         draftMode = currentMode
         draftServerCode = currentServerCode

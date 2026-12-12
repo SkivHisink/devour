@@ -41,7 +41,7 @@ Page {
 
     function isCurrent(code) {
         return routeSettings.exitChoiceAvailable
-            ? code === routeSettings.deviceExits.current
+            ? routeSettings.currentExitOption !== null && code === routeSettings.currentExitOption.code
             : true
     }
 
@@ -280,6 +280,8 @@ Page {
                         ? qsTr("Switching the exit point...")
                         : locked
                         ? qsTr("Not included in your plan")
+                        : modelData.compatible === false
+                        ? page.routeSettings.exitRouteConflictText
                         : modelData.limited === true
                         ? qsTr("Through %1 of %2 entry points")
                             .arg(modelData.entryCount)
@@ -295,7 +297,8 @@ Page {
                         : (child ? 60 : 72)
                     leftPadding: child ? Theme.spacingLarge * 3 : Theme.spacingLarge
                     rightPadding: Theme.spacingLarge
-                    enabled: group || (!locked && (current || page.routeSettings.exitSwitchEnabled))
+                    enabled: group || (!locked && modelData.compatible !== false
+                        && (current || page.routeSettings.exitSwitchEnabled))
                     hoverEnabled: true
                     // A city row is named by its city; the country is its parent.
                     text: child && (modelData.label || "").length > 0

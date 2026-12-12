@@ -224,7 +224,9 @@ QVariantList RoutingRulesController::rules() const
         const auto& rule = document_.rules[index];
         QStringList matchers;
         QStringList kinds;
+        bool hasRegexp = false;
         for (const auto& value : rule.domains) {
+            if (value.starts_with("regexp:")) hasRegexp = true;
             matchers.push_back(QString::fromStdString(value));
             if (const auto kind = domainKind(value); !kinds.contains(kind)) kinds.push_back(kind);
         }
@@ -236,7 +238,7 @@ QVariantList RoutingRulesController::rules() const
         result.push_back(QVariantMap{
             {QStringLiteral("action"), actionToString(rule.action)},
             {QStringLiteral("matchers"), matchers},
-            {QStringLiteral("text"), matchers.join(QStringLiteral(", "))},
+            {QStringLiteral("text"), matchers.join(hasRegexp ? QStringLiteral("\n") : QStringLiteral(", "))},
             {QStringLiteral("kinds"), kinds},
             {QStringLiteral("network"), networkToString(rule.network)},
             {QStringLiteral("enabled"), !(index < disabled_.size() && disabled_[index])},
@@ -329,8 +331,15 @@ std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QStrin
         return std::nullopt;
     }
     agent::RoutingRule rule{.action = *parsedAction, .network = *parsedNetwork};
-    static const QRegularExpression separators(QStringLiteral("[,;\\s]+"));
-    for (const auto& token : matchers.split(separators, Qt::SkipEmptyParts)) {
+    // A regexp occupies the rest of its line. Commas, spaces and semicolons
+    // are part of the expression, including the comma in a repeat like {1,3}.
+    static const QRegularExpression matcher(QStringLiteral(R"((?i:regexp:)[^\r\n]*|[^,;\s]+)"));
+    auto tokens = matcher.globalMatch(matchers);
+    qsizetype lastEnd = 0;
+    while (tokens.hasNext()) {
+        const auto match = tokens.next();
+        const auto token = match.captured();
+        lastEnd = match.capturedEnd();
         const auto normalized = agent::normalizeRoutingMatcher(token.toStdString());
         if (!normalized) {
             if (error) *error = QStringLiteral("invalid:") + token;
@@ -338,13 +347,20 @@ std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QStrin
         }
         auto& list = normalized->ip ? rule.ips : rule.domains;
         if (std::ranges::find(list, normalized->matcher) == list.end()) list.push_back(normalized->matcher);
+        if (rule.domains.size() + rule.ips.size() > agent::MaximumRoutingRuleMatchers) {
+            if (error) *error = QStringLiteral("limits");
+            return std::nullopt;
+        }
     }
     if (rule.domains.empty() && rule.ips.empty()) {
         if (error) *error = QStringLiteral("empty");
         return std::nullopt;
     }
-    if (rule.domains.size() + rule.ips.size() > agent::MaximumRoutingRuleMatchers) {
-        if (error) *error = QStringLiteral("limits");
+    // Reject an incomplete list instead of saving only the prefix when an
+    // editor or paste ends at a delimiter. A final line break is harmless.
+    const auto tail = matchers.mid(lastEnd).trimmed();
+    if (!tail.isEmpty()) {
+        if (error) *error = QStringLiteral("invalid:") + tail;
         return std::nullopt;
     }
     return rule;

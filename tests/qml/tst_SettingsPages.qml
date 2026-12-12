@@ -174,8 +174,13 @@ TestCase {
         currentPage = 3
         const text = visibleText(keys)
         verify(!/\bbot\b|telegram|бот/i.test(text))
-        verify(findChild(keys, "accessKeyField").visible)
-        compare(findChild(keys, "accessKeyField").placeholderText, "Paste the access key")
+        tryCompare(testDriver.controller, "clientLifecycleBusy", false)
+        const field = findChild(keys, "accessKeyField")
+        const showActivation = !testDriver.controller.demoMode
+        compare(field.visible, showActivation)
+        compare(findChild(keys, "activateButton").visible, showActivation)
+        compare(findChild(keys, "otherConnectionMethodsButton").visible, showActivation)
+        compare(field.placeholderText, "Paste the access key")
     }
 
     function test_connectionBeforeAndAfterActivation() {
@@ -192,12 +197,20 @@ TestCase {
         verify(choice.visible && choice.enabled)
         testDriver.setPairingUnenrolledFixture()
         tryCompare(testDriver.controller, "clientNeedsAccessKey", true)
-        verify(findChild(connection, "connectionActivationHint").visible)
-        for (const name of ["tunnelProtocolSetting", "adaptiveRoutingSetting", "openVpnLanSetting", "customServerSetting"]) {
-            compare(findChild(connection, name).visible, false)
-        }
+        tryCompare(testDriver.controller, "clientLifecycleBusy", false)
+        const demo = testDriver.controller.demoMode
+        compare(findChild(connection, "connectionActivationHint").visible, !demo)
+        compare(protocol.visible, demo)
+        compare(findChild(connection, "adaptiveRoutingSetting").visible, demo)
+        compare(findChild(connection, "openVpnLanSetting").visible, demo && connection.lanVpnSupported)
+        compare(findChild(connection, "customServerSetting").visible, false)
         const text = visibleText(connection)
-        verify(!/unavailable|failed|experienced users|catalog|ошиб/i.test(text))
+        verify(!/failed|experienced users|catalog|ошиб/i.test(text))
+        if (!demo) verify(!/unavailable/i.test(text))
+        else if (!testDriver.controller.clientCatalogReady) {
+            verify(!choice.enabled)
+            verify(route.catalogProtocolStatus.length > 0)
+        }
         compare(testDriver.agentEventCount(), 0)
     }
 
@@ -290,6 +303,9 @@ TestCase {
         const confirmation = findChild(application, "strictModeConfirmation")
         verify(confirmation !== null)
         tryCompare(confirmation, "opened", true)
+        const message = findChild(confirmation, "strictModeConfirmationWarning")
+        verify(message.implicitHeight > 0)
+        tryVerify(() => message.height >= message.implicitHeight - 1)
         compare(control.mode, "normal")
         compare(testDriver.protectionMutationCount(), before + 1)
         confirmation.reject()

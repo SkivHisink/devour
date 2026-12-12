@@ -120,7 +120,11 @@ Page {
         const rule = index >= 0 ? page.allRules[index] : null
         actionBox.currentIndex = rule ? Math.max(0, ["proxy", "direct", "block"].indexOf(rule.action)) : 0
         networkBox.currentIndex = rule ? Math.max(0, page.networkValues.indexOf(rule.network || "any")) : 0
-        matcherInput.text = rule ? rule.text : ""
+        const original = rule ? rule.text : ""
+        matcherInput.text = original
+        // Even a clipped value can still look like a valid matcher.
+        ruleDialog.incomplete = matcherInput.text !== original
+        matcherInput.cursorPosition = 0
         ruleDialog.error = ""
         ruleDialog.open()
     }
@@ -557,6 +561,7 @@ Page {
                                 objectName: "routingRuleText"
                                 Layout.fillWidth: true
                                 text: ruleRow.rule.text
+                                textFormat: Text.PlainText
                                 color: ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
                                 font.pixelSize: Theme.fontLabel
                                 font.strikeout: !ruleRow.ruleOn
@@ -602,13 +607,13 @@ Page {
                     }
                 }
             }
-            footer: Component {
+            footer: page.available && page.shownRules.length === 0 ? emptyRules : null
+            Component {
+                id: emptyRules
                 Label {
                     objectName: "routingRulesEmpty"
                     x: Theme.spacingLarge
-                    width: rulesList.width - 2 * Theme.spacingLarge
-                    visible: page.available && rulesList.count === 0
-                    height: visible ? implicitHeight : 0
+                    width: Math.max(0, rulesList.width - 2 * Theme.spacingLarge)
                     topPadding: Theme.spacingLarge
                     bottomPadding: Theme.spacingLarge
                     text: page.allRules.length === 0
@@ -760,6 +765,7 @@ Page {
         objectName: "routingRuleDialog"
         property int editingIndex: -1
         property string error: ""
+        property bool incomplete: false
         parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(page.width - 2 * Theme.spacingLarge, 560)
@@ -797,33 +803,38 @@ Page {
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
             }
-            TextField {
-                id: matcherInput
-                objectName: "routingRuleMatchers"
+            // TextArea can round-trip an entire rule without TextField's
+            // maximumLength truncation. Each regexp keeps its own line.
+            ScrollView {
                 Layout.fillWidth: true
-                maximumLength: 65536
-                placeholderText: "example.com, geosite:google, geoip:private, 10.0.0.0/8"
-                Accessible.name: qsTr("Sites, lists and networks for the rule")
-                color: Theme.textPrimary
-                placeholderTextColor: Theme.textSecondary
-                selectionColor: Theme.primary
-                selectedTextColor: Theme.background
-                font.pixelSize: Theme.fontLabel
-                leftPadding: Theme.spacingMedium
-                rightPadding: Theme.spacingMedium
-                onTextEdited: ruleDialog.error = ""
-                onAccepted: saveRuleButton.clicked()
-                background: Rectangle {
-                    implicitHeight: Theme.controlHeight
-                    radius: height / 2
-                    color: Theme.surfaceElevated
-                    border.width: 1
-                    border.color: matcherInput.activeFocus ? Theme.primary : Theme.outline
+                Layout.preferredHeight: 2 * Theme.controlHeight
+                contentWidth: availableWidth
+                TextArea {
+                    id: matcherInput
+                    objectName: "routingRuleMatchers"
+                    readOnly: ruleDialog.incomplete
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.WrapAnywhere
+                    placeholderText: "example.com, geosite:google, geoip:private, 10.0.0.0/8"
+                    Accessible.name: qsTr("Sites, lists and networks for the rule")
+                    color: Theme.textPrimary
+                    placeholderTextColor: Theme.textSecondary
+                    selectionColor: Theme.primary
+                    selectedTextColor: Theme.background
+                    font.pixelSize: Theme.fontLabel
+                    padding: Theme.spacingMedium
+                    onTextChanged: ruleDialog.error = ""
+                    background: Rectangle {
+                        radius: Theme.radiusMedium
+                        color: Theme.surfaceElevated
+                        border.width: 1
+                        border.color: matcherInput.activeFocus ? Theme.primary : Theme.outline
+                    }
                 }
             }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.")
+                text: qsTr("Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap
@@ -853,7 +864,9 @@ Page {
             Label {
                 objectName: "routingRuleDialogError"
                 Layout.fillWidth: true
-                text: page.errorText(ruleDialog.error)
+                text: ruleDialog.incomplete
+                    ? qsTr("The editor could not load the complete rule. Saving is disabled to keep the original rule intact.")
+                    : page.errorText(ruleDialog.error)
                 visible: text.length > 0
                 color: Theme.danger
                 font.pixelSize: Theme.fontCaption
@@ -873,7 +886,7 @@ Page {
                     id: saveRuleButton
                     objectName: "routingRuleSave"
                     text: ruleDialog.editingIndex >= 0 ? qsTr("Save rule") : qsTr("Add rule")
-                    enabled: page.available && matcherInput.text.trim().length > 0
+                    enabled: page.available && !ruleDialog.incomplete && matcherInput.text.trim().length > 0
                     highlighted: enabled
                     onClicked: {
                         if (!enabled) return

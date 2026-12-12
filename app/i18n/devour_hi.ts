@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>इस निकास के लिए कोई दूसरा प्रवेश बिंदु या प्रोटोकॉल चुनें।</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>निकास लागू नहीं हुआ</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>नियम के लिए साइटें, सूचियाँ और नेटवर्क</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>प्रविष्टियों को कॉमा से अलग करें। साइट में उसके सबडोमेन शामिल हैं। साथ ही: full:सटीक.नाम, keyword:टेक्स्ट, regexp:..., geosite:सूची, geoip:देश, IPv4/IPv6 नेटवर्क।</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>प्रविष्टियों को अल्पविराम या नई पंक्ति से अलग करें। हर regexp: पैटर्न को अलग पंक्ति में लिखें। साइट में उसके सबडोमेन भी शामिल हैं। आप full:सटीक.नाम, keyword:टेक्स्ट, geosite:सूची, geoip:देश और IPv4/IPv6 नेटवर्क भी इस्तेमाल कर सकते हैं।</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>एडिटर पूरा नियम लोड नहीं कर सका। मूल नियम को सुरक्षित रखने के लिए सहेजने का विकल्प बंद है।</translation>
         </message>
         <message>
             <source>Save rule</source>

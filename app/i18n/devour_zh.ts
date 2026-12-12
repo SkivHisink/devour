@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>请为此出口选择其他入口或协议。</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>出口未生效</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>规则的网站、列表和网段</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>用逗号分隔条目。网站包含其子域名。另可使用：full:精确.名称、keyword:文本、regexp:...、geosite:列表、geoip:国家、IPv4/IPv6 网段。</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>用逗号或换行符分隔条目。每个 regexp: 表达式需单独占一行。网站包含其子域名。还可以使用 full:完整域名、keyword:文本、geosite:列表、geoip:国家和 IPv4/IPv6 网段。</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>编辑器未能加载完整规则。为保留原始规则，已禁用保存功能。</translation>
         </message>
         <message>
             <source>Save rule</source>

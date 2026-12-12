@@ -159,6 +159,10 @@ add_test(NAME qml-routing-rules COMMAND devour_qml_language_tests
 set_tests_properties(qml-routing-rules PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 90)
+if(WIN32)
+    # The complete offscreen suite, including maximum-size rules, can exceed 90 seconds.
+    set_tests_properties(qml-routing-rules PROPERTIES TIMEOUT 150)
+endif()
 add_test(NAME qml-server-directory COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/ServerDirectory.qml")
 add_test(NAME qml-mods-search COMMAND devour_qml_language_tests

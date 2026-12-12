@@ -183,6 +183,7 @@ void propertyParity() {
         {"descriptionTranslations", description}}});
     properties.insert("exits", QJsonObject{{"options", QJsonArray{QJsonObject{
         {"code", "fixture"}, {"pingHost", "2001:db8::1"},
+        {"compatible", false},
         {"entryPings", QJsonArray{QJsonObject{{"entry", "fixture"}, {"rttMs", 42}}}},
         {"descriptionTranslations", description}}}}});
     raw.insert("properties",properties);
@@ -204,6 +205,7 @@ void propertyParity() {
     const auto sample = exit.value("entryPings").toList().value(0).toMap();
     expect(entry.value("countryCode").toString() == "de" &&
         entry.value("pingHost").toString() == "entry.example.test" &&
+        exit.contains("compatible") && !exit.value("compatible").toBool() &&
         sample.value("entry").toString() == "fixture" &&
         sample.value("rttMs").toInt() == 42 && !exit.contains("pingHost"),
         "server directory metadata did not reach the detached frontend");

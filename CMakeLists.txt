@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.7
+    VERSION 0.6.8
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -8829,6 +8829,15 @@ if(DEVOUR_BUILD_TESTS)
         devour_enable_warnings(devour_mods_mcp_tests)
         add_test(NAME mods-mcp COMMAND devour_mods_mcp_tests)
         set_tests_properties(mods-mcp PROPERTIES TIMEOUT 30)
+
+        find_program(DEVOUR_PWSH_EXECUTABLE NAMES pwsh)
+        if(DEVOUR_PWSH_EXECUTABLE)
+            add_test(NAME companion-mod-schema
+                COMMAND "${DEVOUR_PWSH_EXECUTABLE}" -NoProfile -NonInteractive -Command
+                    "if ($PSVersionTable.PSVersion -lt [version]'7.4') { exit 77 } else { & ./tests/contract/CompanionModSchemaTests.ps1 }")
+            set_tests_properties(companion-mod-schema PROPERTIES
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 30)
+        endif()
 
         qt_add_executable(devour_split_tunnel_controller_tests
             tests/qt/SplitTunnelControllerTests.cpp

@@ -304,6 +304,71 @@ TestCase {
         verify(findChild(page, "routingRulesNotice").text.indexOf("1") >= 0)
     }
 
+    function test_editorKeepsEveryMatcher_data() {
+        return [
+            {tag: "below-old-field-limit", count: 256, width: 246},
+            {tag: "above-old-field-limit", count: 257, width: 246},
+            {tag: "maximum-size-rule", count: 512, width: 252},
+            {tag: "mixed-with-regexp", count: 512, width: 252, mixed: true}
+        ]
+    }
+
+    function test_editorKeepsEveryMatcher(data) {
+        const values = []
+        for (let i = 0; i < data.count; ++i)
+            values.push("keyword:" + String(i).padStart(data.width, "a"))
+        if (data.mixed) {
+            values[0] = "regexp:^node[0-9]{1,3}$"
+            values[1] = "regexp:^foo bar, baz;qux$"
+            values[data.count - 1] = "10.0.0.0/8"
+        }
+        const full = values.join(data.mixed ? "\n" : ", ")
+        const rules = defaultRules()
+        rules[0].text = full
+        fakeRules.rules = rules
+        page.openEditor(0)
+        const dialog = popup("routingRuleDialog")
+        tryVerify(() => dialog.opened)
+        const input = findChild(dialog, "routingRuleMatchers")
+        compare(input.text.length, full.length)
+        compare(input.text, full)
+        const expected = data.mixed ? full.replace("{1,3}", "{2,4}") : full
+        if (data.mixed) input.text = expected
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "update:0:direct:" + expected + ":any")
+    }
+
+    function test_editorBlocksSavingAClippedButValidPrefix() {
+        const dialog = popup("routingRuleDialog")
+        const input = findChild(dialog, "routingRuleMatchers")
+        const save = findChild(dialog, "routingRuleSave")
+        const prefix = "geosite:category-ru"
+        function clip() {
+            if (input.text.length > prefix.length) input.text = input.text.slice(0, prefix.length)
+        }
+        input.text = ""
+        input.textChanged.connect(clip)
+        try {
+            page.openEditor(0)
+            tryVerify(() => dialog.opened)
+            compare(input.text, prefix)
+            verify(!save.enabled)
+            verify(findChild(dialog, "routingRuleDialogError").visible)
+            mouseClick(save)
+            verify(dialog.visible)
+            compare(fakeRules.lastAction, "")
+        } finally {
+            input.textChanged.disconnect(clip)
+        }
+        dialog.close()
+        tryVerify(() => !dialog.visible)
+        page.openEditor(0)
+        tryVerify(() => dialog.opened)
+        compare(input.text, fakeRules.rules[0].text)
+        verify(save.enabled && !input.readOnly)
+    }
+
     function test_addRuleKeepsTheDialogOpenOnAnError() {
         const dialog = popup("routingRuleDialog")
         mouseClick(findChild(page, "routingRuleAdd"))
@@ -400,7 +465,10 @@ TestCase {
         compare(page.shownRules[0].index, 1)
         page.search = "nothing-like-this"
         tryCompare(list, "count", 0)
-        verify(findChild(page, "routingRulesEmpty").visible)
+        tryVerify(function() {
+            const empty = findChild(page, "routingRulesEmpty")
+            return empty !== null && empty.visible && empty.height > 0
+        })
         page.search = ""
         const rules = defaultRules()
         rules[0].enabled = false

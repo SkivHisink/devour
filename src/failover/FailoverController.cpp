@@ -1262,16 +1262,14 @@ bool FailoverController::clearEligibleCandidateIds()
 bool FailoverController::setEligibleCandidateIdsKeepingActive(
     std::optional<std::unordered_set<std::string>> candidateIds)
 {
-    if ((state_ != ConnectionState::Online &&
-         state_ != ConnectionState::Degraded) ||
-        !activeCandidateIndex_ ||
-        *activeCandidateIndex_ >= candidates_.size()) {
-        return false;
-    }
+    const bool settled = (state_ == ConnectionState::Online || state_ == ConnectionState::Degraded) &&
+        activeCandidateIndex_ && *activeCandidateIndex_ < candidates_.size();
+    const bool waiting = (state_ == ConnectionState::OfflineProtected || state_ == ConnectionState::CoolingDown) &&
+        !activeCandidateIndex_ && reconnectOnNetworkAvailable_;
+    if (!settled && !waiting) return false;
     if (candidateIds) {
         if (candidateIds->empty() ||
-            !candidateIds->contains(
-                candidates_[*activeCandidateIndex_].candidate.id)) {
+            (settled && !candidateIds->contains(candidates_[*activeCandidateIndex_].candidate.id))) {
             return false;
         }
         for (const std::string& id : *candidateIds) {

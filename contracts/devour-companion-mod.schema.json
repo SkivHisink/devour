@@ -27,7 +27,10 @@
       },
       "additionalProperties": { "$ref": "#/$defs/releaseAsset" },
       "patternProperties": {
-        "^windows-": { "properties": { "asset": { "pattern": "\\.[Ee][Xx][Ee]$(?![\\s\\S])" } } }
+        "^windows-": {
+          "$ref": "#/$defs/releaseAsset",
+          "properties": { "asset": { "pattern": "\\.[Ee][Xx][Ee]$(?![\\s\\S])" } }
+        }
       }
     }
   },

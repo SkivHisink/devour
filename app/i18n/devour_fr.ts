@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>Choisissez un autre point d’entrée ou protocole pour cette sortie.</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>Sortie non appliquée</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>Sites, listes et réseaux de la règle</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>Séparez les entrées par des virgules. Un site inclut ses sous-domaines. Aussi : full:nom.exact, keyword:texte, regexp:..., geosite:liste, geoip:pays, réseaux IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Séparez les entrées par des virgules ou des sauts de ligne. Placez chaque motif regexp: sur une ligne distincte. Un site inclut ses sous-domaines. Vous pouvez aussi utiliser full:nom.exact, keyword:texte, geosite:liste, geoip:pays et des réseaux IPv4/IPv6.</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>L’éditeur n’a pas pu charger la règle en entier. L’enregistrement est désactivé pour préserver la règle d’origine.</translation>
         </message>
         <message>
             <source>Save rule</source>

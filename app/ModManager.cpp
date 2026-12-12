@@ -207,14 +207,21 @@ ModManager::ModManager(QString storagePath, const bool agentAvailable, QNetworkA
     for (const auto& value : companions.toArray()) records.append(value);
     const auto panels = root.value("panels");
     for (const auto& value : panels.toArray()) records.append(value);
-    // Older releases stored a schema-2 descriptor in a separate field.
-    for (auto field = root.constBegin(); field != root.constEnd(); ++field) {
-        const auto record = field.value().toObject();
-        if (record.value("manifest").toObject().value("schema") == 2) records.append(record);
-    }
-    QSet<QString> repositories;
     const auto provider = root.value("mcpProvider");
     const bool legacy = provider.isUndefined() && root.value("agent").isBool();
+    for (auto field = root.constBegin(); field != root.constEnd(); ++field) {
+        const auto key = field.key();
+        if (key == "schema" || key == "mods" || key == "companions" || key == "panels" ||
+            key == "mcpProvider" || (legacy && key == "agent")) continue;
+        // Older releases stored a schema-2 descriptor in a separate field.
+        const auto record = field.value().toObject();
+        if (record.value("manifest").toObject().value("schema") == 2 &&
+            record.contains("repository") && record.contains("revision"))
+            records.append(record);
+        else
+            preservedStoreFields_.insert(key, field.value());
+    }
+    QSet<QString> repositories;
     storeReadable_ = root.value("schema") == 1 && root.value("mods").isArray() &&
         (legacy || provider.isString()) && (companions.isUndefined() || companions.isArray()) &&
         (panels.isUndefined() || panels.isArray()) && records.size() <= ModLimit;
@@ -574,7 +581,9 @@ bool ModManager::save(const QJsonArray& mods, QString mcpProvider)
     QSaveFile file(storagePath_);
     if (!hasMcpProvider(mods, mcpProvider)) mcpProvider.clear();
     // Older clients read the v1 array for MCP mods and tool packs.
-    QJsonObject store{{"schema", 1}, {"mcpProvider", mcpProvider}};
+    auto store = preservedStoreFields_;
+    store.insert("schema", 1);
+    store.insert("mcpProvider", mcpProvider);
     QJsonArray toolMods;
     QJsonArray companions;
     QJsonArray panels;
@@ -588,6 +597,7 @@ bool ModManager::save(const QJsonArray& mods, QString mcpProvider)
     if (!companions.isEmpty()) store.insert("companions", companions);
     if (!panels.isEmpty()) store.insert("panels", panels);
     const auto bytes = QJsonDocument(store).toJson(QJsonDocument::Compact);
+    if (bytes.size() > StoreLimit) return false;
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     storageDigest_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     mods_ = mods;

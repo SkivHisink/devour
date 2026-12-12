@@ -1163,6 +1163,7 @@ bool ClientOrchestrator::useOperatorProfile()
     setPoolSourceActive(false);
     selectedPoolKeyId_.clear();
     selectedPoolServerId_.clear();
+    requestedPoolKey_.clear();
     poolConnectRequested_ = false;
     connectionRequested_ = false;
     ++requestGeneration_;
@@ -2576,6 +2577,15 @@ void ClientOrchestrator::selectExit(const QString& code)
     // Nothing may start or switch a connection while Stop runs.
     if (stopping() || poolSourceActive_ || poolConnectionPending()) return;
     if (clientLifecycleConfigured()) {
+        const auto& exits = clientLifecycle_->exits();
+        if (exits && exits->available) {
+            const auto option = std::ranges::find(exits->options, code.toStdString(), &client::ExitOption::code);
+            if (option != exits->options.end() && !exitMatchesRoute(*option)) {
+                routePreferenceError_ = QStringLiteral("no_eligible_candidate");
+                publishConnectionChange();
+                return;
+            }
+        }
         clientLifecycle_->selectExit(code);
     }
 }
@@ -2634,6 +2644,7 @@ bool ClientOrchestrator::reconnectWithProtocol(
             : std::nullopt;
         if (core_->setEligibleCandidateIdsKeepingActive(std::move(scope))) {
             routePreferenceError_.clear();
+            emit clientLifecycleChanged();
             publishConnectionChange();
             return true;
         }
@@ -2684,6 +2695,7 @@ bool ClientOrchestrator::setManagedProtocolPin(
         }
         routePreferenceError_.clear();
         (void)applyStandbyCandidateConstraint();
+        if (previousPin != managedProtocolPin_) emit clientLifecycleChanged();
         publishConnectionChange();
         return true;
     }
@@ -2711,6 +2723,7 @@ bool ClientOrchestrator::setManagedProtocolPin(
     }
     routePreferenceError_.clear();
     (void)applyStandbyCandidateConstraint();
+    if (previousPin != managedProtocolPin_) emit clientLifecycleChanged();
     publishConnectionChange();
     return true;
 }
@@ -2755,6 +2768,7 @@ bool ClientOrchestrator::setEntryPool(const QStringList& entryCodes)
     }
     routePreferenceError_.clear();
     (void)applyStandbyCandidateConstraint();
+    if (previousPool != entryPool_) emit clientLifecycleChanged();
     publishConnectionChange();
     return true;
 }
@@ -3087,6 +3101,10 @@ void ClientOrchestrator::startConnection(const bool explicitStart)
 void ClientOrchestrator::performStart(const bool explicitStart)
 {
     if (runtimeIntent_ && !runtimeIntentCurrent()) return;
+    if (requestedPoolKeyNeedsStaging()) {
+        updateConnectionIntentRetry();
+        return;
+    }
     if (runtimeIntent_ && explicitStart && !prepareRuntimeStart()) return;
     if (explicitStart) serviceRecoveryRequest_.reset();
     if (!explicitStart && core_->activeCandidate() && reconcileServiceReleaseBeforeRecovery()) return;
@@ -3317,10 +3335,21 @@ void ClientOrchestrator::enableDesktopConnectionIntent(const QString& settingsFi
     updateConnectionIntentRetry();
 }
 
+bool ClientOrchestrator::requestedPoolKeyNeedsStaging() const
+{
+    // A previous key can still have a perfectly usable but unrelated core.
+    return !runtimeIntent_ && connectionRequested_ && !requestedPoolKey_.isEmpty() &&
+        (!poolSourceActive_ || selectedPoolKeyId_ != requestedPoolKey_ ||
+            !configuredProfile_ || !configuredAgent_);
+}
+
 void ClientOrchestrator::rememberDesktopConnectionIntent(const QString& pendingPoolKey)
 {
     if (!desktopConnectionIntentEnabled_ || !connectionRequested_ || desktopOwnerStopPending_) return;
-    const QString poolKey = pendingPoolKey.isEmpty() ? requestedPoolKey_ : pendingPoolKey;
+    // Stop clears the request, but Home can start the still-selected local profile.
+    const QString poolKey = !pendingPoolKey.isEmpty() ? pendingPoolKey
+        : !requestedPoolKey_.isEmpty() ? requestedPoolKey_
+        : poolSourceActive_ ? selectedPoolKeyId_ : QString{};
     const auto profile = configuredProfile_ ? configuredProfile_ : clientLifecycle_->connectionProfile();
     if (!profile && poolKey.isEmpty()) return;
     QVariantMap record{{QStringLiteral("poolKey"), poolKey}};
@@ -4878,6 +4907,11 @@ void ClientOrchestrator::retry()
     if (applicationResetBusy_) return;
     if (stopping() || serviceStopCleanupPending()) return;
     if (poolSourceActive_ && (ownLocalNetworkStagePending_ || !ownLocalNetworkRestageKey_.isEmpty())) return;
+    if (requestedPoolKeyNeedsStaging()) {
+        if (!reentryBlocked()) retryConnectionIntent();
+        else updateConnectionIntentRetry();
+        return;
+    }
     const auto ownMetadata=keyPool_?keyPool_->metadataForKey(selectedPoolKeyId_):std::nullopt;
     if (poolSourceActive_ && keyPool_ && ownLocalNetworks_ && ownMetadata && ownMetadata->localNetwork &&
         (ownLocalNetworkRoutesRejected_ || (!online() && !busy()))) {
@@ -4945,6 +4979,10 @@ void ClientOrchestrator::retry()
 void ClientOrchestrator::performRetry()
 {
     if (runtimeIntent_ && !runtimeIntentCurrent()) return;
+    if (requestedPoolKeyNeedsStaging()) {
+        updateConnectionIntentRetry();
+        return;
+    }
     serviceRecoveryRequest_.reset();
     mobileServiceAdoptionAllowed_ = true;
     if (clientPolicyRestricted()) {
@@ -6019,6 +6057,25 @@ bool ClientOrchestrator::hasStandbyRouteConstraints() const noexcept
     return !poolSourceActive_ && (!entryPool_.empty() || !exitEntries_.empty());
 }
 
+bool ClientOrchestrator::matchesEntryPreferences(const failover::Candidate& candidate,
+    const std::string& protocol) const
+{
+    return (protocol.empty() || publicProtocolCode(candidate.protocol) == protocol) &&
+        (entryPool_.empty() || entryPool_.contains(candidate.entryCode));
+}
+
+bool ClientOrchestrator::exitMatchesRoute(const client::ExitOption& option) const
+{
+    // A cached catalog can be published before the signed plan arrives.
+    const auto& plan = clientLifecycle_->connectionCandidates();
+    const auto protocol = managedProtocolPin_.toStdString();
+    return plan.empty() || std::ranges::any_of(plan, [&](const auto& candidate) {
+        return matchesEntryPreferences(candidate, protocol) &&
+            (option.entries.empty() ||
+                std::ranges::find(option.entries, candidate.entryCode) != option.entries.end());
+    });
+}
+
 bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
     const QString& publicCatalogCode,
     std::unordered_set<std::string>& candidateIds,
@@ -6038,14 +6095,7 @@ bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
         return false;
     }
     for (const failover::Candidate& candidate : candidates_) {
-        if (!requested.empty() &&
-            publicProtocolCode(candidate.protocol) != requested) {
-            continue;
-        }
-        if (!entryPool_.empty() &&
-            !entryPool_.contains(candidate.entryCode)) {
-            continue;
-        }
+        if (!matchesEntryPreferences(candidate, requested)) continue;
         if (!exitEntries_.empty() &&
             !exitEntries_.contains(candidate.entryCode)) {
             continue;
@@ -6463,6 +6513,7 @@ bool ClientOrchestrator::activatePersistentCore(
     if (adoptMobileServiceSession()) {
         (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });
     } else if (connectionRequested_ && !poolConnectRequested_ && !desktopIntentNeedsAuthority_ &&
+        !requestedPoolKeyNeedsStaging() &&
         (!sessionControlClientFactory_ || initialServiceDiscoveryFinished_) && (!runtimeIntent_ || runtimeIntentCurrent())) {
         if (!configureMobileServiceFailover()) return false;
         (void)runRuntimeConnectionWork([&] { core_->resumeAutomaticRecovery(); });
@@ -6791,10 +6842,18 @@ void ClientOrchestrator::retryConnectionIntent()
             // Give SCM time to recover the authenticated service. A live
             // status can hand the request to a new core attempt below.
             refreshServiceSession();
-        } else if (!requestedPoolKey_.isEmpty() && keyPool_ && !keyPool_->busy() &&
-            (!poolSourceActive_ || !configuredProfile_ || (awaitingConfiguredAgent_ && !configuredAgent_))) {
+        } else if (requestedPoolKeyNeedsStaging()) {
+            if (!keyPool_ || keyPool_->busy()) {
+                updateConnectionIntentRetry();
+                return;
+            }
+            const auto key = requestedPoolKey_;
+            const auto stillRequested = [&] {
+                return connectionRequested_ && requestedPoolKey_ == key &&
+                    pendingCommand_ != PendingCommand::Stop && !stopping() && !poolConnectionPending();
+            };
             if (desktopIntentNeedsAuthority_) {
-                if (!captureInitialProtectionBaseline()) {
+                if (!captureInitialProtectionBaseline() || !stillRequested()) {
                     updateConnectionIntentRetry();
                     return;
                 }
@@ -6806,10 +6865,13 @@ void ClientOrchestrator::retryConnectionIntent()
                 updateConnectionIntentRetry();
                 return;
             }
-            if (!connectionRequested_ || pendingCommand_ == PendingCommand::Stop) return;
-            pendingPoolKeyId_ = requestedPoolKey_;
+            if (!stillRequested() || keyPool_->busy()) {
+                updateConnectionIntentRetry();
+                return;
+            }
+            pendingPoolKeyId_ = key;
             poolConnectRequested_ = true;
-            keyPool_->stageForConnection(pendingPoolKeyId_);
+            keyPool_->stageForConnection(key);
         } else if (!awaitingConfiguredAgent_ && !clientPolicyRestricted() &&
             configureMobileServiceFailover()) {
             startConnection(false);
@@ -6944,9 +7006,14 @@ void ClientOrchestrator::updateExitConstraint()
         // its traffic would leave through the previous one. Reconnect
         // through an entry that does.
         const auto* active = activeCandidate();
-        if (connectionRequested_ && active != nullptr && core_->activeCandidateStillPublished(candidates_) &&
-            !exitEntries_.empty() &&
-            !exitEntries_.contains(active->entryCode)) {
+        // The Android service owns a plan fixed at start. Desktop can update
+        // both candidate sets in place when the current path still qualifies.
+#if defined(__ANDROID__)
+        constexpr bool needsReconnect = true;
+#else
+        const bool needsReconnect = active && !exitEntries_.empty() && !exitEntries_.contains(active->entryCode);
+#endif
+        if (connectionRequested_ && active && core_->activeCandidateStillPublished(candidates_) && needsReconnect) {
             const auto generation = splitTunnelUpdateGeneration_;
             if (!disconnectForReconnect()) {
                 setHomeActionError(QStringLiteral("exit_applies_on_reconnect"));
@@ -6966,7 +7033,8 @@ void ClientOrchestrator::updateExitConstraint()
             publishConnectionChange();
             startConnection(false);
         } else {
-            (void)applyStandbyCandidateConstraint();
+            (void)applyPendingExitConstraint();
+            if (exitConstraintPending_) (void)applyStandbyCandidateConstraint();
         }
         return;
     }
@@ -6975,12 +7043,28 @@ void ClientOrchestrator::updateExitConstraint()
 
 bool ClientOrchestrator::applyPendingExitConstraint()
 {
-    if (!exitConstraintPending_ ||
-        state() != failover::ConnectionState::Disconnected) {
+    if (!exitConstraintPending_) return core_->eligibleCandidateCount() > 0U;
+    if (state() != failover::ConnectionState::Disconnected) {
+#if !defined(__ANDROID__)
+        // A transition can temporarily refuse a live update. Leave it pending
+        // until the core publishes a settled state, including after recovery.
+        if (activeCandidate() || connectionRequested_) {
+            std::optional<std::unordered_set<std::string>> scope;
+            QString error;
+            if ((!hasRouteConstraints() ||
+                    eligibleCandidateIdsForConstraints(managedProtocolPin_, scope.emplace(), error)) &&
+                core_->setEligibleCandidateIdsKeepingActive(std::move(scope))) {
+                exitConstraintPending_ = false;
+                if (routePreferenceError_ == QStringLiteral("no_eligible_candidate")) routePreferenceError_.clear();
+                (void)applyStandbyCandidateConstraint();
+            }
+        }
+#endif
         return core_->eligibleCandidateCount() > 0U;
     }
     exitConstraintPending_ = false;
     if (applyManagedProtocolConstraint()) {
+        if (routePreferenceError_ == QStringLiteral("no_eligible_candidate")) routePreferenceError_.clear();
         (void)applyStandbyCandidateConstraint();
         return true;
     }

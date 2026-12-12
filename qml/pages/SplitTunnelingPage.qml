@@ -17,8 +17,13 @@ Page {
     property bool editingInverse: false
     property string actionError: ""
     readonly property var inverseList: splitTunnel ? splitTunnel.inverseDraft : null
-    readonly property var visibleEntries: !available ? []
+    // A controller can disappear during reload before the dependent
+    // "available" binding has reevaluated.
+    readonly property var visibleEntries: !available || !splitTunnel ? []
         : editingInverse ? (inverseList ? inverseList.entries : []) : splitTunnel.entries
+    readonly property bool modeEnabled: available && Boolean(splitTunnel)
+        && (editingInverse ? splitTunnel.inverseEnabled : splitTunnel.enabled)
+    readonly property var unresolved: available && splitTunnel ? splitTunnel.unresolved : []
     readonly property bool editorEnabled: available && !mutationPending && (!editingInverse ||
         (Boolean(inverseList) && inverseList.editable && !inverseList.invalidStoredDraft))
     signal backRequested()
@@ -43,17 +48,17 @@ Page {
         }
     }
     function addFromField() {
-        if (!editorEnabled) return
+        if (!editorEnabled || !splitTunnel || (editingInverse && !inverseList)) return
         actionError = editingInverse ? inverseList.addEntry(siteInput.text) : splitTunnel.addEntry(siteInput.text)
         if (actionError.length === 0) siteInput.text = ""
     }
     function removeEntry(index) {
-        if (mutationPending) return
+        if (mutationPending || !splitTunnel || (editingInverse && !inverseList)) return
         if (editingInverse) actionError = inverseList.removeEntry(index)
         else { splitTunnel.removeEntry(index); actionError = "" }
     }
     function setModeEnabled(checked) {
-        if (mutationPending) return
+        if (mutationPending || !splitTunnel) return
         actionError = editingInverse ? splitTunnel.requestInverseEnabled(checked)
             : splitTunnel.requestExclusionsEnabled(checked)
     }
@@ -127,11 +132,11 @@ Page {
                 description: page.editingInverse
                     ? qsTr("Listed domains, IPs, networks OR enabled VPN-only applications use the VPN. Everything else goes directly from this computer.")
                     : qsTr("Listed sites and networks open directly, with your own address. Everything else stays in the VPN.")
-                checked: page.available && (page.editingInverse ? page.splitTunnel.inverseEnabled : page.splitTunnel.enabled)
+                checked: page.modeEnabled
                 onClicked: {
                     page.setModeEnabled(modeToggle.checked)
                     modeToggle.checked = Qt.binding(function() {
-                        return page.available && (page.editingInverse ? page.splitTunnel.inverseEnabled : page.splitTunnel.enabled)
+                        return page.modeEnabled
                     })
                 }
             }
@@ -175,7 +180,7 @@ Page {
                 Layout.leftMargin: Theme.spacingLarge
                 Layout.rightMargin: Theme.spacingLarge
                 visible: page.editingInverse && page.available
-                    && page.splitTunnel.inverseRecoveryNeeded
+                    && page.splitTunnel?.inverseRecoveryNeeded === true
                 enabled: !page.mutationPending
                 text: qsTr("Turn off VPN-only mode")
                 onClicked: page.actionError = page.splitTunnel.requestInverseEnabled(false)
@@ -247,12 +252,12 @@ Page {
                 Layout.leftMargin: Theme.spacingLarge
                 Layout.rightMargin: Theme.spacingLarge
                 text: {
-                    if (!page.available) return ""
+                    if (!page.available || !page.splitTunnel) return ""
                     if (page.editingInverse) {
                         if (page.inverseList && page.inverseList.invalidStoredDraft) return page.errorText("corrupt")
                         return qsTr("VPN-only destinations: %1.").arg(page.visibleEntries.length)
                             + (page.visibleEntries.length === 0 ? " " +
-                                (page.splitTunnel.applicationsEnabled && page.splitTunnel.applicationDraft.mode === "include" &&
+                                (page.splitTunnel.applicationsEnabled && page.splitTunnel.applicationDraft?.mode === "include" &&
                                  page.splitTunnel.applicationDraft.entries.length > 0
                                     ? qsTr("Selected applications still use the VPN.")
                                     : qsTr("An empty VPN-only list sends all traffic directly.")) : "")
@@ -272,8 +277,8 @@ Page {
                 Layout.fillWidth: true
                 Layout.leftMargin: Theme.spacingLarge
                 Layout.rightMargin: Theme.spacingLarge
-                visible: page.available && !page.editingInverse && page.splitTunnel.unresolved.length > 0
-                text: page.available ? qsTr("Not found: %1").arg(page.splitTunnel.unresolved.join(", ")) : ""
+                visible: page.available && !page.editingInverse && page.unresolved.length > 0
+                text: page.available ? qsTr("Not found: %1").arg(page.unresolved.join(", ")) : ""
                 color: Theme.danger
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap

@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>Elige otro punto de entrada o protocolo para esta salida.</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>Salida sin aplicar</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>Sitios, listas y redes de la regla</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>Separe las entradas con comas. Un sitio incluye sus subdominios. También: full:nombre.exacto, keyword:texto, regexp:..., geosite:lista, geoip:país, redes IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Separa las entradas con comas o saltos de línea. Escribe cada patrón regexp: en una línea aparte. Un sitio incluye sus subdominios. También puedes usar full:nombre.exacto, keyword:texto, geosite:lista, geoip:país y redes IPv4/IPv6.</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>El editor no pudo cargar la regla completa. Se ha desactivado el guardado para conservar la regla original.</translation>
         </message>
         <message>
             <source>Save rule</source>

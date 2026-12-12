@@ -81,6 +81,15 @@ struct ClientLifecycleIdleHarness {
         c.exits_ = std::move(exits);
         emit c.changed();
     }
+    static std::optional<client::DeviceExits> roundTripExits(
+        ClientLifecycleController& c, const client::DeviceExits& exits)
+    {
+        const auto previous = c.loadCachedExits();
+        c.storeCachedExits(exits);
+        auto restored = c.loadCachedExits();
+        c.storeCachedExits(previous);
+        return restored;
+    }
     static void retryCachedProfile(ClientLifecycleController& c)
     { c.cachedProfileRetryTimer_.stop(); c.requestCachedProfileRetry(); }
     static void publishProfile(ClientLifecycleController& c, ClientLifecycleSnapshot snapshot)
@@ -7650,6 +7659,118 @@ void applicationReplacementDoesNotRelaxProtocolPin()
            "network event undid the user's explicit Stop");
 }
 
+void compatibleExitRefreshUpdatesRecoveryWithoutRestart()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    enum class Scenario { Restrict, Widen, ChangeWhileOffline };
+    for (const auto scenario : {Scenario::Restrict, Scenario::Widen, Scenario::ChangeWhileOffline}) {
+        const bool widen = scenario == Scenario::Widen;
+        auto observation = std::make_shared<ApplicationRefreshObservation>();
+        observation->localNetworkFixture = true;
+        observation->permitInPlaceRefresh = true;
+        auto initial = applicationRefreshProfile(42U);
+        auto second = initial.connectionCandidates.front();
+        second.id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        second.entryCode = "entry_b";
+        second.priority = 1;
+        initial.connectionCandidates.push_back(second);
+        const auto network = std::make_shared<NetworkObservation>();
+        auto controller = applicationWithRefresh(observation, network, initial, initial);
+        controller->startClientLifecycle();
+        waitForApplicationRefresh([&] { return controller->canStart(); });
+        controller->start();
+        auto* lifecycle = controller->findChild<ClientLifecycleController*>();
+        const auto first = initial.connectionCandidates.front().id;
+        expect(lifecycle && controller->online() && observation->connectedCandidate == first &&
+            controller->eligibleCandidateCount() == 2, "exit fixture did not start with two candidates");
+        ClientLifecycleIdleHarness::publishExits(*lifecycle, {.available = true, .current = "only_a",
+            .options = {{.code = "only_a", .region = "de", .entries = {"enx_01"}}}});
+        expect(controller->online() && controller->eligibleCandidateCount() == 1 &&
+            controller->standbyEligibleCandidateCount() == 1 && observation->connectedVersions.size() == 1,
+            "narrowing exit did not restrict primary and standby without a restart");
+        if (widen) {
+            ClientLifecycleIdleHarness::publishExits(*lifecycle, {.available = true, .current = "both",
+                .options = {{.code = "both", .region = "de", .entries = {"enx_01", "entry_b"}}}});
+            expect(controller->online() && controller->eligibleCandidateCount() == 2 &&
+                controller->standbyEligibleCandidateCount() == 2 && observation->connectedVersions.size() == 1,
+                "widening exit did not restore both candidates in place");
+        }
+        controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+        if (widen) {
+            waitForApplicationRefresh([&] { return controller->online(); });
+            expect(observation->connectedCandidate == second.id, "newly reachable entry not used for recovery");
+        } else {
+            expect(!controller->online() && observation->connectedVersions.size() == 1 &&
+                controller->eligibleCandidateCount() == 1 && controller->automaticReconnectSeconds() >= 0 &&
+                controller->connectionRequestedForTesting(), "recovery escaped the selected exit");
+            const bool change = scenario == Scenario::ChangeWhileOffline;
+            if (change) {
+                ClientLifecycleIdleHarness::publishExits(*lifecycle, {.available = true, .current = "only_b",
+                    .options = {{.code = "only_b", .region = "fr", .entries = {"entry_b"}}}});
+            }
+            // Cooldown belongs to the old network. A fresh underlay must use
+            // exactly the current exit's entry for the next recovery attempt.
+            network->scope.scopeId = std::string(64U, 'b');
+            network->events.networkChanged = true;
+            controller->processNetworkChangeForTesting();
+            controller->pollHealthForTesting();
+            waitForApplicationRefresh([&] { return controller->online(); });
+            expect(observation->connectedVersions.size() == 2 &&
+                observation->connectedCandidate == (change ? second.id : first) &&
+                controller->eligibleCandidateCount() == 1, "wrong exit after offline recovery");
+        }
+        controller->stop();
+    }
+}
+
+void exitChoiceRespectsEntryAndProtocolBeforeSubmission()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    for (const bool pinProtocol : {false, true}) {
+        auto observation = std::make_shared<ApplicationRefreshObservation>();
+        observation->localNetworkFixture = true;
+        observation->permitInPlaceRefresh = true;
+        auto initial = applicationRefreshProfile(42U);
+        auto second = initial.connectionCandidates.front();
+        initial.connectionCandidates.front().protocol = "xray_client";
+        second.id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        second.entryCode = "entry_b";
+        second.priority = 1;
+        initial.connectionCandidates.push_back(second);
+        auto controller = applicationWithRefresh(observation, std::make_shared<NetworkObservation>(), initial, initial);
+        controller->startClientLifecycle();
+        waitForApplicationRefresh([&] { return controller->canStart(); });
+        auto* lifecycle = controller->findChild<ClientLifecycleController*>();
+        expect(lifecycle != nullptr, "missing exit lifecycle");
+        devour::client::DeviceExits exits{.available = true, .current = "both",
+            .options = {{.code = "both", .region = "de"}, {.code = "only_b", .region = "fr", .entries = {"entry_b"}}}};
+        ClientLifecycleIdleHarness::publishExits(*lifecycle, exits);
+        const auto compatible = [&] {
+            return controller->exits().value("options").toList().value(1).toMap().value("compatible").toBool();
+        };
+        expect(compatible(), "exit incorrectly disabled without preferences");
+        expect(pinProtocol ? controller->setManagedProtocolPin(QStringLiteral("xray"))
+                           : controller->setEntryPool({QStringLiteral("enx_01")}), "cannot pin route");
+        controller->start();
+        expect(controller->online() && !compatible(), "exit compatibility ignores route preferences");
+        const auto before = lifecycle->exitIntentObservation().sequence;
+        controller->selectExit(QStringLiteral("only_b"));
+        expect(!lifecycle->exitBusy() && lifecycle->exitIntentObservation().sequence == before &&
+            controller->routePreferenceError() == QStringLiteral("no_eligible_candidate"),
+            "incompatible exit was submitted to the provider");
+        exits.current = "only_b";
+        ClientLifecycleIdleHarness::publishExits(*lifecycle, exits);
+        expect(controller->exits().value("error").toString() == QStringLiteral("exit_route_conflict") &&
+            controller->online() && observation->connectedVersions.size() == 1,
+            "external exit conflict was hidden or disconnected the working session");
+        exits.current = "both";
+        ClientLifecycleIdleHarness::publishExits(*lifecycle, exits);
+        expect(controller->routePreferenceError().isEmpty() && controller->exits().value("error").toString().isEmpty() &&
+            controller->eligibleCandidateCount() == 1, "resolved exit conflict left stale state");
+        controller->stop();
+    }
+}
+
 void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
 {
     using devour::app::ClientLifecycleIdleHarness;
@@ -7712,11 +7833,23 @@ void applicationRouteDataComesOnlyFromSignedProfile()
     const auto observation = std::make_shared<ApplicationRefreshObservation>();
     const auto network = std::make_shared<NetworkObservation>();
     auto initial = applicationRefreshProfile(42U);
-    initial.connectionCandidates.push_back({
+    initial.connectionCandidates.insert(initial.connectionCandidates.begin(), {
         .id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
         .entryCode = "entry_b",
         .protocol = "xray_client",
         .priority = 2,
+    });
+    initial.connectionCandidates.insert(initial.connectionCandidates.begin(), {
+        .id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        .entryCode = "enx_01",
+        .protocol = "xray_client",
+        .priority = 3,
+    });
+    initial.connectionCandidates.push_back({
+        .id = "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        .entryCode = "enx_01",
+        .protocol = "wg_adaptive",
+        .priority = 1,
     });
     initial.connectionExitRegion = "de";
     auto controller = applicationWithRefresh(
@@ -7735,6 +7868,11 @@ void applicationRouteDataComesOnlyFromSignedProfile()
                    QStringLiteral("entry_b") &&
                controller->exitRegion() == QStringLiteral("de"),
            "entry servers or exit region did not come from the signed profile");
+    expect(servers.at(0).toMap().value(QStringLiteral("protocols")).toStringList() ==
+               QStringList{QStringLiteral("wireguard"), QStringLiteral("xray")} &&
+               servers.at(1).toMap().value(QStringLiteral("protocols")).toStringList() ==
+               QStringList{QStringLiteral("xray")},
+           "entry protocols were duplicated, lost or reordered");
 
     expect(!controller->setEntryPool({QStringLiteral("not_in_plan")}) &&
                controller->routePreferenceError() == QStringLiteral("unknown_entry"),
@@ -7747,7 +7885,7 @@ void applicationRouteDataComesOnlyFromSignedProfile()
                    QStringLiteral("no_eligible_candidate"),
            "a protocol pin ignored the active entry pool");
     expect(controller->setEntryPool({}) &&
-               controller->eligibleCandidateCount() == 2,
+               controller->eligibleCandidateCount() == 4,
            "an empty pool did not restore automatic entry selection");
 }
 
@@ -9395,6 +9533,26 @@ void simulateIdle(ClientLifecycleController& c, const std::shared_ptr<IdleReques
     throw std::runtime_error("idle hour produced a timer storm");
 }
 
+void cachedExitLabelsRetainUnicodeCodePoints()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    ClientLifecycleController controller;
+    const std::string globe = "\xf0\x9f\x8c\x8f";
+    std::string fullLabel;
+    for (int i = 0; i < 64; ++i) fullLabel += globe;
+    devour::client::DeviceExits exits{.available = true, .current = "ams", .options = {
+        {.code = "ams", .region = "nl", .label = std::string(63U, 'a') + globe},
+        {.code = "par", .region = "fr", .label = fullLabel},
+    }};
+    const auto restored = ClientLifecycleIdleHarness::roundTripExits(controller, exits);
+    expect(restored && restored->options.size() == 2U &&
+            restored->options[0].label == exits.options[0].label && restored->options[1].label == fullLabel,
+        "cached exit label was split or truncated at a UTF-16 boundary");
+    exits.options[0].label += 'x';
+    expect(!ClientLifecycleIdleHarness::roundTripExits(controller, exits),
+        "cache silently accepted a 65-code-point exit label");
+}
+
 void idleHourRequestBudgetAndDormancy() {
     expect(CatalogRefreshSchedule{}.regularInterval==std::chrono::minutes(30) &&
         devour::app::MetadataRefreshSchedule{}.regularInterval==std::chrono::minutes(30),
@@ -9663,6 +9821,7 @@ int main(int argc, char* argv[])
             {"mobile foreground before bootstrap completion retries once", mobileForegroundBeforeBootstrapCompletionRetriesOnce},
             {"mobile obsolete bootstrap cannot clear newer enrollment busy", mobileObsoleteBootstrapCannotClearNewerEnrollmentBusy},
             {"exits failure keeps short retry and dormant suppression", exitsFailureKeepsShortRetryAndDormantSuppression},
+            {"cached exit labels retain Unicode code points", cachedExitLabelsRetainUnicodeCodePoints},
             {"idle hour request budget and dormancy", idleHourRequestBudgetAndDormancy},
             {"first native proof pauses optional refresh and resumes freshly", firstNativeProofPausesOptionalRefreshAndResumesFreshly},
             {"first native proof cancels pre-Start optional work and replays it", firstNativeProofCancelsAlreadyAdmittedOptionalRequestAndReplaysIt},
@@ -9954,6 +10113,14 @@ int main(int argc, char* argv[])
             {
                 "application replacement preserves hard protocol pin",
                 applicationReplacementDoesNotRelaxProtocolPin,
+            },
+            {
+                "compatible exit refresh updates recovery without restart",
+                compatibleExitRefreshUpdatesRecoveryWithoutRestart,
+            },
+            {
+                "exit choice respects entry and protocol before submission",
+                exitChoiceRespectsEntryAndProtocolBeforeSubmission,
             },
             {
                 "empty refresh or exit intersection keeps working path and allows signed recovery",

@@ -12,6 +12,9 @@ Page {
     signal backRequested()
     signal panelRequested(string repository, string modName)
 
+    readonly property bool hasInstalledMods: mods.installed.length > 0
+    onHasInstalledModsChanged: if (!hasInstalledMods) search.clear()
+
     readonly property var installedRows: {
         const installed = mods.installed
         if (search.terms.length === 0) return installed
@@ -113,7 +116,7 @@ Page {
                 Layout.leftMargin: Theme.spacingLarge
                 Layout.rightMargin: Theme.spacingLarge
                 Layout.topMargin: Theme.spacingMedium
-                visible: page.mods.installed.length > 0
+                visible: page.hasInstalledMods
                 placeholderText: qsTr("Search installed mods")
             }
             Label {
@@ -124,7 +127,7 @@ Page {
                 color: Theme.textSecondary
                 wrapMode: Text.WordWrap
                 visible: page.installedRows.length === 0
-                text: page.mods.installed.length === 0 ? qsTr("No mods installed") : qsTr("No matching mods")
+                text: page.hasInstalledMods ? qsTr("No matching mods") : qsTr("No mods installed")
             }
             Repeater {
                 model: page.installedRows

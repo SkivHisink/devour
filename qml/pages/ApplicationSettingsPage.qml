@@ -250,7 +250,7 @@ Page {
                         return qsTr("Unavailable - check local storage.")
                     }
                 }
-                checked: page.hasPreferences && page.preferences.diagnosticsEnabled
+                checked: page.hasPreferences && page.preferences.diagnosticsEnabled === true
                 onToggledByUser: function(checked) {
                     page.preferences.diagnosticsEnabled = checked
                 }

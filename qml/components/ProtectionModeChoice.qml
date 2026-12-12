@@ -120,13 +120,15 @@ ColumnLayout {
         objectName: "strictModeConfirmation"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(440, parent ? parent.width - 32 : 440)
+        width: parent && parent.width > 32 ? Math.min(440, parent.width - 32) : 440
         modal: true
         title: qsTr("Enable strict protection?")
         standardButtons: Dialog.Ok | Dialog.Cancel
         contentItem: Label {
             objectName: "strictModeConfirmationWarning"
-            text: qsTr("Without the VPN, internet will be blocked, including after restarting this computer. To restore access, choose another protection mode.")
+            // Defer wrapping until the dialog has an overlay and a final width.
+            text: !strictConfirmation.visible ? ""
+                : qsTr("Without the VPN, internet will be blocked, including after restarting this computer. To restore access, choose another protection mode.")
                 + "\n\n" + qsTr("If another VPN is running, a service failure releases blocking to keep it working.")
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap

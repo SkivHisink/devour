@@ -286,7 +286,25 @@ TestCase {
         mouseClick(revealPageControl(page, "splitTunnelInverseChoice"))
         verify(page.editingInverse)
     }
+    function test_livePageSurvivesControllerReplacement() {
+        failOnWarning(/TypeError|ReferenceError|Unable to assign|Binding loop/)
+        const page = createTemporaryObject(pageComponent, testCase)
+        verify(page !== null)
+        const toggle = findChild(page, "splitTunnelToggle")
+        verify(toggle.checked)
+        page.splitTunnel = null
+        verify(!page.available)
+        verify(!toggle.checked)
+        compare(page.visibleEntries.length, 0)
+        compare(page.unresolved.length, 0)
+        compare(findChild(page, "splitTunnelStatus").text, "")
+        page.splitTunnel = splitTest.splitTunnel
+        verify(page.available)
+        verify(toggle.checked)
+        compare(page.visibleEntries.length, 1)
+    }
     function test_livePageRejectsConflictsAndPublishesOnlyAfterEnable() {
+        failOnWarning(/TypeError|ReferenceError|Unable to assign|Binding loop/)
         const page = createTemporaryObject(pageComponent, testCase)
         verify(page !== null)
         chooseInverse(page)
@@ -314,6 +332,9 @@ TestCase {
         compare(splitTest.dnsCalls, 0)
         splitTest.reload()
         compare(splitTest.splitTunnel.inverseEnabled, true)
+        verify(page.editingInverse)
+        verify(findChild(page, "splitTunnelToggle").checked)
+        compare(page.visibleEntries.length, 3)
         verify(splitTest.inversePolicyMatches(["example.com"], 1, 1))
         compare(splitTest.dnsCalls, 0)
         verify(findChild(page, "applicationSplitDraftPanel") !== null)

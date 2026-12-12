@@ -14,6 +14,7 @@
 #include <QLocale>
 #include <algorithm>
 #include <ranges>
+#include <unordered_map>
 #include <unordered_set>
 namespace devour::app {
 namespace {
@@ -427,51 +428,52 @@ QVariantList RuntimePresentationView::entryServers() const
     // A configured client shows only what the signed profile for the user's
     // key contains; before activation that is nothing. The unconfigured demo
     // shows its own placeholder plan.
-    const std::vector<failover::Candidate>& plan =
-        runtime_.clientLifecycleConfigured()
-            ? (runtime_.clientLifecycle_->serviceStarting() && !runtime_.clientLifecycle_->profileReady()
-                ? runtime_.clientLifecycle_->cachedConnectionCandidates() : runtime_.clientLifecycle_->connectionCandidates())
-            : runtime_.candidates_;
+    const auto* plan = &runtime_.candidates_;
+    const std::map<std::string, EntryDisplayLabel>* labels = nullptr;
+    if (runtime_.clientLifecycleConfigured()) {
+        const auto& lifecycle = *runtime_.clientLifecycle_;
+        const bool useCachedPlan = lifecycle.serviceStarting() && !lifecycle.profileReady();
+        plan = useCachedPlan ? &lifecycle.cachedConnectionCandidates() : &lifecycle.connectionCandidates();
+        labels = useCachedPlan ? &lifecycle.cachedConnectionEntryLabels() : &lifecycle.connectionEntryLabels();
+    }
 
     std::vector<const failover::Candidate*> ordered;
-    ordered.reserve(plan.size());
-    for (const failover::Candidate& candidate : plan) {
+    ordered.reserve(plan->size());
+    for (const failover::Candidate& candidate : *plan) {
         ordered.push_back(&candidate);
     }
     std::ranges::stable_sort(ordered, [](const auto* left, const auto* right) {
         return left->priority < right->priority;
     });
 
-    QVariantList servers;
-    std::vector<std::string> seenCodes;
+    struct Entry {
+        const std::string* code;
+        QStringList protocols;
+    };
+    std::vector<Entry> entries;
+    std::unordered_map<std::string_view, std::size_t> entryIndexes;
     for (const failover::Candidate* candidate : ordered) {
         const std::string protocol{publicProtocolCode(candidate->protocol)};
-        const auto existing = std::ranges::find(seenCodes, candidate->entryCode);
-        if (existing != seenCodes.end()) {
-            const auto index = static_cast<qsizetype>(
-                std::distance(seenCodes.begin(), existing));
-            QVariantMap server = servers.at(index).toMap();
-            QStringList protocols = server.value(QStringLiteral("protocols")).toStringList();
-            const QString publicCode = QString::fromStdString(protocol);
-            if (!protocols.contains(publicCode)) {
-                protocols.append(publicCode);
-            }
-            server.insert(QStringLiteral("protocols"), protocols);
-            servers[index] = server;
-            continue;
+        const auto [position, inserted] = entryIndexes.try_emplace(candidate->entryCode, entries.size());
+        if (inserted) entries.push_back({&candidate->entryCode, {}});
+        auto& protocols = entries[position->second].protocols;
+        const QString publicCode = QString::fromStdString(protocol);
+        if (!protocols.contains(publicCode)) {
+            protocols.append(publicCode);
         }
-        seenCodes.push_back(candidate->entryCode);
+    }
+
+    QVariantList servers;
+    servers.reserve(static_cast<qsizetype>(entries.size()));
+    for (auto& entry : entries) {
         QVariantMap server{
-            {QStringLiteral("code"), QString::fromStdString(candidate->entryCode)},
+            {QStringLiteral("code"), QString::fromStdString(*entry.code)},
             {QStringLiteral("displayName"), QString{}},
             {QStringLiteral("city"), QString{}},
-            {QStringLiteral("protocols"), QStringList{QString::fromStdString(protocol)}},
+            {QStringLiteral("protocols"), std::move(entry.protocols)},
         };
-        if (runtime_.clientLifecycleConfigured()) {
-            const auto& labels = runtime_.clientLifecycle_->serviceStarting() && !runtime_.clientLifecycle_->profileReady()
-                ? runtime_.clientLifecycle_->cachedConnectionEntryLabels() : runtime_.clientLifecycle_->connectionEntryLabels();
-            if (const auto label = labels.find(candidate->entryCode);
-                label != labels.end()) {
+        if (labels) {
+            if (const auto label = labels->find(*entry.code); label != labels->end()) {
                 server.insert(QStringLiteral("displayName"), QString::fromStdString(label->second.displayName));
                 server.insert(QStringLiteral("city"), cityNames::display(QString::fromStdString(label->second.city)));
                 addServerDescription(server, label->second.description);
@@ -544,7 +546,12 @@ QVariantMap RuntimePresentationView::exits() const
                 ++reachable;
             }
         }
+        const bool compatible = runtime_.exitMatchesRoute(option);
+        if (!compatible && option.code == exits->current) {
+            result.insert(QStringLiteral("error"), QStringLiteral("exit_route_conflict"));
+        }
         QVariantMap row{
+            {QStringLiteral("compatible"), compatible},
             {QStringLiteral("code"), QString::fromStdString(option.code)},
             {QStringLiteral("region"), QString::fromStdString(option.region)},
             {QStringLiteral("label"), cityNames::display(QString::fromStdString(option.label))},

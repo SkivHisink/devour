@@ -3119,6 +3119,34 @@ void optionalExitPingHostUsesCurrentVersion()
         "large provider exit catalog with descriptions and ping targets was rejected");
 }
 
+void exitLabelsCountUnicodeCodePoints()
+{
+    LoopbackHttpServer server;
+    QtNetworkClientApi client({
+        .baseUrl = server.baseUrl(), .appVersion = "0.6.7", .allowInsecureLoopbackForTests = true,
+    });
+    const auto token = bytes(AccessToken);
+    const ClientRequestContext read{.requestId = std::string(RequestId)};
+    auto exits = Json::parse(R"({"schema":3,"current":"ams","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"ams","region":"nl","label":"Amsterdam","entries":["enx1"],"locked":false}]})");
+    const std::string globe = "\xf0\x9f\x8c\x8f";
+    for (const bool select : {false, true}) {
+        for (const auto letters : {62U, 63U, 64U}) {
+            const auto label = std::string(letters, 'a') + globe;
+            exits["options"][0]["label"] = label;
+            server.enqueue(jsonResponse(200, "OK", exits.dump(-1, ' ', select)));
+            const auto result = select ? client.selectExit(mutationContext(), DeviceId, token, proof(), "ams")
+                : client.fetchExits(read, DeviceId, token, proof());
+            if (letters < 64U) {
+                expect(result.succeeded() && result.value->options.front().label == label,
+                    "valid exit label with a supplementary character was rejected or changed");
+            } else {
+                expect(result.error == ClientApiError::InvalidResponse, "65-code-point exit label was accepted");
+            }
+        }
+    }
+}
+
 void exitPingMustComeFromAnEligibleEntry()
 {
     LoopbackHttpServer server;
@@ -3155,6 +3183,48 @@ void exitPingMustComeFromAnEligibleEntry()
     server.enqueue(jsonResponse(200, "OK", exits.dump()));
     expect(client.fetchExits(read, DeviceId, token, proof()).error == ClientApiError::InvalidResponse,
         "duplicate entry-to-exit measurements were accepted");
+
+    std::string localizedText;
+    for (int index = 0; index < 48; ++index) localizedText += "\xf0\x9f\x8c\x8f";
+    const auto fullLabel = localizedText + localizedText.substr(0U, 16U * 4U);
+    auto description = Json::object();
+    for (const auto* language : {"en", "ru", "de", "fr", "hi", "zh", "es", "ja"}) {
+        description[language] = localizedText;
+    }
+    auto entries = Json::array();
+    auto pings = Json::array();
+    auto options = Json::array();
+    for (int index = 10; index < 26; ++index) {
+        const auto entry = "entry_00000000" + std::to_string(index);
+        entries.push_back(entry);
+        pings.push_back({{"entry", entry}, {"rtt_ms", 5000 - index}});
+    }
+    for (int index = 10; index < 26; ++index) {
+        options.push_back({{"code", "exit_000000000" + std::to_string(index)}, {"region", "nl"},
+            {"label", fullLabel}, {"entries", entries}, {"locked", false},
+            {"description", description}, {"entry_pings", pings}});
+    }
+    exits["current"] = options.front().at("code");
+    exits["options"] = options;
+    for (const bool escapeUnicode : {false, true}) {
+        const auto catalog = exits.dump(-1, ' ', escapeUnicode);
+        expect(catalog.size() > 40U * 1024U, "full exit catalog did not exceed the old response bound");
+        server.enqueue(jsonResponse(200, "OK", catalog));
+        const auto full = client.fetchExits(read, DeviceId, token, proof());
+        expect(full.succeeded() && full.value->options.size() == options.size(),
+            "full exit catalog with descriptions and entry-to-exit measurements was rejected");
+        for (const auto& option : full.value->options) {
+            expect(option.label == fullLabel && option.description.at("ja") == localizedText &&
+                option.entryPings.size() == pings.size(),
+                "full exit catalog lost labels, descriptions or entry-to-exit measurements");
+            for (std::size_t index = 0; index < option.entryPings.size(); ++index) {
+                const auto& sample = option.entryPings[index];
+                expect(sample.entry == pings[index].at("entry").get_ref<const std::string&>() &&
+                        sample.milliseconds == pings[index].at("rtt_ms").get<int>(),
+                    "full exit catalog changed an entry-to-exit measurement");
+            }
+        }
+    }
 }
 
 void serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag()
@@ -4525,6 +4595,7 @@ int main(int argc, char* argv[])
             {"legacy subscription traffic and exact parser compatibility", legacySubscriptionTrafficAndExactParserRemainCompatible},
             {"server descriptions version and locations ETag", serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag},
             {"optional exit ping target and version header", optionalExitPingHostUsesCurrentVersion},
+            {"exit labels count Unicode code points", exitLabelsCountUnicodeCodePoints},
             {"exit ping must come from an eligible entry", exitPingMustComeFromAnEligibleEntry},
             {"signed metadata resource wire and validators", signedMetadataUsesBoundedAuthenticatedResources},
             {"signed metadata resource-specific response limits", signedMetadataResponseLimitsAreResourceSpecific},

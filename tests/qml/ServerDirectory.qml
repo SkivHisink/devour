@@ -29,10 +29,15 @@ TestCase {
         property bool openVpnLanConnected: false
         property bool openVpnLanProtectionRetained: false
         property bool openVpnLanAvailable: false
-        property QtObject keyPool: QtObject {
+        readonly property QtObject samplePool: QtObject {
             property var keys: [{ serverId: "a", serverLabel: "Lab router" },
                                 { serverId: "a", serverLabel: "Lab router" }]
         }
+        property QtObject keyPool: samplePool
+        property var appliedEntries: []
+        property string requestedExit: ""
+        function selectExit(code) { requestedExit = code }
+        function setEntryPool(codes) { appliedEntries = codes; return true }
         function countryName(code) { return code === "de" ? "Germany" : code }
         function flagSource(code) {
             return ["de", "dk", "ru"].includes(code) ? Qt.resolvedUrl("../../app/flags/" + code + ".png") : ""
@@ -59,16 +64,27 @@ TestCase {
         LocationsPage { routeSettings: route }
     }
 
+    Component {
+        id: poolEditorComponent
+        ServersPage { routeSettings: route }
+    }
+
     function init() {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
         if (Qt.platform.os === "windows") {
             tryCompare(applicationUiFont, "status", FontLoader.Ready)
             catalog.font.family = applicationUiFont.name
         }
+        controller.keyPool = controller.samplePool
+        controller.appliedEntries = []
+        controller.requestedExit = ""
         controller.entryServers = controller.defaultEntryServers
         controller.exits = { available: false, source: "profile" }
         route.entryMode = "auto"
         route.poolCodes = []
+        route.serverCode = ""
+        route.protocolPinned = false
+        route.protocolIndex = 0
         findChild(catalog, "serverDirectorySearch").text = ""
         catalogTab.visible = true
     }
@@ -167,6 +183,75 @@ TestCase {
         compare(catalog.pingResults["192.0.2.2"], 18)
     }
 
+    function test_exitMeasurementRespectsProtocolAndEntryTogether() {
+        catalogTab.visible = false
+        controller.entryServers = [
+            { code: "entry_a", protocols: ["wireguard"], pingHost: "192.0.2.1" },
+            { code: "entry_b", protocols: ["openvpn", "xray"], pingHost: "192.0.2.2" },
+            { code: "entry_c", protocols: ["wireguard"], pingHost: "192.0.2.2" }
+        ]
+        const samples = [{ entry: "entry_a", rttMs: 75 }, { entry: "entry_b", rttMs: 20 }]
+        catalog.pingResults = { "192.0.2.1": 4, "192.0.2.2": 18 }
+        compare(catalog.exitMeasurement(samples).entry, "entry_a")
+
+        route.protocolIndex = route.availableProtocolOptions.findIndex(option => option.catalogCode === "xray")
+        route.protocolPinned = true
+        compare(route.selectedProtocolCatalogCode, "xray")
+        compare(catalog.pingHosts.join(","), "192.0.2.2")
+        compare(catalog.exitMeasurement(samples).entry, "entry_b")
+        compare(catalog.exitMeasurement([{ entry: "entry_c", rttMs: 10 }]), undefined)
+
+        route.entryMode = "server"
+        route.serverCode = "entry_a"
+        compare(catalog.pingHosts.length, 0)
+        compare(catalog.exitMeasurement(samples), undefined)
+        route.protocolPinned = false
+        compare(catalog.exitMeasurement(samples).entry, "entry_a")
+    }
+
+    function test_entryPoolDraftFollowsCodesAcrossRefresh() {
+        catalogTab.visible = false
+        controller.keyPool = null
+        const editor = createTemporaryObject(poolEditorComponent, catalogTab)
+        verify(editor !== null)
+        editor.draftMode = "pool"
+        editor.toggleSelected(1)
+        compare(editor.selectedCodes().join(","), "entry_a")
+
+        const a = { code: "entry_a", displayName: "Renamed A" }
+        const b = { code: "entry_b", displayName: "Renamed B" }
+        const c = { code: "entry_c", displayName: "New C" }
+        controller.entryServers = [b, a, c]
+        compare(editor.selectedCodes().join(","), "entry_a")
+        compare(editor.selectedCount, 1)
+        controller.entryServers = [b, c]
+        compare(editor.selectedCount, 0)
+        verify(!editor.draftValid)
+        controller.entryServers = [c, b, a]
+        compare(editor.selectedCodes().join(","), "entry_a")
+        editor.apply()
+        compare(controller.appliedEntries.join(","), "entry_a")
+    }
+
+    function test_entryPoolEmptyDraftAndExplicitReset() {
+        catalogTab.visible = false
+        controller.keyPool = null
+        route.poolCodes = ["entry_b"]
+        route.entryMode = "pool"
+        const editor = createTemporaryObject(poolEditorComponent, catalogTab)
+        verify(editor !== null)
+        compare(editor.selectedCodes().join(","), "entry_b")
+        editor.setAllSelected(false)
+        controller.entryServers = [{ code: "entry_b" }, { code: "entry_c" }]
+        compare(editor.selectedCount, 0)
+        verify(!editor.draftValid)
+        editor.setAllSelected(true)
+        controller.entryServers = [{ code: "entry_c" }, { code: "entry_b" }, { code: "entry_d" }]
+        compare(editor.selectedCodes().join(","), "entry_c,entry_b")
+        editor.resetDraft()
+        compare(editor.selectedCodes().join(","), "entry_b")
+    }
+
     function test_pingsAllTargetsOnlyWhenTheDirectoryIsShown() {
         const probe = findChild(catalog, "serverDirectoryProbe")
         if (!probe.available) skip("Server ping is unavailable on this build.")
@@ -191,6 +276,32 @@ TestCase {
         tryVerify(() => catalog.pingHosts.every(host => catalog.pingResults[host] !== undefined))
         tryVerify(() => list.itemAtIndex(0) && list.itemAtIndex(0).trailingText === "No ping reply")
         compare(catalog.pingResults["192.0.2.10"], -1)
+    }
+
+    function test_conflictingExitIsNotMarkedAsApplied() {
+        const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 620 })
+        verify(locations !== null)
+        const options = [{ code: "de1", region: "de", label: "Berlin", compatible: true },
+                         { code: "dk1", region: "dk", label: "Copenhagen", compatible: false }]
+        controller.exits = { available: true, source: "operator", chooseExit: true,
+            current: "de1", options: options }
+        verify(locations.isCurrent("de1"))
+        verify(!route.exitSwitchEnabled)
+        controller.exits = { available: true, source: "operator", chooseExit: true,
+            current: "dk1", error: "exit_route_conflict", options: options }
+        compare(route.currentExitOption, null)
+        compare(route.currentExitRegion, "")
+        compare(route.exitSummary, "Exit not applied")
+        verify(!locations.isCurrent("dk1"))
+        compare(findChild(locations, "locationsStatus").text, route.exitRouteConflictText)
+        tryVerify(() => !!findChild(locations, "location_dk1"))
+        verify(!findChild(locations, "location_dk1").enabled)
+        verify(findChild(locations, "location_de1").enabled)
+        verify(route.exitSwitchEnabled)
+        route.selectExit("dk1")
+        compare(controller.requestedExit, "")
+        route.selectExit("de1")
+        compare(controller.requestedExit, "de1")
     }
 
     function test_locationsDistinguishFallbackFromOperatorList() {

@@ -12,8 +12,11 @@ Rectangle {
 
     required property var controller
 
-    // Index of the row whose rename field is open; -1 when none.
-    property int renaming: -1
+    // A refresh may reorder devices and recreate the delegates.
+    property string renameDeviceId: ""
+    property string renameText: ""
+    property string submittedName: ""
+    property string renameError: ""
 
     // Signed-out devices are history, not something to manage: only active
     // ones (and subscription observations) are listed and counted.
@@ -32,13 +35,47 @@ Rectangle {
             device.state, device.thisDevice, device.subscriptionObservation, device.appVersion,
             device.lastConnectedAt, device.trafficUsed, device.trafficTotal,
             device.renameOffered, device.revokeOffered]))
-        if (key !== panel.shownKey) {
-            panel.shownKey = key
-            panel.shownDevices = rows
+        if (key === panel.shownKey) return
+
+        const editing = panel.renameDeviceId.length > 0
+        const previousIndex = editing ? panel.shownDevices.findIndex(device => device.id === panel.renameDeviceId) : -1
+        const nextIndex = editing ? rows.findIndex(device => device.id === panel.renameDeviceId && device.renameOffered) : -1
+        const previousEditor = previousIndex >= 0 ? devicesRepeater.itemAt(previousIndex)?.renameEditor : null
+        const editingPosition = previousEditor?.activeFocus ? {
+            cursor: previousEditor.cursorPosition,
+            anchor: previousEditor.cursorPosition === previousEditor.selectionStart
+                ? previousEditor.selectionEnd : previousEditor.selectionStart
+        } : null
+        if (editing && nextIndex < 0) {
+            panel.cancelRename()
+        }
+        panel.shownKey = key
+        panel.shownDevices = rows
+        if (editingPosition && nextIndex >= 0) {
+            const editor = devicesRepeater.itemAt(nextIndex)?.renameEditor
+            if (editor) {
+                editor.forceActiveFocus()
+                editor.cursorPosition = editingPosition.anchor
+                if (editingPosition.anchor !== editingPosition.cursor) {
+                    editor.moveCursorSelection(editingPosition.cursor)
+                }
+            }
         }
     }
 
-    onControllerChanged: syncDevices()
+    function cancelRename() {
+        if (pendingAction?.kind === "rename") pendingAction = null
+        renameDeviceId = ""
+        renameText = ""
+        submittedName = ""
+        renameError = ""
+    }
+
+    onControllerChanged: {
+        pendingAction = null
+        cancelRename()
+        syncDevices()
+    }
     Component.onCompleted: syncDevices()
 
     // A change needs a list the server signed within the last minute. The
@@ -48,18 +85,29 @@ Rectangle {
 
     function perform(action) {
         if (action.kind === "rename") {
-            return panel.controller.rename(action.id, action.name)
+            if (action.id !== panel.renameDeviceId) return false
+            // Admission only queues the request. Close the draft when the
+            // returned list confirms this device's normalized name.
+            panel.submittedName = action.name
+            if (panel.controller.rename(action.id, action.name)) return true
+            panel.submittedName = ""
+            panel.renameError = "rejected"
+            return false
         }
         return panel.controller.revoke(action.id, true, panel.controller.confirmationToken)
     }
 
     function run(action) {
+        if (!panel.controller || panel.controller.busy || panel.controller.pending
+                || panel.pendingAction || panel.submittedName.length > 0) return false
+        if (action.kind === "rename") panel.renameError = ""
         if (panel.controller.fresh) {
             return panel.perform(action)
         }
         panel.pendingAction = action
         if (!panel.controller.refresh()) {
             panel.pendingAction = null
+            if (action.kind === "rename") panel.renameError = "refresh"
             return false
         }
         return true
@@ -69,13 +117,21 @@ Rectangle {
         target: panel.controller
         function onChanged() {
             panel.syncDevices()
-            if (panel.pendingAction === null || panel.controller.busy) {
+            if (!panel.controller || panel.controller.busy) return
+            if (panel.pendingAction !== null) {
+                const action = panel.pendingAction
+                panel.pendingAction = null
+                if (panel.controller.fresh && !panel.controller.pending) panel.perform(action)
+                else if (action.kind === "rename") panel.renameError = "refresh"
                 return
             }
-            const action = panel.pendingAction
-            panel.pendingAction = null
-            if (panel.controller.fresh) {
-                panel.perform(action)
+            if (panel.submittedName.length === 0 || panel.controller.pending) return
+            const row = panel.shownDevices.find(device => device.id === panel.renameDeviceId)
+            if (row && row.name === panel.submittedName) {
+                panel.cancelRename()
+            } else {
+                panel.submittedName = ""
+                panel.renameError = "rejected"
             }
         }
     }
@@ -185,14 +241,17 @@ Rectangle {
         }
 
         Repeater {
+            id: devicesRepeater
             model: panel.shownDevices
 
             delegate: ColumnLayout {
                 id: row
 
                 required property var modelData
-                required property int index
+                readonly property bool renaming: panel.renameDeviceId === modelData.id
+                property alias renameEditor: renameField
 
+                objectName: "deviceRow_" + modelData.id
                 Layout.fillWidth: true
                 Layout.topMargin: Theme.spacingTiny
                 spacing: 2
@@ -249,7 +308,7 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true
                     Layout.topMargin: Theme.spacingTiny
-                    visible: panel.renaming === row.index
+                    visible: row.renaming
                     spacing: Theme.spacingSmall
 
                     TextField {
@@ -257,15 +316,27 @@ Rectangle {
 
                         objectName: "deviceRenameField"
                         Layout.fillWidth: true
+                        text: row.renaming ? panel.renameText : ""
                         placeholderText: qsTr("New device name")
-                        maximumLength: 128
+                        // Count Unicode scalars after NFC, not UTF-16 code units.
+                        // Let the user correct an overlong name instead of clipping it to 32.
+                        readonly property string normalized: text.trim().normalize("NFC")
+                        // Qt's Array.from counts both UTF-16 units of a supplementary character.
+                        readonly property int nameLength: normalized.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "x").length
+                        maximumLength: 256
+                        readOnly: panel.pendingAction?.kind === "rename" || panel.submittedName.length > 0
                         color: Theme.textPrimary
                         placeholderTextColor: Theme.textSecondary
                         font.pixelSize: Theme.fontBody
                         leftPadding: Theme.spacingMedium
                         rightPadding: Theme.spacingMedium
                         Accessible.name: placeholderText
-                        onAccepted: saveButton.clicked()
+                        onTextEdited: {
+                            panel.renameText = text
+                            panel.submittedName = ""
+                            panel.renameError = ""
+                        }
+                        onAccepted: if (saveButton.enabled) saveButton.clicked()
 
                         background: Rectangle {
                             implicitHeight: Theme.controlHeight
@@ -281,16 +352,30 @@ Rectangle {
 
                         text: qsTr("Save")
                         highlighted: true
-                        enabled: row.modelData.renameOffered && !panel.controller.busy
-                            && renameField.text.trim().length > 0
-                        onClicked: {
-                            if (panel.run({ "kind": "rename", "id": row.modelData.id,
-                                            "name": renameField.text.trim() })) {
-                                renameField.clear()
-                                panel.renaming = -1
-                            }
-                        }
+                        objectName: "deviceRenameSave"
+                        enabled: row.renaming && row.modelData.renameOffered && !panel.controller.busy
+                            && !panel.controller.pending && !panel.pendingAction && !renameField.readOnly
+                            && renameField.nameLength > 0 && renameField.nameLength <= 32
+                        onClicked: panel.run({ "kind": "rename", "id": row.modelData.id,
+                                               "name": renameField.normalized })
                     }
+                }
+
+                Label {
+                    objectName: "deviceRenameError"
+                    Layout.fillWidth: true
+                    visible: row.renaming && text.length > 0
+                    text: {
+                        if (renameField.nameLength > 32) return renameField.nameLength + " / 32"
+                        if (panel.renameError === "rejected")
+                            return qsTranslate("Tui", "Input was rejected. It was not saved.")
+                        if (panel.renameError === "refresh" && !panel.controller.message)
+                            return qsTranslate("devour::app::ClientDevicesController", "Could not load the device list. Try again.")
+                        return ""
+                    }
+                    wrapMode: Text.WordWrap
+                    color: Theme.danger
+                    font.pixelSize: Theme.fontCaption
                 }
 
                 RowLayout {
@@ -299,15 +384,19 @@ Rectangle {
                     spacing: Theme.spacingTiny
 
                     AppButton {
+                        objectName: "deviceRenameButton"
                         visible: row.modelData.renameOffered
                         enabled: !panel.controller.busy
                         // Outlined, not flat: a flat button had no contour until hovered.
-                        text: panel.renaming === row.index ? qsTr("Cancel") : qsTr("Rename")
+                        text: row.renaming ? qsTr("Cancel") : qsTr("Rename")
                         font.pixelSize: Theme.fontCaption
                         onClicked: {
-                            panel.renaming = panel.renaming === row.index ? -1 : row.index
-                            if (panel.renaming === row.index) {
-                                renameField.text = row.modelData.name
+                            if (row.renaming) {
+                                panel.cancelRename()
+                            } else {
+                                panel.cancelRename()
+                                panel.renameText = row.modelData.name
+                                panel.renameDeviceId = row.modelData.id
                                 renameField.forceActiveFocus()
                             }
                         }
@@ -316,7 +405,8 @@ Rectangle {
                     AppButton {
                         objectName: "deviceRevokeButton"
                         visible: row.modelData.revokeOffered
-                        enabled: !panel.controller.busy
+                        enabled: !panel.controller.busy && !panel.controller.pending && !panel.pendingAction
+                            && panel.submittedName.length === 0
                         danger: true
                         text: qsTr("Sign out")
                         font.pixelSize: Theme.fontCaption
@@ -368,7 +458,7 @@ Rectangle {
 
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(400, parent ? parent.width - 32 : 400)
+        width: parent && parent.width > 32 ? Math.min(400, parent.width - 32) : 400
         title: qsTr("Forget the saved change?")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -393,7 +483,7 @@ Rectangle {
 
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(400, parent ? parent.width - 32 : 400)
+        width: parent && parent.width > 32 ? Math.min(400, parent.width - 32) : 400
         title: qsTr("Sign this device out?")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel

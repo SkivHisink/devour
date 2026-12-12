@@ -2167,7 +2167,13 @@ std::optional<client::DeviceExits> ClientLifecycleController::loadCachedExits() 
         client::ExitOption option;
         option.code = item.value(QStringLiteral("code")).toString().left(16).toStdString();
         option.region = item.value(QStringLiteral("region")).toString().left(2).toStdString();
-        option.label = item.value(QStringLiteral("label")).toString().left(64).toStdString();
+        const auto label = item.value(QStringLiteral("label")).toString();
+        // Keep the entire label, including both halves of any surrogate pair.
+        if (label.isEmpty() || label.size() > 128 || !label.isValidUtf16() ||
+            label.toUcs4().size() > 64 || std::ranges::any_of(label, [](QChar c) {
+                return c.unicode() < 0x20U || c.unicode() == 0x7FU;
+            })) return std::nullopt;
+        option.label = label.toStdString();
         option.locked = item.value(QStringLiteral("locked")).toBool(false);
         const auto pingHost = item.value(QStringLiteral("pingHost")).toString();
         if (pingHost.size() <= 253) {

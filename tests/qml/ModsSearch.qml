@@ -108,9 +108,17 @@ TestCase {
         compare(search.text, "weather")
         compare(page.installedRows.length, 1)
 
+        const replacement = manager.installed[1]
+        manager.installed = [manager.installed[0]]
+        compare(search.text, "weather")
         manager.installed = []
         verify(!search.visible)
         compare(findChild(page, "installedModsEmptyState").text, "No mods installed")
+        compare(search.text, "")
+        manager.installed = [replacement]
+        verify(search.visible)
+        compare(page.installedRows.length, 1)
+        compare(page.installedRows[0].repository, replacement.repository)
     }
 
     function test_legacyModUpdatesFromItsExistingCard() {

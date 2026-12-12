@@ -4177,6 +4177,14 @@
     <context>
         <name>RouteSettings</name>
         <message>
+            <source>Choose another entry point or protocol for this exit.</source>
+            <translation>Для этого выхода выберите другой вход или протокол.</translation>
+        </message>
+        <message>
+            <source>Exit not applied</source>
+            <translation>Выход не применён</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -7821,8 +7829,12 @@
             <translation>Сайты, списки и сети для правила</translation>
         </message>
         <message>
-            <source>Separate entries with commas. A site includes its subdomains. Also: full:exact.name, keyword:text, regexp:..., geosite:list, geoip:country, IPv4/IPv6 networks.</source>
-            <translation>Разделяйте записи запятыми. Сайт включает свои поддомены. Ещё можно: full:точное.имя, keyword:текст, regexp:..., geosite:список, geoip:страна, сети IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Разделяйте записи запятыми или переносами строк. Каждое выражение regexp: пишите на отдельной строке. Сайт включает свои поддомены. Также можно использовать full:точное.имя, keyword:текст, geosite:список, geoip:страна и сети IPv4/IPv6.</translation>
+        </message>
+        <message>
+            <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>
+            <translation>Редактор не смог загрузить правило целиком. Сохранение отключено, чтобы сохранить исходное правило.</translation>
         </message>
         <message>
             <source>Save rule</source>

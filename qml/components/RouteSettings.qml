@@ -55,7 +55,8 @@ QtObject {
             return -1
         }
         for (let index = 0; index < deviceExits.options.length; ++index) {
-            if (deviceExits.options[index].code === deviceExits.current) {
+            if (deviceExits.options[index].code === deviceExits.current
+                    && deviceExits.options[index].compatible !== false) {
                 return index
             }
         }
@@ -68,12 +69,12 @@ QtObject {
         if (!exitChoiceAvailable || currentExitIndex < 0
                 || currentExitIndex >= deviceExits.options.length) return null
         const option = deviceExits.options[currentExitIndex]
-        return option && option.code === deviceExits.current ? option : null
+        return option && option.code === deviceExits.current && option.compatible !== false ? option : null
     }
 
     // Country code and place name of the exit in use, for display.
     readonly property string currentExitRegion: currentExitOption
-        ? currentExitOption.region : profileExitRegion
+        ? currentExitOption.region : exitRouteConflict ? "" : profileExitRegion
     // Empty when the operator's label only repeats the country.
     readonly property string currentExitPlace: {
         const option = currentExitOption
@@ -91,7 +92,7 @@ QtObject {
         exitChoiceAvailable
         && deviceExits.busy !== true
         && !planFixesExit
-        && exitOptions.length > 1
+        && exitOptions.some(option => option.code !== deviceExits.current)
 
     property bool protocolPinned: false
     property int protocolIndex: 0
@@ -142,7 +143,7 @@ QtObject {
             for (let index = 0; index < deviceExits.options.length; ++index) {
                 const option = deviceExits.options[index]
                 // A locked exit is listed on the Locations page only.
-                if (option.locked === true) {
+                if (option.locked === true || option.compatible === false) {
                     continue
                 }
                 options.push({
@@ -267,7 +268,10 @@ QtObject {
         && !planFixesEntry
         && entryServers.length > 0
 
+    readonly property bool exitRouteConflict: deviceExits.error === "exit_route_conflict"
+    readonly property string exitRouteConflictText: qsTr("Choose another entry point or protocol for this exit.")
     readonly property string exitSummary: {
+        if (exitRouteConflict) return qsTr("Exit not applied")
         if (ownServersOnly) return qsTr("Entry and exit: %1").arg(applicationController.selectedPoolServerLabel)
         if (currentExitOption) {
             return qsTr("Exit %1").arg(currentExitOption.label + " ("
@@ -294,6 +298,7 @@ QtObject {
     // The settled reason of a failed switch, in words the user can act on.
     readonly property string exitSwitchFailureText: {
         const error = deviceExits.error ? String(deviceExits.error) : ""
+        if (exitRouteConflict) return exitRouteConflictText
         if (error === "request_in_progress") {
             return qsTr("The service was still switching the exit point when "
                         + "the wait ended. Check the exit again in a minute.")
@@ -306,6 +311,7 @@ QtObject {
     readonly property string exitStatusText: {
         if (ownServersOnly) return qsTr("The saved server is also your exit point.")
         if (exitChoiceAvailable) {
+            if (exitRouteConflict && !deviceExits.busy) return exitRouteConflictText
             if (planFixesExit) {
                 return qsTr("Automatic - set by your plan")
             }
@@ -343,11 +349,11 @@ QtObject {
 
     readonly property bool lanVpnConnected:
         !Theme.mobilePlatform && applicationController !== null
-        && applicationController.openVpnLanConnected
+        && applicationController.openVpnLanConnected === true
 
     readonly property bool lanVpnProtected:
         !Theme.mobilePlatform && applicationController !== null
-        && applicationController.openVpnLanProtectionRetained
+        && applicationController.openVpnLanProtectionRetained === true
 
     readonly property bool lanVpnChecking:
         !Theme.mobilePlatform && applicationController !== null
@@ -355,7 +361,7 @@ QtObject {
 
     readonly property bool lanVpnAvailable:
         !Theme.mobilePlatform && applicationController !== null
-        && applicationController.openVpnLanAvailable
+        && applicationController.openVpnLanAvailable === true
 
     readonly property string lanVpnSummary: {
         if (Theme.mobilePlatform) return ""
@@ -440,7 +446,7 @@ QtObject {
     // switch on the server; its local pin is exitPinned/exitIndex.
     function selectExit(code) {
         if (!exitSwitchEnabled || !applicationController
-                || code === deviceExits.current) {
+                || code === deviceExits.current || !exitOptions.some(option => option.code === code)) {
             return
         }
         applicationController.selectExit(code)

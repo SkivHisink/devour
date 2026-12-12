@@ -61,13 +61,14 @@ std::optional<RoutingRuleNetwork> importNetwork(const Json& rule)
 
 // Xray domain value -> our canonical matcher. A bare Xray string is a
 // substring match, so it becomes keyword:.
-std::optional<std::string> importDomainValue(const std::string& raw)
+std::optional<std::string> importDomainValue(const std::string_view raw)
 {
     auto value = trimmed(raw);
     const auto colon = value.find(':');
     const auto kind = colon == std::string::npos ? std::string{} : lowercase(std::string_view(value).substr(0U, colon));
     std::string matcher;
-    if (kind == "regexp") matcher = "regexp:" + value.substr(colon + 1U);
+    // Whitespace in a pattern, including an escaped trailing space, is data.
+    if (kind == "regexp") matcher = "regexp:" + std::string(raw.substr(raw.find(':') + 1U));
     else if (kind == "domain" || kind == "full" || kind == "keyword" || kind == "geosite") matcher = lowercase(value);
     else if (colon == std::string::npos) matcher = "keyword:" + lowercase(value);
     else return std::nullopt; // ext:, dotless:, unknown prefixes
@@ -78,6 +79,12 @@ std::optional<std::string> importIpValue(const std::string& raw)
 {
     auto value = lowercase(trimmed(raw));
     return isValidRoutingIpMatcher(value) ? std::optional{value} : std::nullopt;
+}
+
+Json routingDocumentJson(Json rules, const RoutingRuleAction finalAction, const int version)
+{
+    return {{"routing", {{"domainStrategy", "AsIs"}, {"rules", std::move(rules)}}},
+            {"devour", {{"version", version}, {"final", std::string(tagForAction(finalAction))}}}};
 }
 
 } // namespace
@@ -151,8 +158,13 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
         document.rules.push_back(std::move(imported));
     }
     if (document.rules.empty()) {
-        result.error = "empty";
-        return result;
+        // Only a Devour export explicitly represents a policy with no rules.
+        // An arbitrary empty list or a list of skipped rules must not clear it.
+        if (!rules->empty() || root != routingDocumentJson(Json::array(), document.final, 1) ||
+            !root.at("devour").at("version").is_number_unsigned()) {
+            result.error = "empty";
+            return result;
+        }
     }
     if (!isValidSplitTunnelPolicy(routingRulesPolicy(document))) {
         result.error = "limits";
@@ -177,9 +189,7 @@ std::string exportRoutingRulesJson(const RoutingRulesDocument& document)
         if (rule.network != RoutingRuleNetwork::Any) version = 2;
         rules.push_back(std::move(entry));
     }
-    Json root{{"routing", {{"domainStrategy", "AsIs"}, {"rules", std::move(rules)}}},
-              {"devour", {{"version", version}, {"final", std::string(tagForAction(document.final))}}}};
-    return root.dump(2);
+    return routingDocumentJson(std::move(rules), document.final, version).dump(2);
 }
 
 std::optional<RoutingMatcherInput> normalizeRoutingMatcher(const std::string_view text)
@@ -194,8 +204,8 @@ std::optional<RoutingMatcherInput> normalizeRoutingMatcher(const std::string_vie
         return std::nullopt;
     }
     if (kind == "domain" || kind == "full" || kind == "keyword" || kind == "geosite" || kind == "regexp") {
-        auto matcher = kind == "regexp" ? "regexp:" + value.substr(colon + 1U) : lowercase(value);
-        if (isValidRoutingDomainMatcher(matcher)) return RoutingMatcherInput{.ip = false, .matcher = std::move(matcher)};
+        if (auto matcher = importDomainValue(text))
+            return RoutingMatcherInput{.ip = false, .matcher = std::move(*matcher)};
         return std::nullopt;
     }
     // Plain address or prefix.

@@ -62,6 +62,7 @@ private:
     QNetworkAccessManager network_;
     QNetworkAccessManager& downloads_;
     QJsonArray mods_;
+    QJsonObject preservedStoreFields_;
     QByteArray storageDigest_;
     QString error_;
     bool busy_{false};
