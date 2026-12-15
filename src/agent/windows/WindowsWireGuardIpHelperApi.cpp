@@ -822,7 +822,7 @@ WindowsSystemIpHelperNativeApi::routeSnapshot() noexcept
         const auto status = GetIpForwardTable2(AF_UNSPEC, &raw);
         if (status != NO_ERROR || !raw) { (void)managedAwgFailure(3411U, status); return std::nullopt; }
         const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
-        if (table->NumEntries > 65536U) return std::nullopt;
+        if (table->NumEntries > MaximumWindowsRouteTableEntries) return std::nullopt;
         return std::vector<MIB_IPFORWARD_ROW2>(table->Table, table->Table + table->NumEntries);
     } catch (...) { return std::nullopt; }
 }
@@ -1738,8 +1738,30 @@ bool WindowsWireGuardIpHelperApi::observeRoutingRulesBypassRoutes(const std::vec
                 identity = interfaces.emplace(route.interfaceLuid, *observed).first;
             }
             if (std::memcmp(&identity->second.InterfaceGuid, receipt->second.data(), receipt->second.size()) != 0) return false;
-            auto row = bypassRow(route);
-            if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) || !permanentRoute(row)) return false;
+        }
+        // Use the existing exact route table snapshot for large batches. A
+        // readback per prefix otherwise makes thousands of native IPC calls
+        // before and again after the WFP transaction.
+        if (routes.size() >= RoutingRulesBypassChunkSize) {
+            const auto snapshot = nativeApi_->routeSnapshot();
+            if (!snapshot) return false;
+            std::set<WindowsBypassRoute, BypassRouteLess> observed;
+            for (const auto& row : *snapshot) {
+                if (row.Metric != WindowsBypassRouteMetric || row.Protocol != MIB_IPPROTO_NETMGMT ||
+                    !permanentRoute(row) || !interfaces.contains(row.InterfaceLuid.Value) ||
+                    row.DestinationPrefix.Prefix.si_family != AF_INET || row.NextHop.si_family != AF_INET) continue;
+                const auto prefix = nativePrefix(row.DestinationPrefix);
+                if (prefix) observed.insert({.interfaceLuid = row.InterfaceLuid.Value, .prefix = *prefix,
+                    .nextHop = fromNativeAddress(row.NextHop, WireGuardAddressFamily::Ipv4)});
+            }
+            if (!std::ranges::all_of(routes, [&](const auto& route) { return observed.contains(route); }))
+                return false;
+        } else {
+            for (const auto& route : routes) {
+                auto row = bypassRow(route);
+                if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) || !permanentRoute(row))
+                    return false;
+            }
         }
         for (const auto& [luid, before] : interfaces) {
             const auto after = activeBypassInterface(*nativeApi_, luid);
@@ -2706,7 +2728,8 @@ bool WindowsWireGuardIpHelperApi::userspacePayloadRoutesPreferred(
     }
     const auto routes = nativeApi_->routeSnapshot();
     const auto interfaces = nativeApi_->ipInterfaceSnapshot();
-    if (!routes || !interfaces || routes->size() > 8192U || interfaces->size() > 1024U) return failed(5U);
+    if (!routes || !interfaces || routes->size() > MaximumWindowsRouteTableEntries ||
+        interfaces->size() > 1024U) return failed(5U);
     // Earlier per-row getRoute calls cannot witness a later table snapshot:
     // a route may disappear or change between those reads. Every coverage
     // witness below must exist exactly once in this same captured table.

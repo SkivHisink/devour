@@ -121,9 +121,10 @@ func executeRun(cmd *base.Command, args []string) {
 				os.Exit(23)
 			}
 			defer ack.Close()
+			managedRouter.EnableManagedApplicationPolicy()
 			go func() {
 				defer close(stopped)
-				serveManagedRouting(os.Stdin, ack, managedRouter.ReplaceManagedRules)
+				serveManagedRouting(os.Stdin, ack, managedRouter.ReplaceManagedRules, managedRouter)
 			}()
 		}
 	}

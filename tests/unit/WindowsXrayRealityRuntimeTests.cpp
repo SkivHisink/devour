@@ -480,9 +480,11 @@ public:
         return arm(path, hash, peer, luid, mode);
     }
     bool observe() noexcept override { return held && observeSucceeds; }
-    bool setLanRoutingBlocks(std::uint64_t, const std::span<const WindowsRoutingRuleBlock> blocks) noexcept override
+    bool setLanRoutingBlocks(std::uint64_t, const std::span<const WindowsRoutingRuleBlock> blocks,
+        const bool applicationBypass = false) noexcept override
     {
         lanBlocks.assign(blocks.begin(), blocks.end());
+        lanApplicationBypass = applicationBypass && !blocks.empty();
         return true;
     }
     bool remove() noexcept override
@@ -499,6 +501,7 @@ public:
     std::uint64_t underlayLuid{0U};
     SplitTunnelMode directMode{SplitTunnelMode::Off};
     std::vector<WindowsRoutingRuleBlock> lanBlocks;
+    bool lanApplicationBypass{false};
 private:
     std::vector<std::string>& events_;
 };
@@ -513,6 +516,29 @@ public:
         const auto result = std::exchange(nextRoutingResult, WindowsXrayRoutingUpdate::Applied);
         if (result != WindowsXrayRoutingUpdate::Rejected) appliedRouting.assign(json.begin(), json.end());
         return result;
+    }
+    WindowsXrayRoutingUpdate applicationPolicyControl(const std::uint64_t token,
+        const WindowsXrayApplicationPolicyOperation operation, const std::uint64_t revision,
+        const std::span<const std::uint8_t> json) noexcept override
+    {
+        using Operation = WindowsXrayApplicationPolicyOperation;
+        using Update = WindowsXrayRoutingUpdate;
+        if (!active || token != 77U || !liveApplications) return Update::Rejected;
+        if (operation == Operation::Probe) return Update::Applied;
+        applicationOperations.push_back(operation);
+        if (operation == failApplicationOperation) return Update::Rejected;
+        if (operation == Operation::Prepare) {
+            applicationRevision = revision;
+            stagedApplications.assign(json.begin(), json.end());
+            previousApplications = appliedRouting;
+        } else if (revision != applicationRevision) {
+            return Update::Rejected;
+        } else if (operation == Operation::Publish) {
+            appliedRouting = stagedApplications;
+        } else if (operation == Operation::Hold || operation == Operation::Rollback) {
+            appliedRouting = previousApplications;
+        }
+        return Update::Applied;
     }
     bool asynchronousRetirement() const noexcept override { return retireAsynchronously; }
     bool stopCleanupPending() const noexcept override { return static_cast<bool>(deferredCleanup); }
@@ -594,6 +620,11 @@ public:
 
     bool failStart{false};
     bool liveRouting{false};
+    bool liveApplications{false};
+    std::uint64_t applicationRevision{0U};
+    std::vector<WindowsXrayApplicationPolicyOperation> applicationOperations;
+    std::optional<WindowsXrayApplicationPolicyOperation> failApplicationOperation;
+    std::string stagedApplications, previousApplications;
     WindowsXrayRoutingUpdate nextRoutingResult{WindowsXrayRoutingUpdate::Applied};
     std::string appliedRouting;
     bool connectCancelled{false};
@@ -2575,6 +2606,7 @@ void liveRulesKeepEachExactXrayChildAndUpdateItsReserve()
         PoolFixture fixture(transport == 4U ? SplitTunnelMode::Include : SplitTunnelMode::Off);
         fixture.process->liveRouting = true;
         fixture.reserveProcess->liveRouting = true;
+        fixture.process->liveApplications = fixture.reserveProcess->liveApplications = true;
         fixture.underlay->localPrefixes = {{.address = {.bytes = {198U, 18U, 0U, 0U}}, .prefixLength = 24U}};
         auto& pool = *fixture.pool;
         const auto start = [&](const bool standby) {
@@ -2607,8 +2639,12 @@ void liveRulesKeepEachExactXrayChildAndUpdateItsReserve()
             {{.address = {.bytes = {192U, 168U, 77U, 66U}}, .prefixLength = 32U}, RoutingRuleNetwork::Tcp}};
         const auto enabled = pool.applyRoutingRules(next);
         expect(enabled.succeeded() && fixture.process->appliedRouting == fixture.reserveProcess->appliedRouting &&
-            fixture.permit->lanBlocks == expectedBlock && fixture.reservePermit->lanBlocks.empty(),
+            fixture.permit->lanBlocks == expectedBlock && fixture.reservePermit->lanBlocks.empty() &&
+            fixture.permit->lanApplicationBypass == (transport == 4U),
             "LAN block was not installed for the exact active underlay after reserve projection");
+        if (transport == 4U)
+            expect(fixture.policy->captureRoutes[91U] == std::vector{expectedBlock.front().prefix},
+                "combined LAN Block was not captured for first-match app bypass");
         const auto enabledJson = fixture.process->appliedRouting;
         expect(enabledJson.find("\"network\":\"tcp\"") != std::string::npos &&
             enabledJson.find("\"ruleTag\":\"u1\"") < enabledJson.find("\"ruleTag\":\"u2\"") &&
@@ -2658,6 +2694,87 @@ void liveRulesKeepEachExactXrayChildAndUpdateItsReserve()
             fixture.reservePermit->lanBlocks == expectedBlock && fixture.permit->lanBlocks.empty() &&
             fixture.reserveProcess->appliedRouting == fixture.process->appliedRouting,
             "promotion failed to transfer already-installed routing rules and exact LAN policy");
+    }
+}
+
+void liveApplicationPolicyKeepsBothOwnedXrayChildren()
+{
+    using Error = LocalAgentError;
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        PoolFixture fixture(mode);
+        fixture.process->liveRouting = fixture.reserveProcess->liveRouting = true;
+        auto& pool = *fixture.pool;
+        const auto active = pool.startWireGuard("active-apps", wireGuardXrayConfiguration(10U));
+        const auto reserve = pool.startWireGuardStandby("reserve-apps", wireGuardXrayConfiguration(20U));
+        expect(active.created() && reserve.created(), "live application fixture could not start both children");
+        const auto old = fixture.bundle.configuration.splitTunnel->snapshot();
+        auto next = old;
+        next.executables.push_back("C:\\Programs\\Added.exe");
+        int publications = 0;
+        const auto transition = [&](const auto& publish, const auto& hold, const auto& rollback) {
+            ++publications;
+            expect(fixture.process->applicationOperations.back() == Operation::Prepare &&
+                fixture.reserveProcess->applicationOperations.back() == Operation::Prepare,
+                "publication began before both children held affected routes");
+            if (publish()) return Error::None;
+            return hold() && rollback() ? Error::RoutingRulesApplyFailed : Error::RoutingRulesRollbackFailed;
+        };
+        expect(!pool.liveApplicationPolicyAvailable() &&
+            pool.applyApplicationPolicy(next, transition) == Error::CapabilityUnavailable && publications == 0,
+            "historical child gained live application authority");
+        fixture.process->liveApplications = fixture.reserveProcess->liveApplications = true;
+        expect(pool.liveApplicationPolicyAvailable(), "both child capability proofs were not honored");
+        fixture.process->failApplicationOperation = Operation::Prepare;
+        expect(pool.applyApplicationPolicy(next, transition) == Error::RoutingRulesApplyFailed &&
+            fixture.reserveProcess->applicationOperations.back() == Operation::Rollback && publications == 0,
+            "active prepare failure did not restore the already-prepared reserve");
+        fixture.process->failApplicationOperation = Operation::Publish;
+        expect(pool.applyApplicationPolicy(next, transition) == Error::RoutingRulesApplyFailed &&
+            fixture.reserveProcess->appliedRouting.find("Added.exe") == std::string::npos && publications == 1,
+            "active publication failure did not roll back the published reserve");
+        fixture.process->failApplicationOperation.reset();
+        expect(pool.applyApplicationPolicy(next, transition) == Error::None &&
+            fixture.process->appliedRouting.find("Added.exe") != std::string::npos &&
+            fixture.process->appliedRouting == fixture.reserveProcess->appliedRouting && publications == 2,
+            "a live application add lost the exact active/reserve routing image");
+        next.executables.clear();
+        expect(pool.applyApplicationPolicy(next, transition) == Error::None &&
+            fixture.process->appliedRouting.find("Selected.exe") == std::string::npos &&
+            fixture.process->appliedRouting.find("Added.exe") == std::string::npos &&
+            fixture.process->appliedRouting == fixture.reserveProcess->appliedRouting && publications == 3 &&
+            pool.interfaceLuid(active.handle) == 91U && pool.interfaceLuid(reserve.handle) == 92U &&
+            std::ranges::count(fixture.events, "process-start") == 2,
+            "removing the final selectors replaced a child or left a stale process matcher");
+    }
+}
+
+void liveApplicationsWithRulesRequireManagedProofAndKeepOrderedRoutes()
+{
+    using Error = LocalAgentError;
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        PoolFixture fixture(mode);
+        fixture.process->liveRouting = true;
+        auto& store = *fixture.bundle.configuration.splitTunnel;
+        auto combined = store.snapshot();
+        combined.routingRulesEnabled = true;
+        combined.routingRules = {{.action = RoutingRuleAction::Block, .ips = {"203.0.113.8"}}};
+        store.set(combined);
+        expect(store.snapshot() == combined, "combined policy fixture was refused");
+        auto& pool = *fixture.pool;
+        expect(!pool.startWireGuard("old-child", wireGuardXrayConfiguration(10U)).created() &&
+            !pool.liveApplicationPolicyAvailable(), "old child accepted combined routing without proof");
+        fixture.process->liveApplications = true;
+        expect(pool.startWireGuard("combined", wireGuardXrayConfiguration(10U)).created() &&
+            pool.liveApplicationPolicyAvailable(), "proved combined policy capability was withheld");
+        combined.executables.push_back("C:\\Programs\\Added.exe");
+        expect(pool.applyApplicationPolicy(combined, [](const auto& publish, const auto&, const auto&) {
+            return publish() ? Error::None : Error::RoutingRulesApplyFailed;
+        }) == Error::None &&
+            fixture.process->appliedRouting.find("Added.exe") != std::string::npos &&
+            fixture.process->appliedRouting.find("\"split\"") < fixture.process->appliedRouting.find("\"u1\"") &&
+            fixture.process->appliedRouting.find("\"u1\"") < fixture.process->appliedRouting.find("\"final\""),
+            "combined update failed to publish the executable ahead of ordered rules");
     }
 }
 
@@ -3089,6 +3206,12 @@ void privateRendererRefusesEmptyCredentialsAndArbitrarySlotIdentity()
 
 int main(const int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--combined-application-rules") {
+        liveRulesKeepEachExactXrayChildAndUpdateItsReserve();
+        liveApplicationsWithRulesRequireManagedProofAndKeepOrderedRoutes();
+        std::cout << "PASS: combined application and destination routing\n";
+        return EXIT_SUCCESS;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--retirement-lifetime-child") {
         const std::string narrow(argv[2]);
         const std::wstring eventName(narrow.begin(), narrow.end());
@@ -3146,6 +3269,8 @@ int main(const int argc, char** argv)
     recoveryCanReleaseAVanishedUserspaceTun();
     poolKeepsNativeAndIndependentReserveEvidenceSeparate();
     liveRulesKeepEachExactXrayChildAndUpdateItsReserve();
+    liveApplicationPolicyKeepsBothOwnedXrayChildren();
+    liveApplicationsWithRulesRequireManagedProofAndKeepOrderedRoutes();
     wireGuardAppSplitReserveKeepsItsUdpLeaseAndPromotesTheSameChild();
     wireGuardAppSplitRollbackRequiresExactOwnershipBeforeRestoringFreedom();
     hysteriaAndAmneziaReserveTransferTheOwnedCapturePath();

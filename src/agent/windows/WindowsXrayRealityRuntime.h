@@ -155,12 +155,16 @@ struct WindowsXrayProcessHealth {
 };
 
 enum class WindowsXrayRoutingUpdate : std::uint8_t { Applied, Rejected, Uncertain };
+enum class WindowsXrayApplicationPolicyOperation : std::uint8_t { Probe, Prepare, Publish, Hold, Rollback };
 
 class IWindowsXrayProcessApi {
 public:
     [[nodiscard]] virtual bool supportsLiveRoutingRules() const noexcept { return false; }
     [[nodiscard]] virtual WindowsXrayRoutingUpdate replaceRoutingRules(std::uint64_t,
         std::span<const std::uint8_t>) noexcept { return WindowsXrayRoutingUpdate::Rejected; }
+    [[nodiscard]] virtual WindowsXrayRoutingUpdate applicationPolicyControl(std::uint64_t,
+        WindowsXrayApplicationPolicyOperation, std::uint64_t,
+        std::span<const std::uint8_t> = {}) noexcept { return WindowsXrayRoutingUpdate::Rejected; }
     [[nodiscard]] virtual bool asynchronousRetirement() const noexcept { return false; }
     virtual void attachConnectDiagnostics() noexcept {}
     virtual void resetConnectCancellation() noexcept {}
@@ -195,6 +199,9 @@ public:
     [[nodiscard]] bool supportsLiveRoutingRules() const noexcept override { return true; }
     [[nodiscard]] WindowsXrayRoutingUpdate replaceRoutingRules(std::uint64_t token,
         std::span<const std::uint8_t> json) noexcept override;
+    [[nodiscard]] WindowsXrayRoutingUpdate applicationPolicyControl(std::uint64_t token,
+        WindowsXrayApplicationPolicyOperation, std::uint64_t revision,
+        std::span<const std::uint8_t> routing) noexcept override;
     [[nodiscard]] bool asynchronousRetirement() const noexcept override { return true; }
 
     void resetConnectCancellation() noexcept override;
@@ -289,10 +296,17 @@ private:
     [[nodiscard]] std::optional<WireGuardIpAddress> endpointAddress() const;
     [[nodiscard]] VpnAdapterResult applyRoutingRules(const SplitTunnelPolicy& policy) noexcept;
     [[nodiscard]] SplitTunnelPolicy appliedRoutingRules() const;
+    [[nodiscard]] bool liveApplicationPolicyAvailable() noexcept;
+    [[nodiscard]] WindowsXrayRoutingUpdate prepareApplicationPolicy(const SplitTunnelPolicy&) noexcept;
+    [[nodiscard]] bool publishApplicationPolicy() noexcept;
+    [[nodiscard]] bool holdApplicationPolicy() noexcept;
+    [[nodiscard]] bool rollbackApplicationPolicy() noexcept;
+    void acceptApplicationPolicy() noexcept;
     [[nodiscard]] std::vector<std::string> lanRoutingPrefixesLocked() const;
     struct LanRoutingProjection {
         std::vector<WireGuardIpPrefix> routes;
         std::vector<WindowsRoutingRuleBlock> blocks;
+        bool applicationBypass{false};
     };
     [[nodiscard]] std::optional<LanRoutingProjection> projectLanRoutingLocked(const SplitTunnelPolicy&) const;
     [[nodiscard]] bool updateDirectPermitLocked(SplitTunnelMode mode) noexcept;
@@ -329,6 +343,13 @@ private:
     SplitTunnelMode activeDirectMode_{SplitTunnelMode::Off};
     SplitTunnelPolicy appliedRoutingPolicy_;
     std::vector<std::uint8_t> appliedRoutingJson_;
+    struct PendingApplicationPolicy {
+        std::uint64_t revision;
+        SplitTunnelPolicy policy;
+        std::vector<std::uint8_t> json;
+    };
+    std::uint64_t applicationPolicyRevision_{0U};
+    std::optional<PendingApplicationPolicy> pendingApplicationPolicy_;
     LanRoutingProjection appliedLanRouting_;
     std::optional<WireGuardConfiguration> networkConfiguration_;
     std::shared_ptr<const WindowsUserspaceProxyAccess> proxy_;

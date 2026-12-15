@@ -19,7 +19,8 @@ final class DevourRoutingRules {
     private static final String DOCUMENT = "routing-rules-v1.json";
     private static final String GEODATA = "geodata";
     private static final String[] GEODATA_FILES = {"geoip.dat", "geosite.dat"};
-    private static final int MAX_DOCUMENT = 512 * 1024;
+    // Mirrors nativeSetRouting and devourmobile.MaximumRoutingDocumentBytes.
+    private static final int MAX_DOCUMENT = 10 * 1024 * 1024;
     private static final Object LOCK = new Object();
 
     private DevourRoutingRules() { }

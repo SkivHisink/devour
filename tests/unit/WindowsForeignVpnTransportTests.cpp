@@ -2,6 +2,7 @@
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/windows/WindowsForeignVpnClassifier.h"
 #include "agent/windows/WindowsForeignVpnInventory.h"
+#include "agent/windows/WindowsDirectLanPolicy.h"
 #include <array>
 #include <cstring>
 #include <iostream>
@@ -535,6 +536,55 @@ void applicationInventoryRetainsExactNativeProofAndIgnoresInactiveTap() {
         "public-cover foreign route refusal must retain the exact responsible native interface");
 }
 
+void routingScalePreservesForeignVpnAndDirectLanObservations() {
+    MIB_IF_ROW2 physical{};
+    physical.InterfaceLuid.Value = 1U;
+    physical.InterfaceIndex = 1U;
+    physical.InterfaceGuid.Data1 = 1U;
+    physical.Type = IF_TYPE_ETHERNET_CSMACD;
+    physical.OperStatus = IfOperStatusUp;
+    physical.InterfaceAndOperStatusFlags.HardwareInterface = TRUE;
+    const auto route = [](ULONG network, UINT8 length) {
+        MIB_IPFORWARD_ROW2 row{};
+        row.InterfaceLuid.Value = 1U;
+        row.InterfaceIndex = 1U;
+        row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+        row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr = htonl(network);
+        row.DestinationPrefix.PrefixLength = length;
+        row.NextHop.Ipv4.sin_family = AF_INET;
+        row.ValidLifetime = 0xffffffffU;
+        return row;
+    };
+    std::vector<MIB_IPFORWARD_ROW2> table{route(0U, 0U), route(0xc0a84d00U, 24U)};
+    for (std::size_t i = 0; i < 2U * MaximumRoutingMatchersTotal; ++i) {
+        auto bypass = route(0xc6120000U + static_cast<ULONG>(i), 32U);
+        bypass.Metric = WindowsBypassRouteMetric;
+        bypass.NextHop.Ipv4.sin_addr.S_un.S_addr = htonl(0xc0a84d01U);
+        table.push_back(bypass);
+    }
+    const std::array<std::array<std::uint8_t, 16U>, 1U> owned{{{2U}}};
+    const std::array interfaces{physical};
+    const auto inventory = makeWindowsForeignVpnInventory(interfaces, table, owned, {});
+    check(inventory && inventory->splitVpns.empty() && inventory->underlayLuids == std::vector<std::uint64_t>{1U} &&
+          assessWindowsForeignVpnRoutes(interfaces, table, {}, owned, {}).status == WindowsForeignVpnRouteStatus::Clear,
+        "two staged routing generations obscured a positively observed physical underlay");
+
+    MIB_UNICASTIPADDRESS_ROW assigned{};
+    assigned.InterfaceLuid.Value = physical.InterfaceLuid.Value;
+    assigned.Address = route(0xc0a84d64U, 32U).DestinationPrefix.Prefix;
+    assigned.OnLinkPrefixLength = 24U;
+    assigned.DadState = IpDadStatePreferred;
+    assigned.ValidLifetime = 0xffffffffU;
+    const auto lan = makeWindowsDirectLanPolicy(interfaces, std::span(&assigned, 1U), table, 1U, owned);
+    check(lan && lan->prefixes == std::vector<WireGuardIpPrefix>{{address("192.168.77.0"), 24U}},
+        "staged bypass rows displaced the exact on-link LAN witness");
+
+    table.resize(MaximumWindowsRouteTableEntries + 1U);
+    check(!makeWindowsForeignVpnInventory(interfaces, table, owned, {}) &&
+          !makeWindowsDirectLanPolicy(interfaces, std::span(&assigned, 1U), table, 1U, owned),
+        "overflowing global route snapshots lost their refusal boundary");
+}
+
 void reconnectEvidenceRequiresCompleteLiveProofAndIgnoresLoopback() {
     const std::filesystem::path image = L"D:\\Program Files\\OpenVPN\\bin\\openvpn.exe";
     MIB_TCPROW_OWNER_PID management{}; management.dwOwningPid = 42U; management.dwState = MIB_TCP_STATE_ESTAB;
@@ -780,6 +830,7 @@ int main(int argc, char** argv) {
         ownedUnsignedImageFailsNativeAuthenticode();
         socketSourceUnderlaySurvivesAnActiveDevourDefaultRoute();
         applicationInventoryRetainsExactNativeProofAndIgnoresInactiveTap();
+        routingScalePreservesForeignVpnAndDirectLanObservations();
         reconnectEvidenceRequiresCompleteLiveProofAndIgnoresLoopback();
         reconnectInventoryWaitIsBoundedAndNormalPathHasNoWait();
         reconnectInventoryRefusesUnsafePollAndHonoursStop();

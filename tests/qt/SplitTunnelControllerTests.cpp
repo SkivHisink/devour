@@ -1,8 +1,10 @@
 #include "app/SplitTunnelController.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QEvent>
 #include <QEventLoop>
+#include <QFile>
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QMetaObject>
@@ -1018,6 +1020,80 @@ void nestedAdmissionSerializesAllPolicyMutations()
         "saved split policy differs from its acknowledged and displayed candidate");
 }
 
+void liveApplicationListUsesOwnedSnapshotAndKeepsTheConnection()
+{
+    using namespace devour::agent;
+    QTemporaryDir directory;
+    LogicalDns dns;
+    const auto file = fixtureSettings(directory, {}, false);
+    const auto shared = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController controller(shared, dns.options(file));
+    auto* apps = qobject_cast<ApplicationSplitDraft*>(controller.applicationDraft());
+    controller.setApplicationProtocol("trojan");
+    controller.setPolicyAdmission([](const SplitTunnelPolicy&) { return QString{}; });
+    expect(apps->setMode("include").isEmpty() && apps->addExecutable("C:\\Apps\\first.exe").isEmpty() &&
+        controller.requestApplicationsEnabled(true).isEmpty(), "could not prepare active app list");
+
+    class RulesClient final : public ILocalAgentClient {
+    public:
+        LocalAgentCapabilities capabilities() override { return {.available = true, .liveRoutingRulesAvailable = true}; }
+        LocalAgentResult stageProfile(StageProfileRequest) override { return {}; }
+        LocalAgentResult setSplitTunnelPolicy(SplitTunnelPolicy) override { return {}; }
+    } rulesClient;
+    const SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingFinal = RoutingRuleAction::Direct,
+        .routingRules = {{.action = RoutingRuleAction::Proxy, .ips = {"203.0.113.8"}}}};
+    expect(controller.publishRoutingRules(rules, false, &rulesClient).isEmpty(), "could not layer destination rules");
+
+    auto service = shared->policy();
+    int calls = 0;
+    int restarts = 0;
+    bool reject = false;
+    QObject::connect(&controller, &SplitTunnelController::policyUpdated, [&] { ++restarts; });
+    controller.setLiveApplicationPolicyAdmission([&](const SplitTunnelPolicy& policy) {
+        ++calls;
+        expect(controller.mutationPending() && apps->mutationPending() &&
+            apps->clear() == "busy", "live admission bypassed the mutation gate");
+        auto expected = service;
+        expected.executables = policy.executables;
+        std::vector<std::string> displayed;
+        for (const auto& entry : apps->entries()) displayed.push_back(entry.toStdString());
+        expect(expected == policy && shared->policy().executables == displayed,
+            "live admission replaced selectors or published an unpersisted draft");
+        if (reject) return QStringLiteral("admission");
+        service = policy;
+        return QString{};
+    });
+    controller.setApplicationConnectionState(true, true);
+    controller.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true});
+    expect(!controller.liveApplicationPolicyAvailable() &&
+        apps->addExecutable("C:\\Apps\\second.exe") == "disconnect" && calls == 0,
+        "old agent was allowed to edit the active list");
+    controller.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+        .liveApplicationPolicyAvailable = true});
+    expect(controller.liveApplicationPolicyAvailable() && apps->setMode("exclude") == "disconnect" &&
+        controller.requestApplicationsEnabled(false) == "disconnect" && calls == 0, "live mode change was accepted");
+    reject = true;
+    expect(apps->addExecutable("C:\\Apps\\second.exe") == "admission" && apps->entries().size() == 1 &&
+        shared->policy() == service && calls == 1, "failed live update changed the acknowledged draft");
+    reject = false;
+    expect(apps->addExecutable("C:\\Apps\\second.exe").isEmpty() && service.executables.size() == 2 &&
+        shared->policy() == service && apps->removeEntry(0).isEmpty() && service.executables.size() == 1 &&
+        shared->policy() == service && service.routingRulesEnabled && service.routingRules == rules.routingRules &&
+        service.routingFinal == rules.routingFinal && calls == 3 && restarts == 0,
+        "add/remove did not keep the ordered rules and final action without reconnect");
+    const ApplicationSplitDraft reloaded(file);
+    expect(reloaded.entries() == apps->entries(), "acknowledged live draft did not persist");
+    const auto previous = service;
+    const auto backup = file + ".backup";
+    expect(QFile::rename(file, backup) && QDir().mkdir(file), "could not block draft storage");
+    const auto storageError = apps->addExecutable("C:\\Apps\\third.exe");
+    expect(QDir().rmdir(file) && QFile::rename(backup, file), "could not restore draft storage fixture");
+    expect(storageError == "storage" && service == previous && shared->policy() == previous &&
+        calls == 5 && restarts == 0, "storage failure did not restore the previous live policy");
+    controller.setApplicationConnectionState(true, false);
+    expect(apps->clear() == "disconnect" && calls == 5, "transitional session accepted a live edit");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1030,6 +1106,7 @@ int main(int argc, char** argv)
         {"application exclusions admit site DNS snapshots before publication", applicationExclusionsAdmitResolvedSiteUpdatesBeforePublishing},
         {"application admission and pending activation recover safely", rejectedApplicationEditsAndPendingEnableRecoverSafely},
         {"nested admission serializes inverse application and controller mutations", nestedAdmissionSerializesAllPolicyMutations},
+        {"live application list preserves routing rules and connection", liveApplicationListUsesOwnedSnapshotAndKeepsTheConnection},
         {"inverse publishes dual-stack canonical selectors without system DNS", inversePublishesDualStackAndDomainsWithoutSystemDns},
 #endif
         {"inverse and exclusion modes reject conflicts", inverseAndExclusionsRejectConflictsWithoutChangingEitherPolicy},

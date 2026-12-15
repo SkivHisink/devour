@@ -125,6 +125,14 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	}); ok {
 		inbound.SourceProcess = captured.SourceProcessIdentity()
 	}
+	if t.tag == "devour-tun" {
+		inbound.CloseManagedTunFlow = func() { _ = conn.Close() }
+		if inbound.SourceProcess == nil {
+			if witness, captured := net.CaptureRoutingProcess(source, destination); captured {
+				inbound.SourceProcess = &witness.Process
+			}
+		}
+	}
 	if captured, ok := conn.(interface {
 		RecordRoutingDecision(string, func() (string, bool))
 	}); ok {

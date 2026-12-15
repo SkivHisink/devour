@@ -6836,6 +6836,51 @@ void applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity
         "explicit Off failed to remove every retained application filter");
 }
 
+void liveApplicationGuardKeepsTheVpnOnlyUnion()
+{
+    using devour::agent::LocalAgentError;
+    using devour::agent::SplitTunnelMode;
+    using devour::agent::SplitTunnelPolicy;
+    const std::string first = "C:\\Apps\\First.exe";
+    const std::string second = "C:\\Apps\\Second.exe";
+    const std::vector<std::uint8_t> firstId(first.begin(), first.end());
+    const std::vector<std::uint8_t> secondId(second.begin(), second.end());
+    const std::vector<std::vector<std::uint8_t>> replacementIds{secondId};
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        const auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        const SplitTunnelPolicy old{.mode = mode, .applicationsMode = mode, .executables = {first}};
+        auto next = old;
+        next.executables = {second};
+        expect(guard.setBlockingEnabled(false) && guard.setApplicationPolicy(mode, old.executables) &&
+            guard.setInversePolicy(false, {}) && guard.install(7U, ipv4Endpoint()), "live WFP fixture");
+        const auto previous = native->state;
+        const auto protectedWhileSwapping = [&] {
+            for (const auto destination : {ipv4(203U, 0U, 113U, 9U), ipv6()}) {
+                for (const auto& app : {firstId, secondId}) {
+                    if (classify(*native->state, 1U, destination, 6U, 443U, 45000U, app, true) !=
+                        WindowsWfpGuardAction::Block) return false;
+                }
+            }
+            return true;
+        };
+        bool rollbackStagingVerified = false;
+        expect(guard.withLiveApplicationProtection(old, next, [&](const auto& installFinal, const auto& restoreUnion) {
+            rollbackStagingVerified = protectedWhileSwapping() &&
+                installFinal() && native->state->applications == replacementIds &&
+                restoreUnion() && protectedWhileSwapping();
+            return LocalAgentError::RoutingRulesApplyFailed;
+        }) == LocalAgentError::RoutingRulesApplyFailed && rollbackStagingVerified && native->state == previous,
+            "capture publication failure did not restore the original WFP image");
+        expect(guard.withLiveApplicationProtection(old, next, [&](const auto& installFinal, const auto&) {
+            expect(protectedWhileSwapping(), "a second mutation lost transition protection");
+            return installFinal() ? LocalAgentError::None : LocalAgentError::RoutingRulesApplyFailed;
+        }) == LocalAgentError::None && native->state->applications == replacementIds &&
+            guard.remove(7U) && native->state->applications == replacementIds,
+            "live application selector or its disconnected protection was lost");
+    }
+}
+
 void missingApplicationLeavesTheOtherSelectorsArmed()
 {
     using devour::agent::SplitTunnelMode;
@@ -6857,6 +6902,26 @@ void missingApplicationLeavesTheOtherSelectorsArmed()
         "missing executable weakened the complement or removed another app's exception");
     guard.interruptBlockingOpenOnly();
     expect(guard.stageDormantPolicy(policy, {}), "missing executable refused to stage dormant preferences");
+}
+
+void combinedXrayLanBlockPermitsOnlyThePinnedServiceImage()
+{
+    using devour::agent::makeWindowsWfpXrayLanBlocks;
+    using devour::agent::WindowsRoutingRuleBlock;
+    const std::vector<std::uint8_t> engine{'x', 'r', 'a', 'y'}, user{'u'}, system{1U, 2U, 3U};
+    for (const auto& address : {ipv4(192U, 168U, 77U, 66U), ipv6()}) {
+        const auto length = address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
+        const WindowsRoutingRuleBlock block{{address, static_cast<std::uint8_t>(length)}, RoutingRuleNetwork::Tcp};
+        const auto plain = makeWindowsWfpXrayLanBlocks(7U, std::span(&block, 1));
+        WindowsWfpGuardDesiredState combined;
+        combined.filters = makeWindowsWfpXrayLanBlocks(7U, std::span(&block, 1), engine, system);
+        expect(plain.size() == 1U && plain.front().action == WindowsWfpGuardAction::Block &&
+            combined.filters.size() == 2U && combined.filters.back() == plain.front() &&
+            classify(combined, 7U, address, 6U, 443U, 45000U, engine, false, system) == WindowsWfpGuardAction::Permit &&
+            classify(combined, 7U, address, 6U, 443U, 45000U, engine, false) == WindowsWfpGuardAction::Block &&
+            classify(combined, 7U, address, 6U, 443U, 45000U, user, false, system) == WindowsWfpGuardAction::Block,
+            "combined LAN policy changed raw underlay protection or widened the app bypass");
+    }
 }
 
 void directXrayPermitsRequireThePinnedEngineAndPhysicalSourceAndRespectInverseSites()
@@ -7409,8 +7474,10 @@ int main()
         {"coordinator block-first existing roles and readback", coordinatorBlockFirstUsesOnlyExistingRolesAndRequiresReadback},
         {"inverse dual-stack selected guard survives disconnect and NoBlocking", inverseGuardRetainsOnlySelectedDestinationsAcrossDisconnectAndNoBlocking},
         {"per-application modes atomic identity, disconnect protection and explicit release", applicationGuardRoutesBothModesAndSurvivesDisconnectWithoutWideningIdentity},
+        {"live per-application VPN-only union and exact rollback", liveApplicationGuardKeepsTheVpnOnlyUnion},
         {"per-application unavailable executable preserves other selectors", missingApplicationLeavesTheOtherSelectorsArmed},
         {"direct Xray permits physical engine-only and inverse priority", directXrayPermitsRequireThePinnedEngineAndPhysicalSourceAndRespectInverseSites},
+        {"combined Xray LAN bypass requires the pinned system engine", combinedXrayLanBlockPermitsOnlyThePinnedServiceImage},
         {"protection observation ownership and complete global policy", protectionObservationRejectsIncompleteDisabledOrForeignPolicy},
         {"invalid inputs", invalidInputsDoNotReachNativeBoundary},
         {"IPv4 matrix", ipv4StateHasExactArbitrationMatrix},

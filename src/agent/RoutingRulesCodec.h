@@ -9,6 +9,10 @@
 
 namespace devour::agent {
 
+// Covers a pretty-printed export at the count limits even when every
+// printable regexp character requires JSON escaping.
+inline constexpr std::size_t MaximumRoutingRulesDocumentBytes = 10U * 1024U * 1024U;
+
 // User-facing routing rules document (ROADMAP 19): Xray-compatible. Import
 // accepts a whole Xray config, its "routing" object or a bare "rules" array;
 // export writes an Xray "routing" block plus Devour's own "final" action.

@@ -1,5 +1,6 @@
 #include "agent/windows/WindowsInversePolicyService.h"
 #include "agent/windows/WindowsInverseDns.h"
+#include "agent/windows/WindowsNamedPipeBudget.h"
 #include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 #include "diagnostics/DiagnosticSpan.h"
 
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <utility>
 
@@ -61,12 +63,16 @@ bool readRoutingRules(const Json& value, SplitTunnelPolicy& policy)
         !value[1].is_array() || value[1].size() > MaximumRoutingRules) return false;
     policy.routingRulesEnabled = true;
     policy.routingFinal = static_cast<RoutingRuleAction>(value[0].get<unsigned>());
+    policy.routingRules.reserve(value[1].size());
+    std::size_t total = 0U;
     for (const auto& entry : value[1]) {
         if (!entry.is_array() || (entry.size() != 3U && entry.size() != 4U) ||
             !boundedUnsigned(entry[0], static_cast<unsigned>(RoutingRuleAction::Block)) ||
             !entry[1].is_array() || !entry[2].is_array() ||
             entry[1].size() + entry[2].size() > MaximumRoutingRuleMatchers ||
             (entry.size() == 4U && !boundedUnsigned(entry[3], static_cast<unsigned>(RoutingRuleNetwork::Udp)))) return false;
+        total += entry[1].size() + entry[2].size();
+        if (total > MaximumRoutingMatchersTotal) return false;
         policy.routingRules.push_back({.action = static_cast<RoutingRuleAction>(entry[0].get<unsigned>()),
             .domains = entry[1].get<std::vector<std::string>>(), .ips = entry[2].get<std::vector<std::string>>(),
             .network = entry.size() == 4U ? static_cast<RoutingRuleNetwork>(entry[3].get<unsigned>()) : RoutingRuleNetwork::Any});
@@ -360,7 +366,7 @@ bool WindowsInversePolicyService::restoreConnectionPolicy(
 
 LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnosticActor& actor,
     const SplitTunnelPolicy& policy, const bool explicitPolicyUpdate,
-    const LiveRoutingRulesApply& applyLiveRules) noexcept
+    const LiveRoutingRulesApply& applyLiveRules, const LiveApplicationPolicyApply& applyLiveApplications) noexcept
 {
     const auto command = explicitPolicyUpdate ? LocalAgentCommand::SetSplitTunnelPolicy : LocalAgentCommand::ConnectSession;
     const auto result = [command](const unsigned reason, const LocalAgentError error) {
@@ -434,48 +440,108 @@ LocalAgentError WindowsInversePolicyService::apply(const AuthenticatedDiagnostic
             return result(317U, LocalAgentError::None);
         }
         const auto current = policy_->snapshot();
-        if (!dormant && applyLiveRules && (current.routingRulesEnabled || policy.routingRulesEnabled) &&
+        const bool activeApplicationMode = !dormant && applyLiveApplications && current.applicationsMode != SplitTunnelMode::Off;
+        if (activeApplicationMode && policy == current && operations_.modeChangeAllowed && !operations_.modeChangeAllowed()) {
+            // A retry after a lost response must not re-enter disconnected
+            // activation or reinstall active per-app guards.
+            if (!policy_->matchesConnection(current, actor.principalKey(), actor.authorizationEpoch()))
+                return result(303U, LocalAgentError::Rejected);
+            return result(330U, healthy_ && current == record_.policy ? LocalAgentError::None : LocalAgentError::Unavailable);
+        }
+        const bool applicationsOnly = activeApplicationMode &&
+            policy.applicationsMode == current.applicationsMode && policy.mode == current.mode &&
+            policy.executables != current.executables && policy.prefixes == current.prefixes &&
+            policy.ipv6Prefixes == current.ipv6Prefixes && policy.domains == current.domains &&
+            policy.routingRulesEnabled == current.routingRulesEnabled && policy.routingFinal == current.routingFinal &&
+            policy.routingRules == current.routingRules;
+        const bool rulesOnly = applyLiveRules && (current.routingRulesEnabled || policy.routingRulesEnabled) &&
             current.mode == current.applicationsMode && policy.mode == current.mode &&
             policy.applicationsMode == current.applicationsMode && policy.executables == current.executables &&
             current.prefixes.empty() && current.ipv6Prefixes.empty() && current.domains.empty() &&
-            policy.prefixes.empty() && policy.ipv6Prefixes.empty() && policy.domains.empty()) {
+            policy.prefixes.empty() && policy.ipv6Prefixes.empty() && policy.domains.empty();
+        if (!dormant && (applicationsOnly || rulesOnly)) {
             const auto ownership = policy_->connectionOwnership(actor.principalKey(), actor.authorizationEpoch());
             if (ownership && !*ownership) return result(303U, LocalAgentError::Rejected);
-            auto next = WindowsInversePolicyRecord{actor.principalKey(), policy, {}};
-            auto binding = policy;
-            bool authorityUncertain = false;
-            const auto verifyPrevious = [&] {
-                const auto observed = state_->load();
-                return (observed.status == WindowsInversePolicyLoadStatus::Loaded && observed.record == record_) ||
-                    (observed.status == WindowsInversePolicyLoadStatus::Missing && record_ == WindowsInversePolicyRecord{});
-            };
-            const auto commit = [&] {
-                if (!actor.alive() || !actor.authorizationEpoch()) return false;
+            if (rulesOnly || ownership.value_or(false)) {
+                if (applicationsOnly && (!healthy_ || current != record_.policy))
+                    return result(330U, LocalAgentError::Unavailable);
+                auto next = WindowsInversePolicyRecord{actor.principalKey(), policy,
+                    applicationsOnly ? record_.learned : std::vector<WireGuardIpPrefix>{}};
+                auto binding = policy;
+                auto dnsExecutables = applicationsOnly && configuredDnsPolicy_ && *configuredDnsPolicy_ == current
+                    ? std::optional{policy.executables} : std::nullopt;
+                bool commitAttempted = false;
+                bool committed = false;
+                bool authorityUncertain = false;
+                const auto verifyPrevious = [&]() noexcept {
+                    try {
+                        const auto observed = state_->load();
+                        return (observed.status == WindowsInversePolicyLoadStatus::Loaded && observed.record == record_) ||
+                            (observed.status == WindowsInversePolicyLoadStatus::Missing && record_ == WindowsInversePolicyRecord{});
+                    } catch (...) { return false; }
+                };
+                const auto restorePrevious = [&]() noexcept {
+                    if (verifyPrevious()) return true;
+                    try { if (state_->save(record_)) return true; } catch (...) {}
+                    return verifyPrevious();
+                };
+                const auto eligibleToCommit = [&] {
+                    if (!actor.alive() || localAgentResponseWait(std::chrono::milliseconds{1}).count() == 0) return false;
+                    return !applicationsOnly || ((!operations_.dormantStagingAllowed || !operations_.dormantStagingAllowed()) &&
+                        policy_->matchesConnection(current, actor.principalKey(), actor.authorizationEpoch()));
+                };
+                const auto commit = [&] {
+                    if (std::exchange(commitAttempted, true) || !eligibleToCommit()) return false;
+                    try {
+                        // The writer can replace the record and then fail its
+                        // readback. A changed binding or owner lifetime during
+                        // the write also requires restoring the exact old record.
+                        if (!state_->save(next) || !eligibleToCommit() ||
+                            !(ownership.value_or(false)
+                                ? policy_->replaceConnection(current, std::move(binding), actor.principalKey(), actor.authorizationEpoch())
+                                : policy_->bindConnection(std::move(binding), actor.principalKey(), actor.authorizationEpoch()))) {
+                            authorityUncertain = !restorePrevious();
+                            return false;
+                        }
+                    } catch (...) {
+                        authorityUncertain = !restorePrevious();
+                        return false;
+                    }
+                    committed = true;
+                    return true;
+                };
+                const auto rollbackAuthority = [&]() noexcept {
+                    if (!committed) return !authorityUncertain;
+                    const bool restored = restorePrevious();
+                    bool rebound = false;
+                    try {
+                        rebound = policy_->replaceConnection(policy, current, actor.principalKey(), actor.authorizationEpoch());
+                    } catch (...) {}
+                    authorityUncertain = !restored || !rebound;
+                    committed = false;
+                    return !authorityUncertain;
+                };
+                auto live = std::optional<LocalAgentError>{};
                 try {
-                    if (!state_->save(next)) {
-                        // The atomic writer can replace the record and then
-                        // fail its readback. Restore the exact old authority.
-                        authorityUncertain = !verifyPrevious() && !state_->save(record_) && !verifyPrevious();
-                        return false;
-                    }
-                    if (!policy_->bindConnection(std::move(binding), actor.principalKey(), actor.authorizationEpoch())) {
-                        authorityUncertain = !state_->save(record_) && !verifyPrevious();
-                        return false;
-                    }
+                    live = applicationsOnly ? applyLiveApplications(current, policy, commit, rollbackAuthority)
+                        : applyLiveRules(current, policy, commit);
                 } catch (...) {
-                    authorityUncertain = true;
-                    try { authorityUncertain = !verifyPrevious() && !state_->save(record_) && !verifyPrevious(); }
-                    catch (...) {}
-                    return false;
+                    live = LocalAgentError::RoutingRulesRollbackFailed;
                 }
-                record_ = std::move(next);
-                configuredDnsPolicy_.reset();
-                return true;
-            };
-            if (const auto live = applyLiveRules(current, policy, commit)) {
-                const auto error = authorityUncertain ? LocalAgentError::RoutingRulesRollbackFailed : *live;
-                if (error == LocalAgentError::RoutingRulesRollbackFailed) healthy_ = false;
-                return result(329U, error);
+                if (live || commitAttempted) {
+                    auto error = live.value_or(LocalAgentError::RoutingRulesApplyFailed);
+                    if (authorityUncertain || (committed && error != LocalAgentError::None))
+                        error = LocalAgentError::RoutingRulesRollbackFailed;
+                    if (applicationsOnly && !committed && error == LocalAgentError::None)
+                        error = LocalAgentError::RoutingRulesApplyFailed;
+                    if (committed && error == LocalAgentError::None) {
+                        record_ = std::move(next);
+                        if (dnsExecutables) configuredDnsPolicy_->executables = std::move(*dnsExecutables);
+                        else if (!applicationsOnly) configuredDnsPolicy_.reset();
+                    }
+                    if (error == LocalAgentError::RoutingRulesRollbackFailed) healthy_ = false;
+                    return result(applicationsOnly ? 330U : 329U, error);
+                }
             }
         }
         if ((policy.mode != current.mode || policy.applicationsMode != current.applicationsMode ||

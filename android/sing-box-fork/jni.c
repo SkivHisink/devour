@@ -320,7 +320,8 @@ Java_app_devour_client_DevourUserspaceNativeBridge_nativeSetRouting(
     if (document == NULL)
         return (jint)rbseSetRouting(NULL, 0, NULL);
     jsize size = (*env)->GetArrayLength(env, document);
-    if (size < 1 || size > 512 * 1024 || directory == NULL) {
+    /* Mirrors the Java guard and devourmobile.MaximumRoutingDocumentBytes. */
+    if (size < 1 || size > 10 * 1024 * 1024 || directory == NULL) {
         (void)rbseSetRouting(NULL, 0, NULL);
         return -1;
     }

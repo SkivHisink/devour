@@ -30,6 +30,16 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool replaceConnection(const SplitTunnelPolicy& previous, SplitTunnelPolicy next,
+        const std::array<std::uint8_t, 32U>& principal, const std::uint64_t epoch)
+    {
+        if (!isValidSplitTunnelPolicy(next)) return false;
+        const std::lock_guard lock(mutex_);
+        if (epoch == 0U || epoch_ != epoch || owner_ != principal || policy_ != previous) return false;
+        policy_ = std::move(next);
+        return true;
+    }
+
     [[nodiscard]] bool ownedBy(const std::array<std::uint8_t, 32U>& principal,
         const std::uint64_t epoch) const
     {

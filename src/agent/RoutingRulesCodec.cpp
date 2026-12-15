@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <set>
 
 namespace devour::agent {
 namespace {
@@ -92,6 +93,10 @@ Json routingDocumentJson(Json rules, const RoutingRuleAction finalAction, const 
 RoutingRulesImport importRoutingRulesJson(const std::string_view text)
 {
     RoutingRulesImport result;
+    if (text.size() > MaximumRoutingRulesDocumentBytes) {
+        result.error = "limits";
+        return result;
+    }
     Json root;
     try {
         root = Json::parse(text.begin(), text.end());
@@ -114,6 +119,7 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
         result.error = "shape";
         return result;
     }
+    std::size_t total = 0U;
     for (const auto& rule : *rules) {
         if (!rule.is_object()) { ++result.skippedRules; continue; }
         // Only destination rules have a Devour meaning; rules that also key
@@ -129,29 +135,40 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
         const auto network = importNetwork(rule);
         if (unsupported || !tag || !network) { ++result.skippedRules; continue; }
         RoutingRule imported{.action = *tag, .network = *network};
+        std::set<std::string> seenDomains, seenIps;
+        std::size_t count = 0U;
+        const auto append = [&](std::vector<std::string>& values, std::set<std::string>& seen,
+                                std::optional<std::string> matcher) {
+            if (!matcher) {
+                ++result.skippedValues;
+            } else if (seen.insert(*matcher).second) {
+                if (++count > MaximumRoutingRuleMatchers || ++total > MaximumRoutingMatchersTotal)
+                    return false;
+                values.push_back(std::move(*matcher));
+            }
+            return true;
+        };
         for (const auto* field : {"domain", "domains"}) {
             if (!rule.contains(field) || !rule[field].is_array()) continue;
             for (const auto& value : rule[field]) {
-                const auto matcher = value.is_string() ? importDomainValue(value.get<std::string>()) : std::nullopt;
-                if (!matcher || std::ranges::find(imported.domains, *matcher) != imported.domains.end()) {
-                    if (!matcher) ++result.skippedValues;
-                    continue;
+                if (!append(imported.domains, seenDomains,
+                        value.is_string() ? importDomainValue(value.get<std::string>()) : std::nullopt)) {
+                    result.error = "limits";
+                    return result;
                 }
-                imported.domains.push_back(*matcher);
             }
         }
         if (rule.contains("ip") && rule["ip"].is_array()) {
             for (const auto& value : rule["ip"]) {
-                const auto matcher = value.is_string() ? importIpValue(value.get<std::string>()) : std::nullopt;
-                if (!matcher || std::ranges::find(imported.ips, *matcher) != imported.ips.end()) {
-                    if (!matcher) ++result.skippedValues;
-                    continue;
+                if (!append(imported.ips, seenIps,
+                        value.is_string() ? importIpValue(value.get<std::string>()) : std::nullopt)) {
+                    result.error = "limits";
+                    return result;
                 }
-                imported.ips.push_back(*matcher);
             }
         }
         if (imported.domains.empty() && imported.ips.empty()) { ++result.skippedRules; continue; }
-        if (imported.domains.size() + imported.ips.size() > MaximumRoutingRuleMatchers) {
+        if (document.rules.size() == MaximumRoutingRules) {
             result.error = "limits";
             return result;
         }

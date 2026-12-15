@@ -96,6 +96,14 @@ public:
 
     Q_INVOKABLE void setApplicationProtocol(const QString& protocol) { controller_->setApplicationProtocol(protocol); }
 
+    Q_INVOKABLE void advertiseLiveApplicationPolicy()
+    {
+        controller_->setApplicationConnectionState(true, true);
+        controller_->setLiveApplicationPolicyAdmission([](const devour::agent::SplitTunnelPolicy&) { return QString{}; });
+        controller_->setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+            .liveApplicationPolicyAvailable = true});
+    }
+
     Q_INVOKABLE QString missingExecutable() const
     {
         return devour::app::ApplicationSplitDraft::canonicalExecutable(directory_.filePath(QStringLiteral("missing.exe")));

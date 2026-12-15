@@ -6444,6 +6444,10 @@
             <source>Executable unavailable. This application is skipped.</source>
             <translation>Exécutable indisponible. Cette application est ignorée.</translation>
         </message>
+        <message>
+            <source>Changes to the application list apply immediately.</source>
+            <translation>Les modifications de la liste des applications s’appliquent immédiatement.</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -8172,6 +8176,62 @@
             <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
             <translation>Le choix TCP/UDP ne limite que les blocages par IP. Les blocages de noms DNS s’appliquent à TCP et UDP.</translation>
         </message>
+        <message>
+            <source>For example, Games</source>
+            <translation>Par exemple : Jeux</translation>
+        </message>
+        <message>
+            <source>Rule name</source>
+            <translation>Nom de la règle</translation>
+        </message>
+        <message>
+            <source>The name is too long: use up to 64 characters.</source>
+            <translation>Le nom est trop long : 64 caractères au maximum.</translation>
+        </message>
+        <message>
+            <source>Entries: %1</source>
+            <translation>Entrées : %1</translation>
+        </message>
+        <message>
+            <source>Hide the entries of this rule</source>
+            <translation>Masquer les entrées de cette règle</translation>
+        </message>
+        <message>
+            <source>Show the entries of this rule: %1</source>
+            <translation>Afficher les entrées de cette règle : %1</translation>
+        </message>
+        <message>
+            <source>Remove %1 from the rule</source>
+            <translation>Retirer %1 de la règle</translation>
+        </message>
+        <message>
+            <source>Remove from the rule</source>
+            <translation>Retirer de la règle</translation>
+        </message>
+        <message>
+            <source>Show more: %1 left</source>
+            <translation>Afficher plus : encore %1</translation>
+        </message>
+        <message>
+            <source>Rename</source>
+            <translation>Renommer</translation>
+        </message>
+        <message>
+            <source>Name (optional)</source>
+            <translation>Nom (facultatif)</translation>
+        </message>
+        <message>
+            <source>Rename rule %1</source>
+            <translation>Renommer la règle %1</translation>
+        </message>
+        <message>
+            <source>An empty name shows the rule by its entries.</source>
+            <translation>Sans nom, la règle est affichée par ses entrées.</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>Enregistrer</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -8346,6 +8406,110 @@
         <message>
             <source>View paused. Recording continues.</source>
             <translation>Affichage en pause. L’enregistrement continue.</translation>
+        </message>
+        <message>
+            <source>From the journal: direct</source>
+            <translation>Depuis le journal : direct</translation>
+        </message>
+        <message>
+            <source>From the journal: blocked</source>
+            <translation>Depuis le journal : bloqué</translation>
+        </message>
+        <message>
+            <source>From the journal: via VPN</source>
+            <translation>Depuis le journal : via le VPN</translation>
+        </message>
+        <message>
+            <source>rule “%1”</source>
+            <translation>règle « %1 »</translation>
+        </message>
+        <message>
+            <source>Select rows to add them to a folder</source>
+            <translation>Sélectionner des lignes pour les ajouter à un dossier</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It takes effect immediately.</source>
+            <translation>Ajouté à « %1 ». Prend effet immédiatement.</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>Ajouté à « %1 ». S’appliquera à VLESS, VMess, Trojan et Shadowsocks après reconnexion. Hysteria 2 n’est pas pris en charge.</translation>
+        </message>
+        <message>
+            <source>Already in “%1”.</source>
+            <translation>Déjà dans « %1 ».</translation>
+        </message>
+        <message>
+            <source>Too many rules or entries. Remove some first.</source>
+            <translation>Trop de règles ou d’entrées. Supprimez-en d’abord.</translation>
+        </message>
+        <message>
+            <source>Turn off the other split tunneling mode first.</source>
+            <translation>Désactivez d’abord l’autre mode de tunnel partagé.</translation>
+        </message>
+        <message>
+            <source>Add to folder (%1)</source>
+            <translation>Ajouter au dossier (%1)</translation>
+        </message>
+        <message>
+            <source>Select all shown</source>
+            <translation>Tout sélectionner</translation>
+        </message>
+        <message>
+            <source>Done</source>
+            <translation>Terminé</translation>
+        </message>
+        <message>
+            <source>Add to folder…</source>
+            <translation>Ajouter à un dossier…</translation>
+        </message>
+        <message>
+            <source>Select several rows</source>
+            <translation>Sélectionner plusieurs lignes</translation>
+        </message>
+        <message>
+            <source>Add to folder</source>
+            <translation>Ajouter à un dossier</translation>
+        </message>
+        <message>
+            <source>Sites and addresses: %1</source>
+            <translation>Sites et adresses : %1</translation>
+        </message>
+        <message>
+            <source>Each one is matched on any port, for every app. A site includes its subdomains.</source>
+            <translation>Chacun s’applique à tous les ports et à toutes les applications. Un site inclut ses sous-domaines.</translation>
+        </message>
+        <message>
+            <source>New folder</source>
+            <translation>Nouveau dossier</translation>
+        </message>
+        <message>
+            <source>Folder name, for example Games</source>
+            <translation>Nom du dossier, par exemple Jeux</translation>
+        </message>
+        <message>
+            <source>Folder name</source>
+            <translation>Nom du dossier</translation>
+        </message>
+        <message>
+            <source>What the folder does</source>
+            <translation>Action du dossier</translation>
+        </message>
+        <message>
+            <source>Or add to an existing one:</source>
+            <translation>Ou ajouter à un élément existant :</translation>
+        </message>
+        <message>
+            <source>turned off</source>
+            <translation>désactivée</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Annuler</translation>
+        </message>
+        <message>
+            <source>Add</source>
+            <translation>Ajouter</translation>
         </message>
     </context>
     <context>

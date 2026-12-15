@@ -74,6 +74,34 @@ func TestToCidrList(t *testing.T) {
 	}
 }
 
+func TestDevourGeoExpansionBudgetCountsRepeatedCategories(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("xray.location.asset", dir)
+	category := &router.GeoSite{CountryCode: "TEST"}
+	for i := 0; i < 50000; i++ {
+		category.Domain = append(category.Domain, &router.Domain{Type: router.Domain_Full, Value: "example.test"})
+	}
+	assets, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{category}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), assets, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := RouterConfig{DevourBounded: true}
+	for i := 0; i < 8; i++ {
+		cfg.RuleList = append(cfg.RuleList, json.RawMessage(`{"outboundTag":"devour-reality","domain":["geosite:test"]}`))
+	}
+	built, err := cfg.Build()
+	if err != nil || len(built.Rule) != len(cfg.RuleList) {
+		t.Fatalf("expanded policy at limit refused: %v", err)
+	}
+	cfg.RuleList = append(cfg.RuleList, json.RawMessage(`{"outboundTag":"devour-reality","ip":["203.0.113.1"]}`))
+	if _, err := cfg.Build(); err == nil {
+		t.Fatal("expanded policy beyond the limit accepted")
+	}
+}
+
 func TestRouterConfig(t *testing.T) {
 	createParser := func() func(string) (proto.Message, error) {
 		return func(s string) (proto.Message, error) {

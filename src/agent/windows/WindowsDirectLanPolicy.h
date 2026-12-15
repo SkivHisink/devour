@@ -75,7 +75,7 @@ namespace direct_lan_detail {
     const bool allOnLink = false)
 {
     if (!underlayLuid || excludedGuids.empty() || interfaces.size() > 1024U ||
-        addresses.size() > 8192U || routes.size() > 8192U) return std::nullopt;
+        addresses.size() > 8192U || routes.size() > MaximumWindowsRouteTableEntries) return std::nullopt;
     const MIB_IF_ROW2* selected = nullptr;
     for (const auto& row : interfaces) if (row.InterfaceLuid.Value == underlayLuid) {
         if (selected) return std::nullopt;
@@ -146,7 +146,7 @@ namespace direct_lan_detail {
             return std::nullopt;
         }
         if (rawInterfaces->NumEntries > 1024U || rawAddresses->NumEntries > 8192U ||
-            rawRoutes->NumEntries > 8192U) return std::nullopt;
+            rawRoutes->NumEntries > MaximumWindowsRouteTableEntries) return std::nullopt;
         auto rasKind = WindowsRasConnectionKind::Unknown;
         WindowsManagedAwgDiagnosticDetail rasFailure;
         const MIB_IF_ROW2* rasRow = nullptr;

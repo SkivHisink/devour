@@ -479,18 +479,26 @@ std::string_view routingOutboundTag(const RoutingRuleAction action) noexcept
     return "devour-reality";
 }
 
-// Upper bound of appendDeviceRoutingRules output, reserved before any
-// credential is written (every byte may become a \uXXXX escape).
+// Reserve before credentials are written. The renderer escapes quotes and
+// backslashes and refuses control bytes.
 std::size_t deviceRoutingRulesBound(const SplitTunnelPolicy& policy) noexcept
 {
     std::size_t bound = 1024U;
+    const auto matcherBytes = [](const std::string_view matcher) {
+        return matcher.size() + static_cast<std::size_t>(std::ranges::count_if(matcher,
+            [](const char byte) { return byte == '"' || byte == '\\'; })) + 3U;
+    };
     for (const auto& rule : policy.routingRules) {
         bound += 512U;
-        for (const auto& matcher : rule.domains) bound += matcher.size() * 6U + 8U;
-        for (const auto& matcher : rule.ips) bound += matcher.size() * 6U + 8U;
+        for (const auto& matcher : rule.domains) bound += matcherBytes(matcher);
+        for (const auto& matcher : rule.ips) bound += matcherBytes(matcher);
     }
     return bound;
 }
+
+void appendApplicationRoutingRule(std::vector<std::uint8_t>& output,
+                                  const SplitTunnelPolicy& policy,
+                                  const std::string_view routingSnapshotPath);
 
 // Rules mode: DNS always uses the entry (no plaintext leak, no poisoned answer
 // steering a routeOnly destination), then user rules in order, first match
@@ -503,6 +511,8 @@ void appendDeviceRoutingRules(std::vector<std::uint8_t>& output,
 {
     append(output, "{\"type\":\"field\",\"ruleTag\":\"dns\",\"inboundTag\":[\"devour-tun\"],"
                    "\"port\":\"53\",\"outboundTag\":\"devour-reality\"},");
+    if (policy.applicationsMode != SplitTunnelMode::Off)
+        appendApplicationRoutingRule(output, policy, {});
     std::uint64_t index = 0U;
     for (const auto& rule : policy.routingRules) {
         ++index;
@@ -553,7 +563,9 @@ void appendApplicationRoutingRule(std::vector<std::uint8_t>& output,
     const bool inverse = policy.applicationsMode == SplitTunnelMode::Include;
     // An empty exclusion set cannot emit a rule that matches every TUN flow.
     if (!inverse && policy.executables.empty()) return;
-    append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"],\"process\":[");
+    append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-tun\"],");
+    if (policy.routingRulesEnabled) append(output, "\"ruleTag\":\"split\",");
+    append(output, "\"process\":[");
     bool first = true;
     for (const auto& executable : policy.executables) {
         if (!first) output.push_back(',');
@@ -564,14 +576,19 @@ void appendApplicationRoutingRule(std::vector<std::uint8_t>& output,
     // ambiguous process discovery must never give a selected program a
     // physical-direct fallback. Keep it in the same rule as the paths so
     // identity is looked up exactly once for this routing decision.
-    if (inverse) {
+    if (inverse && policy.routingRulesEnabled) {
+        // Only a known unlisted executable bypasses destination routing.
+        // A selected or unresolved image continues through the user rules.
+        if (!first) output.push_back(',');
+        appendJsonString(output, "devour-unlisted/");
+    } else if (inverse) {
         if (!first) output.push_back(',');
         appendJsonString(output, "unresolved/");
         output.push_back(',');
         appendJsonString(output, std::string("devour-policy/") + std::string(routingSnapshotPath));
     }
     append(output, "],\"outboundTag\":");
-    appendJsonString(output, inverse ? "devour-reality" : "devour-direct");
+    appendJsonString(output, inverse && !policy.routingRulesEnabled ? "devour-reality" : "devour-direct");
     append(output, "},");
 }
 
@@ -613,6 +630,7 @@ void appendRoutingConfig(std::vector<std::uint8_t>& output, const SplitTunnelPol
     const bool applications = policy && policy->applicationsMode != SplitTunnelMode::Off;
     append(output, "{\"domainStrategy\":");
     appendJsonString(output, managed || rules ? "AsIs" : "IPIfNonMatch");
+    if (rules) append(output, ",\"devourBounded\":true");
     append(output, ",\"rules\":[");
     if (rules) {
         if (managed) {
@@ -706,7 +724,7 @@ profile::SecretBytes renderClientJson(
     if (applications && physicalOutboundLuid == 0U) {
         throw std::invalid_argument("missing Xray physical interface identity");
     }
-    if (inverseApplications && routingSnapshotPath.empty()) {
+    if (inverseApplications && !rules && routingSnapshotPath.empty()) {
         throw std::invalid_argument("missing Xray application routing snapshot");
     }
     // The private selector is interpreted only by the Windows engine patch.
@@ -851,10 +869,12 @@ std::vector<std::uint8_t> renderWindowsManagedXrayRoutingJson(const SplitTunnelP
     const std::string_view routingSnapshotPath, const WindowsXrayLanRouting lan)
 {
     if (!isValidSplitTunnelPolicy(policy) ||
-        (policy.applicationsMode == SplitTunnelMode::Include && routingSnapshotPath.empty())) {
+        (policy.applicationsMode == SplitTunnelMode::Include && !policy.routingRulesEnabled && routingSnapshotPath.empty())) {
         throw std::invalid_argument("invalid Xray live routing policy");
     }
     std::vector<std::uint8_t> output;
+    if (policy.routingRulesEnabled)
+        output.reserve(deviceRoutingRulesBound(policy) + lan.onLink.size() * 96U);
     appendRoutingConfig(output, &policy, routingSnapshotPath, true, lan.allowed, lan.onLink);
     return output;
 }

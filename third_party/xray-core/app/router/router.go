@@ -27,6 +27,7 @@ type Router struct {
 	dispatcher   routing.Dispatcher
 	mu           sync.Mutex
 	managedRules atomic.Pointer[[]*Rule]
+	application  managedApplicationPolicy
 }
 
 // Route is an implementation of routing.Route.
@@ -89,6 +90,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		}
 		r.rules = append(r.rules, rr)
 	}
+	registerManagedProcessCapture(r.rules)
 
 	return nil
 }
@@ -127,23 +129,39 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 // Windows child. Conditions are built before the snapshot becomes visible.
 // The child has no API listener and uses only these fixed outbounds.
 func (r *Router) ReplaceManagedRules(config *Config) error {
+	r.application.mu.Lock()
+	defer r.application.mu.Unlock()
+	if r.application.change != nil && !r.application.change.published {
+		return errors.New("managed application policy is held")
+	}
+	rules, err := r.buildManagedRules(config)
+	if err != nil {
+		return err
+	}
+	if err := r.setManagedRulesLocked(rules, rules); err != nil {
+		return err
+	}
+	r.application.change = nil
+	return nil
+}
+
+func (r *Router) buildManagedRules(config *Config) ([]*Rule, error) {
 	if config.DomainStrategy != r.domainStrategy || len(config.BalancingRule) != 0 || len(config.Rule) == 0 {
-		return errors.New("invalid managed routing policy")
+		return nil, errors.New("invalid managed routing policy")
 	}
 	rules := make([]*Rule, 0, len(config.Rule))
 	for _, rule := range config.Rule {
 		tag := rule.GetTag()
 		if rule.GetWebhook() != nil || (tag != "devour-reality" && tag != "devour-direct" && tag != "devour-block") {
-			return errors.New("invalid managed routing target")
+			return nil, errors.New("invalid managed routing target")
 		}
 		condition, err := rule.BuildCondition()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rules = append(rules, &Rule{Condition: condition, Tag: tag, RuleTag: rule.GetRuleTag()})
 	}
-	r.managedRules.Store(&rules)
-	return nil
+	return rules, nil
 }
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {

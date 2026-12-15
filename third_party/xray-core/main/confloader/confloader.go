@@ -16,6 +16,9 @@ var (
 	EffectiveConfigFileLoader configFileLoader
 )
 
+// Mirrors the Devour agent's MaximumXrayConfigurationBytes.
+const MaximumManagedConfigurationBytes = 10 * 1024 * 1024
+
 // LoadConfig reads from a path/url/stdin
 // actual work is in external module
 func LoadConfig(file string) (io.Reader, error) {

@@ -3,6 +3,7 @@
 #include "agent/ProtocolDescriptor.h"
 #include "agent/RoutingRulesCodec.h"
 #include "agent/TrafficJournal.h"
+#include "agent/XrayRealityClientConfig.h"
 #include "profile/SecretBytes.h"
 
 #include <nlohmann/json.hpp>
@@ -1386,6 +1387,10 @@ void trafficJournalParsesXrayDispatcherLinesAndRoundTrips()
     expect(sniff && sniff->kind == XrayRouteLogLine::Kind::SniffedDomain && sniff->session == 3157834290ULL &&
         sniff->domain == "music.yandex.ru", "sniffed domain line not parsed");
     const auto hit = parseXrayRouteLogLine(hitLine);
+    const auto application = parseXrayRouteLogLine("x [Info] [9] app/dispatcher: Hit route rule: [split] "
+        "so taking detour [devour-direct] for [tcp:203.0.113.8:443]");
+    expect(application && application->rule == "split" && application->outbound == "direct",
+        "application bypass was not attributed to the existing journal split label");
     expect(hit && hit->kind == XrayRouteLogLine::Kind::RouteHit && hit->rule == "u1" && hit->outbound == "direct" &&
         hit->network == "tcp" && hit->destination == "5.255.255.5:443", "route hit line not parsed");
     const auto v6 = parseXrayRouteLogLine("x [Info] [9] app/dispatcher: Hit route rule: [final] so taking detour "
@@ -1477,6 +1482,31 @@ void liveRoutingRulesNegotiationUsesAnOptionalCommand()
         expect(!isValidSplitTunnelPolicy(policy), "site policy unexpectedly mixed with destination rules");
     }
 #endif
+}
+
+void liveApplicationPolicyNegotiationKeepsLegacyCapabilitiesUnchanged()
+{
+    using namespace devour::agent;
+    const LocalAgentRequestContext context{"11111111-1111-4111-8111-111111111111", 1234, {}};
+    const auto request = decodeLocalAgentRequest(encodeLiveApplicationPolicyCapabilitiesRequest(context));
+    expect(request.decoded() && request.value->command == LocalAgentCommand::LiveApplicationPolicyCapabilities &&
+        !request.value->splitTunnelPolicy, "live application policy negotiation is read-only");
+    auto invalidContext = context;
+    invalidContext.idempotencyKey = "mutating-request";
+    expect(!decodeLocalAgentRequest(encodeLiveApplicationPolicyCapabilitiesRequest(invalidContext)).decoded(),
+        "read-only capability accepted a mutation key");
+    for (const bool supported : {false, true}) {
+        const auto response = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = context.requestId, .liveApplicationPolicyCapabilities = supported}));
+        expect(response.decoded() && response.value->liveApplicationPolicyCapabilities == supported &&
+            !response.value->liveRoutingRulesCapabilities, "live application capability did not round trip");
+    }
+    LocalAgentWireResponse legacy{.requestId = context.requestId,
+        .capabilities = LocalAgentCapabilities{.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes}};
+    const auto legacyFrame = encodeLocalAgentResponse(legacy);
+    legacy.capabilities->liveApplicationPolicyAvailable = true;
+    expect(encodeLocalAgentResponse(legacy) == legacyFrame, "old GUI capability response changed");
 }
 
 void routingRulesImportExportAndPresetsStayXrayCompatible()
@@ -1624,6 +1654,95 @@ void deviceRoutingRulesRoundTripAndRefuseAmbiguity()
     // The agent accepts executable candidate codes. The catalog labels WireGuard as "wireguard".
     for (const auto* other : {"openvpn", "wireguard", "unknown"})
         expect(!routingRulesProtocolSupported(other), std::string("rules mode admitted for ") + other);
+}
+
+void routingRulesAcceptExactCountLimitsAndRefuseOneMore()
+{
+    using namespace devour::agent;
+    constexpr auto action = RoutingRuleAction::Direct;
+    SplitTunnelPolicy rules{.routingRulesEnabled = true};
+    rules.routingRules.resize(MaximumRoutingRules);
+    std::size_t extra = MaximumRoutingMatchersTotal - MaximumRoutingRules;
+    for (auto& rule : rules.routingRules) {
+        rule.action = action;
+        const auto limit = std::min(extra, MaximumRoutingRuleMatchers - 1U) + 1U;
+        extra -= limit - 1U;
+        for (std::size_t i = 0; i < limit; ++i) {
+            std::string matcher = "regexp:" + std::to_string(i);
+            matcher.resize(MaximumRoutingMatcherBytes, '"');
+            rule.domains.push_back(std::move(matcher));
+        }
+    }
+    expect(extra == 0U && rules.routingRules.front().domains.size() == MaximumRoutingRuleMatchers,
+        "test fixture did not reach all three count limits");
+    const RoutingRulesDocument document{.rules = rules.routingRules};
+    const auto json = exportRoutingRulesJson(document);
+    expect(json.size() < MaximumRoutingRulesDocumentBytes && importRoutingRulesJson(json).document == document,
+        "large JSON-escaped routing rules failed their exact round trip");
+    expect(isValidSplitTunnelPolicy(rules), "routing policy at all three limits refused by the contract");
+
+    auto packet = encodeSetSplitTunnelPolicyRequest(context({}), rules);
+    const auto validMessage = Json::from_cbor(packet);
+    const auto decoded = decodeLocalAgentRequest(packet);
+    expect(packet.size() < MaximumAgentRequestBytes && decoded.decoded() &&
+        decoded.value->splitTunnelPolicy == rules, "maximum SetSplitTunnelPolicy failed its exact wire round trip");
+    for (const bool standby : {false, true}) {
+        const auto requestContext = context(standby ? "prepare-standby:11111111-1111-4111-8111-111111111111"
+            : "connect-session:11111111-1111-4111-8111-111111111111");
+        packet = standby ? encodePrepareStandbyRequest(requestContext, selection(), rules)
+            : encodeConnectSessionRequest(requestContext, selection(), rules);
+        const auto parsed = decodeLocalAgentRequest(packet);
+        expect(packet.size() < MaximumAgentRequestBytes && parsed.decoded() &&
+            parsed.value->splitTunnelPolicy == rules, "maximum Connect or Prepare failed its exact wire round trip");
+    }
+#ifdef _WIN32
+    const auto router = renderWindowsManagedXrayRoutingJson(rules, {});
+    expect(router.size() > 1024U * 1024U && router.size() < MaximumRoutingRulesDocumentBytes - 12U &&
+        Json::parse(router).at("devourBounded") == true, "maximum Xray rule frame exceeded the raised engine pipe cap");
+    // Include a full set of long UTF-8 executable selectors in the same IPC
+    // request. Give each path a different name, with valid component lengths.
+    auto combined = rules;
+    combined.mode = combined.applicationsMode = SplitTunnelMode::Include;
+    std::string segment;
+    for (std::size_t i = 0; i < 245U; ++i) segment += "\xE4\xB8\xAD";
+    for (std::size_t i = 0; i < MaximumSplitTunnelExecutables; ++i) {
+        const auto path = std::string("C:\\") + segment + "\\" + segment + "\\" + segment +
+            "\\" + segment + "\\" + std::to_string(i) + ".exe";
+        combined.executables.push_back(path);
+    }
+    expect(isValidSplitTunnelPolicy(combined), "combined maximum policy rejected by the contract");
+    const auto combinedPacket = encodeSetSplitTunnelPolicyRequest(context({}), combined, true);
+    const auto combinedDecoded = decodeLocalAgentRequest(combinedPacket);
+    expect(combinedPacket.size() < MaximumAgentRequestBytes && combinedDecoded.decoded() &&
+        combinedDecoded.value->splitTunnelPolicy == combined, "combined maximum policy exceeds the 5 MiB IPC frame");
+#endif
+
+    // Mutate raw CBOR to exercise the receiver after independent contract
+    // rejection. Each case exceeds just the named limit where possible.
+    auto over = rules;
+    auto message = validMessage;
+    over.routingRules.back().domains.push_back("full:overflow.test");
+    message[4][2][2].back()[1].push_back("full:overflow.test");
+    const auto refuse = [](const SplitTunnelPolicy& policy, const Json& rawFrame) {
+        expect(!isValidSplitTunnelPolicy(policy) && !decodeLocalAgentRequest(Json::to_cbor(rawFrame)).decoded() &&
+            importRoutingRulesJson(exportRoutingRulesJson({.rules = policy.routingRules})).error == "limits",
+            "routing limit overflow was admitted by the contract, wire or JSON codec");
+    };
+    refuse(over, message);
+
+    over = rules;
+    message = validMessage;
+    over.routingRules.resize(1U);
+    over.routingRules[0].domains.push_back("full:overflow.test");
+    message[4][2][2] = Json::array({validMessage[4][2][2][0]});
+    message[4][2][2][0][1].push_back("full:overflow.test");
+    refuse(over, message);
+
+    over.routingRules.assign(MaximumRoutingRules + 1U, {.action = action, .ips = {"203.0.113.1"}});
+    message[4][2][2] = Json::array();
+    for (std::size_t i = 0; i < over.routingRules.size(); ++i)
+        message[4][2][2].push_back(Json::array({static_cast<unsigned>(action), Json::array(), Json::array({"203.0.113.1"})}));
+    refuse(over, message);
 }
 
 void inverseSplitPolicyPreservesSelectorsAndRejectsAmbiguity()
@@ -2682,7 +2801,6 @@ void frameDepthIsBoundedBeforePayloadDecoding()
 void frameItemCountCoversFullJournalAndRejectsExcess()
 {
     using namespace devour::agent;
-    constexpr std::size_t JournalFrameItems = 13U + 10U * MaximumTrafficJournalResponseEntries;
     TrafficJournalSnapshot snapshot{.enabled = true, .nextSequence = MaximumTrafficJournalResponseEntries + 1U,
         .state = TrafficJournalState::Recording, .generation = 1U};
     for (std::size_t index = 1U; index <= MaximumTrafficJournalResponseEntries; ++index) {
@@ -2698,8 +2816,12 @@ void frameItemCountCoversFullJournalAndRejectsExcess()
 
     auto request = Json::from_cbor(encodeCapabilitiesRequest(context({})));
     request[0] = LocalAgentProtocolVersion + 1U;
-    request[4] = Json(std::vector<std::nullptr_t>(JournalFrameItems, nullptr));
-    const auto oversized = decodeLocalAgentRequest(Json::to_cbor(request));
+    // Exceed the larger policy envelope as well as a full journal's item
+    // budget, while staying far below the separate byte limit.
+    request[4] = Json(std::vector<std::nullptr_t>(2U * MaximumRoutingMatchersTotal, nullptr));
+    const auto frame = Json::to_cbor(request);
+    expect(frame.size() < MaximumAgentRequestBytes, "item-budget fixture exceeded the byte budget");
+    const auto oversized = decodeLocalAgentRequest(frame);
     expect(!oversized.value && oversized.error == LocalAgentError::InvalidRequest,
         "a wide frame reached version negotiation beyond the item budget");
 }
@@ -3576,8 +3698,10 @@ int main()
         tests{
             {"explicit isolated local key source", localKeyStageIsExplicitAndIsolated},
             {"device routing rules round trip and refusals", deviceRoutingRulesRoundTripAndRefuseAmbiguity},
+            {"routing rule count, wire and JSON boundaries", routingRulesAcceptExactCountLimitsAndRefuseOneMore},
             {"routing rules import/export and presets", routingRulesImportExportAndPresetsStayXrayCompatible},
             {"live routing rules negotiation", liveRoutingRulesNegotiationUsesAnOptionalCommand},
+            {"live application policy negotiation", liveApplicationPolicyNegotiationKeepsLegacyCapabilitiesUnchanged},
             {"traffic journal parse, retention and wire", trafficJournalParsesXrayDispatcherLinesAndRoundTrips},
             {"traffic journal v2 fields and validation", trafficJournalV2CarriesObserverFieldsAndRejectsMalformedSnapshots},
             {"android engine journal CBOR", androidTrafficJournalCborMatchesEngineEncoder},

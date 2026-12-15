@@ -217,7 +217,8 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
         const auto routesError = GetIpForwardTable2(AF_UNSPEC, &routesRaw);
         if (routesError != NO_ERROR) return failed(6U, routesError);
         std::unique_ptr<MIB_IPFORWARD_TABLE2, MibFree<MIB_IPFORWARD_TABLE2>> routes(routesRaw);
-        if (!addresses || !routes || addresses->NumEntries > 65536U || routes->NumEntries > 65536U) return failed(7U);
+        if (!addresses || !routes || addresses->NumEntries > 65536U ||
+            routes->NumEntries > MaximumWindowsRouteTableEntries) return failed(7U);
         for (const auto& address : observationPlan.interfaceAddresses) {
             bool found = false;
             for (ULONG i = 0; i < addresses->NumEntries; ++i) {

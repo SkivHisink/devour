@@ -40,6 +40,8 @@ type Inbound struct {
 	// RecordRoutingDecision lets a captured UDP flow recheck its own frozen
 	// routing context when its destination policy witness changes.
 	RecordRoutingDecision func(string, func() (string, bool))
+	CloseManagedTunFlow func()
+	ManagedRouteFlow    *ManagedRouteFlow
 	// Local address of the inbound connection.
 	Local net.Destination
 	// Gateway address.

@@ -34,6 +34,9 @@ class RoutingRulesController final : public QObject {
     Q_PROPERTY(QString preset READ preset NOTIFY changed)
     Q_PROPERTY(QString finalAction READ finalAction NOTIFY changed)
     Q_PROPERTY(QVariantList rules READ rules NOTIFY changed)
+    // The names of the rules that reach the policy, in order: the journal's
+    // rule u<N> is entry N - 1 ("" for a rule without a name).
+    Q_PROPERTY(QStringList activeRuleNames READ activeRuleNames NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool protocolSupported READ protocolSupported NOTIFY changed)
     Q_PROPERTY(bool reconnectRequired READ reconnectRequired NOTIFY changed)
@@ -69,6 +72,7 @@ public:
     [[nodiscard]] QString preset() const { return preset_; }
     [[nodiscard]] QString finalAction() const;
     [[nodiscard]] QVariantList rules() const;
+    [[nodiscard]] QStringList activeRuleNames() const;
     [[nodiscard]] QString error() const { return error_; }
     [[nodiscard]] bool protocolSupported() const noexcept { return protocolSupported_; }
     [[nodiscard]] bool reconnectRequired() const noexcept { return reconnectRequired_; }
@@ -90,15 +94,25 @@ public:
     Q_INVOKABLE QString setEnabled(bool enabled);
     Q_INVOKABLE QString applyPreset(const QString& id);
     Q_INVOKABLE QString setFinalAction(const QString& action);
-    // network: "any" (TCP and UDP), "tcp" or "udp".
+    // network: "any" (TCP and UDP), "tcp" or "udp". name: what the list shows
+    // for the rule; a named rule is a folder that journal rows can join.
     Q_INVOKABLE QString addRule(const QString& action, const QString& matchers,
-        const QString& network = QStringLiteral("any"));
+        const QString& network = QStringLiteral("any"), const QString& name = {});
+    // Editing keeps the rule's name: renameRule changes it.
     Q_INVOKABLE QString updateRule(int index, const QString& action, const QString& matchers,
         const QString& network = QStringLiteral("any"));
+    Q_INVOKABLE QString renameRule(int index, const QString& name);
     Q_INVOKABLE QString removeRule(int index);
+    // One entry out of a rule. The last entry goes only with the rule itself.
+    Q_INVOKABLE QString removeMatcher(int index, const QString& matcher);
     Q_INVOKABLE QString moveRule(int from, int to);
-    // A rule for one journal row, placed first so it wins.
-    Q_INVOKABLE QString addRuleForTarget(const QString& target, const QString& action);
+    // Journal rows into one rule: the rule at `folder`, or with folder < 0 the
+    // first rule called `name` with this action for TCP and UDP, made first in
+    // the list when there is none. A target joins once; it leaves the turned-on
+    // rules with another action that it covers, so the newest choice decides.
+    // Returns {error, added, moved, folder (its index after the change)}.
+    Q_INVOKABLE QVariantMap addTargetsToFolder(const QStringList& targets, int folder, const QString& name,
+        const QString& action);
     // A rule that is turned off stays in the list (and in exports, marked
     // "enabled": false) but never reaches the connection policy.
     Q_INVOKABLE QString setRuleEnabled(int index, bool enabled);
@@ -121,9 +135,9 @@ signals:
 
 private:
     QString commit(agent::RoutingRulesDocument document, QString preset, std::optional<bool> enabled);
-    // As above, with the per-rule on/off flags that belong to `document`.
-    QString commit(agent::RoutingRulesDocument document, std::vector<bool> disabled, QString preset,
-        std::optional<bool> enabled);
+    // As above, with the per-rule on/off flags and names that belong to `document`.
+    QString commit(agent::RoutingRulesDocument document, std::vector<bool> disabled, std::vector<QString> names,
+        QString preset, std::optional<bool> enabled);
     // The rules that reach the policy: turned-off rules removed.
     [[nodiscard]] agent::RoutingRulesDocument effectiveDocument() const;
     [[nodiscard]] QString requestPublication();
@@ -153,6 +167,9 @@ private:
     agent::RoutingRulesDocument document_;
     // One flag per rule in document_.rules: true = turned off.
     std::vector<bool> disabled_;
+    // One name per rule in document_.rules, "" = none. Stored and exported as
+    // the rule's Xray ruleTag; the policy never sees it.
+    std::vector<QString> names_;
     QString preset_{QStringLiteral("all-vpn")};
     bool enabled_{false};
     QString error_;

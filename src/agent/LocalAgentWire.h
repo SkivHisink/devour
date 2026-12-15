@@ -66,6 +66,7 @@ enum class LocalAgentCommand {
     // Owner-only read of the RAM traffic journal (ROADMAP 18).
     TrafficJournal = 41,
     LiveRoutingRulesCapabilities = 42,
+    LiveApplicationPolicyCapabilities = 43,
 };
 
 struct LocalAgentRequestContext {
@@ -133,6 +134,7 @@ struct LocalAgentWireResponse {
     std::optional<std::vector<std::string>> applicationSplitTunnelProtocols;
     std::optional<TrafficJournalSnapshot> trafficJournal;
     std::optional<bool> liveRoutingRulesCapabilities;
+    std::optional<bool> liveApplicationPolicyCapabilities;
     // Presentation/proof extensions are sent only for negotiated commands.
     bool includeEgressProof{false};
     LocalAgentStandbyProofDetails standbyProofDetails{LocalAgentStandbyProofDetails::None};
@@ -229,6 +231,8 @@ encodeDisconnectSessionRequest(
 [[nodiscard]] LocalAgentWireBytes encodeSplitTunnelCapabilitiesRequest(
     const LocalAgentRequestContext& context);
 [[nodiscard]] LocalAgentWireBytes encodeLiveRoutingRulesCapabilitiesRequest(
+    const LocalAgentRequestContext& context);
+[[nodiscard]] LocalAgentWireBytes encodeLiveApplicationPolicyCapabilitiesRequest(
     const LocalAgentRequestContext& context);
 [[nodiscard]] LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(
     const LocalAgentRequestContext& context);

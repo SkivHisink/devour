@@ -5,6 +5,9 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QEventLoop>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaObject>
 #include <QTemporaryDir>
 
@@ -283,9 +286,9 @@ void editingPreservesCompleteRules()
             controller.rules().size() == 1 && controller.exportJson() == json, "rule changed on import");
         return controller.rules().front().toMap().value(QStringLiteral("text")).toString();
     };
-    for (const auto count : {256U, 257U, 512U}) {
+    for (const auto count : {std::size_t{256U}, std::size_t{257U}, MaximumRoutingRuleMatchers}) {
         RoutingRule rule{.action = RoutingRuleAction::Direct};
-        const auto width = count == 512U ? MaximumRoutingMatcherBytes - 8U : 246U;
+        const auto width = count == MaximumRoutingRuleMatchers ? MaximumRoutingMatcherBytes - 8U : 246U;
         for (auto i = 0U; i < count; ++i) {
             const auto digits = std::to_string(i);
             rule.domains.push_back("keyword:" + std::string(width - digits.size(), 'a') + digits);
@@ -299,7 +302,7 @@ void editingPreservesCompleteRules()
             expect(text.size() > 65536 && !controller.updateRule(0, direct, text.left(65536)).isEmpty() &&
                 controller.exportJson() == original, "a clipped list replaced the complete rule");
         }
-        if (count == 512U) {
+        if (count == MaximumRoutingRuleMatchers) {
             expect(controller.updateRule(0, direct, text + QStringLiteral(", extra.example")) == QStringLiteral("limits") &&
                 controller.exportJson() == original, "oversized edit silently stored a prefix");
         }
@@ -338,6 +341,88 @@ void emptyRulesRoundTripWithoutClearingOnUnsupportedImports()
     expect(controller.importJson(empty).value(QStringLiteral("error")).toString().isEmpty() &&
         controller.rules().isEmpty() && controller.finalAction() == QStringLiteral("direct") &&
         controller.exportJson() == empty, "own empty export failed to restore the complete policy");
+}
+
+void foldersCollectJournalTargets()
+{
+    QSettings().clear();
+    const auto publisher = RoutingRulesController::Publisher([](const auto&) { return true; });
+    RoutingRulesController controller(publisher, {}, {});
+    const auto any = QStringLiteral("any");
+    const auto direct = QStringLiteral("direct");
+    const auto proxy = QStringLiteral("proxy");
+    const auto rule = [&controller](const int index) { return controller.rules().at(index).toMap(); };
+    const auto name = [&rule](const int index) { return rule(index).value(QStringLiteral("name")).toString(); };
+    const auto count = [&rule](const int index) { return rule(index).value(QStringLiteral("count")).toInt(); };
+    const auto field = [](const QVariantMap& result, const char* key) { return result.value(QLatin1String(key)); };
+
+    expect(controller.addRule(proxy, QStringLiteral("example.org"), any, QStringLiteral("  Work\n\tsites ")).isEmpty() &&
+        name(0) == QStringLiteral("Work sites") && count(0) == 1, "a rule name was not stored as one clean line");
+    expect(controller.addRule(proxy, QStringLiteral("x.example"), any, QString(65, QLatin1Char('n'))) ==
+        QStringLiteral("name") && controller.rules().size() == 1, "an overlong rule name was accepted");
+
+    // Journal rows form one folder: ports dropped, a repeated address once.
+    auto result = controller.addTargetsToFolder({QStringLiteral("192.0.2.1:443"), QStringLiteral("192.0.2.1:80"),
+        QStringLiteral("[2001:db8::1]:443"), QStringLiteral("games.example")}, -1, QStringLiteral("Games"), direct);
+    expect(field(result, "error").toString().isEmpty() && field(result, "added").toInt() == 3 &&
+        field(result, "folder").toInt() == 0 && controller.rules().size() == 2 && name(0) == QStringLiteral("Games") &&
+        rule(0).value(QStringLiteral("action")).toString() == direct && count(0) == 3 &&
+        rule(0).value(QStringLiteral("matchers")).toStringList() ==
+            QStringList({QStringLiteral("domain:games.example"), QStringLiteral("192.0.2.1"), QStringLiteral("2001:db8::1")}),
+        "journal rows did not form one folder at the top");
+    // The same name and action is the same folder.
+    result = controller.addTargetsToFolder({QStringLiteral("192.0.2.1:443"), QStringLiteral("192.0.2.2:443")}, -1,
+        QStringLiteral("Games"), direct);
+    expect(field(result, "added").toInt() == 1 && controller.rules().size() == 2 && count(0) == 4,
+        "a folder of the same name and action was not reused");
+    result = controller.addTargetsToFolder({QStringLiteral("192.0.2.2:443")}, 0, {}, {});
+    expect(field(result, "error").toString().isEmpty() && field(result, "added").toInt() == 0 && count(0) == 4,
+        "a target already in the folder was added twice");
+    // A target another action's rule had moves; its emptied rule goes.
+    result = controller.addTargetsToFolder({QStringLiteral("example.org")}, 0, {}, {});
+    expect(field(result, "added").toInt() == 1 && field(result, "moved").toInt() == 1 &&
+        controller.rules().size() == 1 && count(0) == 5 && controller.activeRuleNames() == QStringList{QStringLiteral("Games")},
+        "the newest choice did not take the target over");
+    expect(controller.addTargetsToFolder({QStringLiteral("not a target")}, 0, {}, {}).value(QStringLiteral("error"))
+        .toString().startsWith(QStringLiteral("invalid:")) && count(0) == 5, "an invalid target changed the folder");
+
+    // Entries leave one at a time; the last one only with the folder.
+    expect(controller.removeMatcher(0, QStringLiteral("192.0.2.2")).isEmpty() && count(0) == 4,
+        "an entry was not removed from the folder");
+    expect(controller.removeMatcher(0, QStringLiteral("192.0.2.2")) == QStringLiteral("index"),
+        "a missing entry was reported as removed");
+    expect(controller.addRule(proxy, QStringLiteral("vpn.example"), any, QStringLiteral("VPN")).isEmpty() &&
+        controller.removeMatcher(1, QStringLiteral("domain:vpn.example")) == QStringLiteral("empty") && count(1) == 1,
+        "the last entry left its folder");
+
+    // Names follow their rules through moves, switches, storage and export.
+    expect(controller.setRuleEnabled(0, false).isEmpty() && controller.moveRule(1, 0).isEmpty() &&
+        controller.renameRule(1, QStringLiteral("Play")).isEmpty() && name(0) == QStringLiteral("VPN") &&
+        name(1) == QStringLiteral("Play") && controller.activeRuleNames() == QStringList{QStringLiteral("VPN")},
+        "a name did not follow its rule");
+    // A turned-off folder decides nothing: filling it leaves the deciding rule alone.
+    result = controller.addTargetsToFolder({QStringLiteral("vpn.example")}, 1, {}, {});
+    expect(field(result, "added").toInt() == 1 && field(result, "moved").toInt() == 0 && count(0) == 1 &&
+        count(1) == 5, "a turned-off folder took an entry from a rule that decides");
+    const auto exported = controller.exportJson();
+    const auto exportedRules = QJsonDocument::fromJson(exported.toUtf8()).object().value(QStringLiteral("routing"))
+        .toObject().value(QStringLiteral("rules")).toArray();
+    expect(exportedRules.size() == 2 && exportedRules.at(0).toObject().value(QStringLiteral("ruleTag")).toString() ==
+        QStringLiteral("VPN") && exportedRules.at(1).toObject().value(QStringLiteral("ruleTag")).toString() ==
+        QStringLiteral("Play") && !exportedRules.at(1).toObject().value(QStringLiteral("enabled")).toBool(true),
+        "the export lost a name or an on/off mark");
+    RoutingRulesController reloaded(publisher, {}, {});
+    expect(reloaded.exportJson() == exported && reloaded.activeRuleNames() == QStringList{QStringLiteral("VPN")},
+        "names did not survive a restart");
+    expect(controller.applyPreset(QStringLiteral("all-vpn")).isEmpty() && controller.rules().isEmpty() &&
+        controller.importJson(exported).value(QStringLiteral("error")).toString().isEmpty() &&
+        controller.exportJson() == exported, "names did not survive export and import");
+    // A skipped rule does not shift the names of the rules after it.
+    const auto partial = controller.importJson(QStringLiteral(
+        R"({"rules":[{"type":"field","port":"443","outboundTag":"direct","ip":["10.0.0.1"],"ruleTag":"Skipped"},)"
+        R"({"type":"field","outboundTag":"direct","domain":["a.example"],"ruleTag":"Kept"}]})"));
+    expect(partial.value(QStringLiteral("skippedRules")).toInt() == 1 && controller.rules().size() == 1 &&
+        name(0) == QStringLiteral("Kept"), "a skipped rule shifted the names");
 }
 
 void publishesLiveAndCoalescesEdits()
@@ -553,6 +638,7 @@ int main(int argc, char** argv)
         quickReenableClearsTheSource();
         editingPreservesCompleteRules();
         emptyRulesRoundTripWithoutClearingOnUnsupportedImports();
+        foldersCollectJournalTargets();
         publishesLiveAndCoalescesEdits();
         oldAgentNeedsReconnect();
         savedRulesOwnStartupPublication();

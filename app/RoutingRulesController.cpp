@@ -14,6 +14,7 @@
 #include <QSaveFile>
 
 #include <algorithm>
+#include <unordered_set>
 
 // Android has no split-tunnel controller: rules are its only connection
 // policy and go through the publisher alone.
@@ -29,6 +30,16 @@ namespace {
 constexpr int JournalPollMilliseconds = 2000;
 constexpr int RulePublicationMilliseconds = 150;
 constexpr qsizetype MaximumJournalRows = 1000;
+constexpr qsizetype MaximumRuleNameLength = 64;
+
+// A rule name is one line of text without control characters.
+QString cleanRuleName(QString name)
+{
+    for (auto& character : name) {
+        if (character.category() == QChar::Other_Control) character = QLatin1Char(' ');
+    }
+    return name.simplified();
+}
 
 QString targetMatcherText(const QString& target)
 {
@@ -61,10 +72,12 @@ QJsonArray* rulesArrayOf(QJsonDocument& json, QJsonObject& root, QJsonObject& ro
 }
 
 // Devour's own per-rule mark ("enabled": false) is not Xray's: read it, take
-// it out, and hand the codec plain Xray rules. One flag per surviving rule.
+// it out, and hand the codec plain Xray rules. A rule's name is Xray's own
+// ruleTag. One flag and one name per surviving rule.
 struct MarkedImport {
     agent::RoutingRulesImport imported;
     std::vector<bool> disabled;
+    std::vector<QString> names;
 };
 
 MarkedImport importWithMarks(const QString& text)
@@ -72,53 +85,60 @@ MarkedImport importWithMarks(const QString& text)
     QJsonParseError parseError{};
     auto json = QJsonDocument::fromJson(text.toUtf8(), &parseError);
     if (parseError.error != QJsonParseError::NoError || json.isNull())
-        return {agent::importRoutingRulesJson(text.toStdString()), {}};
+        return {agent::importRoutingRulesJson(text.toStdString()), {}, {}};
     QJsonObject root;
     QJsonObject routing;
     QJsonArray bare;
     auto* rules = rulesArrayOf(json, root, routing, bare);
     std::vector<bool> marks;
+    std::vector<QString> names;
     bool anyOff = false;
+    bool anyName = false;
     bool stripped = false;
     for (qsizetype index = 0; index < rules->size(); ++index) {
         auto entry = rules->at(index).toObject();
         const bool off = entry.contains(QStringLiteral("enabled")) && !entry.value(QStringLiteral("enabled")).toBool(true);
         anyOff = anyOff || off;
         marks.push_back(off);
+        const auto tag = entry.value(QStringLiteral("ruleTag"));
+        names.push_back(tag.isString() ? cleanRuleName(tag.toString()).left(MaximumRuleNameLength) : QString{});
+        anyName = anyName || !names.back().isEmpty();
         if (entry.contains(QStringLiteral("enabled"))) {
             entry.remove(QStringLiteral("enabled"));
             rules->replace(index, entry);
             stripped = true;
         }
     }
+    MarkedImport result;
     if (!stripped) {
-        MarkedImport plain{agent::importRoutingRulesJson(text.toStdString()), {}};
-        if (plain.imported.document) plain.disabled.assign(plain.imported.document->rules.size(), false);
-        return plain;
-    }
-    // Rebuild the same shape without the marks.
-    if (json.isArray()) json = QJsonDocument(*rules);
-    else if (root.value(QStringLiteral("routing")).isObject()) {
-        routing.insert(QStringLiteral("rules"), *rules);
-        root.insert(QStringLiteral("routing"), routing);
-        json = QJsonDocument(root);
+        result.imported = agent::importRoutingRulesJson(text.toStdString());
     } else {
-        root.insert(QStringLiteral("rules"), *rules);
-        json = QJsonDocument(root);
+        // Rebuild the same shape without the marks.
+        if (json.isArray()) json = QJsonDocument(*rules);
+        else if (root.value(QStringLiteral("routing")).isObject()) {
+            routing.insert(QStringLiteral("rules"), *rules);
+            root.insert(QStringLiteral("routing"), routing);
+            json = QJsonDocument(root);
+        } else {
+            root.insert(QStringLiteral("rules"), *rules);
+            json = QJsonDocument(root);
+        }
+        result.imported = agent::importRoutingRulesJson(json.toJson(QJsonDocument::Compact).toStdString());
     }
-    const auto plain = json.toJson(QJsonDocument::Compact).toStdString();
-    MarkedImport result{agent::importRoutingRulesJson(plain), {}};
     if (!result.imported.document) return result;
     const auto count = result.imported.document->rules.size();
-    if (!anyOff) {
+    if (!anyOff && !anyName) {
         result.disabled.assign(count, false);
+        result.names.assign(count, QString{});
         return result;
     }
     if (result.imported.skippedRules == 0U && count == marks.size()) {
         result.disabled = std::move(marks);
+        result.names = std::move(names);
         return result;
     }
-    // Some rules were skipped: import one by one so each mark stays with its rule.
+    // Some rules were skipped: import one by one so each mark and name stays
+    // with its rule.
     agent::RoutingRulesDocument document;
     document.final = result.imported.document->final;
     for (qsizetype index = 0; index < rules->size(); ++index) {
@@ -127,6 +147,7 @@ MarkedImport importWithMarks(const QString& text)
         if (!one.document || one.document->rules.size() != 1U) continue;
         document.rules.push_back(one.document->rules.front());
         result.disabled.push_back(marks[static_cast<std::size_t>(index)]);
+        result.names.push_back(names[static_cast<std::size_t>(index)]);
     }
     result.imported.document = std::move(document);
     return result;
@@ -242,9 +263,21 @@ QVariantList RoutingRulesController::rules() const
             {QStringLiteral("kinds"), kinds},
             {QStringLiteral("network"), networkToString(rule.network)},
             {QStringLiteral("enabled"), !(index < disabled_.size() && disabled_[index])},
+            {QStringLiteral("name"), index < names_.size() ? names_[index] : QString{}},
+            {QStringLiteral("count"), static_cast<int>(matchers.size())},
         });
     }
     return result;
+}
+
+QStringList RoutingRulesController::activeRuleNames() const
+{
+    QStringList names;
+    for (std::size_t index = 0; index < document_.rules.size(); ++index) {
+        if (index < disabled_.size() && disabled_[index]) continue;
+        names.push_back(index < names_.size() ? names_[index] : QString{});
+    }
+    return names;
 }
 
 void RoutingRulesController::setProtocol(const QString& protocol)
@@ -336,17 +369,21 @@ std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QStrin
     static const QRegularExpression matcher(QStringLiteral(R"((?i:regexp:)[^\r\n]*|[^,;\s]+)"));
     auto tokens = matcher.globalMatch(matchers);
     qsizetype lastEnd = 0;
+    // A rule holds thousands of entries: find repeats without rescanning it.
+    std::unordered_set<std::string> seenDomains;
+    std::unordered_set<std::string> seenIps;
     while (tokens.hasNext()) {
         const auto match = tokens.next();
         const auto token = match.captured();
         lastEnd = match.capturedEnd();
-        const auto normalized = agent::normalizeRoutingMatcher(token.toStdString());
+        auto normalized = agent::normalizeRoutingMatcher(token.toStdString());
         if (!normalized) {
             if (error) *error = QStringLiteral("invalid:") + token;
             return std::nullopt;
         }
         auto& list = normalized->ip ? rule.ips : rule.domains;
-        if (std::ranges::find(list, normalized->matcher) == list.end()) list.push_back(normalized->matcher);
+        if ((normalized->ip ? seenIps : seenDomains).insert(normalized->matcher).second)
+            list.push_back(std::move(normalized->matcher));
         if (rule.domains.size() + rule.ips.size() > agent::MaximumRoutingRuleMatchers) {
             if (error) *error = QStringLiteral("limits");
             return std::nullopt;
@@ -369,16 +406,19 @@ std::optional<agent::RoutingRule> RoutingRulesController::parseRule(const QStrin
 QString RoutingRulesController::commit(agent::RoutingRulesDocument document, QString preset,
     const std::optional<bool> enabled)
 {
-    // Same rules as now (toggle, final action): keep their on/off flags.
-    // A different rule set (preset, import) starts with every rule on.
-    auto disabled = document.rules == document_.rules ? disabled_ : std::vector<bool>(document.rules.size(), false);
-    return commit(std::move(document), std::move(disabled), std::move(preset), enabled);
+    // Same rules as now (toggle, final action): keep their on/off flags and
+    // names. A different rule set (preset) starts with every rule on, unnamed.
+    const bool same = document.rules == document_.rules;
+    auto disabled = same ? disabled_ : std::vector<bool>(document.rules.size(), false);
+    auto names = same ? names_ : std::vector<QString>(document.rules.size());
+    return commit(std::move(document), std::move(disabled), std::move(names), std::move(preset), enabled);
 }
 
 QString RoutingRulesController::commit(agent::RoutingRulesDocument document, std::vector<bool> disabled,
-    QString preset, const std::optional<bool> enabled)
+    std::vector<QString> names, QString preset, const std::optional<bool> enabled)
 {
     disabled.resize(document.rules.size(), false);
+    names.resize(document.rules.size());
     if (!agent::isValidSplitTunnelPolicy(agent::routingRulesPolicy(document))) return QStringLiteral("limits");
     const bool nextEnabled = enabled.value_or(enabled_);
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
@@ -387,6 +427,7 @@ QString RoutingRulesController::commit(agent::RoutingRulesDocument document, std
 #endif
     document_ = std::move(document);
     disabled_ = std::move(disabled);
+    names_ = std::move(names);
     preset_ = std::move(preset);
     enabled_ = nextEnabled;
     save();
@@ -490,8 +531,11 @@ QString RoutingRulesController::setFinalAction(const QString& action)
     return commit(std::move(document), QStringLiteral("custom"), std::nullopt);
 }
 
-QString RoutingRulesController::addRule(const QString& action, const QString& matchers, const QString& network)
+QString RoutingRulesController::addRule(const QString& action, const QString& matchers, const QString& network,
+    const QString& name)
 {
+    const auto cleanName = cleanRuleName(name);
+    if (cleanName.size() > MaximumRuleNameLength) return QStringLiteral("name");
     QString error;
     auto rule = parseRule(action, matchers, &error, network);
     if (!rule) return error;
@@ -501,7 +545,10 @@ QString RoutingRulesController::addRule(const QString& action, const QString& ma
     auto disabled = disabled_;
     disabled.resize(document_.rules.size(), false);
     disabled.push_back(false);
-    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
+    auto names = names_;
+    names.resize(document_.rules.size());
+    names.push_back(cleanName);
+    return commit(std::move(document), std::move(disabled), std::move(names), QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::updateRule(const int index, const QString& action, const QString& matchers,
@@ -513,8 +560,20 @@ QString RoutingRulesController::updateRule(const int index, const QString& actio
     if (!rule) return error;
     auto document = document_;
     document.rules[static_cast<std::size_t>(index)] = std::move(*rule);
-    // Editing keeps the rule's on/off state.
-    return commit(std::move(document), disabled_, QStringLiteral("custom"), std::nullopt);
+    // Editing keeps the rule's on/off state and name.
+    return commit(std::move(document), disabled_, names_, QStringLiteral("custom"), std::nullopt);
+}
+
+QString RoutingRulesController::renameRule(const int index, const QString& name)
+{
+    if (index < 0 || static_cast<std::size_t>(index) >= document_.rules.size()) return QStringLiteral("index");
+    const auto cleanName = cleanRuleName(name);
+    if (cleanName.size() > MaximumRuleNameLength) return QStringLiteral("name");
+    auto names = names_;
+    names.resize(document_.rules.size());
+    if (names[static_cast<std::size_t>(index)] == cleanName) return {};
+    names[static_cast<std::size_t>(index)] = cleanName;
+    return commit(document_, disabled_, std::move(names), QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::removeRule(const int index)
@@ -525,7 +584,22 @@ QString RoutingRulesController::removeRule(const int index)
     auto disabled = disabled_;
     disabled.resize(document_.rules.size(), false);
     disabled.erase(disabled.begin() + index);
-    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
+    auto names = names_;
+    names.resize(document_.rules.size());
+    names.erase(names.begin() + index);
+    return commit(std::move(document), std::move(disabled), std::move(names), QStringLiteral("custom"), std::nullopt);
+}
+
+QString RoutingRulesController::removeMatcher(const int index, const QString& matcher)
+{
+    if (index < 0 || static_cast<std::size_t>(index) >= document_.rules.size()) return QStringLiteral("index");
+    auto document = document_;
+    auto& rule = document.rules[static_cast<std::size_t>(index)];
+    const auto value = matcher.toStdString();
+    const auto erase = [&value](std::vector<std::string>& list) { return std::erase(list, value) != 0U; };
+    if (!erase(rule.domains) && !erase(rule.ips)) return QStringLiteral("index");
+    if (rule.domains.empty() && rule.ips.empty()) return QStringLiteral("empty");
+    return commit(std::move(document), disabled_, names_, QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::moveRule(const int from, const int to)
@@ -542,7 +616,12 @@ QString RoutingRulesController::moveRule(const int from, const int to)
     const bool flag = disabled[static_cast<std::size_t>(from)];
     disabled.erase(disabled.begin() + from);
     disabled.insert(disabled.begin() + to, flag);
-    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
+    auto names = names_;
+    names.resize(document_.rules.size());
+    auto name = std::move(names[static_cast<std::size_t>(from)]);
+    names.erase(names.begin() + from);
+    names.insert(names.begin() + to, std::move(name));
+    return commit(std::move(document), std::move(disabled), std::move(names), QStringLiteral("custom"), std::nullopt);
 }
 
 QString RoutingRulesController::setRuleEnabled(const int index, const bool enabled)
@@ -552,21 +631,104 @@ QString RoutingRulesController::setRuleEnabled(const int index, const bool enabl
     disabled.resize(document_.rules.size(), false);
     if (disabled[static_cast<std::size_t>(index)] == !enabled) return {};
     disabled[static_cast<std::size_t>(index)] = !enabled;
-    return commit(document_, std::move(disabled), QStringLiteral("custom"), std::nullopt);
+    return commit(document_, std::move(disabled), names_, QStringLiteral("custom"), std::nullopt);
 }
 
-QString RoutingRulesController::addRuleForTarget(const QString& target, const QString& action)
+QVariantMap RoutingRulesController::addTargetsToFolder(const QStringList& targets, const int folder,
+    const QString& name, const QString& action)
 {
-    QString error;
-    auto rule = parseRule(action, targetMatcherText(target), &error);
-    if (!rule) return error;
+    QVariantMap result{{QStringLiteral("error"), QString{}}, {QStringLiteral("added"), 0},
+        {QStringLiteral("moved"), 0}, {QStringLiteral("folder"), folder}};
+    const auto fail = [&result](const QString& error) {
+        result[QStringLiteral("error")] = error;
+        return result;
+    };
+    // What each journal row matches: its site or address, any port.
+    std::vector<agent::RoutingMatcherInput> matchers;
+    for (const auto& target : targets) {
+        const auto text = targetMatcherText(target);
+        auto normalized = agent::normalizeRoutingMatcher(text.toStdString());
+        if (!normalized) return fail(QStringLiteral("invalid:") + text);
+        if (std::ranges::none_of(matchers, [&normalized](const auto& known) {
+                return known.ip == normalized->ip && known.matcher == normalized->matcher;
+            }))
+            matchers.push_back(std::move(*normalized));
+    }
+    if (matchers.empty()) return fail(QStringLiteral("empty"));
+
     auto document = document_;
-    if (document.rules.size() >= agent::MaximumRoutingRules) return QStringLiteral("limits");
-    document.rules.insert(document.rules.begin(), std::move(*rule));
     auto disabled = disabled_;
-    disabled.resize(document_.rules.size(), false);
-    disabled.insert(disabled.begin(), false);
-    return commit(std::move(document), std::move(disabled), QStringLiteral("custom"), std::nullopt);
+    disabled.resize(document.rules.size(), false);
+    auto names = names_;
+    names.resize(document.rules.size());
+    std::size_t place = 0U;
+    if (folder >= 0) {
+        if (static_cast<std::size_t>(folder) >= document.rules.size()) return fail(QStringLiteral("index"));
+        place = static_cast<std::size_t>(folder);
+    } else {
+        const auto parsedAction = actionFromString(action);
+        if (!parsedAction) return fail(QStringLiteral("action"));
+        const auto cleanName = cleanRuleName(name);
+        if (cleanName.size() > MaximumRuleNameLength) return fail(QStringLiteral("name"));
+        // A name already used for this action is the same folder.
+        std::optional<std::size_t> existing;
+        for (std::size_t index = 0; !cleanName.isEmpty() && index < document.rules.size() && !existing; ++index) {
+            const auto& rule = document.rules[index];
+            if (names[index] == cleanName && rule.action == *parsedAction && rule.network == agent::RoutingRuleNetwork::Any)
+                existing = index;
+        }
+        if (existing) {
+            place = *existing;
+        } else {
+            if (document.rules.size() >= agent::MaximumRoutingRules) return fail(QStringLiteral("limits"));
+            // First in the list, so a new folder wins like a single journal rule did.
+            document.rules.insert(document.rules.begin(), agent::RoutingRule{.action = *parsedAction});
+            disabled.insert(disabled.begin(), false);
+            names.insert(names.begin(), cleanName);
+        }
+    }
+
+    const auto& target = document.rules[place];
+    const auto targetAction = target.action;
+    const auto targetNetwork = target.network;
+    // A turned-off folder decides nothing: filling it leaves the rules that
+    // decide now as they are.
+    const bool targetOn = !disabled[place];
+    int added = 0;
+    int moved = 0;
+    for (const auto& matcher : matchers) {
+        // The same entry in a turned-on rule with another action would keep
+        // deciding if that rule comes first: the newest choice takes it over.
+        for (std::size_t index = 0; targetOn && index < document.rules.size(); ++index) {
+            auto& rule = document.rules[index];
+            if (index == place || disabled[index] || rule.action == targetAction) continue;
+            if (targetNetwork != agent::RoutingRuleNetwork::Any && rule.network != targetNetwork) continue;
+            if (std::erase(matcher.ip ? rule.ips : rule.domains, matcher.matcher) != 0U) ++moved;
+        }
+        auto& list = matcher.ip ? document.rules[place].ips : document.rules[place].domains;
+        if (std::ranges::find(list, matcher.matcher) != list.end()) continue;
+        list.push_back(matcher.matcher);
+        ++added;
+    }
+    const auto& placed = document.rules[place];
+    if (placed.domains.size() + placed.ips.size() > agent::MaximumRoutingRuleMatchers) return fail(QStringLiteral("limits"));
+    // A rule whose only entries moved has nothing left to match.
+    for (std::size_t index = document.rules.size(); index-- > 0U;) {
+        const auto& rule = document.rules[index];
+        if (index == place || !rule.domains.empty() || !rule.ips.empty()) continue;
+        document.rules.erase(document.rules.begin() + static_cast<std::ptrdiff_t>(index));
+        disabled.erase(disabled.begin() + static_cast<std::ptrdiff_t>(index));
+        names.erase(names.begin() + static_cast<std::ptrdiff_t>(index));
+        if (index < place) --place;
+    }
+    result[QStringLiteral("added")] = added;
+    result[QStringLiteral("moved")] = moved;
+    result[QStringLiteral("folder")] = static_cast<int>(place);
+    if (added == 0 && moved == 0) return result;
+    const auto error = commit(std::move(document), std::move(disabled), std::move(names), QStringLiteral("custom"),
+        std::nullopt);
+    if (!error.isEmpty()) return fail(error);
+    return result;
 }
 
 QVariantMap RoutingRulesController::importJson(const QString& text)
@@ -580,7 +742,8 @@ QVariantMap RoutingRulesController::importJson(const QString& text)
         {QStringLiteral("count"), imported.document ? static_cast<int>(imported.document->rules.size()) : 0},
     };
     if (imported.document) {
-        const auto error = commit(*imported.document, std::move(marked.disabled), QStringLiteral("custom"), std::nullopt);
+        const auto error = commit(*imported.document, std::move(marked.disabled), std::move(marked.names),
+            QStringLiteral("custom"), std::nullopt);
         if (!error.isEmpty()) result[QStringLiteral("error")] = error;
     }
     return result;
@@ -589,16 +752,23 @@ QVariantMap RoutingRulesController::importJson(const QString& text)
 QString RoutingRulesController::exportJson() const
 {
     const auto plain = QString::fromStdString(agent::exportRoutingRulesJson(document_));
-    if (std::none_of(disabled_.begin(), disabled_.end(), [](const bool off) { return off; })) return plain;
-    // Mark turned-off rules; Xray itself ignores the extra key.
+    if (std::ranges::none_of(disabled_, [](const bool off) { return off; }) &&
+        std::ranges::all_of(names_, [](const QString& name) { return name.isEmpty(); }))
+        return plain;
+    // Name rules with Xray's own ruleTag and mark turned-off rules; Xray
+    // itself ignores the extra key.
     auto json = QJsonDocument::fromJson(plain.toUtf8());
     auto root = json.object();
     auto routing = root.value(QStringLiteral("routing")).toObject();
     auto rules = routing.value(QStringLiteral("rules")).toArray();
-    for (qsizetype index = 0; index < rules.size() && static_cast<std::size_t>(index) < disabled_.size(); ++index) {
-        if (!disabled_[static_cast<std::size_t>(index)]) continue;
+    for (qsizetype index = 0; index < rules.size(); ++index) {
+        const auto position = static_cast<std::size_t>(index);
+        const bool off = position < disabled_.size() && disabled_[position];
+        const bool named = position < names_.size() && !names_[position].isEmpty();
+        if (!off && !named) continue;
         auto entry = rules.at(index).toObject();
-        entry.insert(QStringLiteral("enabled"), false);
+        if (named) entry.insert(QStringLiteral("ruleTag"), names_[position]);
+        if (off) entry.insert(QStringLiteral("enabled"), false);
         rules.replace(index, entry);
     }
     routing.insert(QStringLiteral("rules"), rules);
@@ -609,8 +779,8 @@ QString RoutingRulesController::exportJson() const
 QVariantMap RoutingRulesController::importFromFile(const QUrl& file)
 {
     QFile source(file.isLocalFile() ? file.toLocalFile() : file.toString());
-    // Rules files are small; a bounded read keeps a wrong pick harmless.
-    constexpr qint64 MaximumBytes = 4 * 1024 * 1024;
+    // The codec's own document bound: a bounded read keeps a wrong pick harmless.
+    constexpr auto MaximumBytes = static_cast<qint64>(agent::MaximumRoutingRulesDocumentBytes);
     if (!source.open(QIODevice::ReadOnly) || source.size() > MaximumBytes) {
         return QVariantMap{{QStringLiteral("error"), QStringLiteral("file")}, {QStringLiteral("count"), 0},
             {QStringLiteral("skippedRules"), 0}, {QStringLiteral("skippedValues"), 0}};
@@ -644,16 +814,19 @@ void RoutingRulesController::load()
     // No rules until the user writes some: everything goes via the VPN.
     document_ = *agent::routingRulesPreset("all-vpn");
     disabled_.clear();
+    names_.clear();
     if (stored.isEmpty() && storedFinal == QStringLiteral("direct")) {
         document_.final = agent::RoutingRuleAction::Direct;
     } else if (!stored.isEmpty()) {
-        // Stored with exportJson(): the per-rule on/off marks come back too.
+        // Stored with exportJson(): the per-rule on/off marks and names come back too.
         if (auto marked = importWithMarks(stored); marked.imported.document) {
             document_ = *marked.imported.document;
             disabled_ = std::move(marked.disabled);
+            names_ = std::move(marked.names);
         }
     }
     disabled_.resize(document_.rules.size(), false);
+    names_.resize(document_.rules.size());
     // The app is not tied to one country. Older builds started from the
     // Russia-specific sets; a set still exactly as shipped is dropped, while
     // rules the user edited stay theirs.
@@ -661,6 +834,7 @@ void RoutingRulesController::load()
         const auto shipped = agent::routingRulesPreset(preset_.toStdString());
         if (stored.isEmpty() || (shipped && document_ == *shipped)) document_ = *agent::routingRulesPreset("all-vpn");
         disabled_.resize(document_.rules.size(), false);
+        names_.resize(document_.rules.size());
         preset_ = document_.rules.empty() ? QStringLiteral("all-vpn") : QStringLiteral("custom");
         save();
     }

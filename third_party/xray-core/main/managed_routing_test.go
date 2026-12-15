@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"sync"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/infra/conf"
 )
 
 func routingFrame(sequence uint64, policy string) []byte {
@@ -18,6 +20,27 @@ func routingFrame(sequence uint64, policy string) []byte {
 	binary.LittleEndian.PutUint32(frame[:4], uint32(len(policy)))
 	binary.LittleEndian.PutUint64(frame[4:], sequence)
 	return append(frame[:], policy...)
+}
+
+func TestApplicationExtensionCannotReachHistoricalRoutingBuild(t *testing.T) {
+	for _, frame := range []string{
+		`{"rules":false,"devourApplicationPolicy":"probe","revision":0}`,
+		`{"rules":false,"devourApplicationPolicy":"prepare","revision":1,"routing":{"rules":[]}}`,
+		`{"rules":false,"devourApplicationPolicy":"publish","revision":1}`,
+	} {
+		var legacy conf.RouterConfig
+		if json.Unmarshal([]byte(frame), &legacy) == nil {
+			t.Fatalf("legacy RouterConfig accepted extension: %s", frame)
+		}
+		var ack bytes.Buffer
+		serveManagedRouting(bytes.NewReader(routingFrame(1, frame)), &ack, func(*router.Config) error {
+			t.Fatal("peer without application policy attempted legacy replacement")
+			return nil
+		}, nil)
+		if reply := ack.Bytes(); len(reply) != 9 || reply[8] != 0 {
+			t.Fatalf("peer without application policy sent wrong acknowledgement: %x", reply)
+		}
+	}
 }
 
 func TestManagedRoutingFramesPreservePriorPolicyOnReject(t *testing.T) {
@@ -37,7 +60,7 @@ func TestManagedRoutingFramesPreservePriorPolicyOnReject(t *testing.T) {
 	apply := func(rev uint64, policy string, status byte) {
 		t.Helper()
 		ack.Reset()
-		serveManagedRouting(bytes.NewReader(routingFrame(rev, policy)), &ack, r.ReplaceManagedRules)
+		serveManagedRouting(bytes.NewReader(routingFrame(rev, policy)), &ack, r.ReplaceManagedRules, nil)
 		got := ack.Bytes()
 		if len(got) != 9 || binary.LittleEndian.Uint64(got) != rev || got[8] != status {
 			t.Fatalf("bad acknowledgement %x", got)

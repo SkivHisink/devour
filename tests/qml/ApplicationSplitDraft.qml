@@ -210,6 +210,26 @@ TestCase {
         assertInert()
     }
 
+    function test_liveCapabilityUnlocksExecutableEditsWhileConnected() {
+        addPath("C:\\Apps\\browser.exe")
+        mouseClick(control("applicationSplitToggle"))
+        const before = splitTest.policyChanges
+        editor.connected = true
+        verify(editor.listLocked)
+        splitTest.advertiseLiveApplicationPolicy()
+        verify(!editor.listLocked)
+        compare(control("applicationSplitDisconnectNotice").text,
+                "Changes to the application list apply immediately.")
+        verify(control("applicationSplitPathField").enabled)
+        verify(control("applicationSplitRunningButton").enabled)
+        verify(!control("applicationSplitDraftMode").enabled)
+        addPath("C:\\Apps\\second.exe")
+        compare(splitTest.splitTunnel.applicationDraft.entries.length, 2)
+        mouseClick(control("applicationSplitRemove0"))
+        compare(splitTest.splitTunnel.applicationDraft.entries[0], "C:\\Apps\\second.exe")
+        compare(splitTest.policyChanges, before)
+    }
+
     function test_settingsSummaryAndEmptySitesReflectApplicationUnion() {
         const settings = createTemporaryObject(rootSettingsPageComponent, testCase)
         verify(settings !== null)

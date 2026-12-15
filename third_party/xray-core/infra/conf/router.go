@@ -78,6 +78,61 @@ type RouterConfig struct {
 	RuleList       []json.RawMessage `json:"rules"`
 	DomainStrategy *string           `json:"domainStrategy"`
 	Balancers      []*BalancingRule  `json:"balancers"`
+	DevourBounded  bool              `json:"devourBounded"`
+}
+
+// Charge the expanded policy even when multiple rows share a category. The
+// final router and serialized config still contain each row's selectors.
+// Match the sing-box fork's budget for device routing rules.
+const devourMaximumExpandedMatchers = 400000
+
+type routingMatcherBudget struct {
+	remaining int
+	domains   map[string][]*router.Domain
+	ips       map[[2]string][]*router.CIDR
+}
+
+func (b *routingMatcherBudget) spend(count int) error {
+	if b != nil {
+		if count > b.remaining {
+			return errors.New("expanded Devour routing matchers exceed limit")
+		}
+		b.remaining -= count
+	}
+	return nil
+}
+
+func (b *routingMatcherBudget) loadDomain(matcher string) ([]*router.Domain, error) {
+	if b == nil {
+		return parseDomainRule(matcher)
+	}
+	matches, found := b.domains[matcher]
+	if !found {
+		var err error
+		matches, err = parseDomainRule(matcher)
+		if err != nil {
+			return nil, err
+		}
+		b.domains[matcher] = matches
+	}
+	return matches, b.spend(len(matches))
+}
+
+func (b *routingMatcherBudget) loadIP(file, country string) ([]*router.CIDR, error) {
+	if b == nil {
+		return loadIP(file, country)
+	}
+	key := [2]string{file, country}
+	prefixes, found := b.ips[key]
+	if !found {
+		var err error
+		prefixes, err = loadIP(file, country)
+		if err != nil {
+			return nil, err
+		}
+		b.ips[key] = prefixes
+	}
+	return prefixes, b.spend(len(prefixes))
 }
 
 func (c *RouterConfig) getDomainStrategy() router.Config_DomainStrategy {
@@ -105,8 +160,16 @@ func (c *RouterConfig) Build() (*router.Config, error) {
 		rawRuleList = c.RuleList
 	}
 
+	var budget *routingMatcherBudget
+	if c.DevourBounded {
+		budget = &routingMatcherBudget{
+			remaining: devourMaximumExpandedMatchers,
+			domains:   make(map[string][]*router.Domain),
+			ips:       make(map[[2]string][]*router.CIDR),
+		}
+	}
 	for _, rawRule := range rawRuleList {
-		rule, err := parseRule(rawRule)
+		rule, err := parseRule(rawRule, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -438,6 +501,10 @@ func parseDomainRule(domain string) ([]*router.Domain, error) {
 }
 
 func ToCidrList(ips StringList) ([]*router.GeoIP, error) {
+	return toCidrList(ips, nil)
+}
+
+func toCidrList(ips StringList, budget *routingMatcherBudget) ([]*router.GeoIP, error) {
 	var geoipList []*router.GeoIP
 	var customCidrs []*router.CIDR
 
@@ -452,7 +519,7 @@ func ToCidrList(ips StringList) ([]*router.GeoIP, error) {
 			if len(country) == 0 {
 				return nil, errors.New("empty country name in rule")
 			}
-			geoip, err := loadIP("geoip.dat", strings.ToUpper(country))
+			geoip, err := budget.loadIP("geoip.dat", strings.ToUpper(country))
 			if err != nil {
 				return nil, errors.New("failed to load GeoIP: ", country).Base(err)
 			}
@@ -492,7 +559,7 @@ func ToCidrList(ips StringList) ([]*router.GeoIP, error) {
 				country = country[1:]
 				isReverseMatch = true
 			}
-			geoip, err := loadIP(filename, strings.ToUpper(country))
+			geoip, err := budget.loadIP(filename, strings.ToUpper(country))
 			if err != nil {
 				return nil, errors.New("failed to load IPs: ", country, " from ", filename).Base(err)
 			}
@@ -509,6 +576,9 @@ func ToCidrList(ips StringList) ([]*router.GeoIP, error) {
 		ipRule, err := parseIP(ip)
 		if err != nil {
 			return nil, errors.New("invalid IP: ", ip).Base(err)
+		}
+		if err := budget.spend(1); err != nil {
+			return nil, err
 		}
 		customCidrs = append(customCidrs, ipRule)
 	}
@@ -528,7 +598,7 @@ type WebhookRuleConfig struct {
 	Headers       map[string]string `json:"headers"`
 }
 
-func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
+func parseFieldRule(msg json.RawMessage, budget *routingMatcherBudget) (*router.RoutingRule, error) {
 	type RawFieldRule struct {
 		RouterRule
 		Domain     *StringList        `json:"domain"`
@@ -572,7 +642,7 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 
 	if rawFieldRule.Domain != nil {
 		for _, domain := range *rawFieldRule.Domain {
-			rules, err := parseDomainRule(domain)
+			rules, err := budget.loadDomain(domain)
 			if err != nil {
 				return nil, errors.New("failed to parse domain rule: ", domain).Base(err)
 			}
@@ -582,7 +652,7 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 
 	if rawFieldRule.Domains != nil {
 		for _, domain := range *rawFieldRule.Domains {
-			rules, err := parseDomainRule(domain)
+			rules, err := budget.loadDomain(domain)
 			if err != nil {
 				return nil, errors.New("failed to parse domain rule: ", domain).Base(err)
 			}
@@ -591,7 +661,7 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 	}
 
 	if rawFieldRule.IP != nil {
-		geoipList, err := ToCidrList(*rawFieldRule.IP)
+		geoipList, err := toCidrList(*rawFieldRule.IP, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -611,7 +681,7 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 	}
 
 	if rawFieldRule.SourceIP != nil {
-		geoipList, err := ToCidrList(*rawFieldRule.SourceIP)
+		geoipList, err := toCidrList(*rawFieldRule.SourceIP, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -623,7 +693,7 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 	}
 
 	if rawFieldRule.LocalIP != nil {
-		geoipList, err := ToCidrList(*rawFieldRule.LocalIP)
+		geoipList, err := toCidrList(*rawFieldRule.LocalIP, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -675,14 +745,14 @@ func parseFieldRule(msg json.RawMessage) (*router.RoutingRule, error) {
 	return rule, nil
 }
 
-func parseRule(msg json.RawMessage) (*router.RoutingRule, error) {
+func parseRule(msg json.RawMessage, budget *routingMatcherBudget) (*router.RoutingRule, error) {
 	rawRule := new(RouterRule)
 	err := json.Unmarshal(msg, rawRule)
 	if err != nil {
 		return nil, errors.New("invalid router rule").Base(err)
 	}
 
-	fieldrule, err := parseFieldRule(msg)
+	fieldrule, err := parseFieldRule(msg, budget)
 	if err != nil {
 		return nil, errors.New("invalid field rule").Base(err)
 	}

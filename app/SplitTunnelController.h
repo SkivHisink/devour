@@ -55,6 +55,7 @@ class SplitTunnelController final : public QObject {
     Q_PROPERTY(bool applicationsEnabled READ applicationsEnabled NOTIFY changed)
     Q_PROPERTY(bool applicationsRecoveryNeeded READ applicationsRecoveryNeeded NOTIFY changed)
     Q_PROPERTY(bool applicationRoutingAvailable READ applicationRoutingAvailable NOTIFY changed)
+    Q_PROPERTY(bool liveApplicationPolicyAvailable READ liveApplicationPolicyAvailable NOTIFY changed)
     Q_PROPERTY(QString applicationProtocol READ applicationProtocol NOTIFY changed)
     Q_PROPERTY(QString policyError READ policyError NOTIFY changed)
     Q_PROPERTY(bool inverseRecoveryNeeded READ inverseRecoveryNeeded NOTIFY changed)
@@ -96,11 +97,14 @@ public:
     [[nodiscard]] bool applicationsRecoveryNeeded() const noexcept
     { return pendingApplications_ || (applicationsEnabled_ && !admissionError_.isEmpty()); }
     [[nodiscard]] bool applicationRoutingAvailable() const noexcept;
+    [[nodiscard]] bool liveApplicationPolicyAvailable() const noexcept;
     [[nodiscard]] QString applicationProtocol() const { return applicationProtocol_; }
     void setApplicationProtocol(QString protocol);
     void setApplicationRoutingCapabilities(agent::LocalAgentCapabilities capabilities);
     Q_INVOKABLE QString requestApplicationsEnabled(bool enabled);
     using PolicyAdmission = std::function<QString(const agent::SplitTunnelPolicy&)>;
+    void setApplicationConnectionState(bool sessionActive, bool connected);
+    void setLiveApplicationPolicyAdmission(PolicyAdmission admission);
     void setPolicyAdmission(PolicyAdmission admission);
     // Runtime binding never performs startup reconciliation or calls admit.
     void setRuntimePolicyAdmission(PolicyAdmission admission);
@@ -130,6 +134,7 @@ public:
 signals:
     void changed();
     void mutationPendingChanged();
+    void liveApplicationPolicyContextChanged();
     // shared settings already contain the complete canonical snapshot. This
     // signal never implies service admission or a successful route update.
     void policyUpdated();
@@ -153,6 +158,8 @@ private:
     [[nodiscard]] agent::SplitTunnelPolicy currentPolicy() const;
     [[nodiscard]] QString combinedPolicyError(const agent::SplitTunnelPolicy& policy) const;
     [[nodiscard]] QString admit(const agent::SplitTunnelPolicy& policy);
+    [[nodiscard]] QString admitLiveApplications(const agent::SplitTunnelPolicy& policy) const;
+    void markLiveApplicationPolicyUncertain();
     void rollbackAdmission();
     [[nodiscard]] bool noIntentReleaseAllowed() const noexcept;
     void publishIntentEligibility();
@@ -172,11 +179,15 @@ private:
     bool pendingInverse_{false};
     bool applicationsEnabled_{false};
     bool pendingApplications_{false};
+    bool applicationSessionActive_{false};
+    bool applicationConnected_{false};
     QString applicationProtocol_;
     std::optional<agent::LocalAgentCapabilities> applicationRoutingCapabilities_;
     QString policyError_;
     QString admissionError_;
     PolicyAdmission policyAdmission_;
+    PolicyAdmission liveApplicationPolicyAdmission_;
+    std::optional<agent::SplitTunnelPolicy> liveApplicationPolicyPending_;
     std::optional<agent::SplitTunnelPolicy> admittedPolicy_;
     QStringList entries_;
     // Actual queried host -> last usable public IPv4 addresses (host order).

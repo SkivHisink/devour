@@ -55,7 +55,8 @@ namespace devour::app {
 namespace {
 
 [[nodiscard]] std::unique_ptr<agent::ILocalAgentClient>
-makeAgentClient(const bool lanOnly = false, const bool liveRoutingRules = false)
+makeAgentClient(const bool lanOnly = false, const bool liveRoutingRules = false,
+    const bool liveApplicationPolicy = false)
 {
     if constexpr (!bootstrap::WindowsAgentIpcConfigured) {
         return std::make_unique<agent::UnavailableLocalAgentClient>();
@@ -77,6 +78,7 @@ makeAgentClient(const bool lanOnly = false, const bool liveRoutingRules = false)
             .enableInverseSplitTunnel = !lanOnly,
             .enableApplicationSplitTunnel = !lanOnly,
             .enableLiveRoutingRulesNegotiation = !lanOnly && liveRoutingRules,
+            .enableLiveApplicationPolicyNegotiation = !lanOnly && liveApplicationPolicy,
         });
 }
 
@@ -675,7 +677,7 @@ makeSplitTunnelPolicyAdmission(std::shared_ptr<agent::ILocalAgentClient> client)
 
 agent::LocalAgentCapabilities readApplicationRoutingCapabilities()
 {
-    return makeAgentClient()->capabilities();
+    return makeAgentClient(false, false, true)->capabilities();
 }
 
 std::function<std::unique_ptr<agent::ILocalAgentClient>()>

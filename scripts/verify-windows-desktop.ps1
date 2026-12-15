@@ -241,7 +241,7 @@ function Read-DevourWindowsEngineReleaseReceipt {
     $pinnedSha256 = switch -CaseSensitive ($Contract) {
         'RAWG0007' { '35dc30ce3daa485a1ae73e3920c0ab4c044d37f0807032f14feeecc22759de79' }
         'RHY20005' { 'dc44e690fbbbb97ff621e99659cf5883643fffa9a6601704775e1faee674ea6b' }
-        'RXRY0005' { '1d75568a064506e513ee2584ee06864d6878256eb32b10980f7c5cc1e57bb46d' }
+        'RXRY0005' { '481361cf8a15900ed6f74a76d26dd7fe412769592dca6779a759bc8c2f49a6ab' }
         default { throw "Unknown Windows engine release receipt '$Contract'." }
     }
     $receiptBytes = [IO.File]::ReadAllBytes($Path)

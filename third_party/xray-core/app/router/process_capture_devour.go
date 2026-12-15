@@ -13,6 +13,22 @@ func registerDevourProcessCapture(matcher *ProcessNameMatcher) {
 	net.RegisterProcessRoutingCapture(makeDevourProcessCapture(matcher, net.CaptureProcessIdentity, canonicalProcessPath))
 }
 
+// Condition construction does not affect a running TUN. Publish its capture
+// matcher only after the router has accepted the complete rule image.
+func registerManagedProcessCapture(rules []*Rule) {
+	for _, rule := range rules {
+		if conditions, ok := rule.Condition.(*ConditionChan); ok {
+			for _, condition := range *conditions {
+				if matcher, ok := condition.(*ProcessNameMatcher); ok &&
+					(len(matcher.AbsPaths) != 0 || matcher.MatchUnresolved || matcher.MatchUnlisted || matcher.RoutingSnapshot != "") {
+					registerDevourProcessCapture(matcher)
+					return
+				}
+			}
+		}
+	}
+}
+
 func makeDevourProcessCapture(matcher *ProcessNameMatcher, capture func(net.Destination) net.SourceProcessIdentity,
 	resolve func(string) (string, error)) func(net.Destination, net.Destination) net.ProcessRoutingWitness {
 	return func(source, destination net.Destination) net.ProcessRoutingWitness {
@@ -25,7 +41,7 @@ func makeDevourProcessCapture(matcher *ProcessNameMatcher, capture func(net.Dest
 		}
 		matched := matcher.MatchUnresolved
 		if !identity.Unresolved {
-			matched = matcher.matchKnownIdentity(identity.PID, identity.Name, identity.AbsolutePath)
+			matched = matcher.matchKnownIdentity(identity.PID, identity.Name, identity.AbsolutePath) != matcher.MatchUnlisted
 		}
 		if matcher.RoutingSnapshot != "" && matchDevourRoutingSnapshot(matcher.RoutingSnapshot, []net.IP{destination.Address.IP()}) {
 			matched = true

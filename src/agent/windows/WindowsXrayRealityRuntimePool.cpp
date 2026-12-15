@@ -61,6 +61,68 @@ std::size_t WindowsXrayRealityRuntimePool::capacity() const noexcept
 
 bool WindowsXrayRealityRuntimePool::supportsStandby() const noexcept { return capacity() == 2U; }
 
+bool WindowsXrayRealityRuntimePool::liveApplicationPolicyAvailable() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        bool active = false;
+        for (const auto& [handle, instance] : instances_) {
+            (void)handle;
+            if ((instance.role != Role::Active && instance.role != Role::Standby) || !bound(instance) ||
+                !children_[instance.slot]->liveApplicationPolicyAvailable()) return false;
+            active = active || instance.role == Role::Active;
+        }
+        return active;
+    } catch (...) { return false; }
+}
+
+LocalAgentError WindowsXrayRealityRuntimePool::applyApplicationPolicy(const SplitTunnelPolicy& policy,
+    const LiveApplicationPolicyTransition& transition) noexcept
+{
+    using Error = LocalAgentError;
+    using Update = WindowsXrayRoutingUpdate;
+    try {
+        std::scoped_lock lock(mutex_);
+        WindowsXrayRealityRuntime* active = nullptr;
+        WindowsXrayRealityRuntime* reserve = nullptr;
+        for (const auto& [handle, instance] : instances_) {
+            (void)handle;
+            if (!bound(instance)) return Error::RoutingRulesApplyFailed;
+            auto* child = children_[instance.slot].get();
+            if (instance.role == Role::Active) active = child;
+            else if (instance.role == Role::Standby) reserve = child;
+            else return Error::RoutingRulesApplyFailed;
+        }
+        if (!transition || !active || !active->liveApplicationPolicyAvailable() ||
+            (reserve && !reserve->liveApplicationPolicyAvailable())) return Error::CapabilityUnavailable;
+        const std::function<bool()> publish = [&] {
+            return (!reserve || reserve->publishApplicationPolicy()) && active->publishApplicationPolicy();
+        };
+        const std::function<bool()> hold = [&] {
+            const auto activeHeld = active->holdApplicationPolicy();
+            return (!reserve || reserve->holdApplicationPolicy()) && activeHeld;
+        };
+        const std::function<bool()> rollback = [&] {
+            const auto activeRestored = active->rollbackApplicationPolicy();
+            return (!reserve || reserve->rollbackApplicationPolicy()) && activeRestored;
+        };
+        if ((reserve && reserve->prepareApplicationPolicy(policy) != Update::Applied) ||
+            active->prepareApplicationPolicy(policy) != Update::Applied)
+            return rollback() ? Error::RoutingRulesApplyFailed : Error::RoutingRulesRollbackFailed;
+
+        Error result;
+        try { result = transition(publish, hold, rollback); }
+        catch (...) { result = Error::RoutingRulesRollbackFailed; }
+        if (result == Error::None) {
+            active->acceptApplicationPolicy();
+            if (reserve) reserve->acceptApplicationPolicy();
+            return result;
+        }
+        if (result == Error::RoutingRulesRollbackFailed) return result;
+        return rollback() ? result : Error::RoutingRulesRollbackFailed;
+    } catch (...) { return Error::RoutingRulesApplyFailed; }
+}
+
 VpnAdapterResult WindowsXrayRealityRuntimePool::applyRoutingRules(const SplitTunnelPolicy& policy,
     const std::function<bool()>& publish) noexcept
 {

@@ -31,12 +31,25 @@ TestCase {
         property string journalState: "off"
         property string journalError: ""
         property var journal: []
+        property var activeRuleNames: []
         property string lastAction: ""
         property string lastImport: ""
+        property string lastName: ""
         function setJournalActive(active) {}
         function setJournalEnabled(value) { journalEnabled = value; journalState = value ? "recording" : "off" }
         function clearJournal() { lastAction = "clear"; journal = [] }
-        function addRuleForTarget(target, action) { lastAction = "target:" + target + ":" + action; return "" }
+        // A new folder goes first, like the controller places it.
+        function addTargetsToFolder(targets, folder, name, action) {
+            lastAction = "folder:" + targets.join(",") + ":" + folder + ":" + name + ":" + action
+            if (folder >= 0) return {error: "", added: targets.length, moved: 0, folder: folder}
+            const next = rules.slice()
+            next.unshift({action: action, name: name, text: targets.join(", "), matchers: targets.slice(),
+                          count: targets.length, kinds: ["address"], network: "any", enabled: true})
+            rules = next
+            return {error: "", added: targets.length, moved: 0, folder: 0}
+        }
+        function renameRule(index, name) { lastAction = "rename:" + index + ":" + name; return "" }
+        function removeMatcher(index, matcher) { lastAction = "removeMatcher:" + index + ":" + matcher; return "" }
         function setEnabled(value) { enabled = value; return "" }
         function applyPreset(id) { preset = id; return "" }
         function moveRule(from, to) { lastAction = "move:" + from + ":" + to; return "" }
@@ -46,9 +59,10 @@ TestCase {
             lastAction = "update:" + index + ":" + action + ":" + text + ":" + network
             return ""
         }
-        function addRule(action, text, network) {
+        function addRule(action, text, network, name) {
             if (text.indexOf("bad") >= 0) return "invalid:bad"
             lastAction = "add:" + action + ":" + text + ":" + network
+            lastName = name === undefined ? "<none>" : name
             return ""
         }
         function setRuleEnabled(index, value) {
@@ -960,12 +974,13 @@ TestCase {
             verify(findChild(menu, "trafficJournalMenuScope").text.indexOf("any port, every app") >= 0)
             mouseClick(findChild(menu, "trafficJournalAction_block"))
             tryVerify(() => !menu.visible)
-            compare(fakeRules.lastAction, "target:172.30.159.255:137:block")
+            // A quick action collects its rows in the folder of that action.
+            compare(fakeRules.lastAction, "folder:172.30.159.255:137:-1:From the journal: blocked:block")
             compare(journalPage.actionError, "added")
             const notice = findChild(journalPage, "trafficJournalActionNotice")
             verify(notice.visible)
             if (Qt.platform.os === "windows")
-                compare(notice.text, "Rule added at the top. It takes effect immediately.")
+                compare(notice.text, "Added to “From the journal: blocked”. It takes effect immediately.")
             else
                 verify(notice.text.indexOf("Hysteria 2 is unsupported") >= 0, notice.text)
 
@@ -985,6 +1000,246 @@ TestCase {
             setJournal(false, "off", "")
             journalPage.visible = false
         }
+    }
+
+    function folderRows() {
+        return [
+            {sequence: 3, time: "10:00:03", network: "TCP", destination: "192.0.2.7:443", domain: "",
+             target: "192.0.2.7:443", rule: "u1", outbound: "direct", app: "game.exe", engine: "xray"},
+            {sequence: 2, time: "10:00:02", network: "UDP", destination: "192.0.2.8:3478", domain: "",
+             target: "192.0.2.8:3478", rule: "final", outbound: "proxy", app: "game.exe", engine: "xray"},
+            {sequence: 1, time: "10:00:01", network: "TCP", destination: "192.0.2.7:80", domain: "",
+             target: "192.0.2.7:80", rule: "final", outbound: "proxy", app: "game.exe", engine: "xray"}
+        ]
+    }
+
+    function test_journalSelectedRowsGoToANewFolder() {
+        const dialog = findChild(journalPage, "trafficJournalFolderDialog")
+        try {
+            journalPage.visible = true
+            journalPage.groupRepeats = false
+            setJournal(true, "recording", "")
+            fakeRules.journal = folderRows()
+            tryVerify(() => findChild(journalPage, "trafficJournalRow2") !== null)
+            const select = findChild(journalPage, "pageActionButton")
+            verify(select.visible)
+            mouseClick(select)
+            tryVerify(() => journalPage.selecting && journalPage.viewPaused)
+            verify(findChild(journalPage, "trafficJournalSelectionBar").visible)
+            verify(!findChild(journalPage, "trafficJournalPause").visible)
+            const add = findChild(journalPage, "trafficJournalAddSelected")
+            verify(!add.enabled)
+
+            // One address on two ports is one entry: both rows are marked.
+            mouseClick(findChild(journalPage, "trafficJournalRow0"), 60, 10)
+            tryCompare(journalPage, "selectedCount", 1)
+            verify(findChild(journalPage, "trafficJournalRow2").selected)
+            verify(findChild(findChild(journalPage, "trafficJournalRow2"), "trafficJournalRowCheck").visible)
+            mouseClick(findChild(journalPage, "trafficJournalRow1"), 60, 10)
+            tryCompare(journalPage, "selectedCount", 2)
+            compare(add.text, "Add to folder (2)")
+
+            mouseClick(add)
+            tryVerify(() => dialog.opened)
+            const save = findChild(dialog, "trafficJournalFolderSave")
+            verify(!save.enabled, "a new folder needs a name")
+            findChild(dialog, "trafficJournalFolderName").text = "Games"
+            findChild(dialog, "trafficJournalFolderAction").currentIndex = 1
+            verify(save.enabled)
+            mouseClick(save)
+            tryVerify(() => !dialog.visible)
+            compare(fakeRules.lastAction, "folder:192.0.2.7,192.0.2.8:-1:Games:direct")
+            verify(!journalPage.selecting && !journalPage.viewPaused)
+            compare(findChild(journalPage, "trafficJournalActionNotice").visible, true)
+            verify(findChild(journalPage, "trafficJournalActionNotice").text.indexOf("“Games”") >= 0)
+        } finally {
+            dialog.close()
+            journalPage.stopSelecting()
+            journalPage.groupRepeats = true
+            journalPage.actionError = ""
+            fakeRules.lastAction = ""
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_journalRowJoinsAnExistingRuleAndNamesIt() {
+        const menu = findChild(journalPage, "trafficJournalRowMenu")
+        const dialog = findChild(journalPage, "trafficJournalFolderDialog")
+        try {
+            journalPage.visible = true
+            journalPage.groupRepeats = false
+            fakeRules.rules = [{action: "direct", name: "Games", text: "192.0.2.9", matchers: ["192.0.2.9"], count: 1,
+                                kinds: ["address"], network: "any", enabled: true}].concat(defaultRules())
+            fakeRules.activeRuleNames = ["Games", "", ""]
+            setJournal(true, "recording", "")
+            fakeRules.journal = folderRows()
+            tryVerify(() => findChild(journalPage, "trafficJournalRow0") !== null)
+            const first = findChild(journalPage, "trafficJournalRow0")
+            // The journal names the rule that decided.
+            verify(journalPage.detailLine(first.modelData).indexOf("rule “Games”") >= 0, journalPage.detailLine(first.modelData))
+
+            mouseClick(first, 60, 10, Qt.RightButton)
+            tryVerify(() => menu.opened)
+            mouseClick(findChild(menu, "trafficJournalAction_folder"))
+            tryVerify(() => dialog.opened)
+            // The rows are view delegates: search the dialog's visual tree, and
+            // take a row only once the opening view has stopped rebuilding them.
+            let games = null
+            tryVerify(() => {
+                const found = findChild(dialog.contentItem, "trafficJournalFolder0")
+                wait(50)
+                games = found !== null && found === findChild(dialog.contentItem, "trafficJournalFolder0")
+                    && found.width > 0 ? found : null
+                return games !== null
+            })
+            verify(games.text.indexOf("Games") >= 0, games.text)
+            mouseClick(games)
+            compare(dialog.choice, 0)
+            mouseClick(findChild(dialog, "trafficJournalFolderSave"))
+            tryVerify(() => !dialog.visible)
+            compare(fakeRules.lastAction, "folder:192.0.2.7:0::proxy")
+        } finally {
+            menu.close()
+            dialog.close()
+            fakeRules.activeRuleNames = []
+            journalPage.groupRepeats = true
+            journalPage.actionError = ""
+            fakeRules.lastAction = ""
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+        }
+    }
+
+    function test_namedRuleShowsItsNameAndOpensItsEntries() {
+        fakeRules.rules = [{action: "direct", name: "Games", text: "games.example, 192.0.2.1, 192.0.2.2",
+                            matchers: ["domain:games.example", "192.0.2.1", "192.0.2.2"], count: 3,
+                            kinds: ["site", "address"], network: "any", enabled: true}].concat(defaultRules())
+        tryVerify(() => findChild(page, "routingRuleRow2") !== null)
+        compare(part(0, "routingRuleName").text, "Games")
+        verify(part(0, "routingRuleName").visible)
+        verify(!part(1, "routingRuleName").visible)
+        const entries = part(0, "routingRuleEntries")
+        verify(entries.visible)
+        compare(entries.text, "Entries: 3")
+        verify(!part(1, "routingRuleEntries").visible, "a single entry needs no list")
+        mouseClick(entries)
+        tryVerify(() => part(0, "routingRuleEntryList").visible)
+        verify(!part(0, "routingRuleText").visible)
+        // Each entry gets its own line once the list is laid out.
+        tryVerify(() => part(0, "routingRuleEntry2").y > part(0, "routingRuleEntry1").y + 10)
+        const second = part(0, "routingRuleEntry1")
+        mouseClick(findChild(second, "routingRuleEntryRemove"))
+        compare(fakeRules.lastAction, "removeMatcher:0:192.0.2.1")
+        // The search finds a rule by its name.
+        page.search = "gam"
+        tryVerify(() => page.shownRules.length === 1)
+        page.search = ""
+        // The search rebuilt the rows: find the button again.
+        tryVerify(() => findChild(page, "routingRuleRow2") !== null)
+        mouseClick(part(0, "routingRuleEntries"))
+        tryVerify(() => !part(0, "routingRuleEntryList").visible)
+
+        const menu = popup("routingRuleMenu")
+        mouseClick(row(0), row(0).width / 2, row(0).height / 2, Qt.RightButton)
+        tryVerify(() => menu.opened)
+        verify(findChild(menu, "routingRuleMenuTitle").text.indexOf("Games") >= 0)
+        mouseClick(findChild(menu, "routingRuleMenuRename"))
+        const rename = popup("routingRuleRenameDialog")
+        tryVerify(() => rename.opened)
+        const field = findChild(rename, "routingRuleRenameField")
+        compare(field.text, "Games")
+        field.text = "Play"
+        mouseClick(findChild(rename, "routingRuleRenameSave"))
+        tryVerify(() => !rename.visible)
+        compare(fakeRules.lastAction, "rename:0:Play")
+    }
+
+    // Rule folders and journal selection at the owner's window and phone widths.
+    function test_optionalFolderScreenshots() {
+        // Other QML runners load this file without the language driver.
+        if (typeof languageTestDriver === "undefined" || !languageTestDriver.screenshotsEnabled())
+            skip("Set DEVOUR_LANGUAGE_SCREENSHOT_DIR for isolated UI previews")
+        const games = []
+        for (let index = 1; index <= 40; ++index) games.push("203.0.113." + index)
+        const dialog = findChild(journalPage, "trafficJournalFolderDialog")
+        try {
+            languageTestDriver.preferences.language = "ru"
+            fakeRules.rules = [
+                {action: "direct", name: "Игры", text: games.join(", "), matchers: games, count: games.length,
+                 kinds: ["address"], network: "any", enabled: true},
+                {action: "proxy", name: "Из журнала: через VPN", text: "domain:video.example, domain:cdn.example, 104.18.32.47",
+                 matchers: ["domain:video.example", "domain:cdn.example", "104.18.32.47"], count: 3,
+                 kinds: ["site", "address"], network: "any", enabled: true},
+                {action: "block", name: "", text: "ads.example.com", matchers: ["ads.example.com"], count: 1,
+                 kinds: ["site"], network: "any", enabled: true}
+            ]
+            for (const size of [[440, 800], [360, 800]]) {
+                testCase.width = size[0]
+                testCase.height = size[1]
+                page.openRules = ({})
+                const rulesView = findChild(page, "routingRulesList")
+                rulesView.positionViewAtIndex(0, ListView.Beginning)
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "rules-folders-ru-" + size[0] + ".png"))
+                mouseClick(part(0, "routingRuleEntries"))
+                tryVerify(() => part(0, "routingRuleEntryList").visible)
+                rulesView.positionViewAtIndex(0, ListView.Beginning)
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "rules-folder-open-ru-" + size[0] + ".png"))
+            }
+
+            page.visible = false
+            journalPage.visible = true
+            journalPage.groupRepeats = false
+            fakeRules.activeRuleNames = ["Игры", "Из журнала: через VPN", ""]
+            setJournal(true, "recording", "")
+            fakeRules.journal = folderRows()
+            for (const size of [[440, 800], [360, 800]]) {
+                testCase.width = size[0]
+                testCase.height = size[1]
+                tryVerify(() => findChild(journalPage, "trafficJournalRow2") !== null)
+                journalPage.startSelecting(null)
+                mouseClick(findChild(journalPage, "trafficJournalRow0"), 60, 10)
+                mouseClick(findChild(journalPage, "trafficJournalRow1"), 60, 10)
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "journal-select-ru-" + size[0] + ".png"))
+                mouseClick(findChild(journalPage, "trafficJournalAddSelected"))
+                tryVerify(() => dialog.opened)
+                findChild(dialog, "trafficJournalFolderName").text = "Игры"
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "journal-folder-dialog-ru-" + size[0] + ".png"))
+                dialog.close()
+                tryVerify(() => !dialog.visible)
+                journalPage.stopSelecting()
+            }
+        } finally {
+            dialog.close()
+            journalPage.stopSelecting()
+            journalPage.groupRepeats = true
+            fakeRules.activeRuleNames = []
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+            page.visible = true
+            testCase.width = 636
+            testCase.height = 900
+            languageTestDriver.resetFixture()
+        }
+    }
+
+    function test_newRuleDialogPassesTheName() {
+        mouseClick(findChild(page, "routingRuleAdd"))
+        const dialog = popup("routingRuleDialog")
+        tryVerify(() => dialog.opened)
+        findChild(dialog, "routingRuleNameInput").text = "Work"
+        findChild(dialog, "routingRuleMatchers").text = "work.example"
+        mouseClick(findChild(dialog, "routingRuleSave"))
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "add:proxy:work.example:any")
+        compare(fakeRules.lastName, "Work")
     }
 
     function test_journalPauseKeepsRecordingAndFiltersPendingConnections() {

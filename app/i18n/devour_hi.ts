@@ -6444,6 +6444,10 @@
             <source>Executable unavailable. This application is skipped.</source>
             <translation>निष्पादन योग्य फ़ाइल उपलब्ध नहीं है। यह ऐप छोड़ दिया गया है।</translation>
         </message>
+        <message>
+            <source>Changes to the application list apply immediately.</source>
+            <translation>ऐप सूची में बदलाव तुरंत लागू होते हैं।</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -8172,6 +8176,62 @@
             <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
             <translation>TCP/UDP का चुनाव केवल IP ब्लॉक को सीमित करता है। DNS नाम ब्लॉक TCP और UDP दोनों पर लागू होते हैं।</translation>
         </message>
+        <message>
+            <source>For example, Games</source>
+            <translation>उदाहरण के लिए, गेम्स</translation>
+        </message>
+        <message>
+            <source>Rule name</source>
+            <translation>नियम का नाम</translation>
+        </message>
+        <message>
+            <source>The name is too long: use up to 64 characters.</source>
+            <translation>नाम बहुत लंबा है: अधिकतम 64 अक्षर रखें।</translation>
+        </message>
+        <message>
+            <source>Entries: %1</source>
+            <translation>प्रविष्टियाँ: %1</translation>
+        </message>
+        <message>
+            <source>Hide the entries of this rule</source>
+            <translation>इस नियम की प्रविष्टियाँ छिपाएँ</translation>
+        </message>
+        <message>
+            <source>Show the entries of this rule: %1</source>
+            <translation>इस नियम की प्रविष्टियाँ दिखाएँ: %1</translation>
+        </message>
+        <message>
+            <source>Remove %1 from the rule</source>
+            <translation>%1 को नियम से हटाएँ</translation>
+        </message>
+        <message>
+            <source>Remove from the rule</source>
+            <translation>नियम से हटाएँ</translation>
+        </message>
+        <message>
+            <source>Show more: %1 left</source>
+            <translation>और दिखाएँ: %1 बाकी</translation>
+        </message>
+        <message>
+            <source>Rename</source>
+            <translation>नाम बदलें</translation>
+        </message>
+        <message>
+            <source>Name (optional)</source>
+            <translation>नाम (वैकल्पिक)</translation>
+        </message>
+        <message>
+            <source>Rename rule %1</source>
+            <translation>नियम %1 का नाम बदलें</translation>
+        </message>
+        <message>
+            <source>An empty name shows the rule by its entries.</source>
+            <translation>नाम न हो तो नियम अपनी प्रविष्टियों से दिखाया जाता है।</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>सहेजें</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -8346,6 +8406,110 @@
         <message>
             <source>View paused. Recording continues.</source>
             <translation>दृश्य रुका हुआ है। रिकॉर्डिंग जारी है।</translation>
+        </message>
+        <message>
+            <source>From the journal: direct</source>
+            <translation>जर्नल से: सीधे</translation>
+        </message>
+        <message>
+            <source>From the journal: blocked</source>
+            <translation>जर्नल से: ब्लॉक</translation>
+        </message>
+        <message>
+            <source>From the journal: via VPN</source>
+            <translation>जर्नल से: VPN से</translation>
+        </message>
+        <message>
+            <source>rule “%1”</source>
+            <translation>नियम “%1”</translation>
+        </message>
+        <message>
+            <source>Select rows to add them to a folder</source>
+            <translation>फ़ोल्डर में जोड़ने के लिए पंक्तियाँ चुनें</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It takes effect immediately.</source>
+            <translation>“%1” में जोड़ा गया। यह तुरंत लागू हो गया है।</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>“%1” में जोड़ा गया। दोबारा कनेक्ट करने पर यह VLESS, VMess, Trojan और Shadowsocks पर लागू होगा। Hysteria 2 समर्थित नहीं है।</translation>
+        </message>
+        <message>
+            <source>Already in “%1”.</source>
+            <translation>पहले से “%1” में है।</translation>
+        </message>
+        <message>
+            <source>Too many rules or entries. Remove some first.</source>
+            <translation>बहुत अधिक नियम या प्रविष्टियाँ। पहले कुछ हटाएँ।</translation>
+        </message>
+        <message>
+            <source>Turn off the other split tunneling mode first.</source>
+            <translation>पहले स्प्लिट टनलिंग का दूसरा मोड बंद करें।</translation>
+        </message>
+        <message>
+            <source>Add to folder (%1)</source>
+            <translation>फ़ोल्डर में जोड़ें (%1)</translation>
+        </message>
+        <message>
+            <source>Select all shown</source>
+            <translation>दिखाई गई सभी चुनें</translation>
+        </message>
+        <message>
+            <source>Done</source>
+            <translation>हो गया</translation>
+        </message>
+        <message>
+            <source>Add to folder…</source>
+            <translation>फ़ोल्डर में जोड़ें…</translation>
+        </message>
+        <message>
+            <source>Select several rows</source>
+            <translation>कई पंक्तियाँ चुनें</translation>
+        </message>
+        <message>
+            <source>Add to folder</source>
+            <translation>फ़ोल्डर में जोड़ें</translation>
+        </message>
+        <message>
+            <source>Sites and addresses: %1</source>
+            <translation>साइटें और पते: %1</translation>
+        </message>
+        <message>
+            <source>Each one is matched on any port, for every app. A site includes its subdomains.</source>
+            <translation>हर प्रविष्टि किसी भी पोर्ट और हर ऐप पर लागू होती है। साइट में उसके सबडोमेन शामिल हैं।</translation>
+        </message>
+        <message>
+            <source>New folder</source>
+            <translation>नया फ़ोल्डर</translation>
+        </message>
+        <message>
+            <source>Folder name, for example Games</source>
+            <translation>फ़ोल्डर का नाम, जैसे गेम्स</translation>
+        </message>
+        <message>
+            <source>Folder name</source>
+            <translation>फ़ोल्डर का नाम</translation>
+        </message>
+        <message>
+            <source>What the folder does</source>
+            <translation>फ़ोल्डर क्या करता है</translation>
+        </message>
+        <message>
+            <source>Or add to an existing one:</source>
+            <translation>या किसी मौजूदा में जोड़ें:</translation>
+        </message>
+        <message>
+            <source>turned off</source>
+            <translation>बंद</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>रद्द करें</translation>
+        </message>
+        <message>
+            <source>Add</source>
+            <translation>जोड़ें</translation>
         </message>
     </context>
     <context>

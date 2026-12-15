@@ -59,7 +59,8 @@ using WindowsForeignVpnRouteChecker = std::function<WindowsForeignVpnRouteAssess
     const std::span<const std::uint64_t> excludedLuids = {})
 {
     using namespace foreignvpn;
-    if (excludedGuids.empty() || interfaces.size() > 1024U || routes.size() > 8192U) return {};
+    if (excludedGuids.empty() || interfaces.size() > 1024U ||
+        routes.size() > MaximumWindowsRouteTableEntries) return {};
     if (plan.activeInterfaceLuid != 0U) {
         if (ipInterfaces.empty() || std::ranges::find(excludedLuids, plan.activeInterfaceLuid) != excludedLuids.end())
             return {};
@@ -198,7 +199,8 @@ using WindowsForeignVpnRouteChecker = std::function<WindowsForeignVpnRouteAssess
         PMIB_IPINTERFACE_TABLE rawIp = nullptr;
         if (GetIpInterfaceTable(AF_UNSPEC, &rawIp) != NO_ERROR || !rawIp) return {};
         const std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(&FreeMibTable)> ip(rawIp, &FreeMibTable);
-        if (interfaces->NumEntries > 1024U || routes->NumEntries > 8192U || ip->NumEntries > 4096U) return {};
+        if (interfaces->NumEntries > 1024U || routes->NumEntries > MaximumWindowsRouteTableEntries ||
+            ip->NumEntries > 4096U) return {};
         std::vector<std::pair<std::uint64_t, WindowsRasConnectionKind>> ras;
         for (ULONG i = 0U; i < interfaces->NumEntries; ++i) if (interfaces->Table[i].Type == IF_TYPE_PPP)
             ras.emplace_back(interfaces->Table[i].InterfaceLuid.Value, windowsReadRasConnectionKind(interfaces->Table[i]));

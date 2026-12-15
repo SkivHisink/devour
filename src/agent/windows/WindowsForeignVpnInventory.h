@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -136,7 +137,8 @@ struct WindowsForeignVpnInventoryDetail {
         return std::nullopt;
     };
     if (excludedGuids.empty()) return fail(WindowsForeignVpnInventoryError::OwnedIdentityUnavailable, 1U);
-    if (interfaces.size() > 1024U || routes.size() > 8192U) return fail(WindowsForeignVpnInventoryError::Unavailable, 2U);
+    if (interfaces.size() > 1024U || routes.size() > MaximumWindowsRouteTableEntries)
+        return fail(WindowsForeignVpnInventoryError::Unavailable, 2U);
     const auto routeAssessment = assessWindowsForeignVpnRoutes(interfaces, routes, ipInterfaces, excludedGuids, routePlan, rasKinds, excludedLuids);
     if (routeAssessment.status == WindowsForeignVpnRouteStatus::ForeignFullTunnel) {
         const auto row = std::ranges::find(interfaces, routeAssessment.interfaceLuid,
@@ -148,6 +150,10 @@ struct WindowsForeignVpnInventoryDetail {
         return fail(WindowsForeignVpnInventoryError::Unavailable, 4U);
     WindowsForeignVpnInventory result;
     result.ownedTunnelLuids.assign(excludedLuids.begin(), excludedLuids.end());
+    std::map<std::uint64_t, std::vector<const MIB_IPFORWARD_ROW2*>> routesByInterface;
+    for (const auto& route : routes)
+        if (route.ValidLifetime && (!route.Loopback || policy == WindowsForeignVpnInventoryPolicy::ApplicationLanOnly))
+            routesByInterface[route.InterfaceLuid.Value].push_back(&route);
     for (const auto& row : interfaces) {
         if (!row.InterfaceLuid.Value || row.OperStatus != IfOperStatusUp ||
             row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
@@ -177,10 +183,10 @@ struct WindowsForeignVpnInventoryDetail {
         const bool foreign = classification == foreignvpn::InterfaceClassification::ForeignVpn;
         WindowsForeignSplitVpn vpn{.interfaceLuid = row.InterfaceLuid.Value,
             .kernelWireGuard = wireGuard, .openVpn = openVpn, .interfaceIndex = row.InterfaceIndex};
-        for (const auto& route : routes) {
-            if (route.InterfaceLuid.Value != row.InterfaceLuid.Value ||
-                (route.Loopback && policy != WindowsForeignVpnInventoryPolicy::ApplicationLanOnly) ||
-                !route.ValidLifetime) continue;
+        const auto candidates = routesByInterface.find(row.InterfaceLuid.Value);
+        if (candidates == routesByInterface.end()) continue;
+        for (const auto* candidate : candidates->second) {
+            const auto& route = *candidate;
             WireGuardIpPrefix prefix;
             const auto family = route.DestinationPrefix.Prefix.si_family;
             if (family == AF_INET) {
@@ -377,7 +383,8 @@ struct WindowsForeignVpnInventoryDetail {
             return std::nullopt;
         }
         const std::unique_ptr<MIB_IPINTERFACE_TABLE, decltype(&FreeMibTable)> ip(rawIp, &FreeMibTable);
-        if (interfaces->NumEntries > 1024U || routes->NumEntries > 8192U || ip->NumEntries > 4096U) {
+        if (interfaces->NumEntries > 1024U || routes->NumEntries > MaximumWindowsRouteTableEntries ||
+            ip->NumEntries > 4096U) {
             if (detail) detail->substep = 2U;
             return std::nullopt;
         }

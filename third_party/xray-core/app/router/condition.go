@@ -346,6 +346,7 @@ type ProcessNameMatcher struct {
 	// MatchUnresolved conservatively keeps unidentified local TUN traffic on
 	// the proxy when an inverse application policy has a direct fallback.
 	MatchUnresolved bool
+	MatchUnlisted   bool
 	RoutingSnapshot string
 	findProcess     func(net.Destination) (int, string, string, error)
 	resolvePath     func(string) (string, error)
@@ -357,6 +358,7 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 	absPaths := []string{}
 	matchXraySelf := false
 	matchUnresolved := false
+	matchUnlisted := false
 	routingSnapshot := ""
 	for _, name := range names {
 		if strings.HasPrefix(name, "devour-policy/") {
@@ -365,6 +367,10 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		}
 		if name == "unresolved/" {
 			matchUnresolved = true
+			continue
+		}
+		if name == "devour-unlisted/" {
+			matchUnlisted = true
 			continue
 		}
 		if name == "self/" {
@@ -400,10 +406,8 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 		Folders:         folders,
 		MatchXraySelf:   matchXraySelf,
 		MatchUnresolved: matchUnresolved,
+		MatchUnlisted:   matchUnlisted,
 		RoutingSnapshot: routingSnapshot,
-	}
-	if len(absPaths) > 0 || matchUnresolved || routingSnapshot != "" {
-		registerDevourProcessCapture(matcher)
 	}
 	return matcher
 }
@@ -422,7 +426,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 			if identity.Unresolved {
 				return m.MatchUnresolved
 			}
-			return m.matchKnownIdentity(identity.PID, identity.Name, identity.AbsolutePath)
+			return m.matchKnownIdentity(identity.PID, identity.Name, identity.AbsolutePath) != m.MatchUnlisted
 		}
 	}
 	if len(ctx.GetSourceIPs()) == 0 {
@@ -458,13 +462,13 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 func (m *ProcessNameMatcher) matchIdentity(pid int, name, absPath string) bool {
 	if m.MatchXraySelf {
 		if pid == os.Getpid() {
-			return true
+			return !m.MatchUnlisted
 		}
 	}
 	if slices.Contains(m.ProcessNames, name) {
-		return true
+		return !m.MatchUnlisted
 	}
-	if len(m.AbsPaths) > 0 {
+	if len(m.AbsPaths) > 0 || m.MatchUnlisted {
 		resolve := m.resolvePath
 		if resolve == nil {
 			resolve = canonicalProcessPath
@@ -481,7 +485,7 @@ func (m *ProcessNameMatcher) matchIdentity(pid int, name, absPath string) bool {
 		}
 		absPath = actual
 	}
-	return m.matchKnownIdentity(pid, name, absPath)
+	return m.matchKnownIdentity(pid, name, absPath) != m.MatchUnlisted
 }
 
 func (m *ProcessNameMatcher) matchKnownIdentity(pid int, name, absPath string) bool {

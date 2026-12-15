@@ -22,6 +22,7 @@
 #include "agent/windows/WindowsRuntimeRecoveryInspection.h"
 #include "agent/windows/WindowsUserspaceReserveProbe.h"
 #include "agent/windows/WindowsNamedPipeAgent.h"
+#include "agent/windows/WindowsNamedPipeBudget.h"
 #include "agent/windows/WindowsClientUsersPolicy.h"
 #include "agent/windows/WindowsAgentBootstrap.h"
 #include "agent/windows/WindowsClientRuntimeTrust.h"
@@ -2028,6 +2029,8 @@ void serviceWorker()
         auto routingRulesDns = std::make_shared<std::atomic<bool>>(false);
         auto rulesProgramNeedsDns = std::make_shared<std::atomic<bool>>(false);
         auto liveRoutingRules = std::make_shared<devour::agent::WindowsInversePolicyService::LiveRoutingRulesApply>();
+        auto liveApplicationPolicy =
+            std::make_shared<devour::agent::WindowsInversePolicyService::LiveApplicationPolicyApply>();
         auto inverseDns = std::make_shared<devour::agent::WindowsInverseDnsService>(
             [inverseSlot](const std::vector<devour::agent::WireGuardIpPrefix>& prefixes) {
                 const auto service = inverseSlot->lock(); return service && service->learn(prefixes);
@@ -2125,7 +2128,8 @@ void serviceWorker()
 #endif
         };
         configuration->server.inverseSplitTunnelReady = [inverseService] { return inverseService->ready(); };
-        configuration->server.applyInverseSplitPolicy = [inverseService, inverseDns, inverseDnsSuppressed, leakGuard, liveRoutingRules](
+        configuration->server.applyInverseSplitPolicy = [inverseService, inverseDns, inverseDnsSuppressed, leakGuard,
+            liveRoutingRules, liveApplicationPolicy](
             const devour::agent::AuthenticatedDiagnosticActor& actor,
             const devour::agent::SplitTunnelPolicy& policy, const bool explicitPolicyUpdate) {
             if (!explicitPolicyUpdate) {
@@ -2137,7 +2141,7 @@ void serviceWorker()
                     return devour::agent::LocalAgentError::Unavailable;
                 }
             }
-            return inverseService->apply(actor, policy, explicitPolicyUpdate, *liveRoutingRules);
+            return inverseService->apply(actor, policy, explicitPolicyUpdate, *liveRoutingRules, *liveApplicationPolicy);
         };
         const auto compileNativeRules = [trust = configuration->server.runtimeTrust, xray = configuration->xrayReality](
             const devour::agent::SplitTunnelPolicy& policy) -> std::shared_ptr<const devour::agent::WindowsWireGuardRoutingRules> {
@@ -3046,6 +3050,49 @@ void serviceWorker()
                 serviceExitCode = ERROR_INVALID_DATA; return;
             }
             configuration->server.enableLiveRoutingRules = true;
+            configuration->server.enableLiveApplicationPolicy = configuration->xrayReality.has_value();
+            configuration->server.liveApplicationPolicyReady = [capture = userspaceRuntimes->xray, inverseService, leakGuard] {
+                return inverseService->ready() && !leakGuard->routingRulesPublicationStopped() &&
+                    capture->liveApplicationPolicyAvailable();
+            };
+            *liveApplicationPolicy = [owner = std::weak_ptr(session), leakGuard, capture = userspaceRuntimes->xray](
+                const auto& previous, const auto& next, const auto& commit, const auto& rollbackAuthority) {
+                using namespace devour::agent;
+                using Error = LocalAgentError;
+                if (leakGuard->routingRulesPublicationStopped()) return std::optional{Error::Rejected};
+                const auto ownedSession = owner.lock();
+                if (!ownedSession) return std::optional{Error::CapabilityUnavailable};
+                return ownedSession->withLiveRoutingRulesRoles([&](const WindowsLiveRoutingRulesRoles& roles) {
+                    if (!roles.captureActive || roles.nativeActive || roles.nativeReserve)
+                        return Error::CapabilityUnavailable;
+                    return capture->applyApplicationPolicy(next, [&](const auto& publish, const auto& hold,
+                        const auto& rollbackCapture) {
+                        return leakGuard->withLiveApplicationProtection(previous, next,
+                            [&](const auto& installFinal, const auto& restoreUnion) {
+                                if (leakGuard->routingRulesPublicationStopped() || !commit()) {
+                                    const bool authorityRestored = rollbackAuthority();
+                                    const bool captureRestored = rollbackCapture();
+                                    return authorityRestored && captureRestored ? Error::RoutingRulesApplyFailed
+                                                                               : Error::RoutingRulesRollbackFailed;
+                                }
+                                const auto hasBudget = [] {
+                                    return localAgentResponseWait(std::chrono::milliseconds{1}).count() != 0;
+                                };
+                                if (hasBudget() && installFinal() && hasBudget() && publish() && hasBudget() &&
+                                    !leakGuard->routingRulesPublicationStopped())
+                                    return Error::None;
+
+                                const bool wfpHeld = restoreUnion();
+                                const bool captureHeld = hold();
+                                const bool terminal = leakGuard->routingRulesPublicationStopped();
+                                const bool authorityRestored = (terminal || (wfpHeld && captureHeld)) && rollbackAuthority();
+                                const bool captureRestored = authorityRestored && rollbackCapture();
+                                return authorityRestored && captureRestored ? Error::RoutingRulesApplyFailed
+                                                                           : Error::RoutingRulesRollbackFailed;
+                            });
+                    });
+                });
+            };
             *liveRoutingRules = [owner = std::weak_ptr(session), networkPolicy, leakGuard, nativeDns, routingRulesDns, rulesProgramNeedsDns,
                 capture = userspaceRuntimes->xray, compileNativeRules, setRoutingRulesDns](
                     const auto& previous, const auto& next, const auto& commit) {

@@ -138,7 +138,7 @@ read_required("scripts/build-windows-engines-from-source.ps1" build_source)
 require_contains("${build_source}" "Xray vendored source build"
     RXRY0005
     third_party/xray-core
-    da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d
+    439d110a307f478de46ccbcab320324c0d23ba3178eab22084eff34c745baf2b
     "'google.golang.org/grpc' = 'v1.83.2'"
     "-gcflags=all=-l=4"
     "core.build=$commitShort"
@@ -153,7 +153,10 @@ read_required("third_party/xray-core/main/confloader/external/external.go" xray_
 require_contains("${xray_run_source}" "Xray managed lifetime"
     managed-stop-stdin managed-stdin: io.ReadFull managedStopped "server.Close()")
 require_contains("${xray_loader_source}" "Xray managed config framing"
-    readManagedStdinConfiguration binary.LittleEndian.Uint32 "1024*1024" io.ReadFull)
+    readManagedStdinConfiguration binary.LittleEndian.Uint32 confloader.MaximumManagedConfigurationBytes io.ReadFull)
+read_required("third_party/xray-core/main/managed_routing.go" xray_managed_routing_source)
+require_contains("${xray_managed_routing_source}" "Shared Xray managed routing frame byte bound"
+    confloader.MaximumManagedConfigurationBytes)
 string(REGEX REPLACE "-LegacyNames @[(][^)]*[)]" "" build_source_without_legacy "${build_source}")
 foreach(forbidden IN ITEMS "Xray-windows-64.zip" "Invoke-WebRequest" "docker")
     string(FIND "${build_source_without_legacy}" "${forbidden}" forbidden_position)

@@ -317,7 +317,7 @@ Per-command deadlines come from `localAgentCommandHorizon` (`src/agent/windows/W
 
 **Network policy**
 - `WindowsWireGuardNetworkPolicy`: `prepare`, `commit`, `rollback`, `release`, plus standby variants.
-- `applyRoutingRulesLocked` applies routing rules. Hosts learned from DNS are capped by `MaximumWindowsRoutingRuleHosts = 128`.
+- `applyRoutingRulesLocked` applies static routing rules and steers DNS answers. The separate `MaximumWindowsRoutingRuleHosts` limit caps DNS-learned hosts at 512.
 
 **Routing rules and DNS**
 - `WindowsWireGuardRoutingRules::compile`.

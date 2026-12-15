@@ -500,15 +500,37 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		return
 	}
 
-	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.RecordRoutingDecision != nil && d.router != nil {
-		inbound.RecordRoutingDecision(handler.Tag(), makeDevourRouteRecheck(routingLink, func(frozen routing.Context) (string, bool) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound != nil && d.router != nil &&
+		(inbound.RecordRoutingDecision != nil || inbound.CloseManagedTunFlow != nil) {
+		recheck := makeDevourRouteRecheck(routingLink, func(frozen routing.Context) (string, bool) {
 			route, err := d.router.PickRoute(frozen)
 			if err != nil {
 				return "", false
 			}
 			tag := route.GetOutboundTag()
 			return tag, d.ohm.GetHandler(tag) != nil
-		}))
+		})
+		if inbound.RecordRoutingDecision != nil {
+			inbound.RecordRoutingDecision(handler.Tag(), recheck)
+		}
+		if managed, ok := d.router.(interface {
+			ManagedApplicationPolicyEnabled() bool
+			RegisterManagedApplicationFlow(string, func() (string, bool), func(time.Time) bool) (func(), bool)
+		}); ok && inbound.CloseManagedTunFlow != nil && managed.ManagedApplicationPolicyEnabled() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			flow := session.NewManagedRouteFlow(cancel, inbound.CloseManagedTunFlow)
+			release, admitted := managed.RegisterManagedApplicationFlow(handler.Tag(), recheck, flow.Revoke)
+			if !admitted {
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			defer release()
+			inbound.ManagedRouteFlow = flow
+		}
 	}
 	ob.Tag = handler.Tag()
 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
@@ -540,6 +562,8 @@ func makeDevourRouteRecheck(ctx routing.Context, pick func(routing.Context) (str
 	if original.Inbound != nil {
 		inbound := *original.Inbound
 		inbound.RecordRoutingDecision = nil
+		inbound.CloseManagedTunFlow = nil
+		inbound.ManagedRouteFlow = nil
 		if inbound.SourceProcess != nil {
 			owner := *inbound.SourceProcess
 			inbound.SourceProcess = &owner

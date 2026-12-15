@@ -15,7 +15,8 @@
 
 namespace devour::agent {
 
-inline constexpr std::size_t MaximumWindowsInversePolicyBytes = 1048576U;
+// Compact JSON can escape every byte of a regexp body or Windows path.
+inline constexpr std::size_t MaximumWindowsInversePolicyBytes = 10U * 1024U * 1024U;
 inline constexpr std::size_t MaximumWindowsInverseLearnedPrefixes = 128U;
 
 // No profile, device, account, credential or traffic history is retained. The
@@ -91,10 +92,17 @@ struct WindowsInversePolicyOperations {
 // releases policy: only an authenticated explicit Off may do so.
 class WindowsInversePolicyService final {
 public:
-    // nullopt means there is no owned active tunnel. Commit is called only
-    // after the active and reserve dataplanes have accepted the replacement.
+    // nullopt means there is no owned active tunnel. Call commit only once,
+    // after the active and reserve dataplanes have verified the replacement.
+    // Return success immediately on true; false requires dataplane rollback.
     using LiveRoutingRulesApply = std::function<std::optional<LocalAgentError>(
         const SplitTunnelPolicy&, const SplitTunnelPolicy&, const std::function<bool()>& commit)>;
+    // Application publication keeps the union guard while the new authority
+    // is persisted. If final publication fails, invoke rollbackAuthority
+    // before removing the union guard and returning the failure.
+    using LiveApplicationPolicyApply = std::function<std::optional<LocalAgentError>(
+        const SplitTunnelPolicy&, const SplitTunnelPolicy&, const std::function<bool()>& commit,
+        const std::function<bool()>& rollbackAuthority)>;
     WindowsInversePolicyService(std::shared_ptr<SplitTunnelPolicyStore>,
         std::shared_ptr<IWindowsInversePolicyState>, WindowsInversePolicyOperations);
     [[nodiscard]] bool restore() noexcept;
@@ -110,7 +118,7 @@ public:
         const SplitTunnelPolicy&) noexcept;
     [[nodiscard]] LocalAgentError apply(const AuthenticatedDiagnosticActor&,
         const SplitTunnelPolicy&, bool explicitPolicyUpdate = true,
-        const LiveRoutingRulesApply& = {}) noexcept;
+        const LiveRoutingRulesApply& = {}, const LiveApplicationPolicyApply& = {}) noexcept;
     // Called BEFORE a DNS response escapes. Persistence and native protection
     // both have to succeed. Busy mutations reject the response without waiting
     // on a worker which an explicit Off may currently be joining.

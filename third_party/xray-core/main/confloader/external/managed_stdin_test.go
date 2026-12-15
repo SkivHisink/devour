@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"io"
 	"testing"
+
+	"github.com/xtls/xray-core/main/confloader"
 )
 
 func TestManagedStdinFrameLeavesLifetimeSignalUnread(t *testing.T) {
@@ -25,7 +27,7 @@ func TestManagedStdinFrameLeavesLifetimeSignalUnread(t *testing.T) {
 }
 
 func TestManagedStdinRejectsTruncationAndUnboundedFrames(t *testing.T) {
-	for _, size := range []uint32{0, 1024*1024 + 1, ^uint32(0)} {
+	for _, size := range []uint32{0, confloader.MaximumManagedConfigurationBytes + 1, ^uint32(0)} {
 		frame := make([]byte, 4)
 		binary.LittleEndian.PutUint32(frame, size)
 		if _, err := readManagedStdinConfiguration(bytes.NewReader(frame)); err == nil {
@@ -40,7 +42,7 @@ func TestManagedStdinRejectsTruncationAndUnboundedFrames(t *testing.T) {
 }
 
 func TestManagedStdinAcceptsMaximumApplicationFrameWithoutReadingLifetime(t *testing.T) {
-	config := bytes.Repeat([]byte{'x'}, 1024*1024)
+	config := bytes.Repeat([]byte{'x'}, confloader.MaximumManagedConfigurationBytes)
 	frame := make([]byte, 4)
 	binary.LittleEndian.PutUint32(frame, uint32(len(config)))
 	frame = append(frame, config...)

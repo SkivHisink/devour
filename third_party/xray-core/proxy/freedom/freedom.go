@@ -133,7 +133,17 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
+		var managed *session.ManagedRouteFlow
+		if inbound != nil && ob.Tag == "devour-direct" {
+			managed = inbound.ManagedRouteFlow
+			if managed != nil && !managed.BeginDirectDial() {
+				return context.Canceled
+			}
+		}
 		rawConn, err := dialer.Dial(ctx, dialDest)
+		if managed != nil && !managed.FinishDirectDial(stat.TryUnwrapStatsConn(rawConn)) {
+			return context.Canceled
+		}
 		if err != nil {
 			return err
 		}

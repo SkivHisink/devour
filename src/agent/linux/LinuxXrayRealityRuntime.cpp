@@ -1,5 +1,6 @@
 #include "agent/linux/LinuxXrayRealityRuntime.h"
 
+#include "agent/RoutingRulesCodec.h"
 #include "agent/XrayRealityClientConfig.h"
 #include "agent/linux/LinuxDeviceRoutingRules.h"
 #include "agent/linux/LinuxWireGuardRuntime.h"
@@ -29,6 +30,7 @@ namespace {
         // engine has no entry-transport marker, so the evidence is its own
         // observatory request through the entry (see the rendered probe).
         .authenticatedLogMessage = std::string(XrayEntryProbeAliveMessage),
+        .maximumConfigurationBytes = MaximumRoutingRulesDocumentBytes,
     };
 }
 

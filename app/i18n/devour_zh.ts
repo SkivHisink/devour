@@ -6444,6 +6444,10 @@
             <source>Executable unavailable. This application is skipped.</source>
             <translation>可执行文件不可用，已跳过此应用。</translation>
         </message>
+        <message>
+            <source>Changes to the application list apply immediately.</source>
+            <translation>对应用列表的更改会立即生效。</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -8172,6 +8176,62 @@
             <source>The transport choice limits IP blocks. DNS name blocks apply to TCP and UDP.</source>
             <translation>TCP/UDP 选项仅限制 IP 拦截。DNS 域名拦截同时适用于 TCP 和 UDP。</translation>
         </message>
+        <message>
+            <source>For example, Games</source>
+            <translation>例如：游戏</translation>
+        </message>
+        <message>
+            <source>Rule name</source>
+            <translation>规则名称</translation>
+        </message>
+        <message>
+            <source>The name is too long: use up to 64 characters.</source>
+            <translation>名称过长：最多 64 个字符。</translation>
+        </message>
+        <message>
+            <source>Entries: %1</source>
+            <translation>条目：%1</translation>
+        </message>
+        <message>
+            <source>Hide the entries of this rule</source>
+            <translation>隐藏此规则的条目</translation>
+        </message>
+        <message>
+            <source>Show the entries of this rule: %1</source>
+            <translation>显示此规则的条目：%1</translation>
+        </message>
+        <message>
+            <source>Remove %1 from the rule</source>
+            <translation>从规则中移除 %1</translation>
+        </message>
+        <message>
+            <source>Remove from the rule</source>
+            <translation>从规则中移除</translation>
+        </message>
+        <message>
+            <source>Show more: %1 left</source>
+            <translation>显示更多：还有 %1 条</translation>
+        </message>
+        <message>
+            <source>Rename</source>
+            <translation>重命名</translation>
+        </message>
+        <message>
+            <source>Name (optional)</source>
+            <translation>名称（可选）</translation>
+        </message>
+        <message>
+            <source>Rename rule %1</source>
+            <translation>重命名规则 %1</translation>
+        </message>
+        <message>
+            <source>An empty name shows the rule by its entries.</source>
+            <translation>名称为空时，规则按其条目显示。</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>保存</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -8346,6 +8406,110 @@
         <message>
             <source>View paused. Recording continues.</source>
             <translation>显示已暂停，仍在记录。</translation>
+        </message>
+        <message>
+            <source>From the journal: direct</source>
+            <translation>来自日志：直连</translation>
+        </message>
+        <message>
+            <source>From the journal: blocked</source>
+            <translation>来自日志：拦截</translation>
+        </message>
+        <message>
+            <source>From the journal: via VPN</source>
+            <translation>来自日志：经 VPN</translation>
+        </message>
+        <message>
+            <source>rule “%1”</source>
+            <translation>规则“%1”</translation>
+        </message>
+        <message>
+            <source>Select rows to add them to a folder</source>
+            <translation>选择行以添加到文件夹</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It takes effect immediately.</source>
+            <translation>已添加到“%1”，即时生效。</translation>
+        </message>
+        <message>
+            <source>Added to “%1”. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.</source>
+            <translation>已添加到“%1”。重新连接后，将适用于 VLESS、VMess、Trojan 和 Shadowsocks。Hysteria 2 暂不受支持。</translation>
+        </message>
+        <message>
+            <source>Already in “%1”.</source>
+            <translation>已在“%1”中。</translation>
+        </message>
+        <message>
+            <source>Too many rules or entries. Remove some first.</source>
+            <translation>规则或条目过多，请先删除一些。</translation>
+        </message>
+        <message>
+            <source>Turn off the other split tunneling mode first.</source>
+            <translation>请先关闭其他分流模式。</translation>
+        </message>
+        <message>
+            <source>Add to folder (%1)</source>
+            <translation>添加到文件夹（%1）</translation>
+        </message>
+        <message>
+            <source>Select all shown</source>
+            <translation>全选显示项</translation>
+        </message>
+        <message>
+            <source>Done</source>
+            <translation>完成</translation>
+        </message>
+        <message>
+            <source>Add to folder…</source>
+            <translation>添加到文件夹…</translation>
+        </message>
+        <message>
+            <source>Select several rows</source>
+            <translation>选择多行</translation>
+        </message>
+        <message>
+            <source>Add to folder</source>
+            <translation>添加到文件夹</translation>
+        </message>
+        <message>
+            <source>Sites and addresses: %1</source>
+            <translation>网站和地址：%1</translation>
+        </message>
+        <message>
+            <source>Each one is matched on any port, for every app. A site includes its subdomains.</source>
+            <translation>每一项匹配任意端口和所有应用。网站包括其子域名。</translation>
+        </message>
+        <message>
+            <source>New folder</source>
+            <translation>新建文件夹</translation>
+        </message>
+        <message>
+            <source>Folder name, for example Games</source>
+            <translation>文件夹名称，例如：游戏</translation>
+        </message>
+        <message>
+            <source>Folder name</source>
+            <translation>文件夹名称</translation>
+        </message>
+        <message>
+            <source>What the folder does</source>
+            <translation>文件夹的操作</translation>
+        </message>
+        <message>
+            <source>Or add to an existing one:</source>
+            <translation>或添加到现有项：</translation>
+        </message>
+        <message>
+            <source>turned off</source>
+            <translation>已停用</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>取消</translation>
+        </message>
+        <message>
+            <source>Add</source>
+            <translation>添加</translation>
         </message>
     </context>
     <context>

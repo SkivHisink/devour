@@ -50,7 +50,7 @@ func readManagedStdinConfiguration(reader io.Reader) ([]byte, error) {
 		return nil, errors.New("managed configuration header unavailable")
 	}
 	size := binary.LittleEndian.Uint32(header[:])
-	if size == 0 || size > 1024*1024 {
+	if size == 0 || size > confloader.MaximumManagedConfigurationBytes {
 		return nil, errors.New("managed configuration length outside bound")
 	}
 	data := make([]byte, size)

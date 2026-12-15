@@ -88,6 +88,7 @@ struct LocalAgentCapabilities {
     std::optional<std::vector<std::string>> applicationSplitTunnelProtocols;
     bool liveRoutingRulesAvailable{false};
     LocalAgentError liveRoutingRulesAdmissionError{LocalAgentError::None};
+    bool liveApplicationPolicyAvailable{false};
 };
 
 struct OperatorEgressProbe {
@@ -255,9 +256,9 @@ enum class RoutingRuleNetwork : std::uint8_t {
     Udp = 2,
 };
 
-inline constexpr std::size_t MaximumRoutingRules = 64U;
-inline constexpr std::size_t MaximumRoutingRuleMatchers = 512U;
-inline constexpr std::size_t MaximumRoutingMatchersTotal = 4096U;
+inline constexpr std::size_t MaximumRoutingRules = 1024U;
+inline constexpr std::size_t MaximumRoutingRuleMatchers = 4096U;
+inline constexpr std::size_t MaximumRoutingMatchersTotal = 16384U;
 inline constexpr std::size_t MaximumRoutingMatcherBytes = 260U;
 
 struct RoutingRule {

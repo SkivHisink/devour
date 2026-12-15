@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 
+#include "agent/RoutingRulesCodec.h"
 #include "agent/XrayRealityClientConfig.h"
 #include "agent/windows/WindowsProcessIdentity.h"
 #include "agent/windows/WindowsUpdateLaunch.h"
@@ -39,7 +40,8 @@
 namespace devour::agent {
 namespace {
 
-constexpr std::size_t MaximumXrayConfigurationBytes = 1024U * 1024U;
+// Mirrors the managed configuration/replace frame bound in Xray's confloader.
+constexpr std::size_t MaximumXrayConfigurationBytes = MaximumRoutingRulesDocumentBytes;
 constexpr std::string_view XrayReadySignal = "Xray 26.3.27 started";
 
 // Keep startup diagnostics bounded and numeric: no profile, path or stderr
@@ -371,6 +373,7 @@ struct WindowsSystemXrayProcessApi::State {
         std::shared_ptr<void> wintunPath;
         std::shared_ptr<void> wintunImage;
         std::uint64_t nextRoutingRequest{1U};
+        std::optional<bool> liveApplicationPolicy;
         bool resumed{false};
         std::atomic<bool> ready{false};
         std::atomic<bool> fatalReported{false};
@@ -1124,19 +1127,21 @@ std::optional<std::uint32_t> WindowsSystemXrayProcessApi::lastUnexpectedExitCode
     catch (...) { return std::nullopt; }
 }
 
-WindowsXrayRoutingUpdate WindowsSystemXrayProcessApi::replaceRoutingRules(const std::uint64_t token,
-    const std::span<const std::uint8_t> json) noexcept
+namespace {
+
+constexpr std::string_view ManagedApplicationPolicyProbe =
+    "{\"rules\":false,\"devourApplicationPolicy\":\"probe\",\"revision\":0}";
+constexpr std::size_t LegacyManagedRoutingPayloadBytes = 1024U * 1024U - 12U;
+
+WindowsXrayRoutingUpdate sendManagedRoutingFrame(const HANDLE input, const HANDLE acknowledgement,
+    const std::uint64_t sequence, const std::span<const std::uint8_t> json,
+    const std::uint8_t acceptedReply) noexcept
 {
     using Result = WindowsXrayRoutingUpdate;
     constexpr std::size_t HeaderSize = 12U;
     try {
-        std::scoped_lock lock(state_->mutex);
-        auto* const child = state_->active.get();
-        if (!child || state_->retiring || child->token != token || !child->ready.load() ||
-            !processAlive(child->process.get()) || json.empty() ||
-            json.size() > MaximumXrayConfigurationBytes - HeaderSize) return Result::Rejected;
-        const auto sequence = child->nextRoutingRequest++;
-        if (sequence == 0U) return Result::Rejected;
+        if (sequence == 0U || json.empty() || json.size() > MaximumXrayConfigurationBytes - HeaderSize)
+            return Result::Rejected;
         std::vector<std::uint8_t> frame(HeaderSize);
         for (std::size_t byte = 0U; byte < 4U; ++byte)
             frame[byte] = static_cast<std::uint8_t>(json.size() >> (byte * 8U));
@@ -1144,26 +1149,89 @@ WindowsXrayRoutingUpdate WindowsSystemXrayProcessApi::replaceRoutingRules(const 
             frame[4U + byte] = static_cast<std::uint8_t>(sequence >> (byte * 8U));
         frame.insert(frame.end(), json.begin(), json.end());
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        if (!detail::userspaceConfigPipeIo(child->stopInput.get(), frame, false, deadline,
+        if (!detail::userspaceConfigPipeIo(input, frame, false, deadline,
                 nullptr, MaximumXrayConfigurationBytes)) return Result::Uncertain;
         std::array<std::uint8_t, 9U> response{};
         while (std::chrono::steady_clock::now() < deadline) {
             DWORD available = 0U;
-            if (!PeekNamedPipe(child->routingAck.get(), nullptr, 0U, nullptr, &available, nullptr)) break;
+            if (!PeekNamedPipe(acknowledgement, nullptr, 0U, nullptr, &available, nullptr)) break;
             if (available < response.size()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
             DWORD read = 0U;
-            if (!ReadFile(child->routingAck.get(), response.data(), static_cast<DWORD>(response.size()),
+            if (!ReadFile(acknowledgement, response.data(), static_cast<DWORD>(response.size()),
                     &read, nullptr) || read != response.size()) break;
             if (std::ranges::equal(std::span(response).first<8>(), std::span(frame).subspan(4U, 8U))) {
                 if (response[8] == 0U) return Result::Rejected;
-                if (response[8] == 1U) return Result::Applied;
+                if (response[8] == acceptedReply) return Result::Applied;
                 break;
             }
         }
         return Result::Uncertain;
+    } catch (...) { return Result::Uncertain; }
+}
+
+} // namespace
+
+WindowsXrayRoutingUpdate WindowsSystemXrayProcessApi::replaceRoutingRules(const std::uint64_t token,
+    const std::span<const std::uint8_t> json) noexcept
+{
+    using Result = WindowsXrayRoutingUpdate;
+    try {
+        std::scoped_lock lock(state_->mutex);
+        auto* const child = state_->active.get();
+        if (!child || state_->retiring || child->token != token || !child->ready.load() ||
+            !processAlive(child->process.get())) return Result::Rejected;
+        if (json.size() > LegacyManagedRoutingPayloadBytes && !child->liveApplicationPolicy) {
+            const auto response = sendManagedRoutingFrame(child->stopInput.get(), child->routingAck.get(),
+                child->nextRoutingRequest++, {reinterpret_cast<const std::uint8_t*>(ManagedApplicationPolicyProbe.data()),
+                    ManagedApplicationPolicyProbe.size()}, 2U);
+            if (response != Result::Uncertain) child->liveApplicationPolicy = response == Result::Applied;
+        }
+        // The historical child treats an oversized header as end of control,
+        // then shuts itself down. Refuse before writing that header.
+        if (json.size() > LegacyManagedRoutingPayloadBytes && child->liveApplicationPolicy != true)
+            return Result::Rejected;
+        return sendManagedRoutingFrame(child->stopInput.get(), child->routingAck.get(),
+            child->nextRoutingRequest++, json, 1U);
+    } catch (...) { return Result::Uncertain; }
+}
+
+WindowsXrayRoutingUpdate WindowsSystemXrayProcessApi::applicationPolicyControl(const std::uint64_t token,
+    const WindowsXrayApplicationPolicyOperation operation, const std::uint64_t revision,
+    const std::span<const std::uint8_t> routing) noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    using Result = WindowsXrayRoutingUpdate;
+    try {
+        std::scoped_lock lock(state_->mutex);
+        auto* const child = state_->active.get();
+        if (!child || state_->retiring || child->token != token || !child->ready.load() ||
+            !processAlive(child->process.get())) return Result::Rejected;
+        if (operation == Operation::Probe && child->liveApplicationPolicy)
+            return *child->liveApplicationPolicy ? Result::Applied : Result::Rejected;
+        if (operation != Operation::Probe && child->liveApplicationPolicy != true) return Result::Rejected;
+        std::string_view command;
+        switch (operation) {
+        case Operation::Probe: command = "probe"; break;
+        case Operation::Prepare: command = "prepare"; break;
+        case Operation::Publish: command = "publish"; break;
+        case Operation::Hold: command = "hold"; break;
+        case Operation::Rollback: command = "rollback"; break;
+        }
+        // A legacy RouterConfig decoder must reject this frame before build.
+        std::string frame = "{\"rules\":false,\"devourApplicationPolicy\":\"";
+        frame.append(command).append("\",\"revision\":").append(std::to_string(revision));
+        if (operation == Operation::Prepare) {
+            frame.append(",\"routing\":").append(reinterpret_cast<const char*>(routing.data()), routing.size());
+        }
+        frame.push_back('}');
+        const auto response = sendManagedRoutingFrame(child->stopInput.get(), child->routingAck.get(),
+            child->nextRoutingRequest++, {reinterpret_cast<const std::uint8_t*>(frame.data()), frame.size()}, 2U);
+        if (operation == Operation::Probe && response != Result::Uncertain)
+            child->liveApplicationPolicy = response == Result::Applied;
+        return response;
     } catch (...) { return Result::Uncertain; }
 }
 
@@ -1355,6 +1423,7 @@ WindowsXrayRealityRuntime::projectLanRoutingLocked(const SplitTunnelPolicy& poli
 {
     LanRoutingProjection result;
     if (!policy.routingRulesEnabled) return result;
+    result.applicationBypass = policy.applicationsMode != SplitTunnelMode::Off;
 
     // The physical routing table can bypass the dispatcher for on-link
     // destinations. Project explicit selected IP coverage on that plane too.
@@ -1390,7 +1459,9 @@ WindowsXrayRealityRuntime::projectLanRoutingLocked(const SplitTunnelPolicy& poli
                 const WindowsRoutingRuleBlock physicalEscape{narrow, network};
                 if (std::ranges::find(result.blocks, physicalEscape) == result.blocks.end())
                     result.blocks.push_back(physicalEscape);
-                if (action == RoutingRuleAction::Block) continue;
+                // In combined mode even blocked destinations need to reach
+                // the router, where an app bypass can precede the Block.
+                if (action == RoutingRuleAction::Block && !result.applicationBypass) continue;
                 if (std::ranges::find(onLink, narrow) == onLink.end()) {
                     addRoute(narrow);
                 } else {
@@ -1434,16 +1505,107 @@ SplitTunnelPolicy WindowsXrayRealityRuntime::appliedRoutingRules() const
     return appliedRoutingPolicy_;
 }
 
+bool WindowsXrayRealityRuntime::liveApplicationPolicyAvailable() noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    try {
+        std::scoped_lock lock(mutex_);
+        return active_ && (role_ == Role::Active || role_ == Role::Standby) &&
+            processWitness_ && processWitness_->aliveInOwnedJob() &&
+            !routingStateUncertain_ && !pendingApplicationPolicy_ &&
+            appliedRoutingPolicy_.applicationsMode != SplitTunnelMode::Off &&
+            processApi_->applicationPolicyControl(processToken_, Operation::Probe, 0U) ==
+                WindowsXrayRoutingUpdate::Applied;
+    } catch (...) { return false; }
+}
+
+WindowsXrayRoutingUpdate WindowsXrayRealityRuntime::prepareApplicationPolicy(
+    const SplitTunnelPolicy& policy) noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    using Update = WindowsXrayRoutingUpdate;
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!active_ || !processWitness_ || !processWitness_->aliveInOwnedJob() ||
+            routingStateUncertain_ || pendingApplicationPolicy_ ||
+            (role_ != Role::Active && role_ != Role::Standby)) return Update::Rejected;
+        auto unchanged = policy;
+        unchanged.executables = appliedRoutingPolicy_.executables;
+        if (unchanged != appliedRoutingPolicy_ || policy.applicationsMode == SplitTunnelMode::Off ||
+            applicationPolicyRevision_ == UINT64_MAX) return Update::Rejected;
+        const auto snapshot = configuration_.routingSnapshotPath.generic_u8string();
+        const auto localPrefixes = lanRoutingPrefixesLocked();
+        auto json = renderWindowsManagedXrayRoutingJson(policy,
+            std::string_view(reinterpret_cast<const char*>(snapshot.data()), snapshot.size()),
+            {.allowed = allowLan_, .onLink = localPrefixes});
+        pendingApplicationPolicy_.emplace(PendingApplicationPolicy{++applicationPolicyRevision_, policy,
+            std::move(json)});
+        const auto result = processApi_->applicationPolicyControl(processToken_, Operation::Prepare,
+            pendingApplicationPolicy_->revision, pendingApplicationPolicy_->json);
+        if (result == Update::Rejected) pendingApplicationPolicy_.reset();
+        return result;
+    } catch (...) { return pendingApplicationPolicy_ ? Update::Uncertain : Update::Rejected; }
+}
+
+bool WindowsXrayRealityRuntime::publishApplicationPolicy() noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    std::scoped_lock lock(mutex_);
+    return pendingApplicationPolicy_ &&
+        processApi_->applicationPolicyControl(processToken_, Operation::Publish,
+            pendingApplicationPolicy_->revision) == WindowsXrayRoutingUpdate::Applied;
+}
+
+bool WindowsXrayRealityRuntime::holdApplicationPolicy() noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    std::scoped_lock lock(mutex_);
+    if (!pendingApplicationPolicy_) return true;
+    if (processApi_->applicationPolicyControl(processToken_, Operation::Hold,
+            pendingApplicationPolicy_->revision) == WindowsXrayRoutingUpdate::Applied) return true;
+    routingStateUncertain_ = true;
+    (void)updateDirectPermitLocked(SplitTunnelMode::Off);
+    return false;
+}
+
+bool WindowsXrayRealityRuntime::rollbackApplicationPolicy() noexcept
+{
+    using Operation = WindowsXrayApplicationPolicyOperation;
+    std::scoped_lock lock(mutex_);
+    if (!pendingApplicationPolicy_) return true;
+    if (processApi_->applicationPolicyControl(processToken_, Operation::Rollback,
+            pendingApplicationPolicy_->revision) == WindowsXrayRoutingUpdate::Applied) {
+        pendingApplicationPolicy_.reset();
+        return !routingStateUncertain_;
+    }
+    routingStateUncertain_ = true;
+    (void)updateDirectPermitLocked(SplitTunnelMode::Off);
+    return false;
+}
+
+void WindowsXrayRealityRuntime::acceptApplicationPolicy() noexcept
+{
+    std::scoped_lock lock(mutex_);
+    if (!pendingApplicationPolicy_) return;
+    appliedRoutingPolicy_ = std::move(pendingApplicationPolicy_->policy);
+    appliedRoutingJson_ = std::move(pendingApplicationPolicy_->json);
+    pendingApplicationPolicy_.reset();
+}
+
 VpnAdapterResult WindowsXrayRealityRuntime::applyRoutingRules(const SplitTunnelPolicy& policy) noexcept
 {
     using Update = WindowsXrayRoutingUpdate;
     try {
         std::scoped_lock lock(mutex_);
         if (!active_ || (role_ != Role::Active && role_ != Role::Standby) ||
-            !processWitness_ || !processWitness_->aliveInOwnedJob() || appliedRoutingJson_.empty()) {
+            !processWitness_ || !processWitness_->aliveInOwnedJob() || appliedRoutingJson_.empty() ||
+            pendingApplicationPolicy_) {
             return {.error = VpnAdapterError::ObservationFailure};
         }
         auto selected = policy;
+        if (selected.routingRulesEnabled && selected.applicationsMode != SplitTunnelMode::Off &&
+            processApi_->applicationPolicyControl(processToken_, WindowsXrayApplicationPolicyOperation::Probe, 0U) !=
+                Update::Applied) return {.error = VpnAdapterError::ObservationFailure};
         const auto localPrefixes = lanRoutingPrefixesLocked();
         const auto snapshot = configuration_.routingSnapshotPath.generic_u8string();
         auto next = renderWindowsManagedXrayRoutingJson(selected,
@@ -1455,7 +1617,8 @@ VpnAdapterResult WindowsXrayRealityRuntime::applyRoutingRules(const SplitTunnelP
         const bool changePermit = (role_ == Role::Active || !udpCaptureEntry_) &&
             (mode != activeDirectMode_ || routingStateUncertain_);
         const bool changeLanBlocks = role_ == Role::Active &&
-            (nextLan->blocks != appliedLanRouting_.blocks || routingStateUncertain_);
+            (nextLan->blocks != appliedLanRouting_.blocks ||
+                nextLan->applicationBypass != appliedLanRouting_.applicationBypass || routingStateUncertain_);
         const bool changeLanRoutes = role_ == Role::Active &&
             (nextLan->routes != appliedLanRouting_.routes || routingStateUncertain_);
         const auto failed = [&](const bool restored, const VpnAdapterError error) {
@@ -1484,11 +1647,13 @@ VpnAdapterResult WindowsXrayRealityRuntime::applyRoutingRules(const SplitTunnelP
             ? networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, nextLan->routes)
             : VpnAdapterResult{};
         if (!capture.succeeded() ||
-            (changeLanBlocks && !endpointPermit_->setLanRoutingBlocks(underlayLuid_, nextLan->blocks)) ||
+            (changeLanBlocks && !endpointPermit_->setLanRoutingBlocks(
+                underlayLuid_, nextLan->blocks, nextLan->applicationBypass)) ||
             (changePermit && mode == SplitTunnelMode::Off && !updateDirectPermitLocked(mode))) {
             const bool restoredPermit = !changePermit || updateDirectPermitLocked(activeDirectMode_);
             const bool restoredLan = !changeLanBlocks ||
-                endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks);
+                endpointPermit_->setLanRoutingBlocks(
+                    underlayLuid_, appliedLanRouting_.blocks, appliedLanRouting_.applicationBypass);
             const bool restoredRoutes = capture.error != VpnAdapterError::CleanupFailure &&
                 (!changeLanRoutes || !capture.succeeded() ||
                     networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, appliedLanRouting_.routes).succeeded());
@@ -1661,6 +1826,9 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
             recordXrayStartFailure(21U);
             return failStartLocked(VpnAdapterError::ObservationFailure);
         }
+        if (splitTunnel.routingRulesEnabled && applicationRouting &&
+            processApi_->applicationPolicyControl(processToken_, WindowsXrayApplicationPolicyOperation::Probe, 0U) !=
+                WindowsXrayRoutingUpdate::Applied) return failStartLocked(VpnAdapterError::ObservationFailure);
         ++epoch_;
         if (epoch_ == 0U) ++epoch_;
         proofEntryProcess_.reset();
@@ -1685,7 +1853,8 @@ VpnInstanceResult WindowsXrayRealityRuntime::startInternal(
                     active_->interfaceLuid, appliedLanRouting_.routes).succeeded()) ||
                 (udpCaptureEntry_ && activeDirectMode_ != SplitTunnelMode::Off &&
                     !setUdpCaptureDirectModeLocked(activeDirectMode_)) ||
-                !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
+                !endpointPermit_->setLanRoutingBlocks(
+                    underlayLuid_, appliedLanRouting_.blocks, appliedLanRouting_.applicationBypass)) {
                 return failStartLocked(VpnAdapterError::NetworkCommitFailure);
             }
             role_ = Role::Active;
@@ -1757,7 +1926,8 @@ VpnAdapterResult WindowsXrayRealityRuntime::promoteStandby(const VpnInstanceHand
             setUdpCaptureDirectModeLocked(activeDirectMode_);
         if (!directGranted || (!appliedLanRouting_.routes.empty() &&
                 !networkPolicy_->updateUserspaceCaptureRoutes(active_->interfaceLuid, appliedLanRouting_.routes).succeeded()) ||
-            !standbyReadyLocked() || !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
+            !standbyReadyLocked() || !endpointPermit_->setLanRoutingBlocks(
+                underlayLuid_, appliedLanRouting_.blocks, appliedLanRouting_.applicationBypass)) {
             role_ = Role::FailedPromotion;
             const bool narrowed = !udpCaptureEntry_ || setUdpCaptureDirectModeLocked(SplitTunnelMode::Off);
             const bool lanWithdrawn = endpointPermit_->setLanRoutingBlocks(underlayLuid_, {});
@@ -1828,7 +1998,8 @@ VpnAdapterResult WindowsXrayRealityRuntime::resumeActive(const VpnInstanceHandle
         }
         if ((udpCaptureEntry_ && activeDirectMode_ != SplitTunnelMode::Off &&
                 !setUdpCaptureDirectModeLocked(activeDirectMode_)) ||
-            !endpointPermit_->setLanRoutingBlocks(underlayLuid_, appliedLanRouting_.blocks)) {
+            !endpointPermit_->setLanRoutingBlocks(
+                underlayLuid_, appliedLanRouting_.blocks, appliedLanRouting_.applicationBypass)) {
             const bool narrowed = !udpCaptureEntry_ || setUdpCaptureDirectModeLocked(SplitTunnelMode::Off);
             const bool lanWithdrawn = endpointPermit_->setLanRoutingBlocks(underlayLuid_, {});
             const bool withdrawn = networkPolicy_->suspendActive(active_->interfaceLuid);
@@ -1885,6 +2056,7 @@ VpnAdapterResult WindowsXrayRealityRuntime::stopLocked() noexcept
         underlayLuid_ = 0U;
         activeDirectMode_ = SplitTunnelMode::Off;
         appliedRoutingPolicy_ = {};
+        pendingApplicationPolicy_.reset();
         appliedRoutingJson_.clear();
         appliedLanRouting_ = {};
         allowLan_ = false;

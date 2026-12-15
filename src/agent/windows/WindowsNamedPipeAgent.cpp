@@ -369,6 +369,7 @@ struct RequestDiagnostics {
     case LocalAgentCommand::ApplicationSplitTunnelCapabilities: return 12U;
     case LocalAgentCommand::LiveRoutingRulesCapabilities: return 13U;
     case LocalAgentCommand::OpenVpnLanStatus: return 14U;
+    case LocalAgentCommand::LiveApplicationPolicyCapabilities: return 15U;
     default: return std::nullopt;
     }
 }
@@ -394,6 +395,7 @@ struct RequestDiagnostics {
     if (response.inverseSplitTunnelCapabilities) outcome[1] = 1U + *response.inverseSplitTunnelCapabilities;
     if (response.applicationSplitTunnelCapabilities) outcome[1] = 1U + *response.applicationSplitTunnelCapabilities;
     if (response.liveRoutingRulesCapabilities) outcome[1] = 1U + *response.liveRoutingRulesCapabilities;
+    if (response.liveApplicationPolicyCapabilities) outcome[1] = 1U + *response.liveApplicationPolicyCapabilities;
     if (response.applicationSplitTunnelProtocols) {
         outcome[3] = 1U;
         for (const auto& protocol : *response.applicationSplitTunnelProtocols)
@@ -487,7 +489,7 @@ bool recordClientPollDetail(const std::size_t slot, const bool modeLane,
 {
     try {
         static std::mutex mutex;
-        static std::array<std::array<diagnostics::PollLog, 15U>, 2U> polls;
+        static std::array<std::array<diagnostics::PollLog, 16U>, 2U> polls;
         const std::unique_lock lock(mutex, std::try_to_lock);
         if (!lock.owns_lock()) return true;
         const auto now = diagnostics::SpanClock::now();
@@ -1590,6 +1592,17 @@ WindowsNamedPipeAgentClient::capabilities()
                 result.inverseSplitTunnelAvailable = supportsInverseSplitTunnel(false);
             if (configuration_.enableApplicationSplitTunnel)
                 result.applicationSplitTunnelAvailable = supportsApplicationSplitTunnel(false, &result);
+            if (configuration_.enableLiveApplicationPolicyNegotiation && result.applicationSplitTunnelAvailable &&
+                !liveApplicationPolicyExtensionUnavailable_.load()) {
+                const auto query = requestContext({}, LocalAgentCommand::LiveApplicationPolicyCapabilities);
+                LocalAgentError cause = LocalAgentError::Unavailable;
+                const auto live = call(encodeLiveApplicationPolicyCapabilitiesRequest(query), query,
+                    std::nullopt, false, false, &cause);
+                if (live && live->error == LocalAgentError::None)
+                    result.liveApplicationPolicyAvailable = live->liveApplicationPolicyCapabilities.value_or(false);
+                else if ((live ? live->error : cause) == LocalAgentError::CapabilityUnavailable)
+                    liveApplicationPolicyExtensionUnavailable_.store(true);
+            }
             if (configuration_.enableLiveRoutingRulesNegotiation) {
                 const auto liveContext = requestContext({}, LocalAgentCommand::LiveRoutingRulesCapabilities);
                 LocalAgentError cause = LocalAgentError::Unavailable;
@@ -2597,7 +2610,8 @@ WindowsNamedPipeAgentClient::call(
     const auto readResult = readFrame(pipe->get(), responseFrame, deadline);
     if (readResult != IoResult::Success) {
         const bool closedOptionalQuery = readResult == IoResult::PeerClosed &&
-            context.command == LocalAgentCommand::LiveRoutingRulesCapabilities;
+            (context.command == LocalAgentCommand::LiveRoutingRulesCapabilities ||
+             context.command == LocalAgentCommand::LiveApplicationPolicyCapabilities);
         return fail(WindowsNamedPipeClientError::ReadFailure, closedOptionalQuery
             ? LocalAgentError::CapabilityUnavailable : LocalAgentError::Unavailable);
     }
@@ -3271,6 +3285,7 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
     const bool readOrCleanup=c==LocalAgentCommand::Capabilities || c==LocalAgentCommand::EncryptionIdentity ||
         c==LocalAgentCommand::EgressProofCapabilities || c==LocalAgentCommand::SplitTunnelCapabilities ||
         c==LocalAgentCommand::LiveRoutingRulesCapabilities ||
+        c==LocalAgentCommand::LiveApplicationPolicyCapabilities ||
         c==LocalAgentCommand::ApplicationSplitTunnelCapabilities || c==LocalAgentCommand::EgressHealth || c==LocalAgentCommand::StandbyHealthProof ||
         c==LocalAgentCommand::SessionStatus || c==LocalAgentCommand::SessionHealth || c==LocalAgentCommand::CounterHealth ||
         c==LocalAgentCommand::ExtensionCapabilities || c==LocalAgentCommand::StandbyHealth ||
@@ -3302,6 +3317,15 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
     }
     const bool applicationsAvailable = configuration_.enableApplicationSplitTunnel && configuration_.applyInverseSplitPolicy &&
         configuration_.splitTunnelPolicy && configuration_.protectionControl;
+    if (request.command == LocalAgentCommand::LiveApplicationPolicyCapabilities) {
+        bool ready = applicationsAvailable && configuration_.enableLiveApplicationPolicy;
+        if (ready && configuration_.liveApplicationPolicyReady) {
+            try { ready = configuration_.liveApplicationPolicyReady(); }
+            catch (...) { ready = false; }
+        }
+        response.liveApplicationPolicyCapabilities = ready;
+        return response;
+    }
     bool applicationsReady = applicationsAvailable && static_cast<bool>(configuration_.applicationSplitTunnelReady);
     if (applicationsReady) {
         try { applicationsReady = configuration_.applicationSplitTunnelReady(); }
@@ -3329,16 +3353,21 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
         }
         return response;
     }
-    if (request.command == LocalAgentCommand::PrepareStandby && configuration_.enableLiveRoutingRules &&
+    if (request.command == LocalAgentCommand::PrepareStandby &&
+        (configuration_.enableLiveRoutingRules || configuration_.enableLiveApplicationPolicy) &&
         configuration_.splitTunnelPolicy && request.splitTunnelPolicy &&
         configuration_.splitTunnelPolicy->ownedBy(actor.principalKey(), actor.authorizationEpoch())) {
         const auto current = configuration_.splitTunnelPolicy->snapshot();
         auto requested = *request.splitTunnelPolicy;
-        // A queued Prepare may carry the rules that were acknowledged when it
-        // was started. The exact owner still prepares the current projection.
-        requested.routingRulesEnabled = current.routingRulesEnabled;
-        requested.routingFinal = current.routingFinal;
-        requested.routingRules = current.routingRules;
+        // A queued Prepare can carry the last acknowledged selectors. Only
+        // the connection owner may prepare the current projection.
+        if (configuration_.enableLiveRoutingRules) {
+            requested.routingRulesEnabled = current.routingRulesEnabled;
+            requested.routingFinal = current.routingFinal;
+            requested.routingRules = current.routingRules;
+        }
+        if (configuration_.enableLiveApplicationPolicy && current.applicationsMode != SplitTunnelMode::Off)
+            requested.executables = current.executables;
         if (requested == current) request.splitTunnelPolicy = current;
     }
     const bool hasApplications = request.splitTunnelPolicy && request.splitTunnelPolicy->applicationsMode != SplitTunnelMode::Off;
@@ -3459,7 +3488,9 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
                         recordWindowsSplitPolicyResult(request.command, 107U, applied);
                         return LocalAgentWireResponse{.requestId = request.context.requestId, .error = applied};
                     }
-                    if (!configuration_.splitTunnelPolicy->bindConnection(*request.splitTunnelPolicy,
+                    if (!configuration_.splitTunnelPolicy->matchesConnection(*request.splitTunnelPolicy,
+                            actor.principalKey(), actor.authorizationEpoch()) &&
+                        !configuration_.splitTunnelPolicy->bindConnection(*request.splitTunnelPolicy,
                             actor.principalKey(), actor.authorizationEpoch())) {
                         recordWindowsSplitPolicyResult(request.command, 108U);
                         return LocalAgentWireResponse{.requestId = request.context.requestId, .error = LocalAgentError::Rejected};

@@ -64,6 +64,7 @@ struct WindowsNamedPipeClientConfiguration {
     bool enableInverseSplitTunnel{false};
     bool enableApplicationSplitTunnel{false};
     bool enableLiveRoutingRulesNegotiation{false};
+    bool enableLiveApplicationPolicyNegotiation{false};
 };
 
 class WindowsNamedPipeAgentClient final
@@ -166,6 +167,7 @@ private:
     std::atomic<LocalAgentStandbyProofDetails> standbyProofDetails_{LocalAgentStandbyProofDetails::Kind};
     std::atomic<std::chrono::steady_clock::time_point> retryNameRulesDnsExtensionAt_{};
     std::atomic<bool> liveRoutingRulesObserved_{false};
+    std::atomic<bool> liveApplicationPolicyExtensionUnavailable_{false};
     std::atomic<bool> applicationPolicyMayBeRetained_{false};
     std::atomic<bool> applicationSplitExtensionSupported_{false};
     struct TimedRequestContext : LocalAgentRequestContext {
@@ -259,6 +261,8 @@ struct WindowsNamedPipeServerConfiguration {
     std::function<LocalAgentError(const AuthenticatedDiagnosticActor&, const SplitTunnelPolicy&, bool explicitPolicyUpdate)> applyInverseSplitPolicy;
     std::function<bool(const SplitTunnelPolicy&, ProtocolEngineKind, bool standby)> prepareRoutingRules;
     bool enableLiveRoutingRules{false};
+    bool enableLiveApplicationPolicy{false};
+    std::function<bool()> liveApplicationPolicyReady;
     std::function<void()> abandonRoutingRulesDns;
     bool enableApplicationSplitTunnel{false};
     bool enableWireGuardApplicationSplitTunnel{false};
@@ -379,7 +383,7 @@ private:
     std::chrono::steady_clock::time_point listenerPreparationStarted_{}, listenerPreparedAt_{};
     std::chrono::steady_clock::time_point previousServeEnded_{}, firstProofPriorityUntil_{};
     diagnostics::RequestTrace previousRequestTrace_;
-    std::array<diagnostics::PollLog, 15U> requestPollLog_;
+    std::array<diagnostics::PollLog, 16U> requestPollLog_;
 };
 
 [[nodiscard]] bool isValidLocalPipeName(

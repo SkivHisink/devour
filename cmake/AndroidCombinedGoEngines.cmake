@@ -20,14 +20,15 @@ function(devour_validate_android_combined_go_engines)
     # manifest claiming a new arbitrary library is the previous pinned engine.
     # android-0.2.4: device routing rules + traffic journal (ROADMAP 18/19) on the sing-box Xray engine.
     # 0.5.6 phase A: rebuild adds shared packet journal capture and v2 JNI.
+    # 0.6.10: rebuild includes the updated routing rules and JNI handoff.
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_MANIFEST}" manifest_hash)
-    if(NOT manifest_hash STREQUAL "f6906cefbe76a077bc3eec3fcd41f5fb0965d7dc4a94e6f60278bc19d104a744")
+    if(NOT manifest_hash STREQUAL "b9c9bd6f57eb733b3a7d75d644f657c747b6c83b185f9e750c62633c1f659ebf")
         message(FATAL_ERROR "Combined Go manifest differs from the reviewed receipt")
     endif()
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_hash)
     file(SIZE "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_bytes)
-    if(NOT library_hash STREQUAL "226d6da5c1ff4a8304275d5706d5e0c0b06a49cb5c2f86d25fed1370a2a00b16" OR
-       NOT library_bytes EQUAL 48244088)
+    if(NOT library_hash STREQUAL "96965459269ab80b178c8afca5d3898c661253d5c6e44cdf8bcd1f7e7a93caa7" OR
+       NOT library_bytes EQUAL 48243984)
         message(FATAL_ERROR "Combined Go library bytes/hash differ from the reviewed A4 candidate")
     endif()
     file(READ "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" elf LIMIT 20 HEX)

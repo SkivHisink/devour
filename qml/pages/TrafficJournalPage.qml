@@ -21,7 +21,17 @@ Page {
     // Runs the user opened to see each record, by the key of their oldest
     // record: new records join a run at its newest end, so the key holds.
     property var expandedGroups: ({})
+    // "" | "added" | "already" | "error": the last addition to the rules,
+    // with the folder it went to and the controller's error code.
     property string actionError: ""
+    property string actionFolder: ""
+    property string actionCode: ""
+    // Choosing rows for a folder: a tap marks a row's site or address instead
+    // of opening its run, and the view holds still meanwhile.
+    property bool selecting: false
+    property var selectedTargets: ({})
+    readonly property int selectedCount: Object.keys(selectedTargets).length
+    property bool pausedForSelection: false
     signal backRequested()
 
     // off | not-connected | recording | unavailable. An older service has no
@@ -88,6 +98,73 @@ Page {
         closeRowMenu()
         expandedGroups = ({})
         viewPaused = false
+        selecting = false
+        selectedTargets = ({})
+        pausedForSelection = false
+    }
+
+    function isSelected(row) {
+        return selectedTargets[ruleTarget(row.target)] === true
+    }
+    function toggleSelected(row) {
+        const key = ruleTarget(row.target)
+        if (key.length === 0) return
+        const next = Object.assign({}, selectedTargets)
+        if (next[key]) delete next[key]
+        else next[key] = true
+        selectedTargets = next
+    }
+    function startSelecting(row) {
+        if (!selecting) {
+            pausedForSelection = !viewPaused
+            viewPaused = true
+            selecting = true
+        }
+        if (row && !isSelected(row)) toggleSelected(row)
+    }
+    function stopSelecting() {
+        selecting = false
+        selectedTargets = ({})
+        if (pausedForSelection) viewPaused = false
+        pausedForSelection = false
+    }
+    function selectAllShown() {
+        const next = Object.assign({}, selectedTargets)
+        for (const row of rows) {
+            const key = ruleTarget(row.target)
+            if (key.length > 0) next[key] = true
+        }
+        selectedTargets = next
+    }
+    // Where "Always directly" and the other quick actions collect their rows.
+    function journalFolderName(action) {
+        return action === "direct" ? qsTr("From the journal: direct")
+            : action === "block" ? qsTr("From the journal: blocked")
+            : qsTr("From the journal: via VPN")
+    }
+    function addToFolder(targets, folder, name, action) {
+        const result = routingRules.addTargetsToFolder(targets, folder, name, action)
+        const error = result && result.error !== undefined ? String(result.error) : "error"
+        actionCode = error
+        if (error.length > 0) {
+            actionError = "error"
+            actionFolder = ""
+            return error
+        }
+        const rule = (routingRules.rules || [])[result.folder]
+        actionFolder = rule && rule.name ? rule.name : qsTr("rule %1").arg(result.folder + 1)
+        actionError = result.added > 0 || result.moved > 0 ? "added" : "already"
+        return ""
+    }
+    function openFolderDialog(targets) {
+        if (!available || targets.length === 0) return
+        folderDialog.targets = targets
+        folderDialog.folders = routingRules.rules || []
+        folderDialog.choice = -1
+        folderDialog.error = ""
+        folderName.text = ""
+        folderAction.currentIndex = 0
+        folderDialog.open()
     }
 
     function journalKey(row) {
@@ -179,7 +256,12 @@ Page {
         if (rule === "split") return qsTr("split tunneling")
         if (rule === "killswitch") return qsTr("kill switch")
         if (rule === "default") return qsTr("no rule")
-        if (/^u[0-9]+$/.test(rule)) return qsTr("rule %1").arg(rule.substring(1))
+        if (/^u[0-9]+$/.test(rule)) {
+            // The engine numbers the rules that are on, from 1.
+            const names = routingRules && routingRules.activeRuleNames ? routingRules.activeRuleNames : []
+            const name = names[Number(rule.substring(1)) - 1]
+            return name ? qsTr("rule “%1”").arg(name) : qsTr("rule %1").arg(rule.substring(1))
+        }
         return rule
     }
     function engineLabel(engine) {
@@ -240,7 +322,10 @@ Page {
     header: PageHeader {
         title: qsTr("Traffic journal")
         subtitle: qsTr("Where each connection went and which rule decided it")
+        actionIcon: page.available && page.journalStatus !== "off" && !page.selecting ? "check" : ""
+        actionName: qsTr("Select rows to add them to a folder")
         onBackClicked: page.backRequested()
+        onActionClicked: page.startSelecting(null)
     }
 
     ColumnLayout {
@@ -334,13 +419,17 @@ Page {
             Layout.leftMargin: Theme.spacingLarge
             Layout.rightMargin: Theme.spacingLarge
             objectName: "trafficJournalActionNotice"
-            text: page.actionError === "" ? "" : page.actionError === "added"
+            text: page.actionError === "" ? ""
+                : page.actionError === "added"
                 ? (Qt.platform.os === "windows"
-                    ? qsTr("Rule added at the top. It takes effect immediately.")
-                    : qsTr("Rule added at the top. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported."))
+                    ? qsTr("Added to “%1”. It takes effect immediately.").arg(page.actionFolder)
+                    : qsTr("Added to “%1”. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.").arg(page.actionFolder))
+                : page.actionError === "already" ? qsTr("Already in “%1”.").arg(page.actionFolder)
+                : page.actionCode === "limits" ? qsTr("Too many rules or entries. Remove some first.")
+                : page.actionCode === "conflict" ? qsTr("Turn off the other split tunneling mode first.")
                 : qsTr("Could not add the rule.")
             visible: text.length > 0
-            color: page.actionError === "added" ? Theme.primary : Theme.danger
+            color: page.actionError === "error" ? Theme.danger : Theme.primary
             font.pixelSize: Theme.fontCaption
             wrapMode: Text.WordWrap
         }
@@ -359,93 +448,126 @@ Page {
                 required property int index
                 readonly property bool grouped: (modelData.count || 1) > 1
                 readonly property bool expanded: page.isExpanded(modelData)
+                readonly property bool selected: page.selecting && page.isSelected(modelData)
                 objectName: "trafficJournalRow" + index
-                focusPolicy: rowDelegate.grouped ? Qt.TabFocus : Qt.NoFocus
+                focusPolicy: rowDelegate.grouped || page.selecting ? Qt.TabFocus : Qt.NoFocus
                 width: list.width
                 padding: Theme.spacingSmall
                 leftPadding: Theme.spacingLarge
                 rightPadding: Theme.spacingLarge
-                background: Rectangle { color: rowDelegate.hovered ? Theme.surfaceElevated : "transparent" }
-                // A left click (or Enter/Space) opens a run to show each record.
-                onClicked: page.toggleGroup(modelData)
-                Keys.enabled: rowDelegate.grouped
+                Accessible.checkable: page.selecting
+                Accessible.checked: rowDelegate.selected
+                background: Rectangle {
+                    color: rowDelegate.selected ? Qt.alpha(Theme.primary, 0.10)
+                        : rowDelegate.hovered ? Theme.surfaceElevated : "transparent"
+                }
+                // A left click (or Enter/Space) opens a run to show each record,
+                // or marks the row while choosing rows for a folder.
+                onClicked: page.selecting ? page.toggleSelected(modelData) : page.toggleGroup(modelData)
+                Keys.enabled: rowDelegate.grouped || page.selecting
                 Keys.onReturnPressed: event => { if (!event.isAutoRepeat) rowDelegate.click() }
                 Keys.onEnterPressed: event => { if (!event.isAutoRepeat) rowDelegate.click() }
-                contentItem: ColumnLayout {
-                    spacing: 0
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label {
-                            Layout.fillWidth: true
-                            text: rowDelegate.modelData.target
-                            color: Theme.textPrimary
-                            font.pixelSize: Theme.fontLabel
-                            elide: Text.ElideRight
+                contentItem: RowLayout {
+                    spacing: Theme.spacingSmall
+                    // The row's check box while choosing: every row of the same
+                    // site or address is marked together.
+                    Rectangle {
+                        objectName: "trafficJournalRowCheck"
+                        visible: page.selecting
+                        Layout.alignment: Qt.AlignTop
+                        Layout.topMargin: 2
+                        implicitWidth: 18
+                        implicitHeight: 18
+                        radius: 5
+                        color: rowDelegate.selected ? Theme.primary : "transparent"
+                        border.width: 2
+                        border.color: rowDelegate.selected ? Theme.primary : Theme.outlineStrong
+                        AppIcon {
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            visible: rowDelegate.selected
+                            name: "check"
+                            color: Theme.background
                         }
-                        // Outlined, with a chevron: the count opens the run.
-                        Rectangle {
-                            objectName: "trafficJournalRowExpand"
-                            visible: rowDelegate.grouped
-                            implicitWidth: countRow.implicitWidth + Theme.spacingSmall * 2
-                            implicitHeight: countRow.implicitHeight + 4
-                            radius: height / 2
-                            color: "transparent"
-                            border.width: 1
-                            border.color: rowDelegate.expanded || rowDelegate.visualFocus ? Theme.primary : Theme.outline
-                            RowLayout {
-                                id: countRow
-                                anchors.centerIn: parent
-                                spacing: 2
-                                Label {
-                                    objectName: "trafficJournalRowCount"
-                                    text: "×" + (rowDelegate.modelData.count || 1)
-                                    color: Theme.textSecondary
-                                    font.pixelSize: Theme.fontCaption
-                                    font.bold: true
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: rowDelegate.modelData.target
+                                color: Theme.textPrimary
+                                font.pixelSize: Theme.fontLabel
+                                elide: Text.ElideRight
+                            }
+                            // Outlined, with a chevron: the count opens the run.
+                            Rectangle {
+                                objectName: "trafficJournalRowExpand"
+                                visible: rowDelegate.grouped
+                                implicitWidth: countRow.implicitWidth + Theme.spacingSmall * 2
+                                implicitHeight: countRow.implicitHeight + 4
+                                radius: height / 2
+                                color: "transparent"
+                                border.width: 1
+                                border.color: rowDelegate.expanded || rowDelegate.visualFocus ? Theme.primary : Theme.outline
+                                RowLayout {
+                                    id: countRow
+                                    anchors.centerIn: parent
+                                    spacing: 2
+                                    Label {
+                                        objectName: "trafficJournalRowCount"
+                                        text: "×" + (rowDelegate.modelData.count || 1)
+                                        color: Theme.textSecondary
+                                        font.pixelSize: Theme.fontCaption
+                                        font.bold: true
+                                    }
+                                    AppIcon {
+                                        implicitWidth: 14
+                                        implicitHeight: 14
+                                        name: "chevron"
+                                        color: Theme.textSecondary
+                                        rotation: rowDelegate.expanded ? 270 : 90
+                                    }
                                 }
-                                AppIcon {
-                                    implicitWidth: 14
-                                    implicitHeight: 14
-                                    name: "chevron"
-                                    color: Theme.textSecondary
-                                    rotation: rowDelegate.expanded ? 270 : 90
-                                }
+                            }
+                            Label {
+                                text: page.pathLabel(rowDelegate.modelData.outbound)
+                                color: page.pathColor(rowDelegate.modelData.outbound)
+                                font.pixelSize: Theme.fontCaption
+                                font.bold: true
                             }
                         }
                         Label {
-                            text: page.pathLabel(rowDelegate.modelData.outbound)
-                            color: page.pathColor(rowDelegate.modelData.outbound)
+                            Layout.fillWidth: true
+                            text: page.detailLine(rowDelegate.modelData)
+                            color: Theme.textSecondary
                             font.pixelSize: Theme.fontCaption
-                            font.bold: true
+                            elide: Text.ElideRight
                         }
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: page.detailLine(rowDelegate.modelData)
-                        color: Theme.textSecondary
-                        font.pixelSize: Theme.fontCaption
-                        elide: Text.ElideRight
-                    }
-                    // Each record of an opened run, newest first: its own time,
-                    // app and address.
-                    ColumnLayout {
-                        objectName: "trafficJournalRowMembers"
-                        Layout.fillWidth: true
-                        Layout.topMargin: Theme.spacingTiny
-                        Layout.leftMargin: Theme.spacingMedium
-                        visible: rowDelegate.expanded
-                        spacing: 2
-                        Repeater {
-                            model: rowDelegate.expanded ? rowDelegate.modelData.members : []
-                            delegate: Label {
-                                required property var modelData
-                                required property int index
-                                objectName: "trafficJournalRowMember" + index
-                                Layout.fillWidth: true
-                                text: page.detailLine(modelData, true)
-                                color: Theme.textSecondary
-                                font.pixelSize: Theme.fontCaption
-                                elide: Text.ElideRight
+                        // Each record of an opened run, newest first: its own time,
+                        // app and address.
+                        ColumnLayout {
+                            objectName: "trafficJournalRowMembers"
+                            Layout.fillWidth: true
+                            Layout.topMargin: Theme.spacingTiny
+                            Layout.leftMargin: Theme.spacingMedium
+                            visible: rowDelegate.expanded
+                            spacing: 2
+                            Repeater {
+                                model: rowDelegate.expanded ? rowDelegate.modelData.members : []
+                                delegate: Label {
+                                    required property var modelData
+                                    required property int index
+                                    objectName: "trafficJournalRowMember" + index
+                                    Layout.fillWidth: true
+                                    text: page.detailLine(modelData, true)
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Theme.fontCaption
+                                    elide: Text.ElideRight
+                                }
                             }
                         }
                     }
@@ -484,10 +606,48 @@ Page {
                 wrapMode: Text.WordWrap
             }
         }
+        // While choosing rows: what to do with them.
+        GridLayout {
+            id: selectionBar
+            objectName: "trafficJournalSelectionBar"
+            Layout.fillWidth: true
+            Layout.margins: Theme.spacingLarge
+            visible: page.available && page.selecting
+            rowSpacing: Theme.spacingSmall
+            columnSpacing: Theme.spacingSmall
+            readonly property bool oneRow: width >= addSelected.implicitWidth + selectShown.implicitWidth
+                + endSelection.implicitWidth + 2 * columnSpacing
+            columns: oneRow ? 3 : 2
+            AppButton {
+                id: addSelected
+                objectName: "trafficJournalAddSelected"
+                Layout.fillWidth: true
+                Layout.columnSpan: selectionBar.oneRow ? 1 : 2
+                enabled: page.selectedCount > 0
+                highlighted: enabled
+                text: qsTr("Add to folder (%1)").arg(page.selectedCount)
+                onClicked: page.openFolderDialog(Object.keys(page.selectedTargets))
+            }
+            AppButton {
+                id: selectShown
+                objectName: "trafficJournalSelectShown"
+                Layout.fillWidth: true
+                enabled: page.rows.length > 0
+                text: qsTr("Select all shown")
+                onClicked: page.selectAllShown()
+            }
+            AppButton {
+                id: endSelection
+                objectName: "trafficJournalEndSelection"
+                Layout.fillWidth: true
+                text: qsTr("Done")
+                onClicked: page.stopSelecting()
+            }
+        }
         GridLayout {
             Layout.fillWidth: true
             Layout.margins: Theme.spacingLarge
-            visible: page.available
+            visible: page.available && !page.selecting
             rowSpacing: Theme.spacingSmall
             columnSpacing: Theme.spacingSmall
             columns: width >= pauseView.implicitWidth + columnSpacing + clearList.implicitWidth ? 2 : 1
@@ -522,9 +682,10 @@ Page {
         property var row: null
         readonly property string target: row ? page.ruleTarget(row.target) : ""
 
+        // Quick actions collect their rows in one folder per action.
         function add(action) {
             if (!row) return
-            page.actionError = page.routingRules.addRuleForTarget(row.target, action) === "" ? "added" : "error"
+            page.addToFolder([row.target], -1, page.journalFolderName(action), action)
         }
 
         // Not a MenuItem: the menu sizes it to its width and keyboard
@@ -585,6 +746,191 @@ Page {
             text: qsTr("Block")
             markColor: page.pathColor("block")
             onTriggered: rowMenu.add("block")
+        }
+        MenuSeparator {
+            contentItem: Rectangle {
+                implicitHeight: 1
+                color: Theme.outline
+            }
+        }
+        AppMenuItem {
+            objectName: "trafficJournalAction_folder"
+            text: qsTr("Add to folder…")
+            onTriggered: if (rowMenu.row) page.openFolderDialog([rowMenu.target])
+        }
+        AppMenuItem {
+            objectName: "trafficJournalAction_select"
+            text: qsTr("Select several rows")
+            enabled: !page.selecting
+            onTriggered: if (rowMenu.row) page.startSelecting(rowMenu.row)
+        }
+    }
+
+    // Rows into a folder: a new one, or a rule that is already in the list.
+    AppDialog {
+        id: folderDialog
+        objectName: "trafficJournalFolderDialog"
+        property var targets: []
+        // -1: a new folder; otherwise the index of the rule to add to.
+        property int choice: -1
+        property string error: ""
+        // Taken when the dialog opens: the controller hands over a new list on
+        // every change, which would rebuild the rows under the pointer.
+        property var folders: []
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(page.width - 2 * Theme.spacingLarge, 480)
+        modal: true
+        title: qsTr("Add to folder")
+        onOpened: if (choice < 0) folderName.forceActiveFocus()
+        function save() {
+            if (!saveFolder.enabled) return
+            const action = ["proxy", "direct", "block"][folderAction.currentIndex]
+            folderDialog.error = page.addToFolder(folderDialog.targets, folderDialog.choice,
+                folderDialog.choice < 0 ? folderName.text : "", action)
+            if (folderDialog.error.length === 0) {
+                page.stopSelecting()
+                folderDialog.close()
+            }
+        }
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSmall
+            Label {
+                objectName: "trafficJournalFolderTargets"
+                Layout.fillWidth: true
+                text: folderDialog.targets.length === 1 ? folderDialog.targets[0]
+                    : qsTr("Sites and addresses: %1").arg(folderDialog.targets.length) + " — "
+                      + folderDialog.targets.slice(0, 3).join(", ") + (folderDialog.targets.length > 3 ? "…" : "")
+                textFormat: Text.PlainText
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontLabel
+                font.bold: true
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                maximumLineCount: 3
+                elide: Text.ElideRight
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Each one is matched on any port, for every app. A site includes its subdomains.")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            AppRadioButton {
+                objectName: "trafficJournalFolderNew"
+                Layout.fillWidth: true
+                text: qsTr("New folder")
+                checked: folderDialog.choice < 0
+                onClicked: {
+                    folderDialog.choice = -1
+                    folderName.forceActiveFocus()
+                }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: Theme.spacingLarge
+                enabled: folderDialog.choice < 0
+                opacity: enabled ? 1 : 0.5
+                spacing: Theme.spacingSmall
+                TextField {
+                    id: folderName
+                    objectName: "trafficJournalFolderName"
+                    Layout.fillWidth: true
+                    maximumLength: 64
+                    placeholderText: qsTr("Folder name, for example Games")
+                    color: Theme.textPrimary
+                    placeholderTextColor: Theme.textSecondary
+                    selectionColor: Theme.primary
+                    selectedTextColor: Theme.background
+                    font.pixelSize: Theme.fontLabel
+                    leftPadding: Theme.spacingMedium
+                    rightPadding: Theme.spacingMedium
+                    Accessible.name: qsTr("Folder name")
+                    onTextChanged: folderDialog.error = ""
+                    onAccepted: folderDialog.save()
+                    background: Rectangle {
+                        implicitHeight: Theme.controlHeight
+                        radius: Theme.radiusMedium
+                        color: Theme.surfaceElevated
+                        border.width: 1
+                        border.color: folderName.activeFocus ? Theme.primary : Theme.outline
+                    }
+                }
+                AppComboBox {
+                    id: folderAction
+                    objectName: "trafficJournalFolderAction"
+                    Layout.fillWidth: true
+                    model: [qsTr("Via VPN"), qsTr("Direct"), qsTr("Block")]
+                    Accessible.name: qsTr("What the folder does")
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.spacingTiny
+                visible: folderDialog.folders.length > 0
+                text: qsTr("Or add to an existing one:")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+            ListView {
+                id: folderList
+                objectName: "trafficJournalFolderList"
+                Layout.fillWidth: true
+                // From the count, not contentHeight: a view without height makes no rows.
+                Layout.preferredHeight: Math.min(count, 4.5) * Theme.controlHeight
+                visible: folderDialog.folders.length > 0
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: folderDialog.folders
+                ScrollBar.vertical: ScrollBar { policy: folderList.contentHeight > folderList.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
+                delegate: AppRadioButton {
+                    id: folderOption
+                    required property var modelData
+                    required property int index
+                    objectName: "trafficJournalFolder" + index
+                    width: folderList.width - (folderList.contentHeight > folderList.height ? 12 : 0)
+                    checked: folderDialog.choice === index
+                    // A rule without a name shows its first entries.
+                    readonly property var entries: Array.prototype.slice.call(modelData.matchers || [], 0, 3)
+                    text: (index + 1) + ". " + (modelData.name || (entries.join(", ") + ((modelData.count || 0) > 3 ? "…" : "")))
+                        + "  ·  "
+                        + (modelData.action === "direct" ? qsTr("Direct") : modelData.action === "block" ? qsTr("Block") : qsTr("Via VPN"))
+                        + (modelData.enabled === false ? "  ·  " + qsTr("turned off") : "")
+                    onClicked: folderDialog.choice = index
+                }
+            }
+            Label {
+                objectName: "trafficJournalFolderError"
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: folderDialog.error.length === 0 ? ""
+                    : folderDialog.error === "limits" ? qsTr("Too many rules or entries. Remove some first.")
+                    : folderDialog.error === "conflict" ? qsTr("Turn off the other split tunneling mode first.")
+                    : qsTr("Could not add the rule.")
+                color: Theme.danger
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.spacingSmall
+                spacing: Theme.spacingSmall
+                Item { Layout.fillWidth: true }
+                AppButton {
+                    objectName: "trafficJournalFolderCancel"
+                    text: qsTr("Cancel")
+                    onClicked: folderDialog.close()
+                }
+                AppButton {
+                    id: saveFolder
+                    objectName: "trafficJournalFolderSave"
+                    text: qsTr("Add")
+                    enabled: page.available && folderDialog.targets.length > 0
+                        && (folderDialog.choice >= 0 || folderName.text.trim().length > 0)
+                    highlighted: enabled
+                    onClicked: folderDialog.save()
+                }
+            }
         }
     }
 }

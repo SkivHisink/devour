@@ -681,8 +681,7 @@ public:
         std::scoped_lock lock(mutex_);
         if (!states_.empty() ||
             secretConfiguration.size() == 0U ||
-            secretConfiguration.size() >
-                MaximumTypedProtocolConfigurationBytes) {
+            secretConfiguration.size() > configuration.maximumConfigurationBytes) {
             return std::nullopt;
         }
         auto executable = openVerifiedExecutable(configuration);

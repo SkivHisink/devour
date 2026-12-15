@@ -28,10 +28,11 @@ const (
 	directTag = "devour-direct"
 	blockTag  = "devour-block"
 
-	maximumRoutingDocumentBytes = 512 * 1024
-	maximumRoutingRules         = 64
-	maximumRoutingRuleMatchers  = 512
-	maximumRoutingMatchersTotal = 4096
+	// Routing document limits mirror agent/RoutingRulesCodec.h and LocalAgentContract.h.
+	MaximumRoutingDocumentBytes = 10 * 1024 * 1024
+	maximumRoutingRules         = 1024
+	maximumRoutingRuleMatchers  = 4096
+	maximumRoutingMatchersTotal = 16384
 	maximumRoutingMatcherBytes  = 260
 	// Expanded geodata bound: the largest shipped lists (geoip:ru,
 	// geosite:category-ru) stay far below it.
@@ -87,7 +88,7 @@ func currentRouting() (*routingPolicy, string) {
 }
 
 func parseRoutingDocument(document []byte) (*routingPolicy, error) {
-	if len(document) > maximumRoutingDocumentBytes {
+	if len(document) > MaximumRoutingDocumentBytes {
 		return nil, errInvalidRouting
 	}
 	var raw struct {

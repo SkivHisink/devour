@@ -1,10 +1,13 @@
 #include "agent/windows/WindowsInversePolicyService.h"
+#include "agent/windows/WindowsNamedPipeBudget.h"
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -167,6 +170,175 @@ void liveRoutingPolicyCommitsOnlyAfterDataplaneAndRetainsOldAuthorityOnFailure()
     verify(on);
 }
 
+void liveApplicationListChangesPreserveSiteAuthority()
+{
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        Fixture f;
+        auto selected = applications(mode);
+        selected.domains = {"example.test"};
+        expect(f.service->restore() && f.service->apply(f.actor, selected) == LocalAgentError::None &&
+            f.service->learn({address()}) &&
+            f.policy->bindConnection(selected, f.actor.principalKey(), f.actor.authorizationEpoch()),
+            "admit mixed app and site policy before connection");
+        f.modeChangeAllowed = false;
+        const auto initial = f.service->snapshot();
+        const auto applicationCalls = f.applicationCalls, dnsCalls = f.dnsCalls, protects = f.protects;
+        auto dataplane = selected;
+        const WindowsInversePolicyService::LiveApplicationPolicyApply apply =
+            [&](const auto& previous, const auto& next, const auto& commit, const auto&) {
+                expect(dataplane == previous && f.policy->snapshot() == previous &&
+                    f.state->current.record.policy == previous, "old authority remains visible until dataplane replacement");
+                dataplane = next;
+                expect(commit(), "verified live app list commits");
+                return LocalAgentError::None;
+            };
+        const auto verify = [&] {
+            auto expected = initial;
+            expected.policy = selected;
+            expect(f.service->snapshot() == expected && f.state->current.record == expected && dataplane == selected &&
+                f.policy->matchesConnection(selected, f.actor.principalKey(), f.actor.authorizationEpoch()),
+                "live application policy retains learned answers and binds the exact persisted set");
+            expect(f.service->synchronizeDns() && f.dnsCalls == dnsCalls && f.dnsPathPresent &&
+                f.protects == protects && f.applicationCalls == applicationCalls,
+                "legacy site protection and suffix steering stay in place during an app-only edit");
+        };
+        selected.executables.emplace_back("C:\\Programs\\Editor\\editor.exe");
+        expect(f.service->apply(f.actor, selected, true, {}, apply) == LocalAgentError::None, "add live executable");
+        verify();
+        selected.executables.clear();
+        expect(f.service->apply(f.actor, selected, true, {}, apply) == LocalAgentError::None, "remove last live executable");
+        verify();
+        const auto writes = f.state->writes;
+        expect(f.service->apply(f.actor, selected, true, {}, apply) == LocalAgentError::None && f.state->writes == writes,
+            "retry after acknowledgement loss must not reinstall or rewrite policy");
+        verify();
+    }
+}
+
+void liveApplicationListKeepsOrderedRoutingAuthority()
+{
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        Fixture f;
+        auto current = applications(mode);
+        current.routingRulesEnabled = true;
+        current.routingFinal = RoutingRuleAction::Direct;
+        current.routingRules = {{.action = RoutingRuleAction::Block, .ips = {"203.0.113.8"},
+                                 .network = RoutingRuleNetwork::Udp}};
+        expect(f.service->restore() && f.service->apply(f.actor, current) == LocalAgentError::None &&
+            f.policy->bindConnection(current, f.actor.principalKey(), f.actor.authorizationEpoch()),
+            "could not bind combined policy");
+        f.modeChangeAllowed = false;
+        auto next = current;
+        next.executables.push_back("C:\\Programs\\Editor.exe");
+        const auto rules = [](const auto&, const auto&, const auto&) -> std::optional<LocalAgentError> {
+            expect(false, "app-only edit entered destination-rule publication");
+            return LocalAgentError::Rejected;
+        };
+        const auto apps = [&](const auto& previous, const auto& candidate, const auto& commit, const auto&) {
+            expect(previous == current && candidate == next && commit(), "combined live app policy was not committed");
+            return LocalAgentError::None;
+        };
+        expect(f.service->apply(f.actor, next, true, rules, apps) == LocalAgentError::None &&
+            f.state->current.record.policy == next &&
+            f.policy->matchesConnection(next, f.actor.principalKey(), f.actor.authorizationEpoch()),
+            "live app edit lost ordered routing authority");
+        const auto encoded = encodeWindowsInversePolicyRecord(f.state->current.record);
+        expect(encoded && decodeWindowsInversePolicyRecord(*encoded) == f.state->current.record,
+            "persisted combined routing policy did not round-trip");
+    }
+}
+
+void liveApplicationPolicyRequiresExactConnectionOwnership()
+{
+    Fixture f;
+    const auto selected = applications(SplitTunnelMode::Include);
+    expect(f.service->restore() && f.service->apply(f.actor, selected) == LocalAgentError::None,
+        "admit app policy before connection");
+    f.modeChangeAllowed = false;
+    auto next = selected;
+    next.executables.pop_back();
+    unsigned calls = 0U;
+    const WindowsInversePolicyService::LiveApplicationPolicyApply apply =
+        [&](const auto&, const auto&, const auto&, const auto&) { ++calls; return LocalAgentError::None; };
+    expect(f.service->apply(f.actor, next, true, {}, apply) == LocalAgentError::Rejected, "unbound edit is refused");
+    expect(f.policy->bindConnection(selected, f.actor.principalKey(), f.actor.authorizationEpoch()), "bind active owner");
+    const auto foreign = DiagnosticActorTestFixture::make(2U, f.lifetime);
+    const auto otherEpoch = DiagnosticActorTestFixture::make(1U, f.lifetime, 2U);
+    expect(f.service->apply(foreign, next, true, {}, apply) == LocalAgentError::Rejected &&
+        f.service->apply(otherEpoch, next, true, {}, apply) == LocalAgentError::Rejected &&
+        f.service->apply({}, next, true, {}, apply) == LocalAgentError::AuthenticationRequired,
+        "live edit requires the authenticated bound principal and epoch");
+    expect(f.service->apply(f.actor, next, false, {}, apply) == LocalAgentError::Rejected &&
+        f.service->apply(f.actor, next) == LocalAgentError::Rejected &&
+        f.service->apply(f.actor, {}, true, {}, apply) == LocalAgentError::Rejected,
+        "Connect replay, unsupported live edit and turning off the mode remain refused");
+    next.domains = {"example.test"};
+    expect(f.service->apply(f.actor, next, true, {}, apply) == LocalAgentError::Rejected && calls == 0U,
+        "app-list admission cannot change other selectors");
+}
+
+void liveApplicationPolicyRestoresExactAuthorityAfterCommitFaults()
+{
+    enum class Fault { Stage, Save, Readback, ActorExited, Stopped, Rebound, Restore, FinalPublication, Deadline };
+    for (const auto fault : {Fault::Stage, Fault::Save, Fault::Readback, Fault::ActorExited,
+            Fault::Stopped, Fault::Rebound, Fault::Restore, Fault::FinalPublication, Fault::Deadline}) {
+        Fixture f;
+        const auto selected = applications(SplitTunnelMode::Include);
+        expect(f.service->restore() && f.service->apply(f.actor, selected) == LocalAgentError::None &&
+            f.policy->bindConnection(selected, f.actor.principalKey(), f.actor.authorizationEpoch()),
+            "bind live app policy");
+        f.modeChangeAllowed = false;
+        const auto previousRecord = f.service->snapshot();
+        const auto previousWrites = f.state->writes;
+        auto next = selected;
+        next.executables.pop_back();
+        auto dataplane = selected;
+        const auto otherEpoch = f.actor.authorizationEpoch() + 1U;
+        f.state->writeAllowed = fault != Fault::Save;
+        f.state->failReadbackOnce = fault == Fault::Readback || fault == Fault::Restore;
+        std::optional<LocalAgentResponseDeadlineScope> expiredResponse;
+        f.state->onSave = [&] {
+            if (fault == Fault::ActorExited) f.lifetime->available = false;
+            if (fault == Fault::Stopped) f.dormant = true;
+            if (fault == Fault::Deadline && !expiredResponse) expiredResponse.emplace(std::chrono::steady_clock::now());
+            if (fault == Fault::Rebound)
+                expect(f.policy->bindConnection(selected, f.actor.principalKey(), otherEpoch), "inject a newer connection binding");
+            if (fault == Fault::Restore && f.state->writes > previousWrites + 1U) f.state->writeAllowed = false;
+        };
+        const WindowsInversePolicyService::LiveApplicationPolicyApply apply =
+            [&](const auto& previous, const auto& replacement, const auto& commit, const auto& rollbackAuthority) {
+                if (fault == Fault::Stage) return LocalAgentError::RoutingRulesApplyFailed;
+                dataplane = replacement;
+                if (fault == Fault::FinalPublication) {
+                    expect(commit() && f.state->current.record.policy == replacement &&
+                        f.policy->matchesConnection(replacement, f.actor.principalKey(), f.actor.authorizationEpoch()),
+                        "final publication receives verified durable authority");
+                    f.state->failReadbackOnce = true;
+                    expect(rollbackAuthority() && rollbackAuthority(), "failed publication restores verified prior authority");
+                } else {
+                    expect(!commit(), "authority commit must refuse injected fault");
+                }
+                dataplane = previous;
+                return LocalAgentError::RoutingRulesApplyFailed;
+            };
+        const auto expectedError = fault == Fault::Restore
+            ? LocalAgentError::RoutingRulesRollbackFailed : LocalAgentError::RoutingRulesApplyFailed;
+        expect(f.service->apply(f.actor, next, true, {}, apply) == expectedError,
+            "live app policy reports a stable transaction error");
+        expect(dataplane == selected && f.service->snapshot() == previousRecord &&
+            f.policy->matchesConnection(selected, f.actor.principalKey(),
+                fault == Fault::Rebound ? otherEpoch : f.actor.authorizationEpoch()),
+            "failed live change must preserve the previous in-memory policy and never overwrite a newer binding");
+        if (fault == Fault::Restore) {
+            expect(!f.service->ready() && f.state->current.record.policy == next,
+                "failed durable rollback fails readiness with the actual retained record");
+        } else {
+            expect(f.service->ready() && f.state->current.record == previousRecord,
+                "failed live change restores the exact previous durable record");
+        }
+    }
+}
+
 void codecRejectsInvalidAuthority()
 {
     WindowsInversePolicyRecord record;
@@ -266,6 +438,57 @@ void routingRulesCodecRetainsTransportAndBlockAuthority()
     expect(!decodeWindowsInversePolicyRecord(malformed.dump()), "unknown network restored as authority");
     malformed["routing_rules"][1][0][3] = "tcp";
     expect(!decodeWindowsInversePolicyRecord(malformed.dump()), "non-integer network restored as authority");
+}
+
+void routingRulesRecordHonorsLargeRuleAndMatcherBoundaries()
+{
+    WindowsInversePolicyRecord record;
+    record.principal[0] = 7U;
+    record.policy.routingRulesEnabled = true;
+    auto& rules = record.policy.routingRules;
+    const RoutingRule single{.action = RoutingRuleAction::Block, .ips = {"203.0.113.17"}};
+    rules.assign(MaximumRoutingRules, single);
+    const auto countBoundary = encodeWindowsInversePolicyRecord(record);
+    expect(countBoundary && decodeWindowsInversePolicyRecord(*countBoundary) == record, "rule count boundary roundtrip");
+    auto ruleOverflow = nlohmann::json::parse(*countBoundary);
+    const auto singleJson = ruleOverflow["routing_rules"][1][0];
+    ruleOverflow["routing_rules"][1].push_back(singleJson);
+    rules.push_back(single);
+    expect(!encodeWindowsInversePolicyRecord(record) && !decodeWindowsInversePolicyRecord(ruleOverflow.dump()),
+        "rule count boundary refuses one more");
+
+    // Backslashes exercise JSON expansion near the largest possible record.
+    RoutingRule large{.action = RoutingRuleAction::Block};
+    for (std::size_t index = 0U; index < MaximumRoutingRuleMatchers; ++index) {
+        const auto suffix = std::to_string(100000U + index);
+        const auto escapes = (MaximumRoutingMatcherBytes - 7U - suffix.size()) & ~std::size_t{1U};
+        large.domains.push_back("regexp:" + std::string(escapes, '\\') + suffix);
+    }
+    rules.assign(1U, large);
+    const auto perRuleBoundary = encodeWindowsInversePolicyRecord(record);
+    expect(perRuleBoundary && decodeWindowsInversePolicyRecord(*perRuleBoundary) == record,
+        "escaped per-rule matcher boundary roundtrip");
+    auto matcherOverflow = nlohmann::json::parse(*perRuleBoundary);
+    matcherOverflow["routing_rules"][1][0][1].push_back("domain:overflow.test");
+    rules.front().domains.emplace_back("domain:overflow.test");
+    expect(!encodeWindowsInversePolicyRecord(record) && !decodeWindowsInversePolicyRecord(matcherOverflow.dump()),
+        "per-rule matcher boundary refuses one more distinct matcher");
+
+    rules.assign(MaximumRoutingMatchersTotal / MaximumRoutingRuleMatchers, large);
+    const auto remainder = MaximumRoutingMatchersTotal % MaximumRoutingRuleMatchers;
+    if (remainder != 0U) {
+        auto tail = large;
+        tail.domains.resize(remainder);
+        rules.push_back(std::move(tail));
+    }
+    const auto totalBoundary = encodeWindowsInversePolicyRecord(record);
+    expect(totalBoundary && decodeWindowsInversePolicyRecord(*totalBoundary) == record,
+        "escaped total matcher boundary roundtrip");
+    auto totalOverflow = nlohmann::json::parse(*totalBoundary);
+    totalOverflow["routing_rules"][1].push_back(singleJson);
+    rules.push_back(single);
+    expect(!encodeWindowsInversePolicyRecord(record) && !decodeWindowsInversePolicyRecord(totalOverflow.dump()),
+        "total matcher boundary refuses one more distinct matcher");
 }
 
 void applicationOnlyPoliciesStageBeforeAtomicGuardAndDns()
@@ -1042,8 +1265,11 @@ int main()
     RUN(dnsNeverEscapesBeforePersistenceAndProtection); RUN(failuresRetainCompleteRecoverablePolicy);
     RUN(retainedAddressCapAndPolicyEdits); RUN(stoppedMaintenanceReleasesOwnedDnsBeforeGuard);
     RUN(privateTunnelDnsAnswersRemainSelectedAndDurable); RUN(applicationCodecIsStrictAndReadsLegacySites);
-    RUN(routingRulesCodecRetainsTransportAndBlockAuthority);
+    RUN(routingRulesCodecRetainsTransportAndBlockAuthority); RUN(routingRulesRecordHonorsLargeRuleAndMatcherBoundaries);
     RUN(liveRoutingPolicyCommitsOnlyAfterDataplaneAndRetainsOldAuthorityOnFailure);
+    RUN(liveApplicationListChangesPreserveSiteAuthority); RUN(liveApplicationPolicyRequiresExactConnectionOwnership);
+    RUN(liveApplicationListKeepsOrderedRoutingAuthority);
+    RUN(liveApplicationPolicyRestoresExactAuthorityAfterCommitFaults);
     RUN(applicationOnlyPoliciesStageBeforeAtomicGuardAndDns); RUN(applicationFailuresRetainRecoverableAuthorityAndOldGuard);
     RUN(applicationOwnerSurvivesGuiAndServiceRestart); RUN(applicationCapabilityRequiresNativeStagingAndDisconnectedEdits);
     RUN(durableOffAdmissionDoesNotWaitForNativeMaintenanceRecovery); RUN(durableOffWithNoPrincipalAdmitsExplicitOwnerWithoutNativeWork);

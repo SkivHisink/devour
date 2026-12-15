@@ -4908,6 +4908,7 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
         std::vector<WindowsBypassRoute> physicalRoutes;
         std::vector<WireGuardIpPrefix> direct, proxy;
         std::vector<WindowsRoutingRuleBlock> blocks;
+        std::size_t bypassAdds{}, bypassReads{}, bypassDeletes{};
         std::uint64_t ruleLuid{0U};
         bool rulesActive{false};
         bool failNextRules{false};
@@ -4945,18 +4946,29 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
         }
         bool addRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
         {
+            bypassAdds += routes.size();
             physicalRoutes.insert(physicalRoutes.end(), routes.begin(), routes.end());
             return record("rule-route-create");
         }
         bool observeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
         {
+            bypassReads += routes.size();
+            auto installed = physicalRoutes;
+            const auto byIdentity = [](const auto& route) { return windowsBypassRouteIdentity(route); };
+            std::ranges::sort(installed, {}, byIdentity);
             return std::ranges::all_of(routes, [&](const auto& route) {
-                return std::ranges::find(physicalRoutes, route) != physicalRoutes.end();
+                return std::ranges::binary_search(installed, byIdentity(route), {}, byIdentity);
             }) && record("rule-route-readback");
         }
         bool removeRoutingRulesBypassRoutes(const std::vector<WindowsBypassRoute>& routes) override
         {
-            for (const auto& route : routes) std::erase(physicalRoutes, route);
+            bypassDeletes += routes.size();
+            auto removed = routes;
+            const auto byIdentity = [](const auto& route) { return windowsBypassRouteIdentity(route); };
+            std::ranges::sort(removed, {}, byIdentity);
+            std::erase_if(physicalRoutes, [&](const auto& route) {
+                return std::ranges::binary_search(removed, byIdentity(route), {}, byIdentity);
+            });
             return record("rule-route-remove");
         }
         bool setRoutingRules(std::uint64_t luid, const std::vector<WireGuardIpPrefix>& nextDirect,
@@ -5062,6 +5074,75 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
             binding->dnsServers == upstreams &&
             journal->records.front().plan.dnsServers == upstreams,
             "rules activation lost authenticated adapter DNS before resolver admission");
+        if (regression == 4U) {
+            using Clock = std::chrono::steady_clock;
+            const auto replace = [&](const SplitTunnelPolicy& next, const WindowsWireGuardRoutingRules& compiled) {
+                return policy.replaceRoutingRules(next, std::make_shared<WindowsWireGuardRoutingRules>(compiled));
+            };
+            const auto makePolicy = [](const bool sparse) {
+                SplitTunnelPolicy result{.routingRulesEnabled = true};
+                for (std::size_t i = 0; i < MaximumRoutingMatchersTotal; ++i) {
+                    if (i % MaximumRoutingRuleMatchers == 0U)
+                        result.routingRules.push_back({.action = Action::Direct});
+                    const auto address = i * (sparse ? 2U : 1U);
+                    result.routingRules.back().ips.push_back("198.18." + std::to_string(address / 256U) +
+                        "." + std::to_string(address % 256U));
+                }
+                return result;
+            };
+            const auto contiguous = makePolicy(false);
+            const auto compact = WindowsWireGuardRoutingRules::compile(contiguous, {});
+            expect(compact && compact->direct().size() == 1U &&
+                compact->direct().front() == WireGuardIpPrefix{ipv4(198U, 18U, 0U, 0U), 18U} &&
+                replace(contiguous, *compact) == LocalAgentError::None,
+                "adjacent rules with identical decisions did not collapse to one route");
+            const auto previousRoutes = api->physicalRoutes;
+            const auto previousDirect = api->direct;
+
+            const auto sparse = makePolicy(true);
+            const auto compileStart = Clock::now();
+            const auto uncompressed = WindowsWireGuardRoutingRules::compile(sparse, {});
+            const auto compileTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - compileStart);
+            expect(uncompressed && uncompressed->direct().size() == MaximumRoutingMatchersTotal &&
+                uncompressed->addressAction(ipv4(198U, 18U, 0U, 1U)) == Action::Proxy,
+                "sparse full-size rule list widened coverage or exceeded native limits");
+            api->failNextRules = true;
+            expect(replace(sparse, *uncompressed) == LocalAgentError::RoutingRulesApplyFailed &&
+                api->physicalRoutes == previousRoutes && api->direct == previousDirect,
+                "sparse full-size WFP failure did not restore the compact policy");
+
+            api->bypassAdds = api->bypassReads = api->bypassDeletes = 0;
+            events.clear();
+            const auto applyStart = Clock::now();
+            expect(replace(sparse, *uncompressed) == LocalAgentError::None && policy.observe(7U, config),
+                "sparse full-size live apply did not verify");
+            const auto applyTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - applyStart);
+            expect(api->bypassAdds == MaximumRoutingMatchersTotal && api->bypassDeletes == 1U &&
+                api->physicalRoutes.size() == MaximumRoutingMatchersTotal &&
+                std::ranges::count(events, "rule-filter-delta") == 1 &&
+                std::ranges::find(events, "rule-filters") == events.end(),
+                "sparse policy did not use one WFP delta and the expected route batches");
+            const WindowsWfpGuardTunnel tunnel{.interfaceLuid = 7U, .endpoint = config.peer.endpoint,
+                .agentManagedEndpoint = managedAwg, .routingRulesActive = true, .routingDirectUnderlayLuid = 900U,
+                .routingDirect = api->direct};
+            const auto wfp = makeWindowsWfpGuardDesiredState(std::span(&tunnel, 1U), {}, false);
+            expect(wfp.has_value(), "full-size rule list cannot be projected as a native WFP policy");
+            const auto directFilters = std::ranges::count_if(wfp->filters, [](const auto& filter) {
+                return filter.role == WindowsWfpGuardFilterRole::RoutingDirectIpv4 ||
+                    filter.role == WindowsWfpGuardFilterRole::RoutingDirectResponseIpv4 ||
+                    filter.role == WindowsWfpGuardFilterRole::RoutingDirectDnsBlockIpv4;
+            });
+            expect(directFilters == static_cast<std::ptrdiff_t>(3U * MaximumRoutingMatchersTotal),
+                "sparse WFP projection lost an outbound/response/DNS filter");
+            std::cout << (managedAwg ? "AWG" : "WG") << " routing scale: compile=" << compileTime.count()
+                << " ms, fake live apply=" << applyTime.count() << " ms, routes add/read/delete="
+                << api->bypassAdds << '/' << api->bypassReads << '/' << api->bypassDeletes
+                << ", WFP filter add/delete=" << directFilters << "/3\n";
+            expect(compileTime + applyTime < std::chrono::seconds(10), "fake live apply exceeded existing IPC deadline");
+            expect(replace(contiguous, *compact) == LocalAgentError::None && api->physicalRoutes == previousRoutes &&
+                api->direct == previousDirect && policy.release(7U), "full-size live removal lost the original policy");
+            continue;
+        }
         const auto backend = std::make_shared<DnsBackend>();
         WindowsInverseDnsController dns(backend, {}, {}, [&](const auto name, const auto hosts, auto now, auto tunnelLuid) {
             return policy.publishRoutingAnswers(name, hosts, now, tunnelLuid);
@@ -5468,6 +5549,8 @@ int main(int argc, char** argv)
         }},
         {"Rules DNS CDN collision", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(2U); }},
         {"Rules DNS name-only Block", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(3U); }},
+        {"WG and managed AWG full-size routing compile, live apply and rollback",
+            [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(4U); }},
         {"LAN routes and DNS isolation", lanRoutesAndTransportPreserveMainDns},
         {"LAN conflict gate", lanConflictAndInvalidRoutesFailBeforeMutation},
         {"bootstrap durable intent", bootstrapIntentPrecedesWritesAndCleanupUsesExactUnderlay},

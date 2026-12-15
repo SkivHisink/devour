@@ -69,6 +69,7 @@ struct LinuxUserspaceProcessConfiguration {
     std::string authenticatedLogMessage;
     // The native launcher exclusively creates and marks this TUN before exec.
     std::string ownedTunnelInterface{};
+    std::size_t maximumConfigurationBytes{MaximumTypedProtocolConfigurationBytes};
 };
 
 [[nodiscard]] bool isValidLinuxUserspaceProcessConfiguration(

@@ -1,5 +1,6 @@
 #include "agent/linux/LinuxUserspaceTunnelRuntime.h"
 
+#include "agent/RoutingRulesCodec.h"
 #include "agent/linux/LinuxProfileIdentifier.h"
 
 #include <algorithm>
@@ -125,6 +126,8 @@ bool isValidLinuxUserspaceProcessConfiguration(
             !lowerAsciiHex(configuration.expectedSha256) ||
             configuration.arguments.empty() ||
             configuration.arguments.size() > 16U ||
+            configuration.maximumConfigurationBytes == 0U ||
+            configuration.maximumConfigurationBytes > MaximumRoutingRulesDocumentBytes ||
             (!configuration.configurationFileExtension.empty() &&
              configuration.configurationFileExtension != ".yaml") ||
             configuration.startupTimeout < std::chrono::seconds(1) ||
@@ -289,7 +292,7 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     const std::string candidate(candidateId);
     if (!isCanonicalLinuxProfileIdentifier(candidate) ||
         secretConfiguration.size() == 0U ||
-        secretConfiguration.size() > MaximumTypedProtocolConfigurationBytes) {
+        secretConfiguration.size() > processConfiguration_.maximumConfigurationBytes) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
 

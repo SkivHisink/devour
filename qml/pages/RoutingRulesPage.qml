@@ -47,6 +47,28 @@ Page {
     signal backRequested()
     signal journalRequested()
 
+    // A rule's name: one line, at most 64 characters, like the controller keeps it.
+    component RuleNameField: TextField {
+        id: nameField
+        maximumLength: 64
+        placeholderText: qsTr("For example, Games")
+        color: Theme.textPrimary
+        placeholderTextColor: Theme.textSecondary
+        selectionColor: Theme.primary
+        selectedTextColor: Theme.background
+        font.pixelSize: Theme.fontLabel
+        leftPadding: Theme.spacingMedium
+        rightPadding: Theme.spacingMedium
+        Accessible.name: qsTr("Rule name")
+        background: Rectangle {
+            implicitHeight: Theme.controlHeight
+            radius: Theme.radiusMedium
+            color: Theme.surfaceElevated
+            border.width: 1
+            border.color: nameField.activeFocus ? Theme.primary : Theme.outline
+        }
+    }
+
     readonly property var allRules: page.available && page.routingRules.rules ? page.routingRules.rules : []
     // What the list shows: every rule keeps its real number and index.
     readonly property var shownRules: {
@@ -59,10 +81,31 @@ Page {
             if (page.stateFilter === "on" && !on) continue
             if (page.stateFilter === "off" && on) continue
             if (page.kindFilter !== "all" && (rule.kinds || []).indexOf(page.kindFilter) < 0) continue
-            if (needle.length > 0 && String(rule.text).toLowerCase().indexOf(needle) < 0) continue
+            if (needle.length > 0 && (String(rule.name || "") + "\n" + String(rule.text)).toLowerCase().indexOf(needle) < 0)
+                continue
             result.push({index: index, rule: rule})
         }
         return result
+    }
+    // Rules opened to show each entry, by index: how many entries are shown.
+    // A rule added or removed shifts the indexes, so every rule closes then.
+    property var openRules: ({})
+    readonly property int entriesPerStep: 100
+    property int openRulesCount: 0
+    onAllRulesChanged: {
+        if (allRules.length !== openRulesCount) openRules = ({})
+        openRulesCount = allRules.length
+    }
+    function toggleEntries(index) {
+        const next = Object.assign({}, openRules)
+        if (next[index] !== undefined) delete next[index]
+        else next[index] = entriesPerStep
+        openRules = next
+    }
+    function showMoreEntries(index) {
+        const next = Object.assign({}, openRules)
+        next[index] = (next[index] || entriesPerStep) + entriesPerStep
+        openRules = next
     }
     readonly property bool filtering: page.search.trim().length > 0 || page.actionFilter !== "all"
         || page.kindFilter !== "all" || page.stateFilter !== "all"
@@ -88,6 +131,7 @@ Page {
         case "": return ""
         case "empty": return qsTr("Enter at least one site, network or list.")
         case "limits": return qsTr("Too many rules or entries. Remove some first.")
+        case "name": return qsTr("The name is too long: use up to 64 characters.")
         case "conflict": return qsTr("Turn off the other split tunneling mode first.")
         case "capability": return qsTr("Update the VPN service to use routing rules.")
         case "admission": return qsTr("The VPN service did not accept the rules. Try again.")
@@ -121,6 +165,8 @@ Page {
         actionBox.currentIndex = rule ? Math.max(0, ["proxy", "direct", "block"].indexOf(rule.action)) : 0
         networkBox.currentIndex = rule ? Math.max(0, page.networkValues.indexOf(rule.network || "any")) : 0
         const original = rule ? rule.text : ""
+        ruleDialog.originalName = rule ? String(rule.name || "") : ""
+        ruleName.text = ruleDialog.originalName
         matcherInput.text = original
         // Even a clipped value can still look like a valid matcher.
         ruleDialog.incomplete = matcherInput.text !== original
@@ -496,6 +542,9 @@ Page {
                     readonly property int ruleIndex: modelData.index
                     readonly property var rule: modelData.rule
                     readonly property bool ruleOn: rule.enabled !== false
+                    readonly property int entryCount: rule.count || 0
+                    readonly property bool entriesOpen: entryCount > 1 && page.openRules[ruleIndex] !== undefined
+                    readonly property int entriesShown: entriesOpen ? Math.min(entryCount, page.openRules[ruleIndex]) : 0
                     objectName: "routingRuleRow" + ruleIndex
                     width: parent.width - 2 * Theme.spacingLarge
                     x: Theme.spacingLarge
@@ -516,7 +565,11 @@ Page {
                         spacing: Theme.spacingSmall
                         Label {
                             objectName: "routingRuleNumber"
-                            Layout.minimumWidth: ruleMetrics.advanceWidth("64.")
+                            // An opened rule is tall: its controls stay at its top.
+                            Layout.alignment: ruleRow.entriesOpen ? Qt.AlignTop : Qt.AlignVCenter
+                            Layout.topMargin: ruleRow.entriesOpen ? Theme.spacingSmall : 0
+                            // Every number takes the width of the longest one.
+                            Layout.minimumWidth: ruleMetrics.advanceWidth(String(Math.max(64, page.allRules.length)) + ".")
                             text: (ruleRow.ruleIndex + 1) + "."
                             color: Theme.textSecondary
                             font.pixelSize: Theme.fontLabel
@@ -524,6 +577,7 @@ Page {
                         }
                         AppSwitch {
                             objectName: "routingRuleEnabled"
+                            Layout.alignment: ruleRow.entriesOpen ? Qt.AlignTop : Qt.AlignVCenter
                             checked: ruleRow.ruleOn
                             Accessible.name: ruleRow.ruleOn ? qsTr("Turn this rule off") : qsTr("Turn this rule on")
                             ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
@@ -539,7 +593,9 @@ Page {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: Theme.spacingTiny
-                            RowLayout {
+                            // Wraps on a phone: the entry count goes to its own line.
+                            Flow {
+                                Layout.fillWidth: true
                                 spacing: Theme.spacingSmall
                                 StatusBadge {
                                     objectName: "routingRuleActionBadge"
@@ -556,23 +612,143 @@ Page {
                                     text: page.networkLabel(ruleRow.rule.network)
                                     accentColor: Theme.textSecondary
                                 }
+                                // Outlined, with a chevron: the count opens the entry list.
+                                AbstractButton {
+                                    id: entriesButton
+                                    objectName: "routingRuleEntries"
+                                    visible: ruleRow.entryCount > 1
+                                    height: Math.round(Theme.controlHeight * 0.62)
+                                    leftPadding: Theme.spacingSmall
+                                    rightPadding: Theme.spacingSmall - 2
+                                    hoverEnabled: true
+                                    focusPolicy: Qt.TabFocus
+                                    text: qsTr("Entries: %1").arg(ruleRow.entryCount)
+                                    Accessible.name: ruleRow.entriesOpen ? qsTr("Hide the entries of this rule")
+                                                                         : qsTr("Show the entries of this rule: %1").arg(ruleRow.entryCount)
+                                    onClicked: page.toggleEntries(ruleRow.ruleIndex)
+                                    contentItem: Row {
+                                        spacing: 2
+                                        Label {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: entriesButton.text
+                                            color: Theme.textSecondary
+                                            font.pixelSize: Theme.fontCaption
+                                            font.bold: true
+                                        }
+                                        AppIcon {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 14
+                                            height: 14
+                                            name: "chevron"
+                                            color: Theme.textSecondary
+                                            rotation: ruleRow.entriesOpen ? 270 : 90
+                                        }
+                                    }
+                                    background: Rectangle {
+                                        radius: height / 2
+                                        color: entriesButton.hovered ? Theme.surfaceElevated : "transparent"
+                                        border.width: 1
+                                        border.color: ruleRow.entriesOpen || entriesButton.visualFocus ? Theme.primary : Theme.outline
+                                    }
+                                }
                             }
                             Label {
-                                objectName: "routingRuleText"
+                                objectName: "routingRuleName"
                                 Layout.fillWidth: true
-                                text: ruleRow.rule.text
+                                visible: text.length > 0
+                                text: String(ruleRow.rule.name || "")
                                 textFormat: Text.PlainText
                                 color: ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
                                 font.pixelSize: Theme.fontLabel
+                                font.bold: true
                                 font.strikeout: !ruleRow.ruleOn
                                 wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                                 maximumLineCount: 2
                                 elide: Text.ElideRight
                             }
+                            Label {
+                                objectName: "routingRuleText"
+                                Layout.fillWidth: true
+                                visible: !ruleRow.entriesOpen
+                                text: ruleRow.rule.text
+                                textFormat: Text.PlainText
+                                color: ruleRow.rule.name ? Theme.textSecondary : ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
+                                font.pixelSize: ruleRow.rule.name ? Theme.fontCaption : Theme.fontLabel
+                                font.strikeout: !ruleRow.ruleOn
+                                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                            }
+                            // Every entry of an opened rule, in steps, each with
+                            // its own remove button. The last entry goes only
+                            // with the rule.
+                            ColumnLayout {
+                                objectName: "routingRuleEntryList"
+                                Layout.fillWidth: true
+                                visible: ruleRow.entriesOpen
+                                spacing: 2
+                                Repeater {
+                                    model: ruleRow.entriesOpen
+                                        ? Array.prototype.slice.call(ruleRow.rule.matchers || [], 0, ruleRow.entriesShown) : []
+                                    delegate: RowLayout {
+                                        id: entryRow
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "routingRuleEntry" + index
+                                        Layout.fillWidth: true
+                                        spacing: Theme.spacingSmall
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: String(entryRow.modelData)
+                                            textFormat: Text.PlainText
+                                            color: ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
+                                            font.pixelSize: Theme.fontCaption
+                                            elide: Text.ElideMiddle
+                                        }
+                                        AbstractButton {
+                                            id: entryRemove
+                                            objectName: "routingRuleEntryRemove"
+                                            implicitWidth: Theme.mobilePlatform ? 36 : 24
+                                            implicitHeight: implicitWidth
+                                            hoverEnabled: true
+                                            focusPolicy: Qt.TabFocus
+                                            Accessible.name: qsTr("Remove %1 from the rule").arg(String(entryRow.modelData))
+                                            ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
+                                            ToolTip.delay: 600
+                                            ToolTip.text: qsTr("Remove from the rule")
+                                            onClicked: page.act(page.routingRules.removeMatcher(ruleRow.ruleIndex, String(entryRow.modelData)))
+                                            contentItem: Item {
+                                                AppIcon {
+                                                    anchors.centerIn: parent
+                                                    width: 12
+                                                    height: 12
+                                                    name: "close"
+                                                    color: entryRemove.hovered || entryRemove.visualFocus ? Theme.danger : Theme.textSecondary
+                                                }
+                                            }
+                                            background: Rectangle {
+                                                radius: height / 2
+                                                color: "transparent"
+                                                border.width: 1
+                                                border.color: entryRemove.hovered || entryRemove.visualFocus
+                                                    ? Qt.alpha(Theme.danger, 0.6) : Theme.outline
+                                            }
+                                        }
+                                    }
+                                }
+                                AppButton {
+                                    objectName: "routingRuleEntriesMore"
+                                    Layout.alignment: Qt.AlignLeft
+                                    visible: ruleRow.entriesShown < ruleRow.entryCount
+                                    text: qsTr("Show more: %1 left").arg(ruleRow.entryCount - ruleRow.entriesShown)
+                                    onClicked: page.showMoreEntries(ruleRow.ruleIndex)
+                                }
+                            }
                         }
                         AppButton {
                             id: ruleMenuButton
                             objectName: "routingRuleMenuButton"
+                            Layout.alignment: ruleRow.entriesOpen ? Qt.AlignTop : Qt.AlignVCenter
                             Layout.preferredWidth: Theme.controlHeight
                             Layout.minimumWidth: Theme.controlHeight
                             text: ""
@@ -636,7 +812,11 @@ Page {
         readonly property int ruleIndex: entry ? entry.index : -1
         readonly property bool ruleOn: entry ? entry.rule.enabled !== false : true
         readonly property int last: page.allRules.length - 1
-        function move(to) { page.act(page.routingRules.moveRule(ruleMenu.ruleIndex, to)) }
+        function move(to) {
+            // Opened entry lists stay with their index, not their rule.
+            page.openRules = ({})
+            page.act(page.routingRules.moveRule(ruleMenu.ruleIndex, to))
+        }
 
         Item {
             implicitHeight: menuTitle.implicitHeight + Theme.spacingSmall * 2
@@ -646,7 +826,8 @@ Page {
                 anchors.fill: parent
                 anchors.margins: Theme.spacingSmall
                 anchors.leftMargin: Theme.spacingMedium
-                text: ruleMenu.entry ? qsTr("Rule %1: %2").arg(ruleMenu.ruleIndex + 1).arg(ruleMenu.entry.rule.text) : ""
+                text: ruleMenu.entry ? qsTr("Rule %1: %2").arg(ruleMenu.ruleIndex + 1)
+                                           .arg(ruleMenu.entry.rule.name || ruleMenu.entry.rule.text) : ""
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontLabel
                 font.bold: true
@@ -660,6 +841,17 @@ Page {
             objectName: "routingRuleMenuEdit"
             text: qsTr("Edit")
             onTriggered: page.openEditor(ruleMenu.ruleIndex)
+        }
+        AppMenuItem {
+            objectName: "routingRuleMenuRename"
+            text: qsTr("Rename")
+            onTriggered: {
+                page.act("")
+                renameDialog.ruleIndex = ruleMenu.ruleIndex
+                renameField.text = ruleMenu.entry ? String(ruleMenu.entry.rule.name || "") : ""
+                renameDialog.error = ""
+                renameDialog.open()
+            }
         }
         AppMenuItem {
             objectName: "routingRuleMenuToggle"
@@ -766,6 +958,7 @@ Page {
         property int editingIndex: -1
         property string error: ""
         property bool incomplete: false
+        property string originalName: ""
         parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(page.width - 2 * Theme.spacingLarge, 560)
@@ -774,6 +967,16 @@ Page {
         onOpened: matcherInput.forceActiveFocus()
         contentItem: ColumnLayout {
             spacing: Theme.spacingSmall
+            Label {
+                text: qsTr("Name (optional)")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+            RuleNameField {
+                id: ruleName
+                objectName: "routingRuleNameInput"
+                Layout.fillWidth: true
+            }
             Label {
                 text: qsTr("Action")
                 color: Theme.textSecondary
@@ -892,9 +1095,11 @@ Page {
                         if (!enabled) return
                         const action = ["proxy", "direct", "block"][actionBox.currentIndex]
                         const network = page.networkValues[networkBox.currentIndex]
-                        const result = ruleDialog.editingIndex >= 0
+                        let result = ruleDialog.editingIndex >= 0
                             ? page.routingRules.updateRule(ruleDialog.editingIndex, action, matcherInput.text, network)
-                            : page.routingRules.addRule(action, matcherInput.text, network)
+                            : page.routingRules.addRule(action, matcherInput.text, network, ruleName.text)
+                        if (result.length === 0 && ruleDialog.editingIndex >= 0 && ruleName.text.trim() !== ruleDialog.originalName)
+                            result = page.routingRules.renameRule(ruleDialog.editingIndex, ruleName.text)
                         ruleDialog.error = result
                         if (result.length === 0) {
                             page.act("")
@@ -903,6 +1108,67 @@ Page {
                             ruleDialog.close()
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // A rule's name only: what it matches stays as it is.
+    AppDialog {
+        id: renameDialog
+        objectName: "routingRuleRenameDialog"
+        property int ruleIndex: -1
+        property string error: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(page.width - 2 * Theme.spacingLarge, 420)
+        modal: true
+        title: qsTr("Rename rule %1").arg(ruleIndex + 1)
+        onOpened: renameField.forceActiveFocus()
+        function save() {
+            renameDialog.error = page.routingRules.renameRule(renameDialog.ruleIndex, renameField.text)
+            if (renameDialog.error.length === 0) renameDialog.close()
+        }
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSmall
+            RuleNameField {
+                id: renameField
+                objectName: "routingRuleRenameField"
+                Layout.fillWidth: true
+                onTextChanged: renameDialog.error = ""
+                onAccepted: renameDialog.save()
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("An empty name shows the rule by its entries.")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                objectName: "routingRuleRenameError"
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: page.errorText(renameDialog.error)
+                color: Theme.danger
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.spacingSmall
+                spacing: Theme.spacingSmall
+                Item { Layout.fillWidth: true }
+                AppButton {
+                    objectName: "routingRuleRenameCancel"
+                    text: qsTr("Cancel")
+                    onClicked: renameDialog.close()
+                }
+                AppButton {
+                    objectName: "routingRuleRenameSave"
+                    text: qsTr("Save")
+                    highlighted: true
+                    onClicked: renameDialog.save()
                 }
             }
         }

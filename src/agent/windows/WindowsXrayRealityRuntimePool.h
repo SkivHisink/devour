@@ -60,6 +60,12 @@ public:
     [[nodiscard]] VpnAdapterHealth health(VpnInstanceHandle handle) noexcept override;
     [[nodiscard]] VpnAdapterResult applyRoutingRules(const SplitTunnelPolicy& policy,
         const std::function<bool()>& publish = {}) noexcept;
+    [[nodiscard]] bool liveApplicationPolicyAvailable() noexcept;
+    using LiveApplicationPolicyTransition = std::function<LocalAgentError(
+        const std::function<bool()>& publish, const std::function<bool()>& hold,
+        const std::function<bool()>& rollback)>;
+    [[nodiscard]] LocalAgentError applyApplicationPolicy(const SplitTunnelPolicy&,
+        const LiveApplicationPolicyTransition&) noexcept;
 
 private:
     enum class Role : std::uint8_t { Starting, Standby, Active, Suspended, FailedPromotion };

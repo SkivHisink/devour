@@ -205,26 +205,48 @@ endfunction()
 
 file(READ "${DEVOUR_SOURCE_DIR}/scripts/build-windows-engines-from-source.ps1"
     source_builder)
-foreach(engine AMNEZIAWG_WINDOWS XRAY_WINDOWS)
-    expect_source_tree("${DEVOUR_${engine}_SOURCE_DIRECTORY}"
-        DEVOUR_${engine}_SOURCE_TREE_DIGEST DEVOUR_${engine}_SOURCE_TREE_FILES)
-endforeach()
+file(READ "${DEVOUR_SOURCE_DIR}/scripts/prepare-windows-engine-security-deps.py"
+    source_preparer)
+expect_source_tree("${DEVOUR_AMNEZIAWG_WINDOWS_SOURCE_DIRECTORY}"
+    DEVOUR_AMNEZIAWG_WINDOWS_SOURCE_TREE_DIGEST DEVOUR_AMNEZIAWG_WINDOWS_SOURCE_TREE_FILES)
+expect_source_tree("${DEVOUR_XRAY_WINDOWS_SOURCE_DIRECTORY}"
+    DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_DIGEST DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_FILES)
 # Hysteria's Windows tree is assembled independently. The build hashes its
 # staged inputs with name-only markers for the excluded upstream fixtures.
 set(hysteria_windows_overlay_sha "58209d82e17f9c1f3613763ac7d7aa445882971e0762284b89145d8c2e2bb861")
-expect_material("packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json"
+set(hysteria_windows_overlay "packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json")
+expect_material("${hysteria_windows_overlay}"
     6353 hysteria_windows_overlay_sha)
+expect_material("${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}"
+    DEVOUR_XRAY_WINDOWS_STAGING_RECORD_BYTES DEVOUR_XRAY_WINDOWS_STAGING_RECORD_SHA256)
+file(READ "${DEVOUR_SOURCE_DIR}/${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}" xray_staging)
+string(JSON xray_base_files GET "${xray_staging}" baseTree 0)
+string(JSON xray_base_sha GET "${xray_staging}" baseTree 1)
+string(JSON xray_stage_files GET "${xray_staging}" stageTree 0)
+string(JSON xray_stage_sha GET "${xray_staging}" stageTree 1)
+if(NOT xray_base_files EQUAL DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_FILES OR
+   NOT xray_base_sha STREQUAL DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_DIGEST OR
+   NOT xray_stage_files EQUAL 3910 OR
+   NOT xray_stage_sha STREQUAL "8eb65ae3745005b6661a6b7effa7f35fbc73bc2ec19273f6eee4c2cdeb352030")
+    message(FATAL_ERROR "RXRY0005 staging record must bind the reviewed base and prepared trees")
+endif()
+require_text("${source_preparer}" "Windows source preparer"
+    "${hysteria_windows_overlay}" "${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}"
+    "baseTree=XRAY_STAGING['baseTree']" "stageTree=XRAY_STAGING['stageTree']")
 require_text("${source_builder}" "Windows source builder"
     RAWG0007 RHY20005 RXRY0005
     third_party/amneziawg-windows third_party/hysteria third_party/xray-core
     "SourceTreeDigest = '858b511680e864778acff2c7df482e35dceb5897a52fbf2f2f670e0ce28cfa29'"
     "SourceTreeDigest = 'c313c8324a45c0f8fad127a36d656f9b6d1426015e3f27e168e82b8440857918'"
-    "SourceTreeDigest = '2ddfbed4663167d6c3bcf2f1c685017427a395dd798eb8568a09562b79c41c6e'"
-    "SourceTreeFiles = 1020" "SourceTreeFiles = 3404" "SourceTreeFiles = 3907"
+    "SourceTreeFiles = 1020" "SourceTreeFiles = 3404"
+    "OverlayRecordSha256 = '${hysteria_windows_overlay_sha}'"
+    "StagingRecord = '${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}'"
+    "StagingRecordSha256 = '${DEVOUR_XRAY_WINDOWS_STAGING_RECORD_SHA256}'"
+    "SourceTreeFiles = $staging.stageTree[0]" "SourceTreeDigest = $staging.stageTree[1]"
     "Sha256 = '629c074c723f5748c499d74960c7510f961310ebbcda13ad8f29ca160994ca2a'"
     "Sha256 = '9a3aab3079610e92b58c64ac9a1ab14aad6361ece630bdc423662a22fd4faccb'"
-    "Sha256 = 'da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d'"
-    "Bytes = 5311488" "Bytes = 23343616" "Bytes = 36457984"
+    "Sha256 = '439d110a307f478de46ccbcab320324c0d23ba3178eab22084eff34c745baf2b'"
+    "Bytes = 5311488" "Bytes = 23343616" "Bytes = 36493824"
     "${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_EXECUTABLE_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_X64_WINTUN_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_WINTUN_LICENSE_SHA256}"

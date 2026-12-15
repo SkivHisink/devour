@@ -32,9 +32,14 @@ constexpr std::uint64_t
 constexpr std::size_t MaximumRequestIdBytes = 36U;
 constexpr std::size_t MaximumIdempotencyKeyBytes = 128U;
 // Connect/Prepare can nest frame, payload, policy, routing extension, rule
-// list, rule and matcher list. The widest frame is the v2 journal response.
+// list, rule and matcher list. Include both rule arrays and the regular
+// request envelope in the routing budget before allocating the JSON tree.
 constexpr std::size_t MaximumFrameArrayDepth = 7U;
-constexpr std::size_t MaximumFrameItems = 5U + MaximumTrafficJournalPayloadItems;
+constexpr std::size_t MaximumFrameItems = std::max(
+    5U + MaximumTrafficJournalPayloadItems,
+    MaximumRoutingMatchersTotal + 5U * MaximumRoutingRules +
+        3U * MaximumSplitTunnelPrefixes + MaximumSplitTunnelDomains +
+        MaximumSplitTunnelExecutables + 4U * MaximumAgentCandidates + 100U);
 constexpr std::string_view OpenVpnLanStatusTag = "openvpn_lan_status_v1";
 constexpr std::string_view StandbyCapabilitiesTag =
     "standby_capabilities_v1";
@@ -699,6 +704,8 @@ decodeError(const Json& value)
         !extension[2].is_array() || extension[2].size() > MaximumRoutingRules) return false;
     policy.routingRulesEnabled = true;
     policy.routingFinal = static_cast<RoutingRuleAction>(final);
+    policy.routingRules.reserve(extension[2].size());
+    std::size_t total = 0U;
     for (const auto& encoded : extension[2]) {
         std::uint64_t action = 0U;
         std::uint64_t network = static_cast<std::uint64_t>(RoutingRuleNetwork::Any);
@@ -708,8 +715,12 @@ decodeError(const Json& value)
             encoded[1].size() + encoded[2].size() > MaximumRoutingRuleMatchers ||
             (encoded.size() == 4U &&
                 !readUnsigned(encoded[3], static_cast<std::uint64_t>(RoutingRuleNetwork::Udp), network))) return false;
+        total += encoded[1].size() + encoded[2].size();
+        if (total > MaximumRoutingMatchersTotal) return false;
         RoutingRule rule{.action = static_cast<RoutingRuleAction>(action),
             .network = static_cast<RoutingRuleNetwork>(network)};
+        rule.domains.reserve(encoded[1].size());
+        rule.ips.reserve(encoded[2].size());
         for (const auto& matcher : encoded[1]) {
             std::string decoded;
             if (!readString(matcher, 1U, MaximumRoutingMatcherBytes, decoded)) return false;
@@ -2060,6 +2071,12 @@ LocalAgentWireBytes encodeLiveRoutingRulesCapabilitiesRequest(const LocalAgentRe
         static_cast<std::uint64_t>(LocalAgentCommand::LiveRoutingRulesCapabilities), encodeContext(context), nullptr}));
 }
 
+LocalAgentWireBytes encodeLiveApplicationPolicyCapabilitiesRequest(const LocalAgentRequestContext& context)
+{
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::LiveApplicationPolicyCapabilities), encodeContext(context), nullptr}));
+}
+
 LocalAgentWireBytes encodeApplicationSplitTunnelCapabilitiesRequest(const LocalAgentRequestContext& context)
 {
     return encodeApplicationSplitTunnelCapabilitiesRequest(context, false);
@@ -2387,7 +2404,7 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
         !readUnsigned(
             value[2],
             static_cast<std::uint64_t>(
-                LocalAgentCommand::LiveRoutingRulesCapabilities),
+                LocalAgentCommand::LiveApplicationPolicyCapabilities),
             command)) {
         return {};
     }
@@ -2416,6 +2433,7 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
         request.command == LocalAgentCommand::EgressProofCapabilities ||
         request.command == LocalAgentCommand::SplitTunnelCapabilities ||
         request.command == LocalAgentCommand::LiveRoutingRulesCapabilities ||
+        request.command == LocalAgentCommand::LiveApplicationPolicyCapabilities ||
         request.command == LocalAgentCommand::GetTunnelRoute ||
         request.command == LocalAgentCommand::OpenVpnLanStatus ||
         request.command ==
@@ -2641,13 +2659,15 @@ LocalAgentWireBytes encodeLocalAgentResponse(
     const LocalAgentWireResponse& response)
 {
     Json payload = nullptr;
-    if (response.liveRoutingRulesCapabilities && (response.error != LocalAgentError::None || response.capabilities ||
+    if ((response.liveRoutingRulesCapabilities || response.liveApplicationPolicyCapabilities) &&
+        (response.error != LocalAgentError::None || response.capabilities ||
         response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
         response.openVpnLanStatus || response.extensionCapabilities || response.standby || response.standbyHealth ||
         response.promotion || response.diagnosticCapabilities || response.diagnosticJob || response.protection ||
         response.updatePrepare || response.egressProofCapabilities || response.inverseSplitTunnelCapabilities ||
-        response.applicationSplitTunnelCapabilities || response.trafficJournal))
-        throw std::invalid_argument("conflicting live routing rules capability response payload");
+        response.applicationSplitTunnelCapabilities || response.applicationSplitTunnelProtocols ||
+        response.trafficJournal || (response.liveRoutingRulesCapabilities && response.liveApplicationPolicyCapabilities)))
+        throw std::invalid_argument("conflicting live policy capability response payload");
     if (response.trafficJournal && (response.error != LocalAgentError::None || response.capabilities ||
         response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
         response.openVpnLanStatus || response.extensionCapabilities || response.standby || response.standbyHealth ||
@@ -2735,6 +2755,8 @@ LocalAgentWireBytes encodeLocalAgentResponse(
         payload = Json::array({"inverse_split_capabilities_v1", *response.inverseSplitTunnelCapabilities});
     } else if (response.liveRoutingRulesCapabilities) {
         payload = Json::array({"live_routing_rules_capabilities_v1", *response.liveRoutingRulesCapabilities});
+    } else if (response.liveApplicationPolicyCapabilities) {
+        payload = Json::array({"live_application_policy_capabilities_v1", *response.liveApplicationPolicyCapabilities});
     } else if (response.egressProofCapabilities) {
         payload = Json::array({"egress_proof_capabilities_v1", *response.egressProofCapabilities});
     }
@@ -2802,6 +2824,9 @@ decodeLocalAgentResponse(const LocalAgentWireBytes& frame)
         } else if (isExactArray(value[4], 2U) && value[4][0] == "live_routing_rules_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.liveRoutingRulesCapabilities = value[4][1].get<bool>();
+        } else if (isExactArray(value[4], 2U) && value[4][0] == "live_application_policy_capabilities_v1") {
+            if (!value[4][1].is_boolean()) return {};
+            response.liveApplicationPolicyCapabilities = value[4][1].get<bool>();
         } else if (isExactArray(value[4], 2U) && value[4][0].is_string() && value[4][0] == "egress_proof_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.egressProofCapabilities = value[4][1].get<bool>();

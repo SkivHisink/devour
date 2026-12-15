@@ -581,6 +581,8 @@ public:
     [[nodiscard]] virtual bool observeTunnelIpv6Protection() noexcept { return true; }
     [[nodiscard]] virtual std::optional<std::vector<std::uint8_t>> applicationIdForExecutable(
         std::string_view) noexcept { return std::nullopt; }
+    [[nodiscard]] virtual std::optional<std::vector<std::uint8_t>> applicationIdForLiveExecutable(
+        std::string_view path) noexcept { return applicationIdForExecutable(path); }
     [[nodiscard]] virtual std::optional<std::vector<std::uint8_t>> currentApplicationId() noexcept
     { return std::nullopt; }
     [[nodiscard]] virtual bool setDirectLanChoice(
@@ -737,6 +739,8 @@ public:
     [[nodiscard]] bool setLanDns(const std::optional<WindowsLanDnsBinding>&) noexcept override;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> applicationIdForExecutable(
         std::string_view) noexcept override;
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> applicationIdForLiveExecutable(
+        std::string_view) noexcept override;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> currentApplicationId() noexcept override;
     explicit WindowsSystemWfpNativeApi(
         std::vector<std::array<std::uint8_t, 16U>> excludedAdapterGuids = {}, bool persistentProtectionRequested = false);
@@ -880,7 +884,8 @@ makeWindowsWfpXrayEndpointPermits(const WireGuardEndpoint& endpoint,
     std::span<const std::uint8_t> serviceIdentity = {}, bool udpOnly = false);
 
 [[nodiscard]] std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(
-    std::uint64_t underlayLuid, std::span<const WindowsRoutingRuleBlock> blocks);
+    std::uint64_t underlayLuid, std::span<const WindowsRoutingRuleBlock> blocks,
+    std::span<const std::uint8_t> xrayApplicationId = {}, std::span<const std::uint8_t> serviceIdentity = {});
 
 class IWindowsXrayEndpointPermit {
 public:
@@ -892,7 +897,7 @@ public:
     { return false; }
     [[nodiscard]] virtual bool observe() noexcept = 0;
     [[nodiscard]] virtual bool setLanRoutingBlocks(std::uint64_t,
-        std::span<const WindowsRoutingRuleBlock> blocks) noexcept { return blocks.empty(); }
+        std::span<const WindowsRoutingRuleBlock> blocks, bool = false) noexcept { return blocks.empty(); }
     [[nodiscard]] virtual bool remove() noexcept = 0;
     virtual ~IWindowsXrayEndpointPermit() = default;
 };
@@ -907,7 +912,7 @@ public:
         const WireGuardEndpoint&, std::uint64_t, SplitTunnelMode) noexcept override;
     [[nodiscard]] bool observe() noexcept override;
     [[nodiscard]] bool setLanRoutingBlocks(std::uint64_t,
-        std::span<const WindowsRoutingRuleBlock>) noexcept override;
+        std::span<const WindowsRoutingRuleBlock>, bool = false) noexcept override;
     [[nodiscard]] bool remove() noexcept override;
 private:
     [[nodiscard]] bool armInternal(const std::filesystem::path&, std::string_view,
@@ -1057,6 +1062,12 @@ public:
         const std::vector<WireGuardIpPrefix>& prefixes) override;
     [[nodiscard]] bool setApplicationPolicy(SplitTunnelMode mode,
         const std::vector<std::string>& executables);
+    // Keep the VPN-only union installed until the capture engine has prepared
+    // both roles. The callback commits authority before releasing protection.
+    using LiveApplicationProtectionApply = std::function<LocalAgentError(
+        const std::function<bool()>& installFinal, const std::function<bool()>& restoreUnion)>;
+    [[nodiscard]] LocalAgentError withLiveApplicationProtection(const SplitTunnelPolicy& previous,
+        const SplitTunnelPolicy& next, const LiveApplicationProtectionApply& apply) noexcept;
 
     [[nodiscard]] std::vector<WindowsWfpGuardTunnel>
     tunnels() const;

@@ -262,16 +262,17 @@ $xrayPin = @{
     Contract = 'RXRY0005'
     Directory = 'xray'
     SourceDirectory = 'third_party/xray-core'
-    SourceTreeDigest = '2ddfbed4663167d6c3bcf2f1c685017427a395dd798eb8568a09562b79c41c6e'
-    SourceTreeFiles = 3907
+    StagingRecord = 'packaging/xray-v26.3.27-security/windows/staging-inputs.json'
+    StagingRecordBytes = 210
+    StagingRecordSha256 = '5345a662e86a77bbe5d45f0ed7bcd9b9b531f980d00d3b406fa67ca3108eb4bb'
     Version = '26.3.27'
     Tag = 'v26.3.27'
     Repository = 'https://github.com/XTLS/Xray-core.git'
     Commit = 'd2758a023cd7f4174a5a5fa4ff66e487d4342ba0'
     Tree = 'dbcb1d31713edfcf5860cf35feee0632e9117893'
     Output = 'xray.exe'
-    Bytes = 36457984
-    Sha256 = 'da18767ba2e1d6cf20312529a490a273844c82ddab98783b3d53fd49cb1bb24d'
+    Bytes = 36493824
+    Sha256 = '439d110a307f478de46ccbcab320324c0d23ba3178eab22084eff34c745baf2b'
     ModuleFiles = [ordered]@{
         'go.mod' = @(2073, 'b091968ac9d4524dbc2277badd7f4980f6903cf5ce315adeca914b2417c9ac3d')
         'go.sum' = @(15338, 'd979f5c2aaa2cade5db24305a02e23d2ee3242887a7dec541003942e57762d95')
@@ -1234,6 +1235,19 @@ function Build-Hysteria2 {
 
 function Build-Xray {
     $pin = $xrayPin
+    $stagingRecordPath = Join-Path $repositoryRoot $pin.StagingRecord
+    Assert-ExactFile -Path $stagingRecordPath -Bytes $pin.StagingRecordBytes `
+        -Sha256 $pin.StagingRecordSha256 -Label 'Reviewed Windows Xray staging record'
+    $staging = Get-Content -LiteralPath $stagingRecordPath -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($staging.contract -cne $pin.Contract) {
+        throw 'Xray staging record contract differs from the release engine contract.'
+    }
+    $checkout = Get-SourceTreeDigest -Root (Join-Path $repositoryRoot $pin.SourceDirectory)
+    if ($checkout.Files -ne $staging.baseTree[0] -or $checkout.Digest -cne $staging.baseTree[1]) {
+        throw "$($pin.Contract) checkout differs from the reviewed Xray base tree."
+    }
+    $pin.SourceTreeFiles = $staging.stageTree[0]
+    $pin.SourceTreeDigest = $staging.stageTree[1]
     $source = Resolve-ExistingDirectory `
         -Path (Join-Path $preparedSourcePath 'xray-core') `
         -Label 'Xray source directory'

@@ -2,9 +2,12 @@ package devourmobile
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -96,6 +99,60 @@ func TestRoutingDocumentRefusesAmbiguity(t *testing.T) {
 	}
 	if policy, _ := currentRouting(); policy != nil {
 		t.Fatal("refused routing left a policy bound")
+	}
+}
+
+func TestRoutingDocumentCountAndByteLimits(t *testing.T) {
+	type rule struct {
+		Type        string   `json:"type"`
+		Domain      []string `json:"domain"`
+		OutboundTag string   `json:"outboundTag"`
+	}
+	parse := func(rules []rule) error {
+		t.Helper()
+		document := map[string]any{
+			"routing": map[string]any{"rules": rules},
+			"devour":  map[string]any{"version": 1, "final": "proxy"},
+		}
+		encoded, err := json.MarshalIndent(document, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = parseRoutingDocument(encoded)
+		return err
+	}
+	rules := make([]rule, maximumRoutingRules)
+	extra := maximumRoutingMatchersTotal - maximumRoutingRules
+	for i := range rules {
+		count := min(extra, maximumRoutingRuleMatchers-1) + 1
+		extra -= count - 1
+		rules[i] = rule{Type: "field", OutboundTag: "direct"}
+		for j := 0; j < count; j++ {
+			matcher := "regexp:" + strconv.Itoa(j)
+			matcher += strings.Repeat(`"`, maximumRoutingMatcherBytes-len(matcher))
+			rules[i].Domain = append(rules[i].Domain, matcher)
+		}
+	}
+	if err := parse(rules); err != nil {
+		t.Fatalf("document at all count limits rejected: %v", err)
+	}
+	rules[len(rules)-1].Domain = append(rules[len(rules)-1].Domain, "full:overflow.test")
+	if err := parse(rules); err == nil {
+		t.Fatal("total matcher overflow accepted")
+	}
+	rules[0].Domain = append(rules[0].Domain, "full:overflow.test")
+	if err := parse(rules[:1]); err == nil {
+		t.Fatal("per-rule matcher overflow accepted")
+	}
+	small := rule{Type: "field", OutboundTag: "direct", Domain: []string{"full:example.test"}}
+	for i := range rules {
+		rules[i] = small
+	}
+	if err := parse(append(rules, small)); err == nil {
+		t.Fatal("rule count overflow accepted")
+	}
+	if _, err := parseRoutingDocument(make([]byte, MaximumRoutingDocumentBytes+1)); err == nil {
+		t.Fatal("document byte overflow accepted")
 	}
 }
 

@@ -122,7 +122,8 @@ InstalledImage selectImage(const std::wstring& path)
 
 } // namespace
 
-std::optional<std::vector<std::uint8_t>> windowsSplitApplicationId(const std::string_view executable) noexcept
+std::optional<std::vector<std::uint8_t>> windowsSplitApplicationId(const std::string_view executable,
+    const bool requireLiteralImage) noexcept
 {
     try {
         if (!isValidSplitTunnelExecutable(executable)) return {};
@@ -133,7 +134,7 @@ std::optional<std::vector<std::uint8_t>> windowsSplitApplicationId(const std::st
         if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, executable.data(),
                 static_cast<int>(executable.size()), path.data(), length) != length) return {};
         const auto image = selectImage(path);
-        if (!image.handle) return {};
+        if (!image.handle || (requireLiteralImage && !equalPath(image.path, path))) return {};
         const auto extended = std::wstring(ExtendedPathPrefix) + image.path;
         FWP_BYTE_BLOB* raw = nullptr;
         const auto status = FwpmGetAppIdFromFileName0(extended.c_str(), &raw);

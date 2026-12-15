@@ -2510,13 +2510,17 @@ LocalAgentError WindowsWireGuardNetworkPolicy::applyRoutingRulesLocked(Leg& leg,
 
     if (!wasActive && program) leg.routingBaseRoutes = baseline;
     leg.routingRules = wasActive || program != nullptr;
+    // An active-to-active edit retains the routing role and LAN policy. The
+    // WFP transaction can verify only the changed filters, while the route
+    // readback below still verifies the full live policy.
+    const bool incrementalFilters = incremental || (wasActive && program != nullptr);
     bool filtersTouched = false, routesTouched = false, bypassAdded = false, bypassRetired = false;
     auto step = Step::RouteStaging;
     const auto publishFilters = [&](const RoutingFilters& projection, const bool enabled) {
         if (api_->routingRulesPublicationStopped()) return false;
         step = Step::WfpReplacement;
         filtersTouched = true;
-        return setRoutingFiltersLocked(leg, projection, enabled, incremental);
+        return setRoutingFiltersLocked(leg, projection, enabled, incrementalFilters);
     };
     const bool committed = [&] {
         try {
@@ -2576,19 +2580,17 @@ LocalAgentError WindowsWireGuardNetworkPolicy::applyRoutingRulesLocked(Leg& leg,
         bool routeRestored = true;
         if (bypassAdded) routeRestored = api_->removeRoutingRulesBypassRoutes(added);
         if (bypassRetired && !api_->observeRoutingRulesBypassRoutes(routingBypassRoutes_)) {
-            std::vector<WindowsBypassRoute> missing;
-            for (const auto& route : removed) {
-                if (!api_->observeRoutingRulesBypassRoutes({route})) missing.push_back(route);
-            }
-            routeRestored = api_->removeRoutingRulesBypassRoutes(missing) &&
-                api_->addRoutingRulesBypassRoutes(missing) && routeRestored;
+            // Read/replace the ownership journal in batches. A lookup per
+            // removed prefix would reread the entire journal per lookup.
+            routeRestored = api_->removeRoutingRulesBypassRoutes(removed) &&
+                api_->addRoutingRulesBypassRoutes(removed) && routeRestored;
         }
         if (routesTouched && !leg.replacementDebt) {
             leg.cleanupRequired = false;
             routeRestored = refreshInverseRoutesLocked(leg, previousRoutes, false) && routeRestored;
         }
         const bool filterRestored = !filtersTouched || (!api_->routingRulesPublicationStopped() &&
-            setRoutingFiltersLocked(leg, leg.routingFilters, wasActive, incremental));
+            setRoutingFiltersLocked(leg, leg.routingFilters, wasActive, incrementalFilters));
         restored = routeRestored && filterRestored &&
             (incremental || (api_->observeRoutingRulesBypassRoutes(routingBypassRoutes_) && observePayloadLocked(leg)));
     } catch (...) {}

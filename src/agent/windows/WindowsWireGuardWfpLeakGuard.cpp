@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <iterator>
+#include <map>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -1210,52 +1211,43 @@ private:
 // visible before it can be cleaned up.
 // Appends the filters this provider owns in one layer. Never clears `keys`:
 // the caller accumulates across layers.
+using OwnedWfpEntryVisitor = std::function<void(const FWPM_FILTER0&)>;
+
 [[nodiscard]] bool collectOwnedFiltersInLayer(
     const HANDLE engine,
     const GUID& layer,
     const WindowsWfpOwnedPolicySnapshot& boundary,
     std::vector<GUID>& keys,
-    bool& allRecognised) noexcept
+    bool& allRecognised,
+    const OwnedWfpEntryVisitor& visit) noexcept
 {
-    FilterEnumHandle enumeration(engine);
-    if (!enumeration.create(layer)) {
-        return false;
-    }
-
-    while (true) {
-        FWPM_FILTER0** entries = nullptr;
-        UINT32 count = 0U;
-        const DWORD result = FwpmFilterEnum0(
+    try {
+        FilterEnumHandle enumeration(engine);
+        if (!enumeration.create(layer)) return false;
+        while (true) {
+            FwpmOwnedMemory<FWPM_FILTER0*> entries;
+            UINT32 count = 0U;
+            const DWORD result = FwpmFilterEnum0(
                 engine,
                 enumeration.get(),
-                64U,
-                &entries,
+                visit ? 256U : 64U,
+                entries.output(),
                 &count);
-        if (result != ERROR_SUCCESS) return awgNativeFailure(2015U, result);
-        if (entries == nullptr) {
-            return true;
-        }
-
-        for (UINT32 index = 0U; index < count; ++index) {
-            const FWPM_FILTER0* entry = entries[index];
-            if (entry == nullptr) {
-                continue;
+            if (result != ERROR_SUCCESS) return awgNativeFailure(2015U, result);
+            if (!entries.get() || !count) return true;
+            for (UINT32 index = 0U; index < count; ++index) {
+                const FWPM_FILTER0* entry = entries.get()[index];
+                if (!entry) continue;
+                if (!filterIsSafeOwnedPolicy(boundary, *entry)) {
+                    // A provider collision is never adopted as our policy.
+                    allRecognised = false;
+                    continue;
+                }
+                keys.push_back(entry->filterKey);
+                if (visit) visit(*entry);
             }
-            if (!filterIsSafeOwnedPolicy(boundary, *entry)) {
-                // Attributed to our provider yet not shaped like ours.
-                // Treat it as a collision rather than adopting it.
-                allRecognised = false;
-                continue;
-            }
-            keys.push_back(entry->filterKey);
         }
-
-        void* memory = entries;
-        FwpmFreeMemory0(&memory);
-        if (count == 0U) {
-            return true;
-        }
-    }
+    } catch (...) { return false; }
 }
 
 // Every filter currently attributed to our provider, across every layer this
@@ -1265,7 +1257,8 @@ private:
 [[nodiscard]] bool collectOwnedFilters(
     const HANDLE engine,
     std::vector<GUID>& keys,
-    bool& allRecognised) noexcept
+    bool& allRecognised,
+    const OwnedWfpEntryVisitor& visit = {}) noexcept
 {
     keys.clear();
     allRecognised = true;
@@ -1277,7 +1270,7 @@ private:
     };
     for (const GUID* const layer : layers) {
         if (!collectOwnedFiltersInLayer(
-                engine, *layer, boundary, keys, allRecognised)) {
+                engine, *layer, boundary, keys, allRecognised, visit)) {
             return false;
         }
     }
@@ -3982,6 +3975,12 @@ std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::applicationI
     return windowsSplitApplicationId(executable);
 }
 
+std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::applicationIdForLiveExecutable(
+    const std::string_view executable) noexcept
+{
+    return windowsSplitApplicationId(executable, true);
+}
+
 std::optional<std::vector<std::uint8_t>> WindowsSystemWfpNativeApi::currentApplicationId() noexcept
 {
     try {
@@ -4849,6 +4848,8 @@ struct WindowsXrayEndpointPermit::State {
     std::string executableHash;
     WireGuardEndpoint endpoint;
     std::uint64_t underlayLuid{0U};
+    std::vector<std::uint8_t> applicationId;
+    std::vector<std::uint8_t> serviceIdentity;
 };
 
 WindowsXrayEndpointPermit::WindowsXrayEndpointPermit() : state_(std::make_unique<State>()) {}
@@ -4909,6 +4910,9 @@ bool WindowsXrayEndpointPermit::armInternal(const std::filesystem::path& executa
         state_->endpoint = endpoint;
         state_->underlayLuid = underlayLuid;
         state_->udpOnly = udpOnly;
+        const auto* serviceBytes = static_cast<const std::uint8_t*>(rawIdentity);
+        state_->applicationId.assign(applicationId.get()->data, applicationId.get()->data + applicationId.get()->size);
+        state_->serviceIdentity.assign(serviceBytes, serviceBytes + identityBytes);
         if (!state_->permits.replace(*filters, {std::move(file)})) return false;
         state_->armed = true;
         return true;
@@ -4924,10 +4928,12 @@ bool WindowsXrayEndpointPermit::observe() noexcept
 }
 
 std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(const std::uint64_t luid,
-    const std::span<const WindowsRoutingRuleBlock> blocks)
+    const std::span<const WindowsRoutingRuleBlock> blocks, const std::span<const std::uint8_t> xrayApplicationId,
+    const std::span<const std::uint8_t> serviceIdentity)
 {
     std::vector<WindowsWfpGuardFilter> filters;
-    filters.reserve(blocks.size());
+    const bool permitXray = !xrayApplicationId.empty() && !serviceIdentity.empty();
+    filters.reserve(blocks.size() * (permitXray ? 2U : 1U));
     for (const auto& block : blocks) {
         const auto& prefix = block.prefix;
         std::vector<WindowsWfpGuardCondition> conditions{
@@ -4935,6 +4941,18 @@ std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(const std::uint64
         if (block.network != RoutingRuleNetwork::Any)
             conditions.push_back(integerCondition(WindowsWfpGuardConditionKind::IpProtocol,
                 block.network == RoutingRuleNetwork::Tcp ? TcpProtocol : UdpProtocol));
+        if (permitXray) {
+            // Only the pinned system engine can send a captured app-bypass
+            // flow to this destination. Raw underlay traffic stays blocked.
+            auto bypass = conditions;
+            bypass.push_back({.kind = WindowsWfpGuardConditionKind::ApplicationId,
+                .applicationId = {xrayApplicationId.begin(), xrayApplicationId.end()}});
+            bypass.push_back({.kind = WindowsWfpGuardConditionKind::UserIdentity,
+                .userSecurityDescriptor = {serviceIdentity.begin(), serviceIdentity.end()}});
+            filters.push_back(makeFilter(prefix.address.family == WireGuardAddressFamily::Ipv4
+                    ? WindowsWfpGuardFilterRole::EndpointIpv4 : WindowsWfpGuardFilterRole::EndpointIpv6,
+                prefix.address.family, WindowsWfpGuardAction::Permit, 21U, false, luid, std::move(bypass), prefix));
+        }
         filters.push_back(makeFilter(prefix.address.family == WireGuardAddressFamily::Ipv4
                 ? WindowsWfpGuardFilterRole::RoutingBlockIpv4 : WindowsWfpGuardFilterRole::RoutingBlockIpv6,
             prefix.address.family, WindowsWfpGuardAction::Block, 20U, false, luid, std::move(conditions), prefix));
@@ -4943,12 +4961,15 @@ std::vector<WindowsWfpGuardFilter> makeWindowsWfpXrayLanBlocks(const std::uint64
 }
 
 bool WindowsXrayEndpointPermit::setLanRoutingBlocks(const std::uint64_t luid,
-    const std::span<const WindowsRoutingRuleBlock> blocks) noexcept
+    const std::span<const WindowsRoutingRuleBlock> blocks, const bool permitXray) noexcept
 {
     try {
         std::scoped_lock lock(state_->mutex);
         if (!blocks.empty() && (!state_->armed || !luid || state_->underlayLuid != luid)) return false;
-        return state_->lanRules.replace(makeWindowsWfpXrayLanBlocks(luid, blocks), {});
+        if (!permitXray) return state_->lanRules.replace(makeWindowsWfpXrayLanBlocks(luid, blocks), {});
+        if (state_->applicationId.empty() || state_->serviceIdentity.empty()) return false;
+        return state_->lanRules.replace(makeWindowsWfpXrayLanBlocks(luid, blocks,
+            state_->applicationId, state_->serviceIdentity), {});
     } catch (...) { return false; }
 }
 
@@ -5897,7 +5918,8 @@ makeWindowsWfpGuardDesiredState(
         (applicationsMode != SplitTunnelMode::Off && applicationsMode != SplitTunnelMode::Include &&
             applicationsMode != SplitTunnelMode::Exclude) ||
         (applicationsMode == SplitTunnelMode::Off && !applications.empty()) ||
-        applications.size() > 100U || (!inverseMode && applicationsMode != SplitTunnelMode::Off)) {
+        applications.size() > 2U * MaximumSplitTunnelExecutables ||
+        (!inverseMode && applicationsMode != SplitTunnelMode::Off)) {
         return std::nullopt;
     }
 
@@ -6657,39 +6679,59 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
             return Observation::Unavailable;
         }
 
-        std::vector<GUID> installed;
+        std::vector<GUID> installed, retainedLanKeys;
         bool recognised = true;
-        if (!collectOwnedFilters(engine.get(), installed, recognised)) return Observation::Unavailable;
+        bool retainedGlobal = false, missingBlockTag = false;
+        const auto inspectScope = [&](const FWPM_FILTER0& entry) {
+            if (!hasOwnedTag(entry.providerData)) {
+                missingBlockTag |= entry.action.type != FWP_ACTION_PERMIT;
+                return;
+            }
+            const auto role = static_cast<WindowsWfpGuardFilterRole>(entry.providerData.data[5]);
+            if (role == WindowsWfpGuardFilterRole::LanBlockIpv4) retainedLanKeys.push_back(entry.filterKey);
+            retainedGlobal |= windowsWfpGuardRoleScope(role) == WindowsWfpGuardFilterScope::Global;
+        };
+        if (!collectOwnedFilters(engine.get(), installed, recognised, inspectScope)) return Observation::Unavailable;
         if (!recognised) { (void)awgNativeFailure(2303U); return Observation::Mismatch; }
-        const auto retained = readLanRoutes(engine.get(), installed);
+        if (missingBlockTag) { (void)awgNativeFailure(2304U); return Observation::Unavailable; }
+        const auto retained = readLanRoutes(engine.get(), retainedLanKeys);
         if (!retained) {
             (void)awgNativeFailure(2304U);
             return Observation::Unavailable;
         }
-        const auto retainedGlobal = readGlobalGuardEnabled(engine.get(), installed);
-        if (!retainedGlobal) {
-            (void)awgNativeFailure(2305U);
-            return Observation::Unavailable;
-        }
-        const auto merged = mergeRetainedPolicy(requested, *retained, *retainedGlobal);
+        const auto merged = mergeRetainedPolicy(requested, *retained, retainedGlobal);
         if (!merged || installed.size() != merged->filters.size()) {
             (void)awgNativeFailure(2306U);
             return Observation::Mismatch;
         }
         const auto& desired = *merged;
 
-        for (const WindowsWfpGuardFilter& filter :
-             desired.filters) {
+        // Validate the same keys, payloads and flags directly from paged
+        // enumeration. At the sparse rule limit an individual read per
+        // filter would turn one health observation into tens of thousands
+        // of native calls after the transaction.
+        std::map<WindowsWfpGuardFilterIdentity, const WindowsWfpGuardFilter*> expectedByKey;
+        for (const auto& filter : desired.filters) {
+            if (!expectedByKey.emplace(windowsWfpGuardFilterIdentity(filter), &filter).second)
+                return Observation::Mismatch;
+        }
+        bool mismatch = false;
+        const auto compare = [&](const FWPM_FILTER0& actual) {
+            const auto found = expectedByKey.find(filterIdentity(actual.filterKey));
+            if (found == expectedByKey.end()) {
+                mismatch = true;
+                return;
+            }
+            const auto& filter = *found->second;
             const auto projected = windowsWfpGuardFilterForLifetime(filter, state_->persistent);
             OwnedFwpmFilter expected(projected, filterTagEndpoint(desired, filter));
-            const GUID key = filterKey(projected);
-            FwpmOwnedMemory<FWPM_FILTER0> actual;
-            const DWORD read = FwpmFilterGetByKey0(engine.get(), &key, actual.output());
-            if (read != ERROR_SUCCESS) {
-                (void)awgNativeFailure(2018U, read);
-                return read == static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND) ? Observation::Mismatch : Observation::Unavailable;
-            }
-            if (!actual.get() || !sameFilter(*actual.get(), expected.get())) { (void)awgNativeFailure(2019U); return Observation::Mismatch; }
+            mismatch |= !sameFilter(actual, expected.get());
+            expectedByKey.erase(found);
+        };
+        if (!collectOwnedFilters(engine.get(), installed, recognised, compare)) return Observation::Unavailable;
+        if (!recognised || mismatch || !expectedByKey.empty()) {
+            (void)awgNativeFailure(2019U);
+            return Observation::Mismatch;
         }
         return Observation::Matches;
     } catch (...) {
@@ -7924,6 +7966,110 @@ bool WindowsWireGuardWfpLeakGuard::setApplicationPolicy(const SplitTunnelMode mo
     pendingApplications_ = resolveApplicationIdentities(*nativeApi_, executables);
     pendingApplicationsMode_ = mode;
     return true;
+}
+
+LocalAgentError WindowsWireGuardWfpLeakGuard::withLiveApplicationProtection(
+    const SplitTunnelPolicy& previous, const SplitTunnelPolicy& next,
+    const LiveApplicationProtectionApply& apply) noexcept
+{
+    using Error = LocalAgentError;
+    try {
+        if (!apply || next.applicationsMode == SplitTunnelMode::Off ||
+            previous.applicationsMode != next.applicationsMode ||
+            !isValidSplitTunnelPolicy(previous) || !isValidSplitTunnelPolicy(next))
+            return Error::RoutingRulesApplyFailed;
+
+        const auto mode = next.applicationsMode;
+        using Applications = std::vector<std::vector<std::uint8_t>>;
+        Applications oldApplications;
+        {
+            const std::lock_guard lock(mutex_);
+            if (routingRulesPublicationStopped()) return Error::Rejected;
+            if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire) ||
+                selectivePolicyRestorationPending_.load(std::memory_order_acquire) ||
+                applicationsMode_.load(std::memory_order_acquire) != mode ||
+                pendingApplicationsMode_ || tunnels_.empty()) return Error::RoutingRulesApplyFailed;
+            oldApplications = applications_;
+        }
+
+        // A live update needs one literal path shared by WFP and Xray.
+        // In particular a historical Squirrel path must not silently grant a
+        // direct exemption to an image that the process matcher never sees.
+        Applications newApplications;
+        auto priorProof = Applications{};
+        for (const auto& executable : previous.executables) {
+            if (auto id = nativeApi_->applicationIdForLiveExecutable(executable)) {
+                if (!id->empty()) priorProof.push_back(std::move(*id));
+            } else if (nativeApi_->applicationIdForExecutable(executable)) {
+                return Error::RoutingRulesApplyFailed;
+            }
+        }
+        for (const auto& executable : next.executables) {
+            auto id = nativeApi_->applicationIdForLiveExecutable(executable);
+            if (!id || id->empty()) return Error::RoutingRulesApplyFailed;
+            newApplications.push_back(std::move(*id));
+        }
+        std::ranges::sort(oldApplications);
+        std::ranges::sort(priorProof);
+        std::ranges::sort(newApplications);
+        if (priorProof != oldApplications ||
+            std::ranges::adjacent_find(newApplications) != newApplications.end()) return Error::RoutingRulesApplyFailed;
+
+        Applications protectionUnion;
+        if (mode == SplitTunnelMode::Include) {
+            std::ranges::set_union(oldApplications, newApplications, std::back_inserter(protectionUnion));
+        } else {
+            // These are direct exemptions. Intersect them so the complement
+            // covers every old and new VPN-only identity throughout the swap.
+            std::ranges::set_intersection(oldApplications, newApplications, std::back_inserter(protectionUnion));
+        }
+
+        const auto install = [&](const Applications& selected) noexcept {
+            try {
+                const std::lock_guard lock(mutex_);
+                if (routingRulesPublicationStopped() ||
+                    bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire) ||
+                    applicationsMode_.load(std::memory_order_acquire) != mode || pendingApplicationsMode_) return false;
+                auto desired = makeWindowsWfpGuardDesiredState(tunnels_, {}, false, true,
+                    inversePrefixes_, mode, selected);
+                if (!desired) return false;
+                auto applied = desired->applications;
+                if (!nativeApi_->reconcileAuthorizedSelectorPolicyAtomically(*desired)) return false;
+                // Reconciliation has committed even if readback then fails.
+                // Keep its image available to concurrent route notifications.
+                applications_ = std::move(applied);
+                lastObservedDesired_.reset();
+                if (std::ranges::any_of(desired->filters, [](const auto& filter) {
+                        return filter.action == WindowsWfpGuardAction::Block;
+                    })) ownedBlockDebtConfirmed_ = true;
+                return nativeApi_->observeExactly(*desired) &&
+                    nativeApi_->observeTunnelDnsProtection(tunnelDnsProtectionTunnelsLocked(tunnels_)) &&
+                    !routingRulesPublicationStopped();
+            } catch (...) { return false; }
+        };
+        if (!install(protectionUnion)) {
+            if (routingRulesPublicationStopped()) return Error::Rejected;
+            return install(oldApplications) ? Error::RoutingRulesApplyFailed : Error::RoutingRulesRollbackFailed;
+        }
+        bool finalInstalled = false;
+        const std::function<bool()> installFinal = [&] {
+            finalInstalled = install(newApplications);
+            return finalInstalled;
+        };
+        const std::function<bool()> restoreUnion = [&] {
+            finalInstalled = false;
+            return install(protectionUnion);
+        };
+        auto result = Error::RoutingRulesApplyFailed;
+        try { result = apply(installFinal, restoreUnion); } catch (...) {}
+        if (result == Error::None)
+            return finalInstalled ? Error::None : Error::RoutingRulesRollbackFailed;
+        if (result == Error::RoutingRulesRollbackFailed) return result;
+        if (routingRulesPublicationStopped()) return Error::Rejected;
+        // The capture engine confirmed rollback. Until then the VPN-only
+        // union must remain installed, even when cleanup cannot be verified.
+        return install(oldApplications) ? result : Error::RoutingRulesRollbackFailed;
+    } catch (...) { return Error::RoutingRulesApplyFailed; }
 }
 
 std::vector<WindowsWfpGuardTunnel>

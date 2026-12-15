@@ -211,7 +211,7 @@ func rbseTurnOff(handle C.int32_t) {
 //
 //export rbseSetRouting
 func rbseSetRouting(document *C.uint8_t, documentLength C.size_t, directory *C.char) C.int32_t {
-	if documentLength > C.size_t(512*1024) || (documentLength > 0 && (document == nil || directory == nil)) {
+	if documentLength > C.size_t(devourmobile.MaximumRoutingDocumentBytes) || (documentLength > 0 && (document == nil || directory == nil)) {
 		_ = devourmobile.SetRouting(nil, "")
 		return -1
 	}

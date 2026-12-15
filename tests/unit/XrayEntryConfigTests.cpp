@@ -373,6 +373,7 @@ void deviceRoutingRulesRenderOrderedFirstMatchWithJournalTags()
            "rules mode lacks the marked direct or the block outbound");
     const auto& routing = json.at("routing");
     expect(routing.at("domainStrategy") == "AsIs", "rules mode resolves domains in the engine");
+    expect(routing.at("devourBounded") == true, "device rules lost the engine geo expansion budget");
     const auto& list = routing.at("rules");
     // dns, u1 domain, u1 ip, u2 domain, u3 ip, final.
     expect(list.size() == 6U, "unexpected rules-mode rule count");
@@ -810,6 +811,51 @@ void applicationRulesUseExactPathsAndKeepSiteOrProgramSelection()
     }
 }
 
+#ifdef _WIN32
+void combinedApplicationRoutingPreservesOrderedRulesAndSystemExceptions()
+{
+    const std::string username(32U, 'a');
+    const std::vector<std::uint8_t> password(64U, 'b');
+    const WindowsUserspaceProxyRenderView proxy{32123U, username, password};
+    const auto& slot = windowsUserspaceSlotIdentity(
+        ProtocolEngineKind::XrayReality, WindowsUserspaceSlot::Primary);
+    for (const auto mode : {SplitTunnelMode::Include, SplitTunnelMode::Exclude}) {
+        SplitTunnelPolicy policy{.mode = mode};
+        policy.applicationsMode = mode;
+        policy.executables = {"C:\\Programs\\Selected.exe"};
+        policy.routingRulesEnabled = true;
+        policy.routingRules = {{.action = RoutingRuleAction::Block,
+            .domains = {"full:example.test"}, .ips = {"203.0.113.8"}}};
+        for (const bool empty : {false, true}) {
+            if (empty) policy.executables.clear();
+            const auto startup = renderWindowsManagedXrayRealityClientJson(
+                entry(XrayEntryProtocol::VlessReality), slot, "Ethernet 2", proxy, &policy, {}, 17U);
+            const auto live = renderWindowsManagedXrayRoutingJson(policy, {});
+            const auto routing = Json::parse(live);
+            expect(Json::parse(startup.bytes().begin(), startup.bytes().end()).at("routing") == routing,
+                   "startup and managed combined routing differed");
+            auto rules = routing.at("rules");
+            expect(rules[0].at("inboundTag") == Json{"devour-reserve-probe"} &&
+                   rules[1].at("inboundTag") == Json{"devour-dns"} &&
+                   rules[2].at("ruleTag") == "dns" && rules[2].at("port") == "53",
+                   "application precedence displaced DNS or the reserve probe");
+            const bool include = mode == SplitTunnelMode::Include;
+            if (include || !empty) {
+                Json processes = policy.executables;
+                if (include) processes.push_back("devour-unlisted/");
+                expect(rules[3].at("process") == processes && rules[3].at("ruleTag") == "split" &&
+                       rules[3].at("outboundTag") == "devour-direct", "wrong application bypass rule");
+                rules.erase(3U);
+            }
+            expect(rules.size() == 7U && rules[3].at("ruleTag") == "u1" && rules[3].contains("domain") &&
+                   rules[4].at("ruleTag") == "u1" && rules[4].contains("ip") &&
+                   rules[5].at("ruleTag") == "lan" && rules[6].at("ruleTag") == "final",
+                   "combined routing changed journal indices or LAN/final precedence");
+        }
+    }
+}
+#endif
+
 void inverseApplicationsRequireSnapshotAndMaximumPathsFitTheEngineFrame()
 {
     SplitTunnelPolicy policy;
@@ -1102,6 +1148,9 @@ int main()
     inverseDomainRoutingNeverFallsBackToDirectForCapturedTraffic();
     maximumInversePolicyFitsTheProtectedEnginePipe();
     applicationRulesUseExactPathsAndKeepSiteOrProgramSelection();
+#ifdef _WIN32
+    combinedApplicationRoutingPreservesOrderedRulesAndSystemExceptions();
+#endif
     inverseApplicationsRequireSnapshotAndMaximumPathsFitTheEngineFrame();
     privateProbeListenerAndSlotIdentityRemainFixed();
     managedEngineDnsAlwaysUsesNumericResolverThroughProxyInEverySplitMode();

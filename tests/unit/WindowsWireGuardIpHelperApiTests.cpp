@@ -2078,18 +2078,24 @@ void routingRulesBatchPublishesAndRecoversOnlyCreatedRoutes()
     expect(api.recoverJournaledBypassRoutes(), "empty routing rules journal failed recovery");
 
     std::vector<devour::agent::WindowsBypassRoute> routes;
-    for (unsigned index = 0U; index < 70U; ++index) {
+    for (unsigned index = 0U; index < 513U; ++index) {
         routes.push_back({.interfaceLuid = 7U,
-            .prefix = prefix(ipv4(8U, 8U, 8U, static_cast<std::uint8_t>(index)), 32U),
+            .prefix = prefix(ipv4(198U, 18U, static_cast<std::uint8_t>(index / 256U),
+                static_cast<std::uint8_t>(index % 256U)), 32U),
             .nextHop = ipv4(192U, 0U, 2U, 1U)});
     }
-    expect(api.addRoutingRulesBypassRoutes(routes) && api.observeRoutingRulesBypassRoutes(routes) &&
-        journal->receipts.size() == routes.size() && journal->writes == 1U,
-        "routing rules could not publish a batch beyond the legacy bypass cap");
+    expect(api.addRoutingRulesBypassRoutes(routes) && journal->receipts.size() == routes.size() &&
+        journal->writes == 2U, "routing rules could not publish two provisional journal chunks");
     expect(std::ranges::all_of(native->createdRoutes, [](const auto& row) {
             return !row.Immortal && row.ValidLifetime == 30U && row.PreferredLifetime == 30U;
         }) && std::ranges::find(events, "bypass-journal-commit") < std::ranges::find(events, "set-route4"),
         "a batch row became permanent before publication of its Created receipt");
+    unsigned snapshots = 0U;
+    native->onRouteSnapshot = [&] { ++snapshots; };
+    events.clear();
+    expect(api.observeRoutingRulesBypassRoutes(routes) && snapshots == 1U &&
+        std::ranges::find(events, "get-route4") == events.end(),
+        "large batch route verification did not use one exact snapshot");
 
     const auto owned = native->routes.back();
     native->routes.back().Metric += 1U;

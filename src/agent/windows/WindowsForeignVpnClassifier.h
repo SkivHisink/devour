@@ -18,6 +18,10 @@
 #include <vector>
 
 namespace devour::agent {
+// A global route snapshot includes both generations of staged Devour
+// bypass routes and unrelated system routes.
+inline constexpr std::size_t MaximumWindowsRouteTableEntries = 65'536U;
+
 using WindowsRasConnectionKind = foreignvpn::RasConnectionKind;
 using WindowsRasProjection = DWORD (WINAPI*)(HRASCONN, RASPROJECTION, LPVOID, LPDWORD);
 

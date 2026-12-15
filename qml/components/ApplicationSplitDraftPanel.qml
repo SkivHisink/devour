@@ -13,7 +13,9 @@ ColumnLayout {
     property var draft: null
     property var controller: null
     property bool connected: false
-    readonly property bool listLocked: connected && controller !== null && controller.applicationsEnabled
+    readonly property bool activeList: connected && controller !== null && controller.applicationsEnabled
+    readonly property bool liveList: activeList && controller.liveApplicationPolicyAvailable === true
+    readonly property bool listLocked: activeList && !liveList
     readonly property bool routingAvailable: controller !== null && controller.applicationRoutingAvailable === true
     property string errorCode: ""
     readonly property bool editable: draft !== null && draft.editable === true
@@ -112,8 +114,9 @@ ColumnLayout {
     Label {
         objectName: "applicationSplitDisconnectNotice"
         Layout.fillWidth: true
-        visible: panel.listLocked
-        text: qsTr("Disconnect VPN to change the application list.")
+        visible: panel.activeList
+        text: panel.liveList ? qsTr("Changes to the application list apply immediately.")
+                             : qsTr("Disconnect VPN to change the application list.")
         color: Theme.textSecondary
         font.pixelSize: Theme.fontCaption
         wrapMode: Text.WordWrap
@@ -133,7 +136,7 @@ ColumnLayout {
         Layout.fillWidth: true
         // Reserve space for translated choices on narrow windows.
         implicitHeight: Math.max(Theme.controlHeight, contentItem.implicitHeight + 20)
-        enabled: panel.validDraft
+        enabled: panel.validDraft && !panel.activeList
         model: [qsTr("Listed apps bypass the VPN"), qsTr("Only listed apps use the VPN")]
         currentIndex: panel.draft && panel.draft.mode === "include" ? 1 : 0
         Accessible.name: qsTr("Application direction")

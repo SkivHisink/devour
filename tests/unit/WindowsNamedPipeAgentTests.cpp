@@ -4088,7 +4088,7 @@ void liveStageAcknowledgementBarrierSurvivesUserScopeSwitch()
         "scope-switch exact ACK did not release only its owner's stage barrier");
 }
 
-void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
+void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe(const bool readManagedXrayProof = false)
 {
     using namespace devour::agent;
     using namespace std::chrono_literals;
@@ -4161,7 +4161,7 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
     expect(generated.loaded(), "inverse admission stage identity generation failed");
     auto material = std::make_shared<AgentEncryptionIdentityMaterial>(std::move(*generated.material));
     auto journal = std::make_shared<WindowsStageProfileJournal>(temporary.path());
-    const auto name = uniquePipeName();
+    const auto name = uniquePipeName() + (readManagedXrayProof ? L"-dev-0610" : L"");
     const auto store = std::make_shared<SplitTunnelPolicyStore>();
     const auto control = std::make_shared<AdmittedControl>();
     const SplitTunnelPolicy included{.mode = SplitTunnelMode::Include, .domains = {"example.org"}};
@@ -4170,6 +4170,7 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
     bool refuse = false;
     bool lastExplicit = false;
     bool ready = true;
+    bool liveApplicationsReady = false;
     AuthenticatedDiagnosticActor::OwnerKey owner{};
     WindowsNamedPipeServerConfiguration configuration{.pipeName = name, .allowedClientSid = identity.sid,
         .allowedClientImageSha256 = identity.clientHash,
@@ -4187,11 +4188,29 @@ void inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe()
                 return LocalAgentError::Rejected;
             owner = actor.principalKey();
             return LocalAgentError::None;
-        }, .enableLiveRoutingRules = true, .protectionControl = control, .sharedEncryptionIdentity = material};
+        }, .enableLiveRoutingRules = true, .enableLiveApplicationPolicy = true,
+        .liveApplicationPolicyReady = [&] {
+            if (!readManagedXrayProof || !liveApplicationsReady) return liveApplicationsReady;
+            // The offline launcher connects stdin to the real child's inherited
+            // acknowledgement pipe. Sequence 1 and status 2 prove the probe.
+            std::array<std::uint8_t, 9U> reply{};
+            DWORD received = 0U;
+            return ReadFile(GetStdHandle(STD_INPUT_HANDLE), reply.data(),
+                static_cast<DWORD>(reply.size()), &received, nullptr) != FALSE &&
+                received == reply.size() && reply == std::array<std::uint8_t, 9U>{1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 2U};
+        },
+        .enableApplicationSplitTunnel = true, .protectionControl = control, .sharedEncryptionIdentity = material};
     WindowsNamedPipeAgentServer server(std::move(configuration));
     const auto live = exchange(server, name, encodeLiveRoutingRulesCapabilitiesRequest(context()));
     expect(live.error == LocalAgentError::None && live.liveRoutingRulesCapabilities == true &&
         callbacks == 0U && control->dispatches == 0U, "live routing capability query entered policy mutation");
+    for (const bool available : {false, true}) {
+        liveApplicationsReady = available;
+        const auto applications = exchange(server, name, encodeLiveApplicationPolicyCapabilitiesRequest(context()));
+        expect(applications.error == LocalAgentError::None && applications.liveApplicationPolicyCapabilities == available &&
+            callbacks == 0U && control->dispatches == 0U, "live application capability ignored readiness or entered mutation");
+    }
+    if (readManagedXrayProof) return;
     const auto staged = stageRequest(material->identity);
     const auto stageResult = exchange(server, name, encodeStageProfileRequest(context(stageProfileIdempotencyKey(staged)), staged));
     expect(stageResult.error == LocalAgentError::None, "inverse admission trusted stage fixture failed");
@@ -6406,6 +6425,16 @@ void configurationRejectsRemoteOrUnpinnedPipe()
 
 int main(const int argc, char* argv[])
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--managed-xray-ack") {
+        try {
+            inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe(true);
+            std::cout << "[PASS] isolated LiveApplicationPolicyCapabilities confirmed by the managed Xray child\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "[FAIL] managed Xray capability: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 7 && std::string_view(argv[1]) == "integrity-client-low") {
         using devour::agent::captureAuthenticatedDiagnosticActor;
         const std::string allowedSid(argv[3]);
@@ -6571,7 +6600,7 @@ int main(const int argc, char* argv[])
             {"recovered status ACK rechecks revocation before commit", recoveredStatusAcknowledgementRechecksRevocationBeforeJournalCommit},
             {"cold standby policy refuses old client before policy or coordinator admission",
                 coldStandbyPolicyRefusesOldClientBeforePolicyOrCoordinatorAdmission},
-            {"inverse authenticated capability and owner policy admission", inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe},
+            {"inverse authenticated capability and owner policy admission", [] { inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe(); }},
             {"unready modern service admits explicit dormant app and site policies", unreadyModernCompositionAdmitsExplicitDormantPolicy},
             {"fresh modern startup sends policy before Connect despite false native readiness",
                 freshModernClientSendsStartupPolicyBeforeConnectWhenNativeReadinessIsFalse},

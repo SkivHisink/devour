@@ -21,6 +21,13 @@ REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / 'out'
 RECORD = REPO / 'packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json'
 PIN = json.loads(RECORD.read_text(encoding='utf-8'))
+# The RHY20005 receipt pins RECORD byte for byte. Xray source revisions have
+# their own staging record and keep the same dependency and module-file pins.
+XRAY_STAGING_RECORD = REPO / 'packaging/xray-v26.3.27-security/windows/staging-inputs.json'
+XRAY_STAGING = json.loads(XRAY_STAGING_RECORD.read_text(encoding='utf-8'))
+ENGINE_PINS = dict(PIN['engines'])
+ENGINE_PINS['xray-core'] = dict(
+    ENGINE_PINS['xray-core'], baseTree=XRAY_STAGING['baseTree'], stageTree=XRAY_STAGING['stageTree'])
 MODULES = PIN['modules']
 PION = 'github.com/pion/dtls/v3'
 NET_MODULES = {'golang.org/x/net', 'golang.org/x/crypto', 'golang.org/x/sys', 'golang.org/x/text'}
@@ -116,7 +123,7 @@ def pion_upstream_sources(archive):
     return checked
 
 
-def download_archives(directory):
+def download_archives(directory, active):
     def fetch(item):
         module, info = item
         version = info['version']
@@ -125,7 +132,9 @@ def download_archives(directory):
         return module, path
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        archives = dict(pool.map(fetch, sorted(MODULES.items())))
+        archives = dict(pool.map(fetch, ((module, MODULES[module]) for module in sorted(active))))
+    if PION not in active:
+        return archives, {}
     pion_source = MODULES[PION]['upstreamSource']
     archive = download(pion_source['url'], directory / 'pion-dtls-upstream.tar.gz', pion_source['sha256'], directory)
     return archives, pion_upstream_sources(archive)
@@ -219,7 +228,7 @@ def prepare_engine(engine, staged, archives, pion_sources, go, environment):
     target = staged / engine
     active = ENGINES[engine]
     excluded = set(PIN['hysteriaExcludedSources']) if engine == 'hysteria' else set()
-    engine_pin = PIN['engines'][engine]
+    engine_pin = ENGINE_PINS[engine]
     if tree_fingerprint(source, excluded) != engine_pin['baseTree']:
         raise ValueError(f'Reviewed source bytes changed: {source}')
     omitted = excluded | {'vendor/modules.txt'} | {'vendor/' + module for module in active}
@@ -247,7 +256,10 @@ def main():
                         help='Directory under the checkout out directory for new staged inputs.')
     parser.add_argument('--go', type=Path, default=OUT / 'toolchains/go1.26.11-windows-amd64/go/bin/go.exe',
                         help='Path to the pinned Windows Go compiler.')
+    parser.add_argument('--engine', choices=('all', 'xray'), default='all',
+                        help='Prepare all release sources or just Xray in a separate output directory.')
     args = parser.parse_args()
+    engines = ('xray-core',) if args.engine == 'xray' else tuple(ENGINES)
     output = args.output.resolve()
     if not output.is_relative_to(OUT.resolve()) or output == OUT.resolve() or output.drive.casefold() == 'w:':
         parser.error('Output must be a child directory of checkout out')
@@ -258,14 +270,15 @@ def main():
     if final_sources.exists():
         if final_sources.resolve() != final_sources:
             parser.error(f'Prepared source path must be a plain directory: {final_sources}')
-        for engine in ENGINES:
+        for engine in engines:
             excluded = PIN['hysteriaExcludedSources'] if engine == 'hysteria' else ()
-            if tree_fingerprint(final_sources / engine, excluded) != PIN['engines'][engine]['stageTree']:
+            if tree_fingerprint(final_sources / engine, excluded) != ENGINE_PINS[engine]['stageTree']:
                 parser.error(f'Prepared source no longer matches its pin: {final_sources / engine}')
         print(f'Pinned Windows source stages ready at {final_sources}')
         return
     output.mkdir(parents=True, exist_ok=True)
-    archives, pion_sources = download_archives(output / 'module-archives')
+    archives, pion_sources = download_archives(output / 'module-archives',
+                                               set().union(*(ENGINES[engine] for engine in engines)))
     with tempfile.TemporaryDirectory(prefix='.stage-', dir=output) as temp:
         temporary = Path(temp)
         staged = temporary / 'source'
@@ -276,7 +289,7 @@ def main():
         environment = dict(os.environ, GOENV='off', GOFLAGS='', GOTOOLCHAIN='local', GOWORK='off',
                            GOPROXY='off', GOSUMDB='off', GOTELEMETRYDIR=str(telemetry),
                            GOPATH=str(temporary / 'gopath'), GOMODCACHE=str(temporary / 'modules'))
-        for engine in ENGINES:
+        for engine in engines:
             prepare_engine(engine, staged, archives, pion_sources, go, environment)
         staged.rename(final_sources)
     print(f'Pinned Windows source stages ready at {final_sources}')

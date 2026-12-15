@@ -74,6 +74,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -291,7 +292,7 @@ void showWindows(const QQmlApplicationEngine& engine)
     if (arguments[2] == QStringLiteral("on")) {
         policy.routingRulesEnabled = true;
     } else if (arguments[2] != QStringLiteral("off")) {
-        constexpr qint64 maximumDocumentBytes = 2 * 1024 * 1024;
+        constexpr auto maximumDocumentBytes = static_cast<qint64>(MaximumRoutingRulesDocumentBytes);
         QFile file(arguments[2]);
         if (!file.open(QIODevice::ReadOnly) || file.size() > maximumDocumentBytes) {
             std::fputs("Routing rules document unreadable or too large\n", stderr);
@@ -660,12 +661,40 @@ int main(int argc, char* argv[])
             splitTunnel.get(), updateApplicationProtocol);
         QObject::connect(&applicationController, &devour::app::ApplicationController::routeDataChanged,
             splitTunnel.get(), updateApplicationProtocol);
-        if (request.kind == devour::app::CommandLineRequest::Kind::None) {
-            QTimer::singleShot(0, splitTunnel.get(), [controller = QPointer(splitTunnel.get())] {
-                auto capabilities = devour::app::runAgentCall(devour::app::readApplicationRoutingCapabilities);
-                if (controller) controller->setApplicationRoutingCapabilities(std::move(capabilities));
+        splitTunnel->setLiveApplicationPolicyAdmission(
+            [&applicationController, admit = devour::app::makeSplitTunnelPolicyAdmission()](
+                const devour::agent::SplitTunnelPolicy& policy) mutable -> QString {
+                if (!applicationController.online() || applicationController.stopping())
+                    return QStringLiteral("disconnect");
+                const auto result = devour::app::runAgentCall([&] { return admit(policy); });
+                return devour::app::SplitTunnelController::agentPolicyError(result.error);
             });
-        }
+        const auto refreshApplicationCapabilities = [controller = QPointer(splitTunnel.get()),
+            probe = request.kind == devour::app::CommandLineRequest::Kind::None,
+            generation = std::make_shared<std::uint64_t>(0U)] {
+            if (!probe) return;
+            const auto requested = ++*generation;
+            QTimer::singleShot(0, controller.data(), [controller, generation, requested] {
+                if (!controller || requested != *generation) return;
+                auto capabilities = devour::app::runAgentCall(devour::app::readApplicationRoutingCapabilities);
+                if (controller && requested == *generation)
+                    controller->setApplicationRoutingCapabilities(std::move(capabilities));
+            });
+        };
+        auto updateApplicationConnection = [&applicationController, controller = splitTunnel.get(),
+            refreshApplicationCapabilities, lastConnected = std::optional<bool>{}]() mutable {
+            const bool connected = applicationController.online() && !applicationController.stopping();
+            controller->setApplicationConnectionState(
+                applicationController.canDisconnect() || applicationController.stopping(), connected);
+            if (lastConnected == connected) return;
+            lastConnected = connected;
+            refreshApplicationCapabilities();
+        };
+        updateApplicationConnection();
+        QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+            splitTunnel.get(), std::move(updateApplicationConnection));
+        QObject::connect(splitTunnel.get(), &devour::app::SplitTunnelController::liveApplicationPolicyContextChanged,
+            splitTunnel.get(), refreshApplicationCapabilities);
         auto splitPolicyAdmission =
             [&applicationController, splitTunnelSettings,
              admit = devour::app::makeSplitTunnelPolicyAdmission()](
@@ -675,7 +704,8 @@ int main(int argc, char* argv[])
                      policy.executables != current.executables ||
                      policy.routingRulesEnabled != current.routingRulesEnabled ||
                      policy.routingFinal != current.routingFinal || policy.routingRules != current.routingRules) &&
-                    applicationController.canDisconnect()) return QStringLiteral("disconnect");
+                    (applicationController.canDisconnect() || applicationController.stopping()))
+                    return QStringLiteral("disconnect");
                 // Retained app protection is admitted before a candidate exists.
                 // Every candidate is checked for engine support before Connect/Prepare.
                 const auto result = devour::app::runAgentCall([&] { return admit(policy); });

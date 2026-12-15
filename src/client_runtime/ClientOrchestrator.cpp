@@ -5938,7 +5938,7 @@ QString ClientOrchestrator::foreignVpnCarryingInternet(const bool includeSplitFo
     PMIB_IPFORWARD_TABLE2 raw = nullptr;
     if (GetIpForwardTable2(AF_UNSPEC, &raw) != NO_ERROR || !raw) return {};
     const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
-    if (table->NumEntries > 4096U) return {};
+    if (table->NumEntries > agent::MaximumWindowsRouteTableEntries) return {};
     struct InterfaceFacts { bool usable{false}; bool foreign{false}; ULONG metric{0U}; QString name; };
     std::map<std::pair<std::uint64_t, ADDRESS_FAMILY>, InterfaceFacts> interfaces;
     std::vector<Ipv4RouteClaim> claims;
