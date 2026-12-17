@@ -186,12 +186,7 @@ import (
 func main() {}
 ''')
 for name in ["go.mod", "go.sum"]:
-    shutil.copy2(ROOT / "out/android/offline" / name, DEST / name)
-# The APK's main module owns the runtime default (dependency directives do not).
-# WG/AWG bind wildcard UDP sockets; disable MPTCP conservatively for the Android
-# engine build without changing the measured offline seed or process environment.
-module = (DEST / "go.mod").read_text(encoding="utf-8")
-write(DEST / "go.mod", module + "\ngodebug multipathtcp=0\n")
+    shutil.copy2(ROOT / "packaging/android-combined-go-security" / name, DEST / name)
 runpy.run_path(str(ROOT / "scripts/android/augment-combined-go.py"), run_name="__main__")
 
 # Numeric traffic extensions preserve A3 behavior; A4 overlays add the shared
@@ -216,7 +211,7 @@ for path in sorted((EXT / "a4").rglob("*")):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
 import subprocess
-subprocess.run([str(ROOT / "out/toolchains/go1.25.13-windows-amd64/runtime/go/bin/gofmt.exe"), "-w", str(DEST / "main.go"), str(DEST / "trafficjni/traffic.go"), str(DEST / "wgapi/traffic-android.go"), str(DEST / "awgapi/traffic-android.go")], check=True)
+subprocess.run([str(ROOT / "out/toolchains/go1.26.11-windows-amd64/go/bin/gofmt.exe"), "-w", str(DEST / "main.go"), str(DEST / "trafficjni/traffic.go"), str(DEST / "wgapi/traffic-android.go"), str(DEST / "awgapi/traffic-android.go")], check=True)
 receipt = {"scope": "LIVE_FORKS_PLUS_HASHED_OFFLINE_UPSTREAM_NO_GIT_NO_NETWORK",
            "offlineImport": import_receipt.relative_to(ROOT).as_posix(),
            "offlineImportSha256": sha(import_receipt),
@@ -228,6 +223,9 @@ for folder in ["android/wireguard-go-fork", "android/amneziawg-go-fork", "androi
 for name in ["stage-combined-go.py", "augment-combined-go.py", "build-combined-go.ps1",
              "record-combined-go-provenance.py", "device_test.go.template", "fd_test.go.template"]:
     path = ROOT / "scripts/android" / name
+    receipt["sources"][path.relative_to(ROOT).as_posix()] = sha(path)
+for name in ["go.mod", "go.sum"]:
+    path = ROOT / "packaging/android-combined-go-security" / name
     receipt["sources"][path.relative_to(ROOT).as_posix()] = sha(path)
 write(DEST / "base-receipt.json", json.dumps(receipt, indent=2) + "\n")
 print("Staged from live Android/mobile forks and offline upstream sources:", DEST)

@@ -186,8 +186,11 @@ foreach(required IN ITEMS
         "goOpenPgpLinked"
         "SEALED_MEMFD_PROC_FD_3"
         "DEVOUR_HYSTERIA_LINUX_MANAGED_\${architecture_upper}"
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_SHA256"
         "DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256"
-        "DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256")
+        "DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256"
+        "securityDependenciesSha256"
+        "dependencyDtlsVersion|github.com/pion/dtls/v3|v3.1.14")
     require_contains("${receipt_source}" "${required}" "engine receipt token ${required}")
 endforeach()
 

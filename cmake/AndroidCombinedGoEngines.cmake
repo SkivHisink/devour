@@ -21,14 +21,15 @@ function(devour_validate_android_combined_go_engines)
     # android-0.2.4: device routing rules + traffic journal (ROADMAP 18/19) on the sing-box Xray engine.
     # 0.5.6 phase A: rebuild adds shared packet journal capture and v2 JNI.
     # 0.6.10: rebuild includes the updated routing rules and JNI handoff.
+    # 0.6.10 security refresh: Go 1.26.11 and the reviewed dependency graph.
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_MANIFEST}" manifest_hash)
-    if(NOT manifest_hash STREQUAL "b9c9bd6f57eb733b3a7d75d644f657c747b6c83b185f9e750c62633c1f659ebf")
+    if(NOT manifest_hash STREQUAL "ce20bd1c742194625a4930417004729ddb0bd5060b42a3863bc616aa3a89e96f")
         message(FATAL_ERROR "Combined Go manifest differs from the reviewed receipt")
     endif()
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_hash)
     file(SIZE "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_bytes)
-    if(NOT library_hash STREQUAL "96965459269ab80b178c8afca5d3898c661253d5c6e44cdf8bcd1f7e7a93caa7" OR
-       NOT library_bytes EQUAL 48243984)
+    if(NOT library_hash STREQUAL "2315fe433c9c106195fbcdc425999d56980f37f1d047408ad939bc8a466c1710" OR
+       NOT library_bytes EQUAL 48605272)
         message(FATAL_ERROR "Combined Go library bytes/hash differ from the reviewed A4 candidate")
     endif()
     file(READ "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" elf LIMIT 20 HEX)
@@ -37,7 +38,8 @@ function(devour_validate_android_combined_go_engines)
     endif()
     file(READ "${DEVOUR_ANDROID_COMBINED_GO_MANIFEST}" receipt)
     foreach(expected IN ITEMS "contract|RBGO0001" "abi|arm64-v8a" "apiLevel|28"
-            "library|libdevour-go-engines.so" "goVersion|1.25.13" "ndkRevision|27.2.12479018"
+            "library|libdevour-go-engines.so" "goVersion|1.26.11" "ndkRevision|27.2.12479018"
+            "goExecutableSha256|c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af"
             "singleGoRuntime|ON" "acceptance|CANDIDATE_ONLY_NOT_DEVICE_ACCEPTED")
         string(REPLACE "|" ";" pair "${expected}")
         list(GET pair 0 field)

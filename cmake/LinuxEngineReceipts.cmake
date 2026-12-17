@@ -1,5 +1,5 @@
 # RHY2L004 configure-time acceptance for the L2 no-Docker reviewed-source bundle.
-# Caller must set the four measured/published trust anchors below. This module
+# Caller supplies the measured and published trust anchors. This module
 # never derives an accepted pin from a candidate and never edits a pin file.
 include_guard(GLOBAL)
 
@@ -66,13 +66,13 @@ function(_devour_l2_exact path sha bytes)
     endif()
 endfunction()
 
-function(_devour_l2_hysteria_flags output audit architecture)
+function(_devour_l2_hysteria_flags output audit architecture go_version)
     set(base "github.com/apernet/hysteria/app/v2/cmd.")
     string(CONCAT value
         "-X ${base}appVersion=v2.12.1 "
         "-X ${base}appDate=2026-08-09T01:58:23Z "
         "-X ${base}appType=release "
-        "-X '${base}appToolchain=go1.26.6 linux/${architecture}' "
+        "-X '${base}appToolchain=${go_version} linux/${architecture}' "
         "-X ${base}appCommit=14e9fff1d972ab0187ac7fcf75b9514dc8664065 "
         "-X ${base}libVersion=v0.61.1-0.20260806010916-184d081eef3e "
         "-X ${base}appPlatform=linux "
@@ -87,7 +87,8 @@ endfunction()
 
 # Deliberately separate structure validation from local file verification so
 # negative mutation controls can exercise every receipt guard with tiny JSON.
-function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_json bytes sha architecture)
+function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_json bytes sha
+        architecture go_version source_sha source_files)
     set(pass "hysteria-${number}")
     set(work "${engine_root}/runs/${pass}")
     _devour_l2_expect("${json}" stage STRING "${pass}")
@@ -106,8 +107,8 @@ function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_js
     _devour_l2_expect("${json}" actualBuildMode STRING OFFICIAL_GO_ARCHIVE_NO_DOCKER)
     _devour_l2_expect("${json}" independentCaches BOOLEAN ON)
     foreach(field IN ITEMS source sourceAfterBuild)
-        _devour_l2_expect("${json}" "${field}.sha256" STRING "${DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256}")
-        _devour_l2_expect("${json}" "${field}.files" NUMBER 3292)
+        _devour_l2_expect("${json}" "${field}.sha256" STRING "${source_sha}")
+        _devour_l2_expect("${json}" "${field}.files" NUMBER "${source_files}")
     endforeach()
     _devour_l2_expect("${json}" artifact.file STRING "${work}/hysteria")
     _devour_l2_expect("${json}" artifact.bytes NUMBER "${bytes}")
@@ -156,7 +157,7 @@ function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_js
     if(NOT count EQUAL 9)
         message(FATAL_ERROR "RHY2L004 release command has unexpected arguments")
     endif()
-    _devour_l2_hysteria_flags(ldflags FALSE "${architecture}")
+    _devour_l2_hysteria_flags(ldflags FALSE "${architecture}" "${go_version}")
     set(command "${go_root}/bin/go" build -mod=vendor -trimpath -buildvcs=false
         "${ldflags}" -o "${work}/hysteria" ./app)
     foreach(index RANGE 0 8)
@@ -168,7 +169,7 @@ function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_js
         if(NOT count EQUAL 10)
             message(FATAL_ERROR "RHY2L004 audit command has unexpected arguments")
         endif()
-        _devour_l2_hysteria_flags(ldflags TRUE "${architecture}")
+        _devour_l2_hysteria_flags(ldflags TRUE "${architecture}" "${go_version}")
         set(command "${go_root}/bin/go" build -mod=vendor -trimpath -buildvcs=false
             -gcflags=all=-l=4 "${ldflags}" -o "${work}/audit-twin" ./app)
         foreach(index RANGE 0 9)
@@ -179,32 +180,51 @@ function(_devour_l2_hysteria_pass_structure json number engine_root toolchain_js
 endfunction()
 
 function(devour_validate_linux_hysteria_reviewed_bundle executable manifest output_prefix architecture)
+    set(security_record "")
     if(architecture STREQUAL "amd64")
         set(machine "3e00")
         set(architecture_flag "GOAMD64=v1")
+        set(go_version "${DEVOUR_LINUX_GO_12611_VERSION}")
+        set(go_bytes "${DEVOUR_LINUX_GO_12611_ARCHIVE_BYTES}")
+        set(go_archive_sha "${DEVOUR_LINUX_GO_12611_ARCHIVE_SHA256}")
+        set(go_compiler_sha "${DEVOUR_LINUX_GO_12611_GO_SHA256}")
+        set(source_sha "${DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_SHA256}")
+        set(source_files "${DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_FILES}")
+        set(security_record "windows-go-1.26.11-dependencies.json")
+        set(security_record_sha "${DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_SHA256}")
+        set(security_record_bytes "${DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_BYTES}")
+        set(dependencies
+            "dependencyBrotliVersion|github.com/andybalholm/brotli|v1.2.7"
+            "dependencyCompressVersion|github.com/klauspost/compress|v1.20.2"
+            "dependencyDtlsVersion|github.com/pion/dtls/v3|v3.1.14"
+            "dependencyCryptoVersion|golang.org/x/crypto|v0.58.0"
+            "dependencyNetVersion|golang.org/x/net|v0.62.0"
+            "dependencyTextVersion|golang.org/x/text|v0.43.0")
     elseif(architecture STREQUAL "arm64")
         set(machine "b700")
         set(architecture_flag "GOARM64=v8.0")
+        set(go_version "go1.26.6")
+        set(go_bytes 66890545)
+        set(go_archive_sha "${DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256}")
+        set(go_compiler_sha "${DEVOUR_LINUX_GO_1266_GO_SHA256}")
+        set(source_sha "${DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256}")
+        set(source_files 3292)
+        set(dependencies
+            "dependencyCompressVersion|github.com/klauspost/compress|v1.18.7"
+            "dependencyCryptoVersion|golang.org/x/crypto|v0.56.0"
+            "dependencyTextVersion|golang.org/x/text|v0.41.0")
     else()
         message(FATAL_ERROR "RHY2L004 requires a supported Linux target architecture")
     endif()
     string(TOUPPER "${architecture}" architecture_upper)
     set(pin "DEVOUR_HYSTERIA_LINUX_MANAGED_${architecture_upper}")
-    foreach(name IN ITEMS "${pin}_BYTES" "${pin}_SHA256"
-            DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256 DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256
-            DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256 DEVOUR_LINUX_GO_1266_GO_SHA256)
-        if(NOT DEFINED ${name} OR "${${name}}" STREQUAL "")
-            message(FATAL_ERROR "RHY2L004 requires independently reviewed ${name}")
-        endif()
-    endforeach()
     set(bytes "${${pin}_BYTES}")
     set(sha "${${pin}_SHA256}")
-    if(NOT bytes MATCHES "^[1-9][0-9]*$")
-        message(FATAL_ERROR "RHY2L004 measured executable byte count must be positive")
+    if(NOT bytes MATCHES "^[1-9][0-9]*$" OR NOT source_files MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "RHY2L004 requires positive pinned executable byte and source file counts")
     endif()
     foreach(value IN ITEMS "${sha}" "${DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256}"
-            "${DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256}"
-            "${DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256}" "${DEVOUR_LINUX_GO_1266_GO_SHA256}")
+            "${source_sha}" "${go_archive_sha}" "${go_compiler_sha}")
         _devour_l2_hash("${value}" "caller trust anchor")
     endforeach()
     _devour_l2_regular("${manifest}")
@@ -227,8 +247,8 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
             "sourceRepository=https://github.com/apernet/hysteria.git"
             "sourceCommit=14e9fff1d972ab0187ac7fcf75b9514dc8664065"
             "sourceTree=39ad00e06933ebcc3077e825cc0ac969875a03cd"
-            "sourceDirectory=third_party/hysteria" "goVersion=go1.26.6"
-            "sourceTreeDigest=${DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256}"
+            "sourceDirectory=third_party/hysteria" "goVersion=${go_version}"
+            "sourceTreeDigest=${source_sha}"
             "sourceTreeDigestScope=${_DEVOUR_L2_HYSTERIA_SOURCE_SCOPE}"
             "goImage=golang@sha256:116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36"
             "goImageSha256=116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36"
@@ -243,7 +263,6 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
             "agentRoutingPatch=linux-agent-owned-routing.patch"
             "agentRoutingPatchSha256=${DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256}"
             "acceptance=ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED"
-            "dependencyCompressVersion=v1.18.7" "dependencyCryptoVersion=v0.56.0" "dependencyTextVersion=v0.41.0"
             "buildFlags=CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off -mod=vendor -trimpath -buildvcs=false -ldflags=PINNED_METADATA_-s_-w_-buildid=")
         string(FIND "${pair}" "=" separator)
         string(SUBSTRING "${pair}" 0 ${separator} key)
@@ -251,7 +270,16 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
         string(SUBSTRING "${pair}" ${start} -1 value)
         _devour_l2_expect("${json}" "${key}" STRING "${value}")
     endforeach()
-    foreach(pair IN ITEMS "sourceTreeFiles=3292" "buildCount=2" "executableBytes=${bytes}"
+    set(required_modules)
+    foreach(dependency IN LISTS dependencies)
+        string(REPLACE "|" ";" pieces "${dependency}")
+        list(GET pieces 0 field)
+        list(GET pieces 1 module)
+        list(GET pieces 2 version)
+        _devour_l2_expect("${json}" "${field}" STRING "${version}")
+        list(APPEND required_modules "\tdep\t${module}\t${version}\t")
+    endforeach()
+    foreach(pair IN ITEMS "sourceTreeFiles=${source_files}" "buildCount=2" "executableBytes=${bytes}"
             "agentRoutingPatchBytes=1653")
         string(REPLACE "=" ";" pieces "${pair}")
         list(GET pieces 0 key)
@@ -299,33 +327,39 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
         _devour_l2_expect("${json}" "${field}Sha256" STRING "${hash}")
         _devour_l2_exact("${bundle}/${name}" "${hash}" "${count}")
     endforeach()
+    if(security_record)
+        _devour_l2_expect("${json}" securityDependencies STRING "${security_record}")
+        _devour_l2_expect("${json}" securityDependenciesBytes NUMBER "${security_record_bytes}")
+        _devour_l2_expect("${json}" securityDependenciesSha256 STRING "${security_record_sha}")
+        _devour_l2_exact("${bundle}/${security_record}" "${security_record_sha}" "${security_record_bytes}")
+    endif()
     set(source_manifest "${bundle}/hysteria-source-tree.tsv")
     _devour_l2_regular("${source_manifest}")
     file(SHA256 "${source_manifest}" source_manifest_sha)
     file(STRINGS "${source_manifest}" source_lines)
     list(LENGTH source_lines source_count)
-    if(NOT source_manifest_sha STREQUAL DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256 OR NOT source_count EQUAL 3292)
+    if(NOT source_manifest_sha STREQUAL source_sha OR NOT source_count EQUAL source_files)
         message(FATAL_ERROR "RHY2L004 serialized source provenance does not match reviewed build inputs")
     endif()
     _devour_l2_json("${json}" actualToolchain toolchain)
-    _devour_l2_expect("${toolchain}" archiveUrl STRING https://go.dev/dl/go1.26.6.linux-amd64.tar.gz)
-    _devour_l2_expect("${toolchain}" published.filename STRING go1.26.6.linux-amd64.tar.gz)
-    _devour_l2_expect("${toolchain}" published.version STRING go1.26.6)
+    set(go_archive_name "${go_version}.linux-amd64.tar.gz")
+    _devour_l2_expect("${toolchain}" archiveUrl STRING "https://go.dev/dl/${go_archive_name}")
+    _devour_l2_expect("${toolchain}" published.filename STRING "${go_archive_name}")
+    _devour_l2_expect("${toolchain}" published.version STRING "${go_version}")
     _devour_l2_expect("${toolchain}" published.os STRING linux)
     _devour_l2_expect("${toolchain}" published.arch STRING amd64)
     _devour_l2_expect("${toolchain}" published.kind STRING archive)
-    _devour_l2_expect("${toolchain}" published.sha256 STRING "${DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256}")
-    _devour_l2_expect("${toolchain}" archive.sha256 STRING "${DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256}")
-    _devour_l2_expect("${toolchain}" compilerSha256 STRING "${DEVOUR_LINUX_GO_1266_GO_SHA256}")
-    _devour_l2_json("${toolchain}" published.size go_bytes)
+    _devour_l2_expect("${toolchain}" published.sha256 STRING "${go_archive_sha}")
+    _devour_l2_expect("${toolchain}" archive.sha256 STRING "${go_archive_sha}")
+    _devour_l2_expect("${toolchain}" compilerSha256 STRING "${go_compiler_sha}")
     _devour_l2_expect("${toolchain}" published.size NUMBER "${go_bytes}")
     _devour_l2_expect("${toolchain}" archive.bytes NUMBER "${go_bytes}")
     _devour_l2_json("${toolchain}" archive.file go_archive)
-    _devour_l2_exact("${go_archive}" "${DEVOUR_LINUX_GO_1266_ARCHIVE_SHA256}" "${go_bytes}")
+    _devour_l2_exact("${go_archive}" "${go_archive_sha}" "${go_bytes}")
     _devour_l2_json("${toolchain}" goRoot go_root)
     _devour_l2_regular("${go_root}/bin/go")
     file(SHA256 "${go_root}/bin/go" actual_go_sha)
-    if(NOT actual_go_sha STREQUAL DEVOUR_LINUX_GO_1266_GO_SHA256)
+    if(NOT actual_go_sha STREQUAL go_compiler_sha)
         message(FATAL_ERROR "RHY2L004 local Go executable differs from reviewed compiler hash")
     endif()
     foreach(tool IN ITEMS compile link asm)
@@ -352,14 +386,14 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
     set(published_found FALSE)
     foreach(release RANGE 0 ${last_release})
         string(JSON version GET "${metadata_json}" ${release} version)
-        if(NOT version STREQUAL go1.26.6)
+        if(NOT version STREQUAL go_version)
             continue()
         endif()
         string(JSON files LENGTH "${metadata_json}" ${release} files)
         math(EXPR last_file "${files}-1")
         foreach(index RANGE 0 ${last_file})
             string(JSON name GET "${metadata_json}" ${release} files ${index} filename)
-            if(name STREQUAL go1.26.6.linux-amd64.tar.gz)
+            if(name STREQUAL go_archive_name)
                 string(JSON published GET "${metadata_json}" ${release} files ${index})
                 _devour_l2_json("${toolchain}" published claimed)
                 if(NOT published STREQUAL claimed OR published_found)
@@ -390,7 +424,8 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
             message(FATAL_ERROR "RHY2L004 packaged pass receipt differs from stage output")
         endif()
         file(READ "${pass_path}" pass_json)
-        _devour_l2_hysteria_pass_structure("${pass_json}" ${number} "${engine_root}" "${toolchain}" "${bytes}" "${sha}" "${architecture}")
+        _devour_l2_hysteria_pass_structure("${pass_json}" ${number} "${engine_root}" "${toolchain}"
+            "${bytes}" "${sha}" "${architecture}" "${go_version}" "${source_sha}" "${source_files}")
         _devour_l2_exact("${work}/hysteria" "${sha}" "${bytes}")
         foreach(name IN ITEMS build.log go-env.json go-version-m.txt go-buildid.txt elf.txt)
             _devour_l2_regular("${work}/${name}")
@@ -408,9 +443,8 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
             message(FATAL_ERROR "RHY2L004 CGO-disabled engine must not need dynamic libc")
         endif()
         file(READ "${work}/go-version-m.txt" build_metadata)
-        foreach(required IN ITEMS "go1.26.6" "\tbuild\tGOOS=linux" "\tbuild\tGOARCH=${architecture}"
-                "\tbuild\t${architecture_flag}" "github.com/klauspost/compress\tv1.18.7"
-                "golang.org/x/crypto\tv0.56.0" "golang.org/x/text\tv0.41.0")
+        foreach(required IN ITEMS ": ${go_version}\n" "\tbuild\tGOOS=linux" "\tbuild\tGOARCH=${architecture}"
+                "\tbuild\t${architecture_flag}" ${required_modules})
             string(FIND "${build_metadata}" "${required}" position)
             if(position LESS 0)
                 message(FATAL_ERROR "RHY2L004 actual binary dependency metadata differs: ${required}")
@@ -431,9 +465,19 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
     endforeach()
     _devour_l2_regular("${bundle}/SHA256SUMS")
     file(STRINGS "${bundle}/SHA256SUMS" checksum_lines)
+    set(expected hysteria hysteria.manifest.json hysteria-source-tree.tsv
+        hysteria-app-v2.12.1.tar.gz compress-v1.18.7-crypto-v0.56.0.patch
+        hysteria-license.md linux-agent-owned-routing.patch build-pass-1.json build-pass-2.json)
+    set(provenance "${bundle}/build-pass-1.json" "${bundle}/build-pass-2.json"
+        "${source_manifest}" "${routing_patch}" "${bundle}/SHA256SUMS")
+    if(security_record)
+        list(APPEND expected "${security_record}")
+        list(APPEND provenance "${bundle}/${security_record}")
+    endif()
+    list(LENGTH expected expected_count)
     list(LENGTH checksum_lines checksum_count)
-    if(NOT checksum_count EQUAL 9)
-        message(FATAL_ERROR "RHY2L004 checksum manifest must cover nine bundle inputs")
+    if(NOT checksum_count EQUAL expected_count)
+        message(FATAL_ERROR "RHY2L004 checksum manifest must cover ${expected_count} bundle inputs")
     endif()
     set(covered)
     foreach(line IN LISTS checksum_lines)
@@ -453,9 +497,6 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
             message(FATAL_ERROR "RHY2L004 bundle checksum mismatch: ${name}")
         endif()
     endforeach()
-    set(expected hysteria hysteria.manifest.json hysteria-source-tree.tsv
-        hysteria-app-v2.12.1.tar.gz compress-v1.18.7-crypto-v0.56.0.patch
-        hysteria-license.md linux-agent-owned-routing.patch build-pass-1.json build-pass-2.json)
     list(SORT covered)
     list(SORT expected)
     if(NOT covered STREQUAL expected)
@@ -469,5 +510,5 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
     set(${output_prefix}_SOURCE_MANIFEST "${source_manifest}" PARENT_SCOPE)
     set(${output_prefix}_EXPECTED_BYTES "${bytes}" PARENT_SCOPE)
     set(${output_prefix}_EXPECTED_SHA256 "${sha}" PARENT_SCOPE)
-    set(${output_prefix}_PROVENANCE_FILES "${bundle}/build-pass-1.json;${bundle}/build-pass-2.json;${source_manifest};${routing_patch};${bundle}/SHA256SUMS" PARENT_SCOPE)
+    set(${output_prefix}_PROVENANCE_FILES "${provenance}" PARENT_SCOPE)
 endfunction()

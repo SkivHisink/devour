@@ -4,7 +4,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE = ROOT / "out/android/combined-go"
-GOFMT = ROOT / "out/toolchains/go1.25.13-windows-amd64/runtime/go/bin/gofmt.exe"
+GOFMT = ROOT / "out/toolchains/go1.26.11-windows-amd64/go/bin/gofmt.exe"
 
 def exact_replace(path, old, new):
     text = path.read_text(encoding="utf-8")

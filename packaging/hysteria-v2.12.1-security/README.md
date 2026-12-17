@@ -84,12 +84,17 @@ verifier together. A build candidate alone does not update an installed
 engine or an already-created ZIP/MSI. The executable remains an explicitly
 unsigned reproducible source build; pinning is not Authenticode signing.
 
-## Linux scope
+## Linux AMD64 RHY2L004
 
-Linux continues to use `compress-v1.18.7.patch` and `RHY2L002`. Its previous
-artifact hashes are unchanged by the Windows remediation. The Linux
-`x/crypto` findings are **not** declared remediated here; they require their
-own rebuilt artifacts, pin integration, and acceptance evidence.
+The 0.6.10 refresh uses Go 1.26.11 and the approved modules in
+`windows-go-1.26.11-dependencies.json`. The Linux staging helper verifies the
+local module archives and compares Pion DTLS sources to the retained upstream
+archive. It applies the dependency update to a copy of the reviewed Linux
+routing source. The build uses the staged vendor tree with `GOPROXY=off`.
+
+The AMD64 receipt binds the refreshed source tree, both independent builds,
+the openpgp symbol audit, and the dependency record. The ARM64 RHY2L004
+receipt continues to use the Go 1.26.6 source and executable pins.
 
 ## Verification scope
 

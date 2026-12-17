@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -126,12 +127,14 @@ def verify_snapshot_inputs(source, prefix, snapshot_manifest):
     return {"file": str(snapshot_manifest), "sha256": digest(snapshot_manifest), "verifiedFiles": len(expected)}
 
 
-def fetch(url, path, sha=None, size=None):
+def fetch(url, path, sha=None, size=None, offline=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise RuntimeError("Refusing symlink download target: " + str(path))
     if not path.exists():
+        if offline:
+            raise RuntimeError("Missing offline build input: " + str(path))
         temporary = path.with_name(path.name + ".download")
         request = urllib.request.Request(url, headers={"User-Agent": "Devour-L2-build-receipts/1"})
         with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as target:
@@ -212,7 +215,7 @@ def run(command, output, env=None, cwd=None, allow_failure=False, timeout=None):
     return result.returncode
 
 
-def prepare_hysteria_source(source, root, pins, snapshot_manifest):
+def prepare_hysteria_source(source, root, pins, snapshot_manifest, security_archives=None):
     directory = pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"]
     original = source / directory
     original_tree, _ = source_tree(original, EXCLUDED)
@@ -222,6 +225,8 @@ def prepare_hysteria_source(source, root, pins, snapshot_manifest):
     patch = exact(source / "packaging/hysteria-linux-routing" / HYSTERIA_ROUTING_PATCH,
                   pins["DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256"])
     staged = root / HYSTERIA_MANAGED_SOURCE
+    if security_archives is not None:
+        staged = root / "routing-base" / HYSTERIA_MANAGED_SOURCE
     expected = {"files": 3292, "sha256": pins["DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256"]}
     if not staged.exists():
         temporary = staged.with_name(staged.name + ".staging")
@@ -242,12 +247,27 @@ def prepare_hysteria_source(source, root, pins, snapshot_manifest):
     tree, manifest = source_tree(staged, EXCLUDED)
     if tree != expected:
         raise RuntimeError("Staged Hysteria no longer matches the managed source pin")
-    (root / "receipts/hysteria-source-tree.tsv").write_text(manifest, encoding="utf-8")
     dependency = source / "packaging/hysteria-v2.12.1-security" / pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH"]
-    return {"hysteriaSource": dict(tree, scope=SOURCE_SCOPE, snapshot=snapshot),
-            "hysteriaAgentRoutingPatch": patch,
-            "hysteriaOverlay": exact(dependency, pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_SHA256"],
-                                     pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_BYTES"])}
+    result = {"hysteriaAgentRoutingPatch": patch,
+              "hysteriaOverlay": exact(dependency, pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_SHA256"],
+                                       pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_BYTES"])}
+    if security_archives is not None:
+        record = source / "packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json"
+        result["hysteriaSecurityDependencies"] = exact(
+            record, pins["DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_SHA256"],
+            pins["DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_BYTES"])
+        target = root / HYSTERIA_MANAGED_SOURCE
+        if not target.exists():
+            stage = runpy.run_path(str(source / "scripts/prepare-linux-hysteria-security-deps.py"))
+            stage["stage_dependencies"](staged, target, security_archives,
+                                       root / "toolchains" / pins["DEVOUR_LINUX_GO_12611_VERSION"] / "bin/go")
+        tree, manifest = source_tree(target, EXCLUDED)
+        if tree != {"files": int(pins["DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_FILES"]),
+                    "sha256": pins["DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_SHA256"]}:
+            raise RuntimeError("Linux Hysteria dependency stage differs from reviewed source")
+    (root / "receipts/hysteria-source-tree.tsv").write_text(manifest, encoding="utf-8")
+    result["hysteriaSource"] = dict(tree, scope=SOURCE_SCOPE, snapshot=snapshot)
+    return result
 
 
 def prepare_hysteria_only(source, root, pins, snapshot_manifest, reuse, architecture):
@@ -276,14 +296,24 @@ def prepare_hysteria_only(source, root, pins, snapshot_manifest, reuse, architec
     write_json(root / "receipts/prepare.json", result)
 
 
-def prepare(source, root, pins, snapshot_manifest):
+def prepare(source, root, pins, snapshot_manifest, module_cache=None, security_archives=None):
+    offline = module_cache is not None
     downloads = root / "downloads"
     metadata_path = downloads / "go-downloads.json"
-    metadata_receipt = fetch(GO_METADATA_URL, metadata_path)
+    metadata_receipt = fetch(GO_METADATA_URL, metadata_path, offline=offline)
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     result = {"utc": utc(), "actualBuildMode": "OFFICIAL_GO_ARCHIVE_NO_DOCKER",
               "metadataUrl": GO_METADATA_URL, "metadata": metadata_receipt, "toolchains": {}}
-    for version in ("go" + pins["DEVOUR_HYSTERIA_GO_VERSION"], pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"]):
+    versions = {"hysteria": "go" + pins["DEVOUR_HYSTERIA_GO_VERSION"],
+                "xray": "go" + pins["DEVOUR_XRAY_GO_VERSION"],
+                "awg": pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"]}
+    if offline:
+        versions = dict.fromkeys(versions, pins["DEVOUR_LINUX_GO_12611_VERSION"])
+        result["moduleDownloadCache"] = str(module_cache / "cache/download")
+        if not Path(result["moduleDownloadCache"]).is_dir():
+            raise RuntimeError("Missing prefetched Go module download cache")
+    result["engineGoVersions"] = versions
+    for version in sorted(set(versions.values())):
         entries = [item for release in metadata if release["version"] == version
                    for item in release["files"] if item.get("os") == "linux" and
                    item.get("arch") == "amd64" and item.get("kind") == "archive"]
@@ -294,10 +324,15 @@ def prepare(source, root, pins, snapshot_manifest):
             raise RuntimeError("Unexpected official toolchain filename")
         archive = downloads / item["filename"]
         archive_receipt = fetch("https://go.dev/dl/" + item["filename"], archive,
-                                item["sha256"], item["size"])
+                                item["sha256"], item["size"], offline=offline)
+        if offline:
+            exact(archive, pins["DEVOUR_LINUX_GO_12611_ARCHIVE_SHA256"],
+                  pins["DEVOUR_LINUX_GO_12611_ARCHIVE_BYTES"])
         toolchain = root / "toolchains" / version
         skipped = extract_archive(archive, toolchain) if not toolchain.exists() else None
         go = toolchain / "bin/go"
+        if offline:
+            exact(go, pins["DEVOUR_LINUX_GO_12611_GO_SHA256"])
         version_log = root / "receipts" / (version + "-version.txt")
         run([go, "version"], version_log, env={"PATH": "/usr/bin:/bin", "GOENV": "off", "GOTOOLCHAIN": "local"})
         if version_log.read_text().strip() != "go version " + version + " linux/amd64":
@@ -310,7 +345,7 @@ def prepare(source, root, pins, snapshot_manifest):
             "metadataSha256": metadata_receipt["sha256"]}
 
     hysteria = source / pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"]
-    result.update(prepare_hysteria_source(source, root, pins, snapshot_manifest))
+    result.update(prepare_hysteria_source(source, root, pins, snapshot_manifest, security_archives))
 
     specifications = (
         ("awg", "DEVOUR_AMNEZIAWG_GO", "https://github.com/amnezia-vpn/amneziawg-go/archive/refs/tags/" + pins["DEVOUR_AMNEZIAWG_GO_TAG"] + ".tar.gz"),
@@ -318,7 +353,8 @@ def prepare(source, root, pins, snapshot_manifest):
         ("hysteria", "DEVOUR_HYSTERIA", "https://github.com/apernet/hysteria/archive/refs/tags/" + pins["DEVOUR_HYSTERIA_TAG"] + ".tar.gz"))
     for engine, prefix, url in specifications:
         archive = downloads / pins[prefix + "_SOURCE_ARCHIVE"]
-        receipt = fetch(url, archive, pins[prefix + "_SOURCE_ARCHIVE_SHA256"], pins[prefix + "_SOURCE_ARCHIVE_BYTES"])
+        receipt = fetch(url, archive, pins[prefix + "_SOURCE_ARCHIVE_SHA256"],
+                        pins[prefix + "_SOURCE_ARCHIVE_BYTES"], offline=offline)
         result[engine + "Archive"] = dict(receipt, url=url)
         if engine != "hysteria":
             target = root / "sources" / engine
@@ -330,22 +366,35 @@ def prepare(source, root, pins, snapshot_manifest):
         key = "DEVOUR_AMNEZIAWG_GO_" + ("GO_" + suffix if suffix in ("MOD", "SUM") else suffix)
         # Canonical module pins are DEVOUR_AMNEZIAWG_GO_MOD/SUM (one GO).
         key = key.replace("_GO_GO_", "_GO_")
-        exact(awg / name, pins[key + "_SHA256"], pins[key + "_BYTES"])
+        if offline and suffix in ("MOD", "SUM"):
+            reviewed = source / "packaging/amneziawg-linux-security" / name
+            linux_pin = "DEVOUR_AMNEZIAWG_GO_LINUX_AMD64_" + suffix
+            exact(reviewed, pins[linux_pin + "_SHA256"], pins[linux_pin + "_BYTES"])
+            shutil.copyfile(reviewed, awg / name)
+        else:
+            exact(awg / name, pins[key + "_SHA256"], pins[key + "_BYTES"])
     xray = root / "sources/xray"
     overlay = source / "packaging/xray-v26.3.27-security"
+    xray_overlay_pin = "DEVOUR_XRAY_OVERLAY_GO"
+    if offline:
+        overlay /= "linux"
+        xray_overlay_pin = "DEVOUR_XRAY_LINUX_AMD64_OVERLAY_GO"
     for name, suffix in (("go.mod", "MOD"), ("go.sum", "SUM")):
         original = xray / name
         upstream_sha = pins["DEVOUR_XRAY_UPSTREAM_GO_" + suffix + "_SHA256"]
-        reviewed_sha = pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_SHA256"]
+        reviewed_sha = pins[xray_overlay_pin + "_" + suffix + "_SHA256"]
         if digest(original) not in (upstream_sha, reviewed_sha):
             raise RuntimeError("Unexpected extracted Xray module lock: " + name)
-        exact(overlay / name, reviewed_sha, pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_BYTES"])
+        exact(overlay / name, reviewed_sha, pins[xray_overlay_pin + "_" + suffix + "_BYTES"])
         shutil.copyfile(overlay / name, original)
     for engine, path in (("awg", awg), ("xray", xray)):
         prefix = "DEVOUR_AMNEZIAWG_GO" if engine == "awg" else "DEVOUR_XRAY"
         overlays = None if engine == "awg" else {
-            name: pins["DEVOUR_XRAY_OVERLAY_GO_" + suffix + "_SHA256"]
+            name: pins[xray_overlay_pin + "_" + suffix + "_SHA256"]
             for name, suffix in (("go.mod", "MOD"), ("go.sum", "SUM"))}
+        if engine == "awg" and offline:
+            overlays = {name: pins["DEVOUR_AMNEZIAWG_GO_LINUX_AMD64_" + suffix + "_SHA256"]
+                        for name, suffix in (("go.mod", "MOD"), ("go.sum", "SUM"))}
         verify_archive_source(downloads / pins[prefix + "_SOURCE_ARCHIVE"], path, overlays)
         tree, manifest = source_tree(path)
         result[engine + "Source"] = tree
@@ -355,9 +404,11 @@ def prepare(source, root, pins, snapshot_manifest):
     release = "https://github.com/XTLS/Xray-core/releases/download/" + pins["DEVOUR_XRAY_TAG"] + "/"
     archive_name = pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE"]
     fetch(release + archive_name, downloads / archive_name,
-          pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_BYTES"])
+          pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_BYTES"],
+          offline=offline)
     fetch(release + archive_name + ".dgst", downloads / (archive_name + ".dgst"),
-          pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_BYTES"])
+          pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_SHA256"], pins["DEVOUR_XRAY_LINUX_AMD64_DIGEST_BYTES"],
+          offline=offline)
     if "SHA2-256= " + pins["DEVOUR_XRAY_LINUX_AMD64_ARCHIVE_SHA256"] not in \
        (downloads / (archive_name + ".dgst")).read_text():
         raise RuntimeError("Xray published digest does not cover archive pin")
@@ -365,12 +416,12 @@ def prepare(source, root, pins, snapshot_manifest):
     write_json(root / "receipts/prepare.json", result)
 
 
-def flags(engine, audit=False, architecture="amd64"):
+def flags(engine, audit=False, architecture="amd64", go_version="go1.26.6"):
     common = ["-trimpath", "-buildvcs=false"]
     if engine == "hysteria":
         base = "github.com/apernet/hysteria/app/v2/cmd."
         values = {"appVersion": "v2.12.1", "appDate": "2026-08-09T01:58:23Z",
-                  "appType": "release", "appToolchain": "go1.26.6 linux/" + architecture,
+                  "appType": "release", "appToolchain": go_version + " linux/" + architecture,
                   "appCommit": "14e9fff1d972ab0187ac7fcf75b9514dc8664065",
                   "libVersion": "v0.61.1-0.20260806010916-184d081eef3e",
                   "appPlatform": "linux", "appArch": architecture}
@@ -386,6 +437,24 @@ def flags(engine, audit=False, architecture="amd64"):
         ["-ldflags=-buildid="], "."
 
 
+def engine_go_version(prepared, pins, engine):
+    if "engineGoVersions" in prepared:
+        return prepared["engineGoVersions"][engine]
+    return (pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"] if engine == "awg"
+            else "go" + pins["DEVOUR_" + engine.upper() + "_GO_VERSION"])
+
+
+def executable_pin(prepared, engine):
+    if engine == "hysteria":
+        architecture = prepared.get("hysteriaArchitecture", "amd64")
+        return "DEVOUR_HYSTERIA_LINUX_MANAGED_" + architecture.upper()
+    prefix = "DEVOUR_XRAY" if engine == "xray" else "DEVOUR_AMNEZIAWG_GO"
+    pin = prefix + "_LINUX_AMD64"
+    if "moduleDownloadCache" in prepared:
+        pin += "_SECURITY"
+    return pin + "_EXECUTABLE" if engine == "xray" else pin
+
+
 def build(source, root, pins, stage, jobs):
     engine, number = stage.split("-")
     prepared = json.loads((root / "receipts/prepare.json").read_text())
@@ -396,7 +465,7 @@ def build(source, root, pins, stage, jobs):
         "amd64": (62, "GOAMD64", "v1"),
         "arm64": (183, "GOARM64", "v8.0"),
     }[architecture]
-    version = pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"] if engine == "awg" else "go" + pins["DEVOUR_HYSTERIA_GO_VERSION"]
+    version = engine_go_version(prepared, pins, engine)
     toolchain = prepared["toolchains"][version]
     go_root = Path(toolchain["goRoot"])
     go = go_root / "bin/go"
@@ -421,6 +490,8 @@ def build(source, root, pins, stage, jobs):
     work.mkdir(parents=True)
     for name in ("mod", "build", "tmp", "gopath"):
         (cache / name).mkdir(parents=True)
+    if engine != "hysteria" and "moduleDownloadCache" in prepared:
+        shutil.copytree(prepared["moduleDownloadCache"], cache / "mod/cache/download")
     env = {"PATH": str(go_root / "bin") + ":/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
            "GOENV": "off", "GOTOOLCHAIN": "local", "GOROOT": str(go_root), "CGO_ENABLED": "0",
            "GOOS": "linux", "GOARCH": architecture, architecture_variable: architecture_version,
@@ -428,7 +499,8 @@ def build(source, root, pins, stage, jobs):
            "GOFLAGS": "-p=" + str(jobs), "GOPATH": str(cache / "gopath"),
            "GOCACHE": str(cache / "build"), "GOMODCACHE": str(cache / "mod"), "TMPDIR": str(cache / "tmp"),
            "GOWORK": str(src / "go.work") if engine == "hysteria" else "off",
-           "GOPROXY": "off" if engine == "hysteria" else "https://proxy.golang.org",
+           "GOPROXY": "off" if engine == "hysteria" or "moduleDownloadCache" in prepared
+           else "https://proxy.golang.org",
            "GOSUMDB": "sum.golang.org", "GOEXPERIMENT": "", "GODEBUG": ""}
     receipt = {"utcStarted": utc(), "stage": stage, "source": source_receipt,
                "actualBuildMode": "OFFICIAL_GO_ARCHIVE_NO_DOCKER", "toolchain": toolchain,
@@ -436,7 +508,7 @@ def build(source, root, pins, stage, jobs):
                "reproducibilityVerified": False}
     write_json(work / "receipt.json", receipt)
     run([go, "env", "-json"], work / "go-env.json", env, src)
-    arguments, target = flags(engine, architecture=architecture)
+    arguments, target = flags(engine, architecture=architecture, go_version=version)
     artifact = work / ENGINE_NAMES[engine]
     receipt["releaseCommand"] = [str(go), "build"] + arguments + ["-o", str(artifact), target]
     run(receipt["releaseCommand"], work / "build.log", env, src)
@@ -445,11 +517,7 @@ def build(source, root, pins, stage, jobs):
     if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != machine:
         raise RuntimeError("Expected little-endian Linux ELF64 for " + architecture)
     receipt["artifact"] = {"file": str(artifact), "bytes": artifact.stat().st_size, "sha256": digest(artifact)}
-    key = "DEVOUR_AMNEZIAWG_GO_LINUX_AMD64" if engine == "awg" else "DEVOUR_" + engine.upper() + "_LINUX_AMD64"
-    if engine == "hysteria":
-        key = "DEVOUR_HYSTERIA_LINUX_MANAGED_" + architecture.upper()
-    elif engine == "xray":
-        key += "_EXECUTABLE"
+    key = executable_pin(prepared, engine)
     receipt["historicalPin"] = {"bytes": int(pins[key + "_BYTES"]), "sha256": pins[key + "_SHA256"]}
     receipt["historicalPinMatches"] = all(receipt["artifact"][k] == receipt["historicalPin"][k] for k in ("bytes", "sha256"))
     write_json(work / "receipt.json", receipt)
@@ -468,9 +536,12 @@ def build(source, root, pins, stage, jobs):
         settings = ("GOOS=linux", "GOARCH=" + architecture, architecture_variable + "=" + architecture_version)
         if not all("\tbuild\t" + value in build_metadata for value in settings):
             raise RuntimeError("Embedded Hysteria build target differs from the reviewed target")
-        for module, expected in (("github.com/klauspost/compress", pins["DEVOUR_HYSTERIA_COMPRESS_VERSION"]),
-                                 ("golang.org/x/crypto", pins["DEVOUR_HYSTERIA_WINDOWS_CRYPTO_VERSION"]),
-                                 ("golang.org/x/text", pins["DEVOUR_HYSTERIA_WINDOWS_TEXT_VERSION"])):
+        dependencies = {"github.com/klauspost/compress": pins["DEVOUR_HYSTERIA_COMPRESS_VERSION"],
+                        "golang.org/x/crypto": pins["DEVOUR_HYSTERIA_WINDOWS_CRYPTO_VERSION"],
+                        "golang.org/x/text": pins["DEVOUR_HYSTERIA_WINDOWS_TEXT_VERSION"]}
+        if "hysteriaSecurityDependencies" in prepared:
+            dependencies = hysteria_security_modules(prepared)
+        for module, expected in dependencies.items():
             if not re.search(r"(?m)^\s*dep\s+" + re.escape(module) + r"\s+" + re.escape(expected) + r"\s", build_metadata):
                 raise RuntimeError("Embedded Hysteria dependency version differs: " + module)
     run([go, "tool", "buildid", artifact], work / "go-buildid.txt", env, src)
@@ -497,7 +568,7 @@ def build(source, root, pins, stage, jobs):
         run([go, "mod", "verify"], work / "module-verify.txt", env, src)
         run([go, "list", "-mod=readonly", "-m", "-json", "all"], work / "modules.json-stream", env, src)
     if number == "1":
-        audit_args, target = flags(engine, audit=True, architecture=architecture)
+        audit_args, target = flags(engine, audit=True, architecture=architecture, go_version=version)
         twin = work / "audit-twin"
         receipt["auditCommand"] = [str(go), "build"] + audit_args + ["-o", str(twin), target]
         run(receipt["auditCommand"], work / "audit-build.log", env, src)
@@ -550,6 +621,15 @@ def common_manifest(pins, prefix, contract, artifact, version, toolchain):
         "acceptance": "ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED"}
 
 
+def hysteria_security_modules(prepared):
+    record = prepared["hysteriaSecurityDependencies"]
+    exact(record["file"], record["sha256"], record["bytes"])
+    modules = json.loads(Path(record["file"]).read_text(encoding="utf-8"))["modules"]
+    required = ("github.com/andybalholm/brotli", "github.com/klauspost/compress", "github.com/pion/dtls/v3",
+                "golang.org/x/crypto", "golang.org/x/net", "golang.org/x/text")
+    return {name: modules[name]["version"] for name in required}
+
+
 def finalize(source, root, pins, hysteria_only=False):
     prepared = json.loads((root / "receipts/prepare.json").read_text())
     if digest(source / "cmake/ProtocolEnginePins.cmake") != prepared["pinsSha256"]:
@@ -558,10 +638,14 @@ def finalize(source, root, pins, hysteria_only=False):
     for engine in (("hysteria",) if hysteria_only else ("hysteria", "xray", "awg")):
         first = json.loads((root / "runs" / (engine + "-1") / "receipt.json").read_text())
         second = json.loads((root / "runs" / (engine + "-2") / "receipt.json").read_text())
+        version = engine_go_version(prepared, pins, engine)
+        expected_source = prepared[engine + "Source"]
         for number, receipt in ((1, first), (2, second)):
             if receipt.get("stage") != engine + "-" + str(number) or \
                receipt.get("status") not in ("BUILT", "BUILT_AND_AUDITED") or \
-               receipt.get("sourceAfterBuild") != receipt["source"]:
+               receipt.get("sourceAfterBuild") != receipt["source"] or \
+               receipt["source"] != {key: expected_source[key] for key in ("files", "sha256")} or \
+               receipt["toolchain"] != prepared["toolchains"][version]:
                 raise RuntimeError("Incomplete or misbound build-pass receipt")
             exact(receipt["artifact"]["file"], receipt["artifact"]["sha256"], receipt["artifact"]["bytes"])
         if first["artifact"]["sha256"] != second["artifact"]["sha256"] or first["source"] != second["source"] or \
@@ -570,9 +654,7 @@ def finalize(source, root, pins, hysteria_only=False):
         entry = {"reproducibilityVerified": True, "artifact": first["artifact"],
                  "historicalPinMatches": first["historicalPinMatches"]}
         architecture = prepared.get("hysteriaArchitecture", "amd64")
-        key = {"hysteria": "DEVOUR_HYSTERIA_LINUX_MANAGED_" + architecture.upper(),
-               "xray": "DEVOUR_XRAY_LINUX_AMD64_EXECUTABLE",
-               "awg": "DEVOUR_AMNEZIAWG_GO_LINUX_AMD64"}[engine]
+        key = executable_pin(prepared, engine)
         entry["historicalPinMatches"] = first["artifact"]["sha256"] == pins[key + "_SHA256"] and \
             first["artifact"]["bytes"] == int(pins[key + "_BYTES"])
         summary["engines"][engine] = entry
@@ -587,7 +669,6 @@ def finalize(source, root, pins, hysteria_only=False):
         bundle.mkdir()
         shutil.copy2(first["artifact"]["file"], bundle / ENGINE_NAMES[engine])
         prefix = "DEVOUR_AMNEZIAWG_GO" if engine == "awg" else "DEVOUR_" + engine.upper()
-        version = pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"] if engine == "awg" else "go" + pins[prefix + "_GO_VERSION"]
         contract = {"hysteria": "RHY2L004", "xray": "RXRL0002", "awg": "RAWGL001"}[engine]
         manifest = common_manifest(pins, prefix, contract, first["artifact"], version, prepared["toolchains"][version])
         manifest["reproducibilityReceipts"] = ["build-pass-1.json", "build-pass-2.json"]
@@ -601,8 +682,9 @@ def finalize(source, root, pins, hysteria_only=False):
             for filename, suffix in (("LICENSE", "LICENSE"), ("go.mod", "MOD"), ("go.sum", "SUM")):
                 shutil.copy2(root / "sources/awg" / filename, bundle)
                 field = {"LICENSE": "license", "MOD": "goMod", "SUM": "goSum"}[suffix]
-                manifest[field + "Bytes"] = int(pins[prefix + "_" + suffix + "_BYTES"])
-                manifest[field + "Sha256"] = pins[prefix + "_" + suffix + "_SHA256"]
+                pin = prefix + ("_LINUX_AMD64" if suffix != "LICENSE" and "moduleDownloadCache" in prepared else "")
+                manifest[field + "Bytes"] = int(pins[pin + "_" + suffix + "_BYTES"])
+                manifest[field + "Sha256"] = pins[pin + "_" + suffix + "_SHA256"]
                 if field != "license":
                     manifest[field] = filename
         elif engine == "xray":
@@ -613,8 +695,9 @@ def finalize(source, root, pins, hysteria_only=False):
             shutil.copy2(root / "sources/xray/LICENSE", bundle / "xray-license.txt")
             for filename, suffix, field in (("go.mod", "MOD", "goMod"), ("go.sum", "SUM", "goSum")):
                 shutil.copy2(root / "sources/xray" / filename, bundle)
-                manifest.update({field: filename, field + "Bytes": int(pins[prefix + "_OVERLAY_GO_" + suffix + "_BYTES"]),
-                                 field + "Sha256": pins[prefix + "_OVERLAY_GO_" + suffix + "_SHA256"]})
+                pin = prefix + ("_LINUX_AMD64" if "moduleDownloadCache" in prepared else "") + "_OVERLAY_GO_" + suffix
+                manifest.update({field: filename, field + "Bytes": int(pins[pin + "_BYTES"]),
+                                 field + "Sha256": pins[pin + "_SHA256"]})
             archive = pins[prefix + "_LINUX_AMD64_ARCHIVE"]
             for filename in (archive, archive + ".dgst"):
                 shutil.copy2(root / "downloads" / filename, bundle)
@@ -647,6 +730,19 @@ def finalize(source, root, pins, hysteria_only=False):
             shutil.copy2(prepared["hysteriaOverlay"]["file"], bundle)
             shutil.copy2(routing_patch["file"], bundle / HYSTERIA_ROUTING_PATCH)
             shutil.copy2(root / "receipts/hysteria-source-tree.tsv", bundle)
+            if "hysteriaSecurityDependencies" in prepared:
+                record = prepared["hysteriaSecurityDependencies"]
+                name = Path(record["file"]).name
+                modules = hysteria_security_modules(prepared)
+                manifest.update(securityDependencies=name, securityDependenciesBytes=record["bytes"],
+                                securityDependenciesSha256=record["sha256"],
+                                dependencyBrotliVersion=modules["github.com/andybalholm/brotli"],
+                                dependencyCompressVersion=modules["github.com/klauspost/compress"],
+                                dependencyDtlsVersion=modules["github.com/pion/dtls/v3"],
+                                dependencyCryptoVersion=modules["golang.org/x/crypto"],
+                                dependencyNetVersion=modules["golang.org/x/net"],
+                                dependencyTextVersion=modules["golang.org/x/text"])
+                shutil.copy2(record["file"], bundle / name)
         if engine != "awg":
             manifest["licenseBytes"] = int(pins[prefix + "_LICENSE_BYTES"])
             manifest["licenseSha256"] = pins[prefix + "_LICENSE_SHA256"]
@@ -662,12 +758,14 @@ def finalize(source, root, pins, hysteria_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "prepare-hysteria", "hysteria-1", "hysteria-2",
+    parser.add_argument("stage", choices=("prepare", "prepare-release", "prepare-hysteria", "hysteria-1", "hysteria-2",
                                          "xray-1", "xray-2", "awg-1", "awg-2", "finalize", "finalize-hysteria"))
     parser.add_argument("--source", default="/opt/devour-src")
     parser.add_argument("--root", default="/opt/devour-l2/engines")
     parser.add_argument("--snapshot-manifest", default="/opt/devour-l2/source-initial.sha256")
     parser.add_argument("--reuse-hysteria-inputs", default="/opt/devour-l2/engines")
+    parser.add_argument("--module-cache", type=Path, help="prefetched Go module cache for prepare-release")
+    parser.add_argument("--security-archives", type=Path, help="verified module archives for prepare-release")
     parser.add_argument("--hysteria-arch", choices=("amd64", "arm64"), default="amd64",
                         help="target for prepare-hysteria, retained by later build stages")
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=6)
@@ -686,6 +784,11 @@ def main():
         pins = pins_from(source / "cmake/ProtocolEnginePins.cmake")
         if args.stage == "prepare":
             prepare(source, root, pins, args.snapshot_manifest)
+        elif args.stage == "prepare-release":
+            if args.module_cache is None or args.security_archives is None:
+                parser.error("prepare-release requires --module-cache and --security-archives")
+            prepare(source, root, pins, args.snapshot_manifest, args.module_cache.resolve(),
+                    args.security_archives.resolve())
         elif args.stage == "prepare-hysteria":
             reuse = Path(args.reuse_hysteria_inputs).resolve()
             if reuse == root:

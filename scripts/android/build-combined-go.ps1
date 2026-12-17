@@ -5,21 +5,20 @@ param(
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $work=Join-Path $root 'out\android\combined-go'
-$go=Join-Path $root 'out\toolchains\go1.25.13-windows-amd64\runtime\go\bin\go.exe'
+$go=Join-Path $root 'out\toolchains\go1.26.11-windows-amd64\go\bin\go.exe'
 $ndk=Join-Path $root 'out\toolchains\android-sdk\ndk\27.2.12479018'
-if((Get-FileHash -LiteralPath $go -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3bb20857d8c61715618e4dc1463af5dac56874665dda15093258164a95c9bac6'){throw 'Pinned Go executable hash mismatch'}
+if((Get-FileHash -LiteralPath $go -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af'){throw 'Pinned Go executable hash mismatch'}
 if((Get-Content -LiteralPath (Join-Path $ndk 'source.properties') -Raw) -notmatch 'Pkg.Revision\s*=\s*27[.]2[.]12479018'){throw 'Pinned NDK mismatch'}
 $bin=Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'out\diag\tmp')|Out-Null
 foreach($dir in @('gopath','build','artifacts')){New-Item -ItemType Directory -Force -Path (Join-Path $work $dir)|Out-Null}
 $env:TEMP=Join-Path $root 'out\diag\tmp';$env:TMP=$env:TEMP;$env:TMPDIR=$env:TEMP
-$env:GOMAXPROCS=[string]$Jobs;$env:GOFLAGS="-p=$Jobs";$env:GOTOOLCHAIN='local';$env:GOWORK='off'
+$env:GOMAXPROCS=[string]$Jobs;$env:GOFLAGS="-p=$Jobs";$env:GOTOOLCHAIN='local';$env:GOWORK='off';$env:GOENV='off'
 $env:GOPATH=Join-Path $work 'gopath';$env:GOMODCACHE=Join-Path $root 'out\android\offline\go-mod-cache';$env:GOCACHE=Join-Path $work 'build'
-$proxies=@(([Uri](Join-Path $env:GOMODCACHE 'cache\download')).AbsoluteUri)
-foreach($name in @('go-android-cache','go-android-awg-cache','go-android-sing-box-cache')) {
- $proxies+=([Uri](Join-Path $root "out\android\offline\go-proxies\$name")).AbsoluteUri
+foreach($name in @('GOPRIVATE','GONOSUMCHECK','GONOSUMDB','GOINSECURE')) {
+ Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
 }
-$env:GOPROXY=($proxies -join ',')+',off';$env:GOSUMDB='off';$env:GONOSUMDB='*';$env:GONOPROXY='none'
+$env:GOPROXY='off';$env:GOSUMDB='sum.golang.org';$env:GONOPROXY='none'
 $env:GOOS='android';$env:GOARCH='arm64';$env:CGO_ENABLED='1'
 $env:CC=Join-Path $bin 'aarch64-linux-android28-clang.cmd'
 $env:CGO_CFLAGS='-O2 -fPIC';$env:CGO_CPPFLAGS='';$env:CGO_LDFLAGS='-Wl,-soname=libdevour-go-engines.so -Wl,-z,max-page-size=16384'

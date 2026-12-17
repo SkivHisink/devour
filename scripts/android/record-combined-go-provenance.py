@@ -15,7 +15,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "out/android/combined-go"
 ARTIFACTS = WORK / "artifacts"
-GO = ROOT / "out/toolchains/go1.25.13-windows-amd64/runtime/go/bin/go.exe"
+GO_VERSION = "1.26.11"
+GO = ROOT / f"out/toolchains/go{GO_VERSION}-windows-amd64/go/bin/go.exe"
 NDK = ROOT / "out/toolchains/android-sdk/ndk/27.2.12479018"
 BIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin"
 parser = argparse.ArgumentParser(description=__doc__)
@@ -96,7 +97,7 @@ if any(symbol in exported for symbol in ["wgTurnOn", "awgTurnOn", "wgGetConfig",
 if missing:
     raise RuntimeError("Missing JNI entry points: " + repr(missing))
 buildinfo = capture("go-buildinfo.txt", [GO, "version", "-m", library])
-if "go1.25.13" not in buildinfo:
+if not buildinfo.splitlines()[0].endswith(f": go{GO_VERSION}"):
     raise RuntimeError("Unexpected Go build version")
 
 upstream = {}
@@ -123,6 +124,11 @@ for name in ["stage-combined-go.py", "augment-combined-go.py", "build-combined-g
              "record-combined-go-provenance.py", "device_test.go.template", "fd_test.go.template"]:
     path = ROOT / "scripts/android" / name
     adapters[path.relative_to(ROOT).as_posix()] = sha(path)
+for name in ["go.mod", "go.sum"]:
+    path = ROOT / "packaging/android-combined-go-security" / name
+    adapters[path.relative_to(ROOT).as_posix()] = sha(path)
+    if sha(WORK / name) != adapters[path.relative_to(ROOT).as_posix()]:
+        raise RuntimeError("Staged dependency manifest differs from the reviewed record: " + name)
 for folder in ["wgapi", "awgapi", "singapi", "trafficjni", "tunmux", "packetjournal"]:
     staged.update(inventory(WORK / folder))
 staged.update(inventory(WORK / "_fdtests"))
@@ -168,7 +174,7 @@ if "unix.Close(fd)" in (WORK / "wgapi/standby-android.go").read_text(encoding="u
 manifest = {
     "contract": "RBGO0001", "abi": "arm64-v8a", "apiLevel": 28,
     "library": library.name, "bytes": library.stat().st_size, "sha256": sha(library),
-    "goVersion": "1.25.13", "goExecutableSha256": sha(GO), "ndkRevision": "27.2.12479018",
+    "goVersion": GO_VERSION, "goExecutableSha256": sha(GO), "ndkRevision": "27.2.12479018",
     "singleGoRuntime": True, "buildTags": "linux,with_gvisor,with_quic,with_utls",
     "upstreamPins": upstream, "adapterInputs": adapters, "sourceInventories": source_inventories,
     "evidence": evidence, "jniEntryPointsVerified": required, "elfLoadAlignment": 16384,
