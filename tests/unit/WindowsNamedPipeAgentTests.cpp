@@ -5235,7 +5235,8 @@ void unknownExtensionCloseStillAllowsBaseCapabilities()
 void serveMalformedPayloadResponse(const std::wstring& pipeName,
     const LocalAgentError responseError=LocalAgentError::None,
     const bool capabilitiesReply=false,const unsigned wireFault=0U,
-    const std::function<devour::agent::LocalAgentWireResponse(const devour::agent::LocalAgentWireRequest&)>& reply = {})
+    const std::function<devour::agent::LocalAgentWireResponse(const devour::agent::LocalAgentWireRequest&)>& reply = {},
+    const bool dropReceipt = false)
 {
     using namespace devour::agent;
 
@@ -5297,6 +5298,10 @@ void serveMalformedPayloadResponse(const std::wstring& pipeName,
             *acknowledgement.value ==
                 request.value->context.requestId,
         "malformed payload ACK failed");
+    if (dropReceipt) {
+        DisconnectNamedPipe(pipe.get());
+        return;
+    }
     rawFrameWrite(
         pipe.get(),
         encodeResponseAcknowledgementReceipt(
@@ -5305,6 +5310,52 @@ void serveMalformedPayloadResponse(const std::wstring& pipeName,
         FlushFileBuffers(pipe.get()) != FALSE,
         "malformed payload receipt flush failed");
     DisconnectNamedPipe(pipe.get());
+}
+
+void committedApplicationPolicyWithLostReceiptHasUnknownOutcome()
+{
+    using namespace devour::agent;
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    const SplitTunnelPolicy policy{.mode = SplitTunnelMode::Exclude,
+        .applicationsMode = SplitTunnelMode::Exclude, .executables = {"C:\\Apps\\browser.exe"}};
+    SplitTunnelPolicy applied;
+    std::vector<SplitTunnelPolicy> attempts;
+    unsigned commits = 0U;
+    std::exception_ptr serverError;
+    std::jthread serving([&] {
+        try {
+            for (unsigned index = 0U; index < 4U; ++index) {
+                serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U,
+                    [&](const LocalAgentWireRequest& request) {
+                        LocalAgentWireResponse response{.requestId = request.context.requestId};
+                        if (request.command == LocalAgentCommand::ApplicationSplitTunnelCapabilities) {
+                            response.applicationSplitTunnelCapabilities = true;
+                        } else {
+                            expect(request.command == LocalAgentCommand::SetSplitTunnelPolicy &&
+                                request.applicationPolicyUpdate && request.splitTunnelPolicy.has_value(),
+                                "live application policy replay changed the wire shape");
+                            attempts.push_back(*request.splitTunnelPolicy);
+                            if (applied != *request.splitTunnelPolicy) {
+                                applied = *request.splitTunnelPolicy;
+                                ++commits;
+                            }
+                        }
+                        return response;
+                    }, index == 1U);
+            }
+        } catch (...) { serverError = std::current_exception(); }
+    });
+    WindowsNamedPipeAgentClient agent({.pipeName = pipeName, .expectedServerSid = identity.sid,
+        .expectedServerImageSha256 = identity.clientHash, .enableApplicationSplitTunnel = true});
+    const auto lost = agent.setSplitTunnelPolicy(policy);
+    const auto confirmed = agent.setSplitTunnelPolicy(policy);
+    serving.join();
+    if (serverError) std::rethrow_exception(serverError);
+    expect(lost.error == LocalAgentError::Unavailable && lost.policyOutcomeUnknown &&
+        confirmed.succeeded() && !confirmed.policyOutcomeUnknown &&
+        applied == policy && attempts == std::vector<SplitTunnelPolicy>{policy, policy} && commits == 1U,
+        "receipt loss hid a possibly committed application policy or replay changed it");
 }
 
 void staleConnectLostRetryReplyReplaysTheSameOperation()
@@ -6523,6 +6574,7 @@ int main(const int argc, char* argv[])
             {"real killed child recovers through retained inert named-pipe agent", killedChildRecoversWithFreshAuthenticatedClientAndRetainedFakeAgent},
             {"stale Connect retry preserves bounds, denials, release fence and Stop", staleConnectRetryIsBoundedAndPreservesDenialsAndStop},
             {"lost stale-retry reply preserves original-key replay", staleConnectLostRetryReplyReplaysTheSameOperation},
+            {"committed application policy with lost receipt has an unknown outcome", committedApplicationPolicyWithLostReceiptHasUnknownOutcome},
             {"cancel gate exact principal and operation", cancellationGateKeepsExactAdmittedPrincipalAndOperation},
             {"cancel uses authenticated lane during blocked primary", cancelConnectUsesAuthenticatedLaneWhilePrimaryIsBlocked},
             {"native mutation has a separate bounded IPC budget", slowNativeCommandUsesItsOwnBudgetWhileReadsRemainBounded},

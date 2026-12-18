@@ -1,0 +1,133 @@
+{
+  "format": 1,
+  "goExeSha256": "1ab3b2ed59d179838467f14adbbbb9d0a852b203653aead268356465c3d4039f",
+  "goVersion": "go1.26.12",
+  "hysteria": {
+    "baseTree": {
+      "files": 3292,
+      "sha256": "930e89254133109ab49c45225ba576e8dd0ede68333d5ec505551f062c0c6868"
+    },
+    "files": {
+      "app/go.mod": {
+        "bytes": 4269,
+        "sha256": "009b11bc3d6bb3a78c2b994f33c8e71eb03a0f141ee7da88385ef959640f9a57"
+      },
+      "app/go.sum": {
+        "bytes": 24905,
+        "sha256": "8ad9bb145859e9c66139c791a63e9c148d9ec52cdfcec1f237777705058ac209"
+      },
+      "core/go.mod": {
+        "bytes": 921,
+        "sha256": "b028e346ca32bbb96f32633f127ffb9b8936851726fdae79faebc29633f8bc07"
+      },
+      "core/go.sum": {
+        "bytes": 5630,
+        "sha256": "6bc7edcc1838d45715227601820f4171bd45c38ca8508578f8b2fc9e5bc6d043"
+      },
+      "extras/go.mod": {
+        "bytes": 1926,
+        "sha256": "984b0101f3b09309a9c343b03bb88f1d6e6aae65727272cf23a4d55731d996d0"
+      },
+      "extras/go.sum": {
+        "bytes": 13634,
+        "sha256": "17097ff386aee68f963678da1bb64caf1cb028a0b30883ed3ae32758583f6129"
+      },
+      "go.work": {
+        "bytes": 44,
+        "sha256": "2451048e14e479be34575510fafafb2560dbeb2b735e5b7dcbec01876d569850"
+      },
+      "go.work.sum": {
+        "bytes": 42736,
+        "sha256": "e3caf68a97eaf6477b31b8d90dbe7ecf64e9b742c08aadb0ff3062f762198f44"
+      },
+      "vendor/modules.txt": {
+        "bytes": 16980,
+        "sha256": "f2ad10c20d68de11e94eba0be5b5dd160813c4bf0d917e6ec030b2da2d6d1850"
+      }
+    },
+    "managedRoutingTree": {
+      "files": 3292,
+      "sha256": "2b07e748f1b28eade3bf675559f44cd736ec266a67bc9fdae3bd2cc853c01c3a"
+    },
+    "sourceSnapshot": {
+      "sha256": "e85230a35f961b263c10e4a01b4e33f3b6369a05c25953fea2bbed4947675b34",
+      "verifiedFiles": 3284
+    },
+    "stagedTree": {
+      "files": 3405,
+      "sha256": "3bae0b1f6031530e905bc80dfea0234b828f111c51e9693e081b77c6b5c183bd"
+    }
+  },
+  "modules": {
+    "github.com/andybalholm/brotli": {
+      "goModSum": "h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=",
+      "sum": "h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=",
+      "version": "v1.2.7",
+      "zipSha256": "e7b105fd7ca3cc32bee46a23133e9fc2d81b324fec2440c698eb7cc8f03bfc13"
+    },
+    "github.com/klauspost/compress": {
+      "goModSum": "h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=",
+      "sum": "h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=",
+      "version": "v1.20.2",
+      "zipSha256": "f85b4729a966a3d0313310482a11b585f0be445a20b2ea0c967937fe14c17acc"
+    },
+    "github.com/pion/dtls/v3": {
+      "goModSum": "h1:iKFQNYrjsN2TiA2YKKMqB9MOZaFpjFULBI/A4sW0eyc=",
+      "sum": "h1:GYLEMc4IKGL29lWRJux6zUf0XwwPxlsZ7RUlGk8DLsI=",
+      "upstreamSource": {
+        "sha256": "d1cbc3c5ee2f620f8e761d410d0789414a15b9af6a63b580af1cfa95fd1665ad",
+        "url": "https://codeload.github.com/pion/dtls/tar.gz/66a9ff3c4f211853c3908ba06c7cd103f9a917da"
+      },
+      "version": "v3.1.14",
+      "zipSha256": "5609de2046c3675c3e6ff290cc771e88d224174ac591c8c903730ac5adb1eda6"
+    },
+    "github.com/pion/transport/v5": {
+      "goModSum": "h1:Qxw6fCEjFWQkRDZOhS4Vf+neJBcihauvA3uyEa1J1F0=",
+      "sum": "h1:XWdfCnG6oLaTp07Sr4lbyWVs+MXuaD3eggUsSn6LK90=",
+      "version": "v5.0.0",
+      "zipSha256": "b42a989b1505a83f92c3e7991fa38d2781d65a2cc7b06f35a65fe23849ae402e"
+    },
+    "github.com/stretchr/testify": {
+      "goModSum": "h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=",
+      "sum": "h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=",
+      "version": "v1.12.1",
+      "zipSha256": "6874ed1c4b0b7e9feb27989b16c179b36590020633436ae260cefc5f5565589f"
+    },
+    "go.yaml.in/yaml/v3": {
+      "goModSum": "h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=",
+      "sum": "h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=",
+      "version": "v3.0.5",
+      "zipSha256": "f2d70caa35f66283aec58b889af8c5f07c374c5934be27a738c1215263e19205"
+    },
+    "golang.org/x/crypto": {
+      "goModSum": "h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=",
+      "sum": "h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=",
+      "version": "v0.60.0",
+      "zipSha256": "9e6c799df7d9d95a47ca1773ba0d141ca6068059c9169bc79c18fe0e5b5e27a1"
+    },
+    "golang.org/x/net": {
+      "goModSum": "h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=",
+      "sum": "h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=",
+      "version": "v0.64.0",
+      "zipSha256": "d6118fb0b4e314f520d73c7e3eed71f5442cdeeb49e6ef141b8826f95d5080d7"
+    },
+    "golang.org/x/sys": {
+      "goModSum": "h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=",
+      "sum": "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+      "version": "v0.50.0",
+      "zipSha256": "b115e8a144a7c9d1df3ffb8af20b283e162844b5b624a97ee342955cca69b9e6"
+    },
+    "golang.org/x/term": {
+      "goModSum": "h1:BRDLHCZr2SUjIeBHHpRyQeC9xzSAVbzY2rvKgafnHf4=",
+      "sum": "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+      "version": "v0.48.0",
+      "zipSha256": "3f6dfe1b6031005d556ad54027c191636299aa4496fd631d1b1dcd23ada8bec7"
+    },
+    "golang.org/x/text": {
+      "goModSum": "h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=",
+      "sum": "h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=",
+      "version": "v0.44.0",
+      "zipSha256": "e51c60a7d121a493048b1638023983ce183bd5d70df1db495423ce1415663202"
+    }
+  }
+}

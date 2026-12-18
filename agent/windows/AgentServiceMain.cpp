@@ -2241,11 +2241,9 @@ void serviceWorker()
             devour::agent::WindowsWireGuardNetworkPolicy>> guardedPolicies;
         // WG and both managed AWG slots share one durable payload policy and
         // one WFP owner. Recovery is required even with either engine disabled.
-        // Optional bypass cleanup uses only its protected exact-created
-        // receipts. Failure disables bypass, never the core VPN engines.
-        bool startupBypassRecoveryPending =
-            !runAuthenticatedStartupRecovery([&] { return networkApi->recoverJournaledBypassRoutes(); });
-        if (startupBypassRecoveryPending)
+        // A surviving physical bypass route can outrank the next tunnel's
+        // routes, even when that tunnel has split routing disabled.
+        if (!runAuthenticatedStartupRecovery([&] { return networkApi->recoverJournaledBypassRoutes(); }))
             devour::diagnostics::record(devour::diagnostics::Event::RuntimeFailure, {
                 {devour::diagnostics::Field::Operation, 91U},
                 {devour::diagnostics::Field::Ready, 0U},
@@ -2317,15 +2315,17 @@ void serviceWorker()
             startupRecoveryPending->store(true);
         }
         auto startupSessionRecoveryComplete = std::make_shared<std::atomic<bool>>(false);
-        const auto recoverStartupDebt = [leakGuard, userspaceRuntimes, amneziaRuntime, inverseService,
+        const auto recoverStartupDebt = [leakGuard, networkApi, userspaceRuntimes, amneziaRuntime, inverseService,
             startupSessionRecoveryComplete,
             startupRecoveryPending, startupAuthorizationBlocked, userScopes, quiesceStartupNormalWindowWatchdog,
             identityDirectory = configuration->identityDirectory](
                 const std::shared_ptr<devour::agent::WindowsWireGuardSession>& session,
                 const std::shared_ptr<devour::agent::WindowsProtectionStateStore>& liveStore = {}) {
             using devour::agent::protection::ProtectionError;
-            if (!startupRecoveryPending->load()) return ProtectionError::None;
-            if (!leakGuard->openPolicyInspectionDeferred() && !baseFilteringEngineReady()) return ProtectionError::RecoveryRequired;
+            const bool otherRecoveryPending = startupRecoveryPending->load();
+            if (!otherRecoveryPending && networkApi->startupBypassRouteRecoveryComplete()) return ProtectionError::None;
+            if (otherRecoveryPending && !leakGuard->openPolicyInspectionDeferred() && !baseFilteringEngineReady())
+                return ProtectionError::RecoveryRequired;
             // A retry may run long after startup, after Stop or after the one
             // Normal window. Never restore captured startup retention/lifetime.
             devour::agent::WindowsProtectionStateFileIo recoveryIo(identityDirectory);
@@ -2347,6 +2347,8 @@ void serviceWorker()
                 });
             if (recoveredAdmission != ProtectionError::None) return recoveredAdmission;
             if (!quiesceStartupNormalWindowWatchdog()) return ProtectionError::CleanupRequired;
+            const bool bypassRecovered = networkApi->recoverJournaledBypassRoutes();
+            if (!otherRecoveryPending) return bypassRecovered ? ProtectionError::None : ProtectionError::CleanupRequired;
             leakGuard->deferBootstrapAuthorityReconciliation(false);
             const auto currentNative = leakGuard->observeProtectionPolicy();
             const bool noConnectionRequested = authority.ownerStopRequested() || (currentProtection.loaded() &&
@@ -2378,7 +2380,7 @@ void serviceWorker()
                 clean = recoverDisabledEngineNetworkPolicy(directory, leakGuard) && clean;
             if (session) clean = devour::agent::recoverWindowsBootstrapSession(
                 *session, *startupSessionRecoveryComplete) && clean;
-            clean = allNetworkJournalsEmpty(identityDirectory) && clean;
+            clean = allNetworkJournalsEmpty(identityDirectory) && bypassRecovered && clean;
             // Recovery may have removed stale interface legs which prevented
             // the first guard-first inverse restore from publishing DNS.
             const auto recoveryProtectionPlan = devour::agent::makeWindowsBootstrapProtectionRestorePlan(
@@ -3258,15 +3260,17 @@ void serviceWorker()
                 devour::agent::WindowsProtectionRuntimeConfig{
                     .session = session, .stageJournal = stageJournal, .sessionJournal = protectionSessionJournal,
                     .adapters = adapters, .guard = leakGuard, .clock = validityClock, .lan = resumableLan,
-                    .allNetworkDebtsClean = [identityDirectory = configuration->identityDirectory, amneziaRuntime, userspaceRuntimes] {
-                        return measuredDebtProof(1U, 0U, [&] { return amneziaRuntime->debtClean(); }) && userspaceRuntimes->clean() &&
+                    .allNetworkDebtsClean = [identityDirectory = configuration->identityDirectory, amneziaRuntime, userspaceRuntimes, networkApi] {
+                        return networkApi->startupBypassRouteRecoveryComplete() &&
+                            measuredDebtProof(1U, 0U, [&] { return amneziaRuntime->debtClean(); }) && userspaceRuntimes->clean() &&
                             allNetworkJournalsEmpty(identityDirectory);
                     },
                     .releaseReason = protectionReleaseReason,
                     .userScopes=userScopes,.activeStageSlot=activeStageSlot,
                     .boundPrincipal=initialUserScope->principalDigest,.machineRoot=configuration->identityDirectory,
-                    .noBlockingNetworkDebtsClean = [identityDirectory = configuration->identityDirectory, amneziaRuntime, userspaceRuntimes] {
-                        return (amneziaRuntime->debtClean() || amneziaRuntime->recoveryDebtIsolatedToUnownedLegacyRoutes()) &&
+                    .noBlockingNetworkDebtsClean = [identityDirectory = configuration->identityDirectory, amneziaRuntime, userspaceRuntimes, networkApi] {
+                        return networkApi->startupBypassRouteRecoveryComplete() &&
+                            (amneziaRuntime->debtClean() || amneziaRuntime->recoveryDebtIsolatedToUnownedLegacyRoutes()) &&
                             userspaceRuntimes->clean() && allNetworkJournalsEmpty(identityDirectory);
                     },
                     .ownedBackgroundRetirementPending = [userspaceRuntimes] {
@@ -3274,8 +3278,9 @@ void serviceWorker()
                             userspaceRuntimes->xray->ownedRetirementPending();
                     },
                     .independentNetworkDebtsClean = [identityDirectory = configuration->identityDirectory,
-                        amneziaRuntime, userspaceRuntimes] {
-                        return amneziaRuntime->debtClean() && userspaceRuntimes->retirementDebtIsolated() &&
+                        amneziaRuntime, userspaceRuntimes, networkApi] {
+                        return networkApi->startupBypassRouteRecoveryComplete() &&
+                            amneziaRuntime->debtClean() && userspaceRuntimes->retirementDebtIsolated() &&
                             independentNetworkJournalsEmpty(identityDirectory);
                     }});
             devour::agent::WindowsProtectionCoordinatorConfig protectionConfig;
@@ -3301,10 +3306,11 @@ void serviceWorker()
                     startupNormalWindowWatchdog.request_stop();
                 }
             };
-            protectionConfig.connectionAdmission = [startupRecoveryPending, startupAuthorizationBlocked,
+            protectionConfig.connectionAdmission = [startupRecoveryPending, startupAuthorizationBlocked, networkApi,
                 userScopes, protectionStore, quiesceStartupNormalWindowWatchdog, startupNormalWindowExpired] {
                 const auto admission = devour::agent::revalidateWindowsBootstrapConnectionAdmission(
-                    *startupAuthorizationBlocked, startupRecoveryPending->load(), [&] {
+                    *startupAuthorizationBlocked,
+                    startupRecoveryPending->load() || !networkApi->startupBypassRouteRecoveryComplete(), [&] {
                         // The coordinator already owns this IO lease. A second
                         // FileIo would contend with our own permanent lock.
                         const auto authority = devour::agent::readWindowsBootstrapProtectionAuthority(*protectionStore, true);
@@ -3654,12 +3660,10 @@ void serviceWorker()
             publishStartupRestoreIpcReady(server.prepareListener());
             diagnosticsLifetime.observeFailure();
             const auto now = std::chrono::steady_clock::now();
-            if (startupBypassRecoveryPending && now >= nextStartupBypassRecovery &&
+            if (!networkApi->startupBypassRouteRecoveryComplete() && now >= nextStartupBypassRecovery &&
                 !startupAuthorizationBlocked->load()) {
-                // While the startup sweep is unproved, this API refuses new
-                // bypass rows. Retire the exact old receipts and stop sweeping
-                // as soon as the API admits live rules again.
-                startupBypassRecoveryPending = !networkApi->recoverJournaledBypassRoutes();
+                // Retry even if another startup dependency remains unavailable.
+                (void)networkApi->recoverJournaledBypassRoutes();
                 nextStartupBypassRecovery = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             }
             if (!protectionCoordinator && startupRecoveryPending->load() && now >= nextNoSessionStartupRecovery) {

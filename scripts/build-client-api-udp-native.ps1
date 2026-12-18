@@ -7,6 +7,9 @@ param(
 
     [string] $GoArchive,
 
+    # A dependency-only source stage prepared under this workspace's out directory.
+    [string] $PreparedSourceRoot,
+
     [switch] $RefreshVendor,
 
     [switch] $KeepWorkDirectory
@@ -15,18 +18,27 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$goVersion = 'go1.26.11'
+$goVersion = 'go1.26.12'
 $goArchiveName = "$goVersion.windows-amd64.zip"
-$goArchiveBytes = 75074581
-$goArchiveSha256 = '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
-$goExecutableSha256 = 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af'
+$goArchiveBytes = 75203661
+$goArchiveSha256 = '9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4'
+$goExecutableSha256 = 'a8fad7a4f4d426b19d6b2e6def4f2b244f1829aabfc68c80ea315e59f6210665'
 $sourceDateEpoch = '1786233600'
 $repositoryRoot = if ($RepositoryRoot) {
     [IO.Path]::GetFullPath($RepositoryRoot)
 } else {
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 }
-$sourceRoot = Join-Path $repositoryRoot 'transport\client-api-udp'
+$sourceRoot = if ($PreparedSourceRoot) {
+    $prepared = [IO.Path]::GetFullPath($PreparedSourceRoot)
+    $stageParent = (Join-Path $repositoryRoot 'out').TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if ($RefreshVendor -or -not $prepared.StartsWith($stageParent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'A prepared source must be under workspace out/ and use its existing offline vendor tree.'
+    }
+    $prepared
+} else {
+    Join-Path $repositoryRoot 'transport\client-api-udp'
+}
 $vendorRoot = Join-Path $sourceRoot 'vendor'
 $diagTempRoot = Join-Path $repositoryRoot 'out\diag\tmp'
 if (-not $GoArchive) {
@@ -142,7 +154,13 @@ function Get-TreeDigest {
         $manifest += [ordered]@{ path = $relative; bytes = $file.Length; sha256 = $sha }
     }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($builder.ToString())
-    $hash = [Security.Cryptography.SHA256]::HashData($bytes)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha256.ComputeHash($bytes)
+    }
+    finally {
+        $sha256.Dispose()
+    }
     return [ordered]@{
         files = $files.Count
         digest = ([BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
@@ -414,12 +432,22 @@ try {
         if (-not $name.StartsWith('go/') -or $name -match '(^|/)\.\.(/|$)' -or $name.Contains(':')) {
             throw "Go archive contains an unexpected entry: $name"
         }
+        if ($name -match '(^|/)(\.env[^/]*|secrets)(/|$)|\.(key|pem|pfx)$') {
+            continue
+        }
+        $destination = Join-Path $toolchainRoot $name
+        if ($name.EndsWith('/')) {
+            [IO.Directory]::CreateDirectory($destination) | Out-Null
+        }
+        else {
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+        }
     }
 }
 finally {
     $zip.Dispose()
 }
-[IO.Compression.ZipFile]::ExtractToDirectory($GoArchive, $toolchainRoot)
 $goRootPath = Join-Path $toolchainRoot 'go'
 $goExecutable = Join-Path $goRootPath 'bin\go.exe'
 if ((Get-Sha256Hex $goExecutable) -cne $goExecutableSha256) {

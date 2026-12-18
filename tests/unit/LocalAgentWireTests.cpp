@@ -1513,7 +1513,7 @@ void routingRulesImportExportAndPresetsStayXrayCompatible()
 {
     using namespace devour::agent;
     const std::string xray = R"({"log":{"loglevel":"warning"},"routing":{"domainStrategy":"IPIfNonMatch","rules":[
-        {"type":"field","outboundTag":"direct","domain":["geosite:category-ru","Yandex.RU","domain:vk.com","ext:x.dat:y"],"ip":["geoip:ru","10.0.0.0/8"]},
+        {"type":"field","outboundTag":"direct","domain":["geosite:category-ru","Yandex.RU","domain:vk.com","ext:x.dat:y"]},
         {"type":"field","outboundTag":"block","domain":["domain:creatives.afp.ai"],"network":"udp"},
         {"type":"field","outboundTag":"proxy","port":"443"},
         {"type":"field","outboundTag":"proxy","ip":["geoip:ru"],"network":"tcp,udp"},
@@ -1521,18 +1521,58 @@ void routingRulesImportExportAndPresetsStayXrayCompatible()
     const auto imported = importRoutingRulesJson(xray);
     expect(imported.document.has_value() && imported.error.empty(), "Xray config import failed");
     expect(imported.skippedRules == 2U && imported.skippedValues == 1U, "unsupported selector was not reported as skipped");
-    const auto& document = *imported.document;
+    auto document = *imported.document;
     expect(document.rules.size() == 3U && document.rules[0].action == RoutingRuleAction::Direct &&
         document.rules[0].domains == std::vector<std::string>{"geosite:category-ru", "keyword:yandex.ru", "domain:vk.com"} &&
-        document.rules[0].ips == std::vector<std::string>{"geoip:ru", "10.0.0.0/8"} &&
+        document.rules[0].ips.empty() &&
         document.rules[0].network == RoutingRuleNetwork::Any &&
         document.rules[1].action == RoutingRuleAction::Block && document.rules[1].network == RoutingRuleNetwork::Udp &&
-        document.rules[2].action == RoutingRuleAction::Proxy && document.rules[2].network == RoutingRuleNetwork::Tcp,
+        document.rules[2].action == RoutingRuleAction::Proxy && document.rules[2].network == RoutingRuleNetwork::Tcp &&
+        document.rules[2].ips == std::vector<std::string>{"geoip:!ru"},
         "imported rules lost order, action or Xray matcher meaning");
+    const auto compound = importRoutingRulesJson(R"([
+        {"type":"field","outboundTag":"direct","domain":["full:files.example"],"ip":["8.8.8.0/24"]},
+        {"type":"field","outboundTag":"direct","domain":["domain:example"]}])");
+    expect(!compound.document && compound.error == "compound" &&
+        importRoutingRulesJson(R"([{"outboundTag":"proxy","domains":["full:files.example"],"ip":["8.8.8.0/24"]}])").error == "compound",
+        "foreign compound rule did not refuse the entire import");
+    document.rules[0].ips = {"geoip:ru", "10.0.0.0/8"};
     const auto exported = exportRoutingRulesJson(document);
     const auto reimported = importRoutingRulesJson(exported);
     expect(reimported.document == document && reimported.skippedRules == 0U, "export did not re-import exactly");
     const auto portable = Json::parse(exported);
+    auto foreign = portable;
+    foreign["outbounds"] = Json::array();
+    expect(importRoutingRulesJson(foreign.dump()).error == "compound", "copied export marker enabled Devour OR semantics");
+    foreign = portable;
+    foreign["routing"]["rules"][0]["port"] = "443";
+    expect(importRoutingRulesJson(foreign.dump()).error == "compound", "foreign selector passed the export-shape check");
+    const auto copiedV1 = importRoutingRulesJson(R"({"devour":{"version":1,"final":"proxy"},
+        "routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","network":"tcp",
+        "domain":["full:pay.example.org"],"ip":["11.55.66.0/24"]}]}})");
+    expect(!copiedV1.document && copiedV1.error == "compound", "version 1 granted OR semantics to a TCP rule");
+    auto v1 = document;
+    for (auto& rule : v1.rules) rule.network = RoutingRuleNetwork::Any;
+    auto markedV1 = Json::parse(exportRoutingRulesJson(v1));
+    markedV1["devour"]["version"] = 1.0;
+    expect(importRoutingRulesJson(markedV1.dump()).document == v1, "version 1 mixed export failed semantic equality");
+    for (const auto& tag : {std::string(" Files "), std::string("File  sharing"), std::string("File\tsharing"),
+             std::string("File\xc2\xa0sharing"), std::string("File\x7fsharing"), std::string(63U, 'x') + "\xf0\x9f\x93\x81"}) {
+        auto withTag = markedV1;
+        withTag["routing"]["rules"][0]["ruleTag"] = tag;
+        const auto invalid = importRoutingRulesJson(withTag.dump(), true);
+        expect(!invalid.document && invalid.error == "compound", "non-exportable ruleTag granted OR semantics: " + Json(tag).dump());
+    }
+    markedV1["routing"]["rules"][0]["ruleTag"] = "Files";
+    markedV1["routing"]["rules"][0]["enabled"] = false;
+    auto cliRules = v1;
+    cliRules.rules.erase(cliRules.rules.begin());
+    const auto guiExportForCli = importRoutingRulesJson(markedV1.dump());
+    expect(guiExportForCli.document == cliRules && guiExportForCli.skippedRules == 1U,
+        "the CLI did not skip a disabled mixed rule in an exact GUI export");
+    markedV1["routing"]["rules"][0]["domain"] = Json::array({"GEOSITE:category-ru"});
+    expect(importRoutingRulesJson(markedV1.dump()).error == "compound",
+        "a normalized but non-exportable compound rule was treated as Devour");
     const auto& portableRules = portable["routing"]["rules"];
     expect(portable["devour"]["version"] == 2U && !portableRules[0].contains("network") &&
         portableRules[1]["network"] == "udp" && portableRules[2]["network"] == "tcp",

@@ -3,6 +3,7 @@
 #include "agent/LocalAgentContract.h"
 
 #include <mutex>
+#include <cstdint>
 #include <string>
 #include <utility>
 
@@ -50,11 +51,32 @@ public:
         return validationError_;
     }
 
+    void noteConnectedPolicy(const agent::SplitTunnelPolicy& policy)
+    {
+        const std::lock_guard lock(mutex_);
+        connectedPolicy_ = policy;
+        ++connectedPolicyRevision_;
+    }
+
+    [[nodiscard]] std::uint64_t connectedPolicyRevision() const
+    {
+        const std::lock_guard lock(mutex_);
+        return connectedPolicyRevision_;
+    }
+
+    [[nodiscard]] bool connectedWithPolicyAfter(const agent::SplitTunnelPolicy& policy, std::uint64_t revision) const
+    {
+        const std::lock_guard lock(mutex_);
+        return connectedPolicyRevision_ != revision && connectedPolicy_ == policy;
+    }
+
 private:
     mutable std::mutex mutex_;
     agent::SplitTunnelPolicy policy_;
     std::string validationError_;
     bool noIntentReleaseAllowed_{false};
+    agent::SplitTunnelPolicy connectedPolicy_;
+    std::uint64_t connectedPolicyRevision_{0U};
 };
 
 } // namespace devour::app

@@ -270,7 +270,7 @@ public final class DevourNativePacketEngineContractTests {
         expect(engine.startPreparedOnMux(mux, preparedSession(validPayload(), new Network()), true),
                 "metadata fixture did not start");
         DevourPreparedPacketSession same = preparedAmneziaSession(validAmneziaPayload(), new Network());
-        expect(engine.compatibleTun(same), "WG/AWG equal network metadata was not compatible");
+        expect(mux.compatibleTun(same), "WG/AWG equal network metadata was not compatible");
         same.close();
         byte[] envelope = validPayload();
         DevourMobileProtocolHandoff decoded = DevourMobileProtocolHandoff.parseOwned(envelope);
@@ -281,7 +281,7 @@ public final class DevourNativePacketEngineContractTests {
         nested[160] = 9;
         DevourPreparedPacketSession different = preparedSession(
                 DevourProtocolHandoffTestFixture.wrapWireGuard(nested.clone()), new Network());
-        expect(engine.compatibleTun(different), "other entry addresses could not share the TUN");
+        expect(mux.compatibleTun(different), "other entry addresses could not share the TUN");
         different.close();
         byte[] dns = Arrays.copyOfRange(nested, 157, 161);
         nested[160] = 1;
@@ -302,8 +302,8 @@ public final class DevourNativePacketEngineContractTests {
             if (events.get(i).startsWith("configure")) configureAt = i;
         }
         expect(mapAt >= 0 && mapAt < configureAt, "address map was not installed before configuration");
-        expect(engine.compatibleTun(same = preparedAmneziaSession(validAmneziaPayload(), new Network()))
-                        && engine.compatibleTun(same), "identical metadata stopped being compatible");
+        expect(mux.compatibleTun(same = preparedAmneziaSession(validAmneziaPayload(), new Network()))
+                        && mux.compatibleTun(same), "identical metadata stopped being compatible");
         same.close();
         reserve.close();
 
@@ -328,7 +328,7 @@ public final class DevourNativePacketEngineContractTests {
                         DevourProtocolHandoffTestFixture.wrapWireGuard(large), new Network()), true),
                 "large MTU fixture did not start");
         DevourPreparedPacketSession small = preparedSession(validPayload(), new Network());
-        expect(!largeEngine.compatibleTun(small), "smaller MTU reserve shared the TUN");
+        expect(!largeMux.compatibleTun(small), "smaller MTU reserve shared the TUN");
         small.close();
         largeEngine.close();
         largeMux.close();
@@ -764,7 +764,7 @@ public final class DevourNativePacketEngineContractTests {
         return session;
     }
 
-    private static byte[] validAmneziaPayload() {
+    static byte[] validAmneziaPayload() {
         byte[] wireGuardEnvelope = validPayload();
         DevourMobileProtocolHandoff wireGuard =
                 DevourMobileProtocolHandoff.parseOwned(wireGuardEnvelope);

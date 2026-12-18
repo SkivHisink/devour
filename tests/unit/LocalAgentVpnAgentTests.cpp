@@ -569,6 +569,7 @@ void ambiguousConnectReusesExactOperation()
             client.connectPolicies == std::vector<devour::agent::SplitTunnelPolicy>{initialPolicy, initialPolicy},
         "reconnect did not reuse the lost connect operation");
     expect(bridge.acceptedConnectSequence() == 1U, "resolved Connect replay did not advance accepted native lifetime exactly once");
+    expect(!bridge.lastAcceptedConnectUsedBoundPolicy(), "replay of the previous policy confirmed the new binding");
 
     RecordingClient resolvingClient;
     DeterministicIds resolvingIds;
@@ -579,6 +580,7 @@ void ambiguousConnectReusesExactOperation()
         "unresolved native Connect changed accepted lifetime");
     const auto other = resolvingBridge.connect(reserveCandidate());
     expect(!other.connected && other.errorCode == "already_active" && resolvingBridge.acceptedConnectSequence() == 1U &&
+        resolvingBridge.lastAcceptedConnectUsedBoundPolicy() &&
         resolvingClient.connectKeys.size() == 2U && resolvingClient.connectKeys[0] == resolvingClient.connectKeys[1] &&
         resolvingClient.connectSelections[0] == resolvingClient.connectSelections[1],
         "accepting the pending A while requesting B failed to retire the old recovery lifetime");
@@ -639,6 +641,57 @@ void reconnectAuthorityRemainsBoundToAnAmbiguousOperation()
             "service-owned cleanup adoption performed IPC or was refused");
         expect(bridge.connect(reserveCandidate()).connected&&client.connectAuthorities.back()==fresh,
             "service-owned cleanup adoption cleared or upgraded the current Start authority");
+    }
+}
+
+void excludedPendingConnectIsRetiredWithoutReplay()
+{
+    using namespace devour::agent::protection;
+    for (const bool committed : {false, true}) {
+        RecordingClient client;
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids);
+        const auto eligible = reserveCandidate();
+        auto excluded = candidate();
+        excluded.id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        auto authority = Generation{.machineSessionId = {1U}, .value = 7U};
+        bridge.setReconnectAuthority(authority);
+        bridge.enableKillSwitch();
+        client.connectScript.push_back({.error = LocalAgentError::Unavailable});
+        expect(!bridge.prepareForRecovery(excluded).prepared(), "C did not leave an ambiguous cold Connect");
+        if (committed) {
+            auto selection = selectedCandidate();
+            selection.candidateId = excluded.id;
+            client.current = {.state = LocalAgentConnectionState::Connected, .selection = selection};
+            ++authority.value;
+            client.protection = {.available = true, .mode = ProtectionMode::Strict,
+                .phase = ProtectionPhase::OnlineProtected, .generation = authority,
+                .observed = ProtectionObservation::Protected, .error = ProtectionError::None};
+            auto cleaned = client.protection;
+            ++cleaned.generation.value;
+            cleaned.reconnectEpoch = cleaned.generation;
+            cleaned.phase = ProtectionPhase::DisconnectedProtected;
+            client.protectedDisconnectScript.push_back({});
+            client.protectedDisconnectScript.push_back(cleaned);
+        }
+        bridge.retireExcludedPendingConnect({eligible.id});
+        client.statusScript.push_back({.error = LocalAgentError::Unavailable});
+        bridge.retryRetiredConnectCleanup();
+        expect(client.connectSelections.size() == 1U, "retirement replayed C while the service was unavailable");
+        if (committed) {
+            expect(!bridge.prepareForRecovery(eligible).prepared() && client.connectSelections.size() == 1U,
+                "new Connect started before the cleanup receipt for C arrived");
+        }
+        expect(bridge.prepareForRecovery(eligible).prepared() && client.current.selection &&
+                client.current.selection->candidateId == eligible.id && client.connectSelections.size() == 2U &&
+                client.connectSelections[0].candidateId == excluded.id && client.connectSelections[1].candidateId == eligible.id &&
+                client.connectKeys[0] != client.connectKeys[1] && client.releaseKeys.empty(),
+            "obsolete C was replayed, was left running or prevented the eligible Connect");
+        expect(committed ? client.protectedDisconnects.size() == 2U && client.disconnectKeys.empty() &&
+                client.protectedDisconnects[0] == client.protectedDisconnects[1] &&
+                client.protectedDisconnects[0].first == authority && client.healthCalls == 0U
+            : client.protectedDisconnects.empty() && client.disconnectKeys.size() == 1U,
+            "retirement did not settle the potential C session through recovery cleanup");
     }
 }
 
@@ -2863,6 +2916,39 @@ void agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession()
         "explicit Stop during service outage was not completed when service returned");
 }
 
+void retainedSessionOutageReconcilesOutsideColdScope()
+{
+    using namespace devour::failover;
+    class Clock final : public IClock {
+    public:
+        [[nodiscard]] MonotonicTimePoint now() const override { return {}; }
+    } clock;
+    RecordingClient client;
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    const auto a = candidate();
+    const auto b = reserveCandidate();
+    FailoverController controller({a, b}, {}, bridge, clock);
+    expect(controller.setEligibleCandidateIds({b.id}), "could not select B in the original scope");
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(controller.state() == ConnectionState::Online && controller.activeCandidate() &&
+        controller.activeCandidate()->id == b.id, "B was not retained Online before the outage");
+
+    controller.setRecoveryCandidateConstraint(std::unordered_set<std::string>{a.id});
+    const auto handle = bridge.activeTunnel();
+    const auto generation = controller.activeGeneration();
+    const auto missing = bridge.health();
+    expect(missing.errorCode == "service_unavailable" && controller.eligibleCandidateCount() == 1U,
+        "fixture did not lose service while retaining the restricted cold scope");
+    expect(controller.refreshServiceOwnedSession(b.id, true),
+        "outage reconciliation refused the exact retained B owner");
+    controller.onHealthSample(missing);
+    expect(controller.state() == ConnectionState::Connecting && controller.activeGeneration() == generation &&
+        bridge.activeTunnel() == handle && client.connectKeys.size() == 1U && client.disconnectKeys.empty(),
+        "retained B stayed stale Online or reconciliation changed its ownership");
+}
+
 void repeatedReadOnlyAdoptionPreservesTheOriginalHealthDeadlineAndHandle()
 {
     using Clock = std::chrono::steady_clock;
@@ -3993,6 +4079,7 @@ int main()
         },
         {"unavailable health bounded grace without positive proof", unavailableHealthHasBoundedGraceWithoutInventingTunnelProof},
         {"agent outage stays read-only and explicit Stop wins", agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession},
+        {"retained session outage reconciles outside cold scope", retainedSessionOutageReconcilesOutsideColdScope},
         {"repeated read-only adoption preserves health deadline and handle",
             repeatedReadOnlyAdoptionPreservesTheOriginalHealthDeadlineAndHandle},
         {"fresh health after repeated adoption recovers and resets grace",
@@ -4022,6 +4109,7 @@ int main()
             explicitOwnerReleaseRetiresEveryAmbiguousReceiptWithoutNativeReplay},
         {"protected disconnect retires ambiguous Connect without release and permits replacement",
             protectedDisconnectRetiresAmbiguousConnectWithoutReleaseAndAllowsReplacement},
+        {"excluded pending Connect is retired without replay", excludedPendingConnectIsRetiredWithoutReplay},
         {"explicit owner release rejects malformed or unproven snapshots",
             explicitOwnerReleaseRejectsUnprovenOrMalformedSnapshots},
         {"NoBlocking owner release permits deferred optional observation",

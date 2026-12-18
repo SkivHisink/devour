@@ -7,16 +7,26 @@ public final class PowerManager {
     public boolean isInteractive() { return interactive; }
     public boolean isDeviceIdleMode() { return deviceIdle; }
     public WakeLock lastWakeLock;
+    private int heldWakeLocks;
     public boolean isIgnoringBatteryOptimizations(String packageName) { return false; }
     public WakeLock newWakeLock(int level, String tag) { lastWakeLock = new WakeLock(); return lastWakeLock; }
-    public static final class WakeLock {
+    public final class WakeLock {
         private boolean held;
         public long timeoutMilliseconds;
         public int releases;
+        public boolean anotherHeldAtRelease;
         public void setReferenceCounted(boolean value) { }
-        public void acquire() { held = true; }
-        public void acquire(long timeout) { timeoutMilliseconds = timeout; held = true; }
+        public void acquire() {
+            if (!held) heldWakeLocks++;
+            held = true;
+        }
+        public void acquire(long timeout) { timeoutMilliseconds = timeout; acquire(); }
         public boolean isHeld() { return held; }
-        public void release() { releases++; held = false; }
+        public void release() {
+            if (held) heldWakeLocks--;
+            anotherHeldAtRelease = heldWakeLocks > 0;
+            releases++;
+            held = false;
+        }
     }
 }

@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>对应用列表的更改会立即生效。</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>正在等待 VPN 服务确认应用策略。</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>不是有效规则：%1。请使用网站（example.com）、geosite:类别、IP 或网段，或 geoip:国家。</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Direct</source>
             <translation>直连</translation>
         </message>
@@ -8316,8 +8328,8 @@
             <translation>此地址的规则：任意端口，所有应用</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>此网站及其子域名的规则，所有应用</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>此主机名的规则：适用于所有端口和应用</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

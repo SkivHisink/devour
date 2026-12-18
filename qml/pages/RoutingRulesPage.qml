@@ -136,6 +136,7 @@ Page {
         case "capability": return qsTr("Update the VPN service to use routing rules.")
         case "admission": return qsTr("The VPN service did not accept the rules. Try again.")
         case "json": return qsTr("This is not valid JSON.")
+        case "compound": return qsTr("Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.")
         case "shape": return qsTr("No Xray routing rules found. Paste a config with a \"routing\" block.")
         case "file": return qsTr("Could not read or write the file.")
         case "routing_rules_apply_failed": return qsTr("Could not apply the routing rules. The previous rules are still active.")
@@ -184,8 +185,10 @@ Page {
             .arg(result.count).arg(result.skippedRules).arg(result.skippedValues)
     }
     function finishImport(result) {
-        page.act(result.error)
-        if (result.error.length === 0) page.notice = page.importResultText(result)
+        const allSkipped = result.error === "empty" && result.skippedRules > 0
+        page.act(allSkipped ? "" : result.error)
+        if (result.error.length === 0 || allSkipped)
+            page.notice = page.importResultText(result)
         return result.error.length === 0
     }
 
@@ -1218,7 +1221,7 @@ Page {
             }
             Label {
                 Layout.fillWidth: true
-                text: page.errorText(importDialog.importError)
+                text: importDialog.importError
                 visible: text.length > 0
                 color: Theme.danger
                 font.pixelSize: Theme.fontCaption
@@ -1239,7 +1242,8 @@ Page {
                     highlighted: enabled
                     onClicked: {
                         const result = page.routingRules.importJson(jsonArea.text)
-                        importDialog.importError = result.error
+                        importDialog.importError = result.error === "empty" && result.skippedRules > 0
+                            ? page.importResultText(result) : page.errorText(result.error)
                         if (page.finishImport(result)) importDialog.close()
                     }
                 }

@@ -675,8 +675,7 @@ bool FailoverController::refreshServiceOwnedSession(const std::string_view candi
     const bool recovering)
 {
     const auto index = candidateIndexById(std::string(candidateId));
-    if (!index || (eligibleCandidateIds_ &&
-        !eligibleCandidateIds_->contains(candidates_[*index].candidate.id))) return false;
+    if (!index) return false;
     const auto active = agent_.activeTunnel();
     if (!active || *active == InvalidTunnelHandle) return false;
     const auto paths = agent_.tunnels();
@@ -695,6 +694,7 @@ bool FailoverController::refreshServiceOwnedSession(const std::string_view candi
         }
         return true;
     }
+    if (eligibleCandidateIds_ && !eligibleCandidateIds_->contains(candidates_[*index].candidate.id)) return false;
     if (activeGeneration_ == (std::numeric_limits<std::uint64_t>::max)()) return false;
     activeTunnelHandle_ = *active;
     activeCandidateIndex_ = *index;
@@ -1259,6 +1259,12 @@ bool FailoverController::clearEligibleCandidateIds()
     return true;
 }
 
+void FailoverController::setRecoveryCandidateConstraint(
+    std::optional<std::unordered_set<std::string>> candidateIds)
+{
+    eligibleCandidateIds_ = std::move(candidateIds);
+}
+
 bool FailoverController::setEligibleCandidateIdsKeepingActive(
     std::optional<std::unordered_set<std::string>> candidateIds)
 {
@@ -1331,7 +1337,6 @@ void FailoverController::refreshConnectedPlan(
     candidates_ = std::move(replacement.candidates_);
     policy_ = policy;
     eligibleCandidateIds_ = std::move(eligible);
-    if (eligibleCandidateIds_ && eligibleCandidateIds_->empty()) eligibleCandidateIds_.reset();
     standbyEligibleCandidateIds_ = std::move(standbyEligible);
     nextStandbyPrepareAllowedAt_.reset();
     if (standbyTunnelHandle_) {

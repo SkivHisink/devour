@@ -11,6 +11,7 @@
 #include <QMetaObject>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <deque>
 #include <iostream>
 #include <stdexcept>
@@ -278,7 +279,7 @@ void waitForPublication(RoutingRulesController& rules)
 void editingPreservesCompleteRules()
 {
     QSettings().clear();
-    RoutingRulesController controller(RoutingRulesController::Publisher([](const auto&) { return true; }), {}, {});
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
     const auto direct = QStringLiteral("direct");
     const auto editorText = [&controller](const RoutingRulesDocument& document) {
         const auto json = QString::fromStdString(exportRoutingRulesJson(document));
@@ -329,7 +330,7 @@ void editingPreservesCompleteRules()
 void emptyRulesRoundTripWithoutClearingOnUnsupportedImports()
 {
     QSettings().clear();
-    RoutingRulesController controller(RoutingRulesController::Publisher([](const auto&) { return true; }), {}, {});
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
     expect(controller.applyPreset(QStringLiteral("all-vpn")).isEmpty() &&
         controller.setFinalAction(QStringLiteral("direct")).isEmpty(), "could not prepare an empty policy");
     const auto empty = controller.exportJson();
@@ -341,6 +342,183 @@ void emptyRulesRoundTripWithoutClearingOnUnsupportedImports()
     expect(controller.importJson(empty).value(QStringLiteral("error")).toString().isEmpty() &&
         controller.rules().isEmpty() && controller.finalAction() == QStringLiteral("direct") &&
         controller.exportJson() == empty, "own empty export failed to restore the complete policy");
+}
+
+void quickActionsOverrideOnlyTheSelectedTarget()
+{
+    struct Scenario {
+        QString shadow;
+        QString shadowAction;
+        QString network;
+        QString selected;
+        QString chosenAction;
+        QString exact;
+        bool disabled{false};
+    };
+    const auto direct = QStringLiteral("direct");
+    const auto proxy = QStringLiteral("proxy");
+    const auto block = QStringLiteral("block");
+    const auto any = QStringLiteral("any");
+    const auto folder = QStringLiteral("From journal");
+    const Scenario scenarios[]{
+        {QStringLiteral("domain:example.org"), direct, any, QStringLiteral("pay.example.org"), proxy,
+            QStringLiteral("full:pay.example.org")},
+        {QStringLiteral("keyword:example"), proxy, any, QStringLiteral("pay.example.org"), direct,
+            QStringLiteral("full:pay.example.org")},
+        {QStringLiteral("regexp:^pay\\.example\\.org$"), direct, QStringLiteral("tcp"), QStringLiteral("pay.example.org"),
+            block, QStringLiteral("full:pay.example.org")},
+        {QStringLiteral("192.0.2.0/24"), proxy, any, QStringLiteral("192.0.2.8:443"), direct, QStringLiteral("192.0.2.8")},
+        {QStringLiteral("2001:db8::/64"), direct, any, QStringLiteral("[2001:db8::8]:443"), block,
+            QStringLiteral("2001:db8::8")},
+        {QStringLiteral("domain:example.org"), direct, any, QStringLiteral("pay.example.org"), block,
+            QStringLiteral("full:pay.example.org"), true},
+    };
+    for (const auto& scenario : scenarios) {
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.setEnabled(true).isEmpty() &&
+            controller.addRule(scenario.shadowAction, scenario.shadow + QStringLiteral("\nfull:control.example"),
+                scenario.network).isEmpty() &&
+            controller.addRule(scenario.chosenAction, QStringLiteral("full:control.example"), any, folder).isEmpty() &&
+            (!scenario.disabled || controller.setRuleEnabled(1, false).isEmpty()), "could not prepare journal shadow");
+        const auto original = controller.rules();
+        const auto oldPolicy = controller.policy();
+        const auto result = controller.applyJournalQuickAction(scenario.selected, folder, scenario.chosenAction);
+        const auto updated = controller.rules();
+        const auto first = updated.front().toMap();
+        const auto policy = controller.policy();
+        expect(result.value(QStringLiteral("error")).toString().isEmpty() &&
+            result.value(QStringLiteral("added")).toInt() == 1 && result.value(QStringLiteral("folder")).toInt() == 0 &&
+            first.value(QStringLiteral("action")) == scenario.chosenAction &&
+            first.value(QStringLiteral("matchers")).toStringList() == QStringList{scenario.exact} &&
+            first.value(QStringLiteral("network")) == any && first.value(QStringLiteral("enabled")).toBool() &&
+            updated.mid(1) == original && oldPolicy && policy &&
+            policy->routingRules.size() == oldPolicy->routingRules.size() + 1U &&
+            std::equal(policy->routingRules.begin() + 1, policy->routingRules.end(), oldPolicy->routingRules.begin()),
+            "journal action was shadowed or changed unrelated saved/applicable entries");
+
+        const auto repeated = controller.applyJournalQuickAction(scenario.selected, folder, scenario.chosenAction);
+        expect(repeated.value(QStringLiteral("error")).toString().isEmpty() &&
+            repeated.value(QStringLiteral("added")).toInt() == 0 &&
+            repeated.value(QStringLiteral("folder")).toInt() == 0 && controller.rules() == updated,
+            "repeating a quick action added a duplicate");
+    }
+}
+
+void quickActionsRefuseWithoutRoomForAnOverride()
+{
+    QSettings().clear();
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+    const RoutingRulesDocument full{.rules = std::vector<RoutingRule>(MaximumRoutingRules,
+        RoutingRule{.action = RoutingRuleAction::Direct, .domains = {"domain:example.org"}})};
+    const auto input = QString::fromStdString(exportRoutingRulesJson(full));
+    expect(controller.importJson(input).value(QStringLiteral("error")).toString().isEmpty() &&
+        controller.setEnabled(true).isEmpty(), "could not fill journal rule limit");
+    const auto before = controller.exportJson();
+    const auto result = controller.applyJournalQuickAction(QStringLiteral("pay.example.org"),
+        QStringLiteral("From journal"), QStringLiteral("block"));
+    expect(result.value(QStringLiteral("error")) == QStringLiteral("limits") &&
+        result.value(QStringLiteral("added")).toInt() == 0 && controller.exportJson() == before,
+        "quick action at the rule limit changed an existing entry or reported success");
+}
+
+void quickActionsReuseFoldersAndConsiderObservedDestination()
+{
+    const auto direct = QStringLiteral("direct"), proxy = QStringLiteral("proxy"), any = QStringLiteral("any");
+    const auto directName = QStringLiteral("Journal Direct"), vpnName = QStringLiteral("Journal VPN");
+    const auto host = QStringLiteral("pay.example.org");
+    const auto check = [](const QVariantMap& result, int folder) {
+        expect(result.value(QStringLiteral("error")).toString().isEmpty() &&
+            result.value(QStringLiteral("folder")).toInt() == folder, "quick action did not save to the intended folder");
+    };
+    for (const bool contains : {false, true}) {
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.addRule(direct, QStringLiteral("11.55.69.0/24"), QStringLiteral("tcp")).isEmpty() &&
+            controller.addRule(proxy, QStringLiteral("full:other.example"), any, vpnName).isEmpty(),
+            "could not prepare observed-address shadow");
+        check(controller.applyJournalQuickAction(host, vpnName, proxy,
+            contains ? QStringLiteral("11.55.69.9:443") : QStringLiteral("11.55.70.9:443")), 0);
+        expect(controller.rules().size() == 3, "a wider subnet could shadow a later answer for the host");
+    }
+    QSettings().clear();
+    {
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.addRule(direct, QStringLiteral("11.55.69.0/24"), any).isEmpty() &&
+            controller.addRule(proxy, QStringLiteral("full:other.example"), any, vpnName).isEmpty(),
+            "could not prepare an address outside the opposing subnet");
+        check(controller.applyJournalQuickAction(QStringLiteral("11.55.70.9:443"), vpnName, proxy), 1);
+        expect(controller.rules().size() == 2, "unrelated subnet forced front placement for an address target");
+    }
+    for (const bool matches : {false, true}) {
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.addRule(direct, QStringLiteral("11.55.69.9/32\n2001:db8::1/128"), any, directName).isEmpty() &&
+            controller.addRule(proxy, QStringLiteral("full:other.example"), any, vpnName).isEmpty(),
+            "could not prepare journal folders with single addresses");
+        check(controller.applyJournalQuickAction(host, vpnName, proxy,
+            matches ? QStringLiteral("[2001:db8::1]:443") : QStringLiteral("11.55.70.9:443")), matches ? 0 : 1);
+        expect(controller.rules().size() == (matches ? 3 : 2), "single-address shadow did not use the observed destination");
+    }
+    QSettings().clear();
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+    expect(controller.addRule(direct, QStringLiteral("full:direct.example"), any, directName).isEmpty() &&
+        controller.addRule(proxy, QStringLiteral("full:vpn.example"), any, vpnName).isEmpty() &&
+        controller.addRule(direct, QStringLiteral("full:pay.example.org"), any, directName).isEmpty() &&
+        controller.setRuleEnabled(2, false).isEmpty(), "could not prepare reusable folders");
+    check(controller.applyJournalQuickAction(host, vpnName, proxy), 1);
+    check(controller.applyJournalQuickAction(host, directName, direct), 0);
+    check(controller.applyJournalQuickAction(host, vpnName, proxy), 1);
+    check(controller.applyJournalQuickAction(QStringLiteral("vpn.example"), directName, direct), 0);
+    check(controller.applyJournalQuickAction(QStringLiteral("direct.example"), vpnName, proxy), 1);
+    expect(controller.rules().size() == 3 && !controller.rules().at(2).toMap()[QStringLiteral("enabled")].toBool(),
+        "alternating same and different hosts added duplicate folders or touched a disabled rule");
+
+    QSettings().clear();
+    RoutingRulesController limited{[](const auto&) { return true; }, {}, {}};
+    const RoutingRulesDocument full{.rules = std::vector<RoutingRule>(MaximumRoutingRules - 2,
+        RoutingRule{.action = RoutingRuleAction::Direct, .domains = {"domain:unrelated.example"}})};
+    expect(limited.importJson(QString::fromStdString(exportRoutingRulesJson(full)))[QStringLiteral("error")].toString().isEmpty() &&
+        limited.addRule(direct, QStringLiteral("full:pay.example.org"), any, directName).isEmpty(),
+        "could not prepare the one-slot scenario");
+    check(limited.applyJournalQuickAction(host, vpnName, proxy), 0);
+    check(limited.applyJournalQuickAction(host, directName, direct), 0);
+    expect(limited.rules().size() == static_cast<qsizetype>(MaximumRoutingRules - 1),
+        "switching the sole exact matcher back consumed another rule slot");
+}
+
+void quickActionsTreatUnknownDestinationAsPossibleSingleAddressShadow()
+{
+    const auto host = QStringLiteral("pay.example.org");
+    const auto folder = QStringLiteral("Journal VPN");
+    const auto proxy = QStringLiteral("proxy");
+    const auto any = QStringLiteral("any");
+    const auto target = QStringLiteral("full:pay.example.org");
+    for (const bool unknown : {false, true}) {
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.setEnabled(true).isEmpty() &&
+            controller.addRule(QStringLiteral("direct"), QStringLiteral("11.55.69.9/32"), any).isEmpty() &&
+            controller.addRule(proxy, QStringLiteral("full:other.example"), any, folder).isEmpty(),
+            "could not prepare an enabled single-address rule before the journal folder");
+        const auto original = controller.rules();
+        const auto result = controller.applyJournalQuickAction(host, folder, proxy,
+            unknown ? QStringLiteral("pay.example.org:443") : QStringLiteral("11.55.70.9:443"));
+        const auto updated = controller.rules();
+        expect(result.value(QStringLiteral("error")).toString().isEmpty() &&
+            result.value(QStringLiteral("added")).toInt() == 1, "journal quick action failed");
+        if (unknown) {
+            expect(result.value(QStringLiteral("folder")).toInt() == 0 && updated.mid(1) == original &&
+                updated.front().toMap().value(QStringLiteral("matchers")).toStringList() == QStringList{target},
+                "unknown journal destination reused a folder shadowed by a single address");
+        } else {
+            expect(result.value(QStringLiteral("folder")).toInt() == 1 && updated.size() == 2 &&
+                updated.front() == original.front() &&
+                updated.back().toMap().value(QStringLiteral("matchers")).toStringList() ==
+                    QStringList{QStringLiteral("full:other.example"), target},
+                "different observed IPv4 address prevented journal folder reuse");
+        }
+    }
 }
 
 void foldersCollectJournalTargets()
@@ -419,10 +597,59 @@ void foldersCollectJournalTargets()
         controller.exportJson() == exported, "names did not survive export and import");
     // A skipped rule does not shift the names of the rules after it.
     const auto partial = controller.importJson(QStringLiteral(
-        R"({"rules":[{"type":"field","port":"443","outboundTag":"direct","ip":["10.0.0.1"],"ruleTag":"Skipped"},)"
-        R"({"type":"field","outboundTag":"direct","domain":["a.example"],"ruleTag":"Kept"}]})"));
+        R"({"routing":{"rules":[{"type":"field","port":"443","outboundTag":"direct","ip":["10.0.0.1"],"ruleTag":"Skipped"},)"
+        R"({"type":"field","outboundTag":"direct","domain":["a.example"],"ruleTag":"Kept","enabled":false}]}})"));
     expect(partial.value(QStringLiteral("skippedRules")).toInt() == 1 && controller.rules().size() == 1 &&
-        name(0) == QStringLiteral("Kept"), "a skipped rule shifted the names");
+        name(0) == QStringLiteral("Kept") && controller.activeRuleNames().isEmpty(),
+        "a skipped rule shifted the surviving name or disabled mark");
+}
+
+void compoundImportsPreserveDevourMarksAndRefuseForeignDocuments()
+{
+    QSettings settings;
+    settings.clear();
+    settings.sync();
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+    const auto maxLengthName = QStringLiteral("\U0001f4c1").repeated(31) + QStringLiteral(" A");
+    expect(controller.addRule(QStringLiteral("direct"), QStringLiteral("files.example\n8.8.8.0/24"),
+        QStringLiteral("any"), maxLengthName).isEmpty() && controller.setRuleEnabled(0, false).isEmpty(),
+        "could not create a named, disabled mixed rule");
+    const auto v1 = controller.exportJson();
+    expect(QJsonDocument::fromJson(v1.toUtf8()).object().value(QStringLiteral("devour")).toObject()
+        .value(QStringLiteral("version")).toInt() == 1 &&
+        controller.importJson(v1).value(QStringLiteral("error")).toString().isEmpty() &&
+        controller.exportJson() == v1, "version 1 mixed rule lost its name or disabled mark");
+    expect(controller.addRule(QStringLiteral("block"), QStringLiteral("chat.example\n2001:db8::/32"),
+        QStringLiteral("tcp"), QStringLiteral("Chat")).isEmpty(), "could not create a named TCP mixed rule");
+    const auto exported = controller.exportJson();
+    auto root = QJsonDocument::fromJson(exported.toUtf8()).object();
+    expect(root.value(QStringLiteral("devour")).toObject().value(QStringLiteral("version")).toInt() == 2 &&
+        controller.importJson(exported).value(QStringLiteral("error")).toString().isEmpty() &&
+        controller.exportJson() == exported && controller.activeRuleNames() == QStringList{QStringLiteral("Chat")},
+        "version 2 mixed rules lost their names, disabled mark or transport");
+    auto routing = root.value(QStringLiteral("routing")).toObject();
+    auto rules = routing.value(QStringLiteral("rules")).toArray();
+    const auto emptyRule = QJsonObject{{QStringLiteral("type"), QStringLiteral("field")},
+        {QStringLiteral("outboundTag"), QStringLiteral("direct")},
+        {QStringLiteral("domain"), QJsonArray{QStringLiteral("ext:foreign:test")}}};
+    rules.prepend(emptyRule);
+    routing.insert(QStringLiteral("rules"), rules);
+    root.insert(QStringLiteral("routing"), routing);
+    auto result = controller.importJson(QString::fromUtf8(QJsonDocument(root).toJson()));
+    expect(result.value(QStringLiteral("error")).toString() == QStringLiteral("compound") &&
+        controller.exportJson() == exported, "a marked export with a skipped rule granted OR semantics");
+
+    root.insert(QStringLiteral("outbounds"), QJsonArray{});
+    result = controller.importJson(QString::fromUtf8(QJsonDocument(root).toJson()));
+    expect(result.value(QStringLiteral("error")).toString() == QStringLiteral("compound") &&
+        controller.exportJson() == exported, "foreign compound rule with copied marker changed the editor");
+    result = controller.importJson(QStringLiteral(R"({"routing":{"domainStrategy":"IPOnDemand","rules":[
+        {"type":"field","domains":["full:pay.example.org"],"ip":["11.55.66.0/24"],"outboundTag":"proxy"},
+        {"type":"field","domain":["domain:example.org"],"outboundTag":"direct"}]}})"));
+    RoutingRulesController reloaded{[](const auto&) { return true; }, {}, {}};
+    expect(result.value(QStringLiteral("error")) == QStringLiteral("compound") &&
+        controller.exportJson() == exported && reloaded.exportJson() == exported,
+        "foreign protective compound rule was dropped from a partially imported policy");
 }
 
 void publishesLiveAndCoalescesEdits()
@@ -638,7 +865,12 @@ int main(int argc, char** argv)
         quickReenableClearsTheSource();
         editingPreservesCompleteRules();
         emptyRulesRoundTripWithoutClearingOnUnsupportedImports();
+        quickActionsOverrideOnlyTheSelectedTarget();
+        quickActionsRefuseWithoutRoomForAnOverride();
+        quickActionsReuseFoldersAndConsiderObservedDestination();
+        quickActionsTreatUnknownDestinationAsPossibleSingleAddressShadow();
         foldersCollectJournalTargets();
+        compoundImportsPreserveDevourMarksAndRefuseForeignDocuments();
         publishesLiveAndCoalescesEdits();
         oldAgentNeedsReconnect();
         savedRulesOwnStartupPublication();

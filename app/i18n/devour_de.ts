@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>Änderungen an der App-Liste gelten sofort.</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>Der VPN-Dienst muss die Anwendungsrichtlinie noch bestätigen.</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>Keine Regel: %1. Verwenden Sie eine Website (example.com), geosite:Kategorie, eine IP oder ein Netz oder geoip:Land.</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Direct</source>
             <translation>Direkt</translation>
         </message>
@@ -8316,8 +8328,8 @@
             <translation>Regel für diese Adresse: jeder Port, alle Apps</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>Regel für diese Website und ihre Subdomains, alle Apps</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>Regel für diesen Hostnamen: für alle Ports und Anwendungen</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

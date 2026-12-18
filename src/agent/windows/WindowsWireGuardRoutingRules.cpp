@@ -411,14 +411,14 @@ enum class DomainKind : std::uint8_t { Keyword, Regexp, Suffix, Full };
 struct DomainBudget { std::size_t total{0U}, keywords{0U}, regexps{0U}; };
 
 struct DomainRule {
-    DomainRule(const Action selectedAction, const Network selectedNetwork)
-        : action(selectedAction), network(selectedNetwork) {}
+    DomainRule(const std::size_t ruleIndex, const Network selectedNetwork)
+        : index(ruleIndex), network(selectedNetwork) {}
     DomainRule(const DomainRule&) = delete;
     DomainRule& operator=(const DomainRule&) = delete;
     DomainRule(DomainRule&&) = default;
     DomainRule& operator=(DomainRule&&) = default;
 
-    Action action;
+    std::size_t index;
     Network network;
     DomainNames suffixes, fullNames;
     std::vector<std::string> keywords;
@@ -537,6 +537,11 @@ public:
                     it->second[plane] == final_) it->second[plane] = index;
             }
         }
+    }
+
+    [[nodiscard]] const auto& matches(const Bytes& address) const noexcept
+    {
+        return std::prev(starts_.upper_bound(address))->second;
     }
 
     [[nodiscard]] bool project(const SplitTunnelPolicy& policy, const Network network,
@@ -661,7 +666,12 @@ private:
 } // namespace
 
 struct WindowsWireGuardRoutingRules::Program {
+    explicit Program(const SplitTunnelPolicy& policy)
+        : final(policy.routingFinal), v4(Family::Ipv4, MaximumRoutingRules), v6(Family::Ipv6, MaximumRoutingRules) {}
     Action final{Action::Proxy};
+    OrderedPrefixes v4, v6;
+    std::vector<Action> actions;
+    std::size_t firstIpForwardRule{MaximumRoutingRules};
     std::vector<DomainRule> domains;
     std::vector<WireGuardIpPrefix> direct, proxy;
     std::vector<WindowsRoutingRuleBlock> blocked;
@@ -687,28 +697,29 @@ std::optional<WindowsWireGuardRoutingRules> WindowsWireGuardRoutingRules::compil
     try {
         if (!policy.routingRulesEnabled || !isValidSplitTunnelPolicy(policy) ||
             !windowsWireGuardRoutingRuleNetworksSupported(policy)) return {};
-        auto program = std::make_shared<Program>();
-        program->final = policy.routingFinal;
+        auto program = std::make_shared<Program>(policy);
         GeoAsset geosite(verifyPinnedAssets, PinnedGeositeHash), geoip(verifyPinnedAssets, PinnedGeoIpHash);
-        OrderedPrefixes v4(Family::Ipv4, policy.routingRules.size()), v6(Family::Ipv6, policy.routingRules.size());
         DomainBudget budget;
         std::size_t ipInputs = 0U;
         for (std::size_t index = 0U; index < policy.routingRules.size(); ++index) {
             const auto& rule = policy.routingRules[index];
+            program->actions.push_back(rule.action);
             if (!rule.domains.empty()) {
-                DomainRule domains(rule.action, rule.network);
+                DomainRule domains(index, rule.network);
                 for (const auto& matcher : rule.domains)
                     if (!addDomainMatcher(matcher, assets, geosite, domains, budget)) return {};
                 program->domains.push_back(std::move(domains));
             }
+            if (!rule.ips.empty() && rule.action != Action::Block)
+                program->firstIpForwardRule = (std::min)(program->firstIpForwardRule, index);
             for (const auto& matcher : rule.ips)
-                if (!addIpMatcher(matcher, assets, geoip, v4, v6, index, rule.network, ipInputs)) return {};
+                if (!addIpMatcher(matcher, assets, geoip, program->v4, program->v6, index, rule.network, ipInputs)) return {};
         }
         // The Any plane owns routes and all-network blocks. TCP and UDP add
         // only blocks that won against earlier Any rules in their plane.
         for (const auto network : {Network::Any, Network::Tcp, Network::Udp}) {
-            if (!v4.project(policy, network, program->direct, program->proxy, program->blocked) ||
-                !v6.project(policy, network, program->direct, program->proxy, program->blocked)) return {};
+            if (!program->v4.project(policy, network, program->direct, program->proxy, program->blocked) ||
+                !program->v6.project(policy, network, program->direct, program->proxy, program->blocked)) return {};
         }
         return WindowsWireGuardRoutingRules(std::move(program));
     } catch (...) { return {}; }
@@ -740,9 +751,15 @@ RoutingRuleAction WindowsWireGuardRoutingRules::addressAction(
     return program_->final;
 }
 
-bool WindowsWireGuardRoutingRules::addressExplicitlyBlocked(const WireGuardIpAddress& address) const noexcept
+WindowsRoutingDomainDecision WindowsWireGuardRoutingRules::domainDecision(std::string_view name) const noexcept
 {
-    const auto rows = std::ranges::equal_range(program_->blocked, Network::Any, {}, &WindowsRoutingRuleBlock::network);
+    return decision(matchName(name), nullptr);
+}
+
+bool WindowsWireGuardRoutingRules::addressExplicitlyBlocked(const WireGuardIpAddress& address,
+    const Network network) const noexcept
+{
+    const auto rows = std::ranges::equal_range(program_->blocked, network, {}, &WindowsRoutingRuleBlock::network);
     const auto key = [](const WireGuardIpAddress& value) { return std::pair(value.family, value.bytes); };
     const auto candidate = std::ranges::upper_bound(rows, key(address), {},
         [&](const auto& row) { return key(row.prefix.address); });
@@ -751,31 +768,75 @@ bool WindowsWireGuardRoutingRules::addressExplicitlyBlocked(const WireGuardIpAdd
     return !row.fallback && windowsWireGuardRoutingPrefixContains(row.prefix, address);
 }
 
-WindowsRoutingDomainDecision WindowsWireGuardRoutingRules::domainDecision(std::string_view name) const noexcept
+WindowsRoutingNameMatches WindowsWireGuardRoutingRules::matchName(std::string_view name) const noexcept
 {
     try {
         if (name.ends_with('.')) name.remove_suffix(1U);
-        if (name.empty() || name.size() > MaximumSplitTunnelDomainBytes) return {Action::Block};
+        if (name.empty() || name.size() > MaximumSplitTunnelDomainBytes) return {.failed = true};
         const auto lower = lowercase(name);
         const std::basic_string<UChar> utf16(lower.begin(), lower.end());
-        WindowsRoutingDomainDecision decision;
+        WindowsRoutingNameMatches matches;
         for (const auto& rule : program_->domains) {
-            if ((rule.network == Network::Tcp && decision.blockTcp) ||
-                (rule.network == Network::Udp && decision.blockUdp)) continue;
+            auto& index = matches.indices[static_cast<std::size_t>(rule.network)];
+            if (index != MaximumRoutingRules) continue;
             const auto matched = rule.matches(lower, utf16);
-            if (!matched) return {Action::Block};
+            if (!matched) return {.failed = true};
             if (!*matched) continue;
-            // An Any rule covers every transport still undecided. Earlier
-            // qualified blocks still apply, even if this match selects a route.
-            if (rule.network == Network::Any) {
-                decision.action = rule.action;
-                break;
-            }
-            if (rule.network == Network::Tcp) decision.blockTcp = true;
-            else decision.blockUdp = true;
+            index = rule.index;
+            if (rule.network == Network::Any) break;
         }
-        return decision;
-    } catch (...) { return {Action::Block}; }
+        return matches;
+    } catch (...) { return {.failed = true}; }
+}
+
+bool WindowsWireGuardRoutingRules::blocksNameWithoutAddress(const WindowsRoutingNameMatches& name) const noexcept
+{
+    if (name.failed) return true;
+    // Only a preceding forwarding IP rule can turn a local name denial into
+    // an allowed answer. In that case consult the VPN resolver first.
+    return std::ranges::any_of(name.indices, [&](const auto index) {
+        return index < program_->firstIpForwardRule && program_->actions[index] == Action::Block;
+    });
+}
+
+WindowsRoutingDomainDecision WindowsWireGuardRoutingRules::resolvedDecision(const WindowsRoutingNameMatches& name,
+    const WireGuardIpAddress& address) const noexcept
+{
+    return decision(name, &address);
+}
+
+WindowsRoutingDomainDecision WindowsWireGuardRoutingRules::decision(const WindowsRoutingNameMatches& name,
+    const WireGuardIpAddress* address) const noexcept
+{
+    if (name.failed) return {.action = Action::Block, .matchedName = true, .nameBlocked = true};
+    if (address && isInfrastructure(*address)) return {Action::Block};
+    if (address && addressExplicitlyBlocked(*address, Network::Any)) return {Action::Block};
+    auto indices = name.indices;
+    const auto any = static_cast<std::size_t>(Network::Any);
+    bool matchedName = indices[any] != MaximumRoutingRules;
+    if (address) {
+        const auto& ip = (address->family == Family::Ipv4 ? program_->v4 : program_->v6).matches(address->bytes);
+        matchedName &= indices[any] < ip[any];
+        for (std::size_t i = 0U; i < indices.size(); ++i) indices[i] = (std::min)(indices[i], ip[i]);
+    }
+    const auto tcp = static_cast<std::size_t>(Network::Tcp);
+    const auto udp = static_cast<std::size_t>(Network::Udp);
+    const auto qualifiedBlock = [&](const std::size_t plane) {
+        // Qualified rules can only block. The Any winner already covers
+        // all transports unless a qualified winner precedes it.
+        return indices[plane] < indices[any];
+    };
+    const auto action = indices[any] == MaximumRoutingRules ? std::nullopt : std::optional(program_->actions[indices[any]]);
+    const bool blockTcp = qualifiedBlock(tcp) || (address && addressExplicitlyBlocked(*address, Network::Tcp));
+    const bool blockUdp = qualifiedBlock(udp) || (address && addressExplicitlyBlocked(*address, Network::Udp));
+    const bool nameBlocked = (matchedName && action == Action::Block) ||
+        (qualifiedBlock(tcp) && indices[tcp] == name.indices[tcp]) ||
+        (qualifiedBlock(udp) && indices[udp] == name.indices[udp]);
+    // A name cannot install a transport-specific physical route. Keep its
+    // allowed transports on the tunnel when a numeric transport block holds.
+    if (address && matchedName && action == Action::Direct && (blockTcp || blockUdp) && !nameBlocked)
+        return {Action::Proxy, blockTcp, blockUdp, true, false};
+    return {action, blockTcp, blockUdp, matchedName, nameBlocked};
 }
 
 bool windowsWireGuardRoutingPrefixContains(const WireGuardIpPrefix& prefix, const WireGuardIpAddress& address) noexcept

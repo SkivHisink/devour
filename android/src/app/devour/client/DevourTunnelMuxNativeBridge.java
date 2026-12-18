@@ -94,8 +94,14 @@ final class DevourTunnelMuxNativeBridge implements AutoCloseable {
         return tunMetadata;
     }
 
-    synchronized DevourNativePacketEngine.TunMetadata tunMetadata() {
-        return tunMetadata;
+    /** Compare against the held TUN even after the active port has closed. */
+    synchronized boolean compatibleTun(DevourPreparedPacketSession candidate) {
+        if (!isOpen() || tunMetadata == null || candidate == null) return false;
+        try {
+            return tunMetadata.addressMap(candidate.handoffForNativeEngine()) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     @Override

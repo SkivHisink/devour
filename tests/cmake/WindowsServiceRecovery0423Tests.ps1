@@ -55,4 +55,12 @@ if(-not $service.Contains('ServiceStopControlReceived.store(true);') -or
     throw 'Orderly-service marker lost actual SCM-control boundary or durable-before-teardown order'
 }
 Write-Output 'PASS production expected service stop is distinct from internal failure and precedes teardown'
-Write-Output 'SUMMARY total=5 passed=5 failed=0 (3 AST-extracted runtime cases + 2 source integration contracts; zero SCM writes)'
+$admission=[regex]::Match($service,'(?s)protectionConfig\.connectionAdmission\s*=\s*\[.*?\n\s*\};')
+$retry=[regex]::Match($service,'(?s)const auto recoverStartupDebt\s*=\s*\[.*?\n\s*\};')
+if($admission.Value -cnotmatch 'revalidateWindowsBootstrapConnectionAdmission\(\s*\*startupAuthorizationBlocked,\s*startupRecoveryPending->load\(\)\s*\|\|\s*!networkApi->startupBypassRouteRecoveryComplete\(\)' -or
+    -not $retry.Value.Contains('networkApi->recoverJournaledBypassRoutes()') -or
+    $service -cnotmatch 'protectionConfig\.startupRecovery\s*=\s*\[[^\]]+\]\s*\{\s*return recoverStartupDebt\(session, protectionStore\);'){
+    throw 'Production Connect must reject and retry unretired startup bypass routes'
+}
+Write-Output 'PASS production Connect admits only after startup bypass recovery'
+Write-Output 'SUMMARY total=6 passed=6 failed=0 (3 AST-extracted runtime cases + 3 source integration contracts; zero SCM writes)'

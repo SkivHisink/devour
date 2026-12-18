@@ -33,6 +33,7 @@ import java.util.LinkedHashSet;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
 
 /**
  * Single-owner foreground VPN service. A prepared in-process handoff is
@@ -54,6 +55,7 @@ public final class DevourVpnService extends VpnService {
     private static final long OPERATION_WAKE_TIMEOUT_MS = 60_000L;
 
     private final Object lifecycleLock = new Object();
+    private final IntFunction<DevourNativePacketEngine.NativeBridge> nativeBridgeFactory;
     private final DevourTrafficJournal trafficJournal = new DevourTrafficJournal(this);
     private ParcelFileDescriptor ownedTunnel;
     private DevourRunningPacketEngine packetEngine;
@@ -110,6 +112,9 @@ public final class DevourVpnService extends VpnService {
     private final LinkedHashSet<Network> eligibleUnderlays = new LinkedHashSet<>();
     private Network currentUnderlay;
     private boolean awaitingUnderlay;
+    private boolean recoveringUnderlay;
+    private ScheduledExecutorService underlayRetry;
+    private PowerManager.WakeLock underlayRetryWake;
     private final DevourProfileRenewalSchedule renewalSchedule = new DevourProfileRenewalSchedule();
     private PendingIntent renewalIntent;
     private String renewalAction;
@@ -121,6 +126,14 @@ public final class DevourVpnService extends VpnService {
     private ScheduledExecutorService renewalTimer;
     private ScheduledExecutorService renewalTimeout;
     private long renewalDeadlineAt = Long.MAX_VALUE;
+
+    public DevourVpnService() {
+        this(DevourVpnService::nativeBridgeFor);
+    }
+
+    DevourVpnService(IntFunction<DevourNativePacketEngine.NativeBridge> nativeBridgeFactory) {
+        this.nativeBridgeFactory = nativeBridgeFactory;
+    }
 
     @Override
     public void onCreate() {
@@ -438,6 +451,7 @@ public final class DevourVpnService extends VpnService {
     private void lostUnderlay(Network network) {
         eligibleUnderlays.remove(network);
         if (ownedPlan == null || !network.equals(currentUnderlay) || awaitingUnderlay) return;
+        cancelUnderlayRetryLocked();
         if (tunnelMux != null) {
             // Keep the OS VPN route installed while its old underlay is gone.
             // Old bound sockets are closed; no packet can escape via a direct
@@ -471,6 +485,7 @@ public final class DevourVpnService extends VpnService {
         Arrays.fill(ownedPlan.networks, network);
         awaitingUnderlay = false;
         if (tunnelMux != null) {
+            recoveringUnderlay = true;
             nextReserveAttemptAt = 0L;
             DevourVpnDiagnostics.event(576, observedEngine, 0);
             prepareReserveLocked(activationGeneration);
@@ -872,7 +887,7 @@ public final class DevourVpnService extends VpnService {
                         tunnel, userspace);
                 } else {
                     DevourNativePacketEngine.NativeBridge bridge =
-                            nativeBridgeFor(prepared.engine());
+                            nativeBridgeFactory.apply(prepared.engine());
                     if (bridge == null) {
                         return false;
                     }
@@ -1007,34 +1022,83 @@ public final class DevourVpnService extends VpnService {
                 || retiringEngine != null || awaitingUnderlay
                 || (!interactiveWorkAllowed() && !recoveringMux)
                 || !(packetEngine instanceof DevourNativePacketEngine) || tunnelMux == null) return;
+        if (recoveringUnderlay && !underlayRecoveryPermittedLocked(generation)) return;
         long now = SystemClock.elapsedRealtime();
         if (now < nextReserveAttemptAt) return;
         nextReserveAttemptAt = now + DevourHotReservePolicy.RETRY_INTERVAL_MS;
-        if (!ownedPlan.entryMetadataAvailable) {
+        if (!ownedPlan.entryMetadataAvailable && !recoveringUnderlay) {
             reserveReason = 1;
             DevourVpnDiagnostics.event(613, observedEngine, DevourHotReservePolicy.DROP_INVALID);
             return;
         }
-        reserveThread = new Thread(() -> prepareReserve(generation), "DevourHotReserve");
-        reserveThread.setDaemon(true);
-        try { reserveThread.start(); }
-        catch (RuntimeException unavailable) {
+        // The retry callback can release its waiting lock after this returns.
+        PowerManager.WakeLock wake = beginOperationLocked(generation);
+        try {
+            reserveThread = new Thread(() -> prepareReserve(generation, wake), "DevourHotReserve");
+            reserveThread.setDaemon(true);
+            reserveThread.start();
+        } catch (RuntimeException unavailable) {
             reserveThread = null;
             reserveReason = 3;
             DevourVpnDiagnostics.event(607, observedEngine, DevourHotReservePolicy.DROP_PREPARE);
+            try { scheduleUnderlayRetryLocked(generation); }
+            finally { endOperationLocked(wake); }
         }
     }
 
-    private void prepareReserve(long generation) {
-        PowerManager.WakeLock wake;
-        synchronized (lifecycleLock) { wake = beginOperationLocked(generation); }
+    private void cancelUnderlayRetryLocked() {
+        if (underlayRetry == null) return;
+        underlayRetry.shutdownNow();
+        underlayRetry = null;
+        endOperationLocked(underlayRetryWake);
+        underlayRetryWake = null;
+    }
+
+    private boolean underlayRecoveryPermittedLocked(long generation) {
+        return currentOwnerLocked(generation) && recoveringUnderlay && !awaitingUnderlay
+                && eligibleUnderlays.contains(currentUnderlay) && VpnService.prepare(this) == null
+                && checkValidityLocked() && permitsReserve(activeValidity, true);
+    }
+
+    private void scheduleUnderlayRetryLocked(long generation) {
+        if (underlayRetry != null || reserveThread != null || !underlayRecoveryPermittedLocked(generation)) return;
+        Network network = currentUnderlay;
+        ScheduledExecutorService retry = daemonScheduler("DevourUnderlayRetry");
+        underlayRetry = retry;
+        // Cover the bounded retry interval when the screen is off. Stop,
+        // underlay loss and promotion cancel the retry and release its lock.
+        underlayRetryWake = beginOperationLocked(generation);
+        long delay = Math.max(0L, nextReserveAttemptAt - SystemClock.elapsedRealtime());
+        retry.schedule(() -> {
+            synchronized (lifecycleLock) {
+                if (underlayRetry != retry) return;
+                PowerManager.WakeLock wake = underlayRetryWake;
+                underlayRetry = null;
+                underlayRetryWake = null;
+                retry.shutdown();
+                try {
+                    if (network.equals(currentUnderlay) && underlayRecoveryPermittedLocked(generation)) {
+                        if (SystemClock.elapsedRealtime() < nextReserveAttemptAt) scheduleUnderlayRetryLocked(generation);
+                        else prepareReserveLocked(generation);
+                    }
+                } finally {
+                    endOperationLocked(wake);
+                }
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void prepareReserve(long generation, PowerManager.WakeLock wake) {
         try {
             int count;
             synchronized (lifecycleLock) {
                 if (!currentReserveWorkerLocked(generation)) return;
                 count = ownedPlan.handoffs.length;
             }
-            for (int index = 0; index < count && !Thread.currentThread().isInterrupted(); index++) {
+            // Try diverse candidates first. Only the loss of the old underlay
+            // permits reopening the exact current candidate on the held TUN.
+            for (int attempt = 0; attempt <= count && !Thread.currentThread().isInterrupted(); attempt++) {
+                boolean resumeCurrent = attempt == count;
                 DevourVpnPreparedStartRegistry.PreparedStart start = null;
                 DevourNativePacketEngine candidate = null;
                 boolean accepted = false;
@@ -1044,8 +1108,10 @@ public final class DevourVpnService extends VpnService {
                     synchronized (lifecycleLock) {
                         if (!currentReserveWorkerLocked(generation) || tunnelMux == null
                                 || !(packetEngine instanceof DevourNativePacketEngine)) return;
-                        if (index == ownedPlan.index) continue;
-                        if (Arrays.equals(ownedPlan.entryDigests[ownedPlan.index], ownedPlan.entryDigests[index])) {
+                        if (resumeCurrent && !recoveringUnderlay) break;
+                        int index = resumeCurrent ? ownedPlan.index : attempt;
+                        if (!resumeCurrent && (!ownedPlan.entryMetadataAvailable || index == ownedPlan.index)) continue;
+                        if (!resumeCurrent && Arrays.equals(ownedPlan.entryDigests[ownedPlan.index], ownedPlan.entryDigests[index])) {
                             DevourVpnDiagnostics.event(601, 0, DevourHotReservePolicy.DROP_SAME_ENTRY);
                             continue;
                         }
@@ -1055,13 +1121,14 @@ public final class DevourVpnService extends VpnService {
                             continue;
                         }
                         engine = start.session.engine();
-                        drop = DevourHotReservePolicy.admission(ownedPlan.entryDigests[ownedPlan.index],
-                                ownedPlan.entryDigests[index], engine,
-                                DevourHotReservePolicy.nativeEngine(engine)
-                                        && ((DevourNativePacketEngine) packetEngine).compatibleTun(start.session));
+                        boolean compatible = DevourHotReservePolicy.nativeEngine(engine)
+                                && tunnelMux.compatibleTun(start.session);
+                        drop = resumeCurrent ? DevourHotReservePolicy.nativeAdmission(engine, compatible)
+                                : DevourHotReservePolicy.admission(ownedPlan.entryDigests[ownedPlan.index],
+                                        ownedPlan.entryDigests[index], engine, compatible);
                         if (drop != 0) continue;
                         if (!permitsReserve(start.validity, true)) { drop = DevourHotReservePolicy.DROP_VALIDITY; continue; }
-                        DevourNativePacketEngine.NativeBridge bridge = nativeBridgeFor(engine);
+                        DevourNativePacketEngine.NativeBridge bridge = nativeBridgeFactory.apply(engine);
                         if (bridge == null) { drop = DevourHotReservePolicy.DROP_UNAVAILABLE; continue; }
                         candidate = new DevourNativePacketEngine(bridge, new DevourAndroidSocketRouter(this));
                         reserveEngine = candidate;
@@ -1103,7 +1170,17 @@ public final class DevourVpnService extends VpnService {
                         accepted = true;
                         DevourVpnDiagnostics.event(602, engine, 0);
                         // A concurrent hard death can use this just-proven path.
-                        if (activeFailureEvidence) promoteReserveLocked(generation);
+                        try {
+                            if (activeFailureEvidence) promoteReserveLocked(generation);
+                        } finally {
+                            if (recoveringUnderlay && reserveEngine == candidate) {
+                                // An unpromoted port cannot complete underlay recovery.
+                                drop = DevourHotReservePolicy.DROP_PREPARE;
+                                accepted = false;
+                                dropReserveLocked();
+                                candidate = null;
+                            }
+                        }
                     }
                     return;
                 } catch (Throwable unavailable) {
@@ -1129,10 +1206,16 @@ public final class DevourVpnService extends VpnService {
             }
         } finally {
             synchronized (lifecycleLock) {
-                endOperationLocked(wake);
-                if (reserveThread == Thread.currentThread()) reserveThread = null;
-                if (currentOwnerLocked(generation) && reserveEngine == null) {
-                    nextReserveAttemptAt = SystemClock.elapsedRealtime() + DevourHotReservePolicy.RETRY_INTERVAL_MS;
+                try {
+                    if (reserveThread == Thread.currentThread()) {
+                        reserveThread = null;
+                        if (currentOwnerLocked(generation) && reserveEngine == null) {
+                            nextReserveAttemptAt = SystemClock.elapsedRealtime() + DevourHotReservePolicy.RETRY_INTERVAL_MS;
+                            scheduleUnderlayRetryLocked(generation);
+                        }
+                    }
+                } finally {
+                    endOperationLocked(wake);
                 }
             }
         }
@@ -1279,6 +1362,8 @@ public final class DevourVpnService extends VpnService {
         promoted.restoreProfileKeepalive();
         if (recoveringMux) {
             recoveringMux = false;
+            recoveringUnderlay = false;
+            cancelUnderlayRetryLocked();
             DevourVpnServiceContract.markActiveTunnel();
         }
         DevourVpnDiagnostics.event(606, observedEngine, 0);
@@ -1656,6 +1741,7 @@ public final class DevourVpnService extends VpnService {
             DevourVpnPlan oldPlan = ownedPlan;
             activeValidity = next;
             ownedPlan = renewed;
+            if (currentUnderlay != null && !awaitingUnderlay) Arrays.fill(ownedPlan.networks, currentUnderlay);
             expiryIntent = deadline;
             expiryAction = action;
             scheduledExpiryAt = next.deadlineElapsedMilliseconds();
@@ -1668,6 +1754,7 @@ public final class DevourVpnService extends VpnService {
             oldPlan.close();
             if (oldDeadline != null) try { expiryAlarms.cancel(oldDeadline); } catch (RuntimeException ignored) { }
             renewalSchedule.replaced();
+            scheduleUnderlayRetryLocked(activationGeneration);
             updateMaintenanceLocked();
             return DevourProfileRenewalReason.ACCEPTED;
         } catch (RuntimeException unavailable) {
@@ -1787,6 +1874,8 @@ public final class DevourVpnService extends VpnService {
         rateLimitLogged = false;
         nextReserveAttemptAt = 0L;
         recoveringMux = false;
+        recoveringUnderlay = false;
+        cancelUnderlayRetryLocked();
         // Both engines have relinquished their ports before the sole TUN owner.
         if (tunnelMux != null) { tunnelMux.close(); tunnelMux = null; }
         countersAvailable = false;

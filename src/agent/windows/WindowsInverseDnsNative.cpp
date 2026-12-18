@@ -30,6 +30,12 @@ constexpr wchar_t GroupNrpt[] = L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNS
 constexpr wchar_t OwnerValue[] = L"DevourInverseDnsOwner";
 constexpr wchar_t Owner[] = L"DevourInverseDnsV1";
 constexpr std::string_view RootNamespace = ".";
+constexpr std::uint64_t RoutingProbeDenied = std::uint64_t{1U} << 33U;
+std::uint64_t routingProbeKey(const std::uint16_t port, std::span<const std::uint8_t> query, const bool tcp)
+{
+    return (std::uint64_t{tcp} << 32U) | (std::uint64_t{port} << 16U) |
+        (std::uint64_t{query[0]} << 8U) | query[1];
+}
 using StartStage = WindowsInverseDnsStartStage;
 WindowsInverseDnsReloadFence nrptReload;
 struct Key { HKEY value{nullptr}; ~Key() { if (value) RegCloseKey(value); } };
@@ -431,6 +437,7 @@ struct WindowsInverseDnsService::State {
     std::thread worker;
     std::atomic<bool> workerAlive{false};
     std::atomic<std::uint32_t> routingPublicationError{0U};
+    std::atomic<std::uint64_t> routingProbe{0U};
     bool winsock{false};
     bool ipv4Only{false};
     bool routingRules{false};
@@ -458,11 +465,17 @@ struct WindowsInverseDnsService::State {
             {diagnostics::Field::Operation, 121U}, {diagnostics::Field::NativeSubstep, stage},
             {diagnostics::Field::SystemError, error}});
     }
-    std::vector<std::uint8_t> answer(std::span<const std::uint8_t> query, bool tcpClient)
+    std::vector<std::uint8_t> answer(std::span<const std::uint8_t> query, bool tcpClient, std::uint16_t peerPort)
     {
         const std::scoped_lock lock(mutex);
         auto response = controller.answer(query, Clock::now(), tcpClient);
         const auto& diagnostic = controller.lastDiagnostic();
+        if (routingRules && diagnostic.reason == WindowsInverseDnsReason::PolicyDenied) {
+            // Associate the in-process diagnostic with the loopback client
+            // socket and transaction before sending its ordinary DNS reply.
+            auto key = routingProbeKey(peerPort, query, tcpClient);
+            (void)routingProbe.compare_exchange_strong(key, key | RoutingProbeDenied);
+        }
         if (routingRules && diagnostic.reason == WindowsInverseDnsReason::PublicationFailure) {
             // A lost route/guard publication is a resolver health fault. A
             // transient SERVFAIL would outlive the switch back to profile DNS.
@@ -487,7 +500,7 @@ struct WindowsInverseDnsService::State {
                     reinterpret_cast<sockaddr*>(&peer), &size);
                 if (count > 0 && ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK) {
                     query.resize(static_cast<std::size_t>(count));
-                    auto response = answer(query, false);
+                    auto response = answer(query, false, peer.sin_port);
                     if (response.size() > 512U) response = truncatedReply(query);
                     if (!backend->stop.load() && !response.empty()) (void)sendto(udp.value, reinterpret_cast<const char*>(response.data()), static_cast<int>(response.size()), 0,
                         reinterpret_cast<const sockaddr*>(&peer), size);
@@ -501,7 +514,7 @@ struct WindowsInverseDnsService::State {
                     if (transfer(client.value, length, false, deadline, backend->stop)) {
                         std::vector<std::uint8_t> query((static_cast<unsigned>(length[0]) << 8U) | length[1]);
                         if (query.size() >= 12U && query.size() <= 4096U && transfer(client.value, query, false, deadline, backend->stop)) {
-                            const auto response = answer(query, true);
+                            const auto response = answer(query, true, peer.sin_port);
                             if (!backend->stop.load() && !response.empty()) {
                                 std::vector<std::uint8_t> framed{static_cast<std::uint8_t>(response.size() >> 8U), static_cast<std::uint8_t>(response.size())};
                                 framed.insert(framed.end(), response.begin(), response.end());
@@ -540,8 +553,7 @@ WindowsInverseDnsStartResult WindowsInverseDnsService::startRoutingRules()
     catch (const std::bad_alloc&) { return {StartStage::Configure, ERROR_NOT_ENOUGH_MEMORY}; }
     catch (...) { return {StartStage::Configure, ERROR_UNHANDLED_EXCEPTION}; }
 }
-WindowsInverseDnsProbeResult WindowsInverseDnsService::probeRoutingRules(const std::string_view name,
-    const bool expectLocalBlock) const
+WindowsInverseDnsProbeResult WindowsInverseDnsService::probeRoutingRules(const std::string_view name) const
 {
     const auto& stop = state_->backend->stop;
     if (stop.load()) return {1U, ERROR_NOT_READY, 0U};
@@ -566,6 +578,11 @@ WindowsInverseDnsProbeResult WindowsInverseDnsService::probeRoutingRules(const s
             if (error) return {3U, static_cast<std::uint32_t>(error), protocol};
         }
         const auto query = windowsInverseDnsHealthQuery(nextId.fetch_add(1U), name);
+        sockaddr_in local{};
+        int localSize = sizeof(local);
+        if (getsockname(socket.value, reinterpret_cast<sockaddr*>(&local), &localSize)) return failure(3U);
+        const auto key = routingProbeKey(local.sin_port, query, tcp);
+        state_->routingProbe.store(key);
         std::vector<std::uint8_t> response(512U);
         if (tcp) {
             std::vector<std::uint8_t> request{0U, static_cast<std::uint8_t>(query.size())};
@@ -582,7 +599,9 @@ WindowsInverseDnsProbeResult WindowsInverseDnsService::probeRoutingRules(const s
             if (count == SOCKET_ERROR) return failure(5U);
             response.resize(static_cast<std::size_t>(count));
         }
-        if (!windowsInverseDnsHealthAnswer(query, response, expectLocalBlock)) return {6U, ERROR_INVALID_DATA, protocol};
+        const auto reason = state_->routingProbe.load() == (key | RoutingProbeDenied) ?
+            WindowsInverseDnsReason::PolicyDenied : WindowsInverseDnsReason::Answered;
+        if (!windowsInverseDnsHealthAnswer(query, response, reason)) return {6U, ERROR_INVALID_DATA, protocol};
     }
     return {};
 }

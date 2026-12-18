@@ -65,8 +65,8 @@ expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_VERSION "1.26.6")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_GO_EXECUTABLE_SHA256 "5abae0d3856b884d6db69855d3ec10d0016ea7b848e5945dfba735107db06103")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_BYTES "5309952")
 expect_pin(DEVOUR_AMNEZIAWG_WINDOWS_X64_TUNNEL_SHA256 "c294acd37b1266cc38f241b02d88f9eb89cf359fbbc93797aafc95e1d2b33185")
-set(awg_release_mod_sha "81f9a155663d1bdbe5f9fc544ddf6ab3a32bcea49b5e555198a58da9510fa909")
-set(awg_release_sum_sha "31dba04af549b2b3984ae3cf145e4825bfb1346f944112bb15bad458f8e5e6b0")
+set(awg_release_mod_sha "d49a0828deab60114788ed133579ed0af5d56f2bd89aec59baca033fabd88a05")
+set(awg_release_sum_sha "d4b28ca280bcb22245e60c08996f89509643c28d72ff62998bd76f6345b048d9")
 expect_material("packaging/amneziawg-windows-v3-security/security.mod"
     327 awg_release_mod_sha)
 expect_material("packaging/amneziawg-windows-v3-security/security.sum"
@@ -116,8 +116,8 @@ message(STATUS "PASS Windows Hysteria overlay isolated from Linux")
 
 expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_BYTES "36254720")
 expect_pin(DEVOUR_XRAY_WINDOWS_X64_EXECUTABLE_SHA256 "008037dbec99cac9423f59a40eba14e69db1b3b9807de97d24703e865eda4a35")
-set(xray_release_mod_sha "b091968ac9d4524dbc2277badd7f4980f6903cf5ce315adeca914b2417c9ac3d")
-set(xray_release_sum_sha "d979f5c2aaa2cade5db24305a02e23d2ee3242887a7dec541003942e57762d95")
+set(xray_release_mod_sha "89aba11359b0f82abb0683f8c0b30cf236faac7c7cbaff76fb588b12e6d92da7")
+set(xray_release_sum_sha "13861e1a5eacdd72e01572e36d167150575342d68b1d564039e6a6b2ff0d1cb6")
 expect_material("packaging/xray-v26.3.27-security/windows/go.mod"
     2073 xray_release_mod_sha)
 expect_material("packaging/xray-v26.3.27-security/windows/go.sum"
@@ -151,10 +151,10 @@ message(STATUS "PASS Windows Xray overlay isolated from Linux")
 
 file(READ "${DEVOUR_SOURCE_DIR}/packaging/amneziawg-windows-v3-security/security.mod" awg_modules)
 file(READ "${DEVOUR_SOURCE_DIR}/packaging/xray-v26.3.27-security/windows/go.mod" xray_modules)
-file(READ "${DEVOUR_SOURCE_DIR}/transport/client-api-udp/go.mod" udp_modules)
+file(READ "${DEVOUR_SOURCE_DIR}/packaging/client-api-udp-windows-security/go.mod" udp_modules)
 foreach(modules awg_modules xray_modules udp_modules)
     require_text("${${modules}}" "Windows dependency graph ${modules}"
-        "golang.org/x/crypto v0.58.0")
+        "golang.org/x/crypto v0.60.0" "golang.org/x/net v0.64.0")
 endforeach()
 require_text("${xray_modules}" "Windows Xray dependency graph" "google.golang.org/grpc v1.83.2")
 message(STATUS "PASS Windows-only security dependency floors")
@@ -213,8 +213,8 @@ expect_source_tree("${DEVOUR_XRAY_WINDOWS_SOURCE_DIRECTORY}"
     DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_DIGEST DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_FILES)
 # Hysteria's Windows tree is assembled independently. The build hashes its
 # staged inputs with name-only markers for the excluded upstream fixtures.
-set(hysteria_windows_overlay_sha "58209d82e17f9c1f3613763ac7d7aa445882971e0762284b89145d8c2e2bb861")
-set(hysteria_windows_overlay "packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json")
+set(hysteria_windows_overlay_sha "71307931748f2316060e29e18be8d539978cb1e4f367df8c5530a75735013e6e")
+set(hysteria_windows_overlay "packaging/hysteria-v2.12.1-security/windows-go-1.26.12-dependencies.json")
 expect_material("${hysteria_windows_overlay}"
     6353 hysteria_windows_overlay_sha)
 expect_material("${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}"
@@ -226,8 +226,8 @@ string(JSON xray_stage_files GET "${xray_staging}" stageTree 0)
 string(JSON xray_stage_sha GET "${xray_staging}" stageTree 1)
 if(NOT xray_base_files EQUAL DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_FILES OR
    NOT xray_base_sha STREQUAL DEVOUR_XRAY_WINDOWS_CHECKOUT_TREE_DIGEST OR
-   NOT xray_stage_files EQUAL 3910 OR
-   NOT xray_stage_sha STREQUAL "8eb65ae3745005b6661a6b7effa7f35fbc73bc2ec19273f6eee4c2cdeb352030")
+   NOT xray_stage_files EQUAL 3914 OR
+   NOT xray_stage_sha STREQUAL "b863a3d1e388198edd46a122bbd8941cd1ac91b9f365102a9bdbc1c8f389ac14")
     message(FATAL_ERROR "RXRY0005 staging record must bind the reviewed base and prepared trees")
 endif()
 require_text("${source_preparer}" "Windows source preparer"
@@ -236,17 +236,17 @@ require_text("${source_preparer}" "Windows source preparer"
 require_text("${source_builder}" "Windows source builder"
     RAWG0007 RHY20005 RXRY0005
     third_party/amneziawg-windows third_party/hysteria third_party/xray-core
-    "SourceTreeDigest = '858b511680e864778acff2c7df482e35dceb5897a52fbf2f2f670e0ce28cfa29'"
-    "SourceTreeDigest = 'c313c8324a45c0f8fad127a36d656f9b6d1426015e3f27e168e82b8440857918'"
-    "SourceTreeFiles = 1020" "SourceTreeFiles = 3404"
+    "SourceTreeDigest = '60bfd2329528106009faf721959673eb7764137400e7ea133e66c5eb4a879ab8'"
+    "SourceTreeDigest = 'd9365d585425fd726a77dd6f78158991c97dda1e9448f4d4273dc477bed48dff'"
+    "SourceTreeFiles = 1024" "SourceTreeFiles = 3405"
     "OverlayRecordSha256 = '${hysteria_windows_overlay_sha}'"
     "StagingRecord = '${DEVOUR_XRAY_WINDOWS_STAGING_RECORD}'"
     "StagingRecordSha256 = '${DEVOUR_XRAY_WINDOWS_STAGING_RECORD_SHA256}'"
     "SourceTreeFiles = $staging.stageTree[0]" "SourceTreeDigest = $staging.stageTree[1]"
-    "Sha256 = '629c074c723f5748c499d74960c7510f961310ebbcda13ad8f29ca160994ca2a'"
-    "Sha256 = '9a3aab3079610e92b58c64ac9a1ab14aad6361ece630bdc423662a22fd4faccb'"
-    "Sha256 = '439d110a307f478de46ccbcab320324c0d23ba3178eab22084eff34c745baf2b'"
-    "Bytes = 5311488" "Bytes = 23343616" "Bytes = 36493824"
+    "Sha256 = 'db82ea21d952a65c8e2355e9291037a59ca2a0207d939f61d234fecf5c2308c5'"
+    "Sha256 = '40208d5e48ccdae891f8c36703f4503696a91907f25601d8ce3e4e3506273495'"
+    "Sha256 = '0523e3ea3b074d1a1fc6ee1707d7643251fd1506b1fc5bc2f7f497c327a2d8fc'"
+    "Bytes = 5312512" "Bytes = 23368192" "Bytes = 36527104"
     "${DEVOUR_WINDOWS_ENGINE_RELEASE_GO_EXECUTABLE_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_X64_WINTUN_SHA256}"
     "${DEVOUR_AMNEZIAWG_WINDOWS_WINTUN_LICENSE_SHA256}"

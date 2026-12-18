@@ -1094,6 +1094,89 @@ void liveApplicationListUsesOwnedSnapshotAndKeepsTheConnection()
     expect(apps->clear() == "disconnect" && calls == 5, "transitional session accepted a live edit");
 }
 
+void lostLiveApplicationReceiptReconcilesTheDraftAndService()
+{
+    using namespace devour::agent;
+    QTemporaryDir directory;
+    LogicalDns dns;
+    const auto file = fixtureSettings(directory, {}, false);
+    const auto shared = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController controller(shared, dns.options(file));
+    auto* apps = qobject_cast<ApplicationSplitDraft*>(controller.applicationDraft());
+    SplitTunnelPolicy service;
+    std::vector<SplitTunnelPolicy> liveRequests;
+    controller.setApplicationProtocol("trojan");
+    controller.setPolicyAdmission([&](const SplitTunnelPolicy& policy) {
+        service = policy;
+        return QString{};
+    });
+    expect(apps->addExecutable("C:\\Apps\\first.exe").isEmpty() &&
+        controller.requestApplicationsEnabled(true).isEmpty(), "could not prepare active exclusion list");
+
+    int lostReceipts = 1;
+    bool changeConnection = false;
+    int restarts = 0;
+    QObject::connect(&controller, &SplitTunnelController::policyUpdated, [&] { ++restarts; });
+    controller.setLiveApplicationPolicyAdmission([&](const SplitTunnelPolicy& policy) {
+        liveRequests.push_back(policy);
+        service = policy;
+        if (changeConnection) controller.setApplicationConnectionState(true, false);
+        if (lostReceipts > 0) {
+            --lostReceipts;
+            return QStringLiteral("pending");
+        }
+        return QString{};
+    });
+    const auto setConnected = [&] {
+        controller.setApplicationConnectionState(true, true);
+        controller.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+            .liveApplicationPolicyAvailable = true});
+    };
+    setConnected();
+    expect(apps->addExecutable("C:\\Apps\\browser.exe").isEmpty() &&
+        liveRequests.size() == 2U && liveRequests[0] == liveRequests[1] &&
+        shared->policy() == service && service.executables.size() == 2U &&
+        ApplicationSplitDraft(file).entries() == apps->entries() &&
+        !controller.liveApplicationPolicyRecoveryPending() && shared->validationError().empty() && restarts == 0,
+        "lost receipt did not replay the exact committed edit and persist the acknowledged list");
+
+    const auto saved = shared->policy();
+    const auto savedEntries = apps->entries();
+    lostReceipts = 3;
+    expect(apps->removeEntry(0) == "pending" && service != saved && liveRequests.size() == 4U &&
+        controller.liveApplicationPolicyRecoveryPending() && shared->validationError().empty() && shared->policy() == saved &&
+        !controller.liveApplicationPolicyAvailable() && apps->entries() == savedEntries &&
+        controller.mutationPending() && apps->clear() == "busy" &&
+        controller.publishRoutingRules(std::nullopt, true, nullptr) == "busy",
+        "repeated receipt loss failed to protect the saved draft and gate competing edits");
+    controller.refresh();
+    expect(service == saved && controller.liveApplicationPolicyRecoveryPending() && liveRequests.size() == 5U,
+        "unconfirmed restoration was reported as settled");
+    controller.refresh();
+    expect(liveRequests.size() == 6U && liveRequests.back() == saved &&
+        !controller.liveApplicationPolicyRecoveryPending() && shared->validationError().empty() &&
+        shared->policy() == service && ApplicationSplitDraft(file).entries() == savedEntries && restarts == 0,
+        "acknowledged restoration did not settle the saved exclusion list");
+
+    changeConnection = true;
+    lostReceipts = 1;
+    expect(apps->removeEntry(0) == "pending" && service != saved && liveRequests.size() == 7U,
+        "unknown edit was replayed after its original connection changed");
+    controller.refresh();
+    expect(controller.liveApplicationPolicyRecoveryPending() && service != saved,
+        "a transitional connection was treated as safe for policy restoration");
+    controller.setApplicationConnectionState(false, false);
+    QEventLoop loop;
+    QObject::connect(&controller, &SplitTunnelController::changed, &loop, [&] {
+        if (!controller.liveApplicationPolicyRecoveryPending()) loop.quit();
+    });
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    loop.exec();
+    expect(!controller.liveApplicationPolicyRecoveryPending() && shared->validationError().empty() &&
+        service == saved && shared->policy() == saved && liveRequests.size() == 7U && restarts == 0,
+        "disconnected recovery timer did not re-admit the saved policy before clearing uncertainty");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1107,6 +1190,7 @@ int main(int argc, char** argv)
         {"application admission and pending activation recover safely", rejectedApplicationEditsAndPendingEnableRecoverSafely},
         {"nested admission serializes inverse application and controller mutations", nestedAdmissionSerializesAllPolicyMutations},
         {"live application list preserves routing rules and connection", liveApplicationListUsesOwnedSnapshotAndKeepsTheConnection},
+        {"lost live application receipt reconciles the draft and service", lostLiveApplicationReceiptReconcilesTheDraftAndService},
         {"inverse publishes dual-stack canonical selectors without system DNS", inversePublishesDualStackAndDomainsWithoutSystemDns},
 #endif
         {"inverse and exclusion modes reject conflicts", inverseAndExclusionsRejectConflictsWithoutChangingEitherPolicy},

@@ -1568,7 +1568,7 @@ WindowsLanUnderlayCreateResult WindowsWireGuardIpHelperApi::addBypassRoute(const
 {
     const std::scoped_lock lock(bypassMutex_);
     if (!validBypassRoute(route) || !bypassJournal_ || !bypassRecoveryReady_) return WindowsLanUnderlayCreateResult::Failure;
-    const auto before = bypassJournal_->load();
+    auto before = bypassJournal_->load();
     if (!before || before->size() >= MaximumWindowsLegacyBypassRoutes) return WindowsLanUnderlayCreateResult::Failure;
     MIB_IF_ROW2 identity{}; identity.InterfaceLuid.Value = route.interfaceLuid;
     if (nativeApi_->getIfEntry(&identity) != NO_ERROR || identity.InterfaceLuid.Value != route.interfaceLuid)
@@ -1577,36 +1577,79 @@ WindowsLanUnderlayCreateResult WindowsWireGuardIpHelperApi::addBypassRoute(const
     // Other underlays still need the explicit next hop selected above.
     if (std::ranges::all_of(route.nextHop.bytes, [](const auto byte) { return byte == 0U; }) &&
         identity.Type != IF_TYPE_PPP) return WindowsLanUnderlayCreateResult::Failure;
-    WindowsBypassRouteReceipt receipt{.route = route};
-    std::memcpy(receipt.interfaceGuid.data(), &identity.InterfaceGuid, receipt.interfaceGuid.size());
-    if (std::ranges::all_of(receipt.interfaceGuid, [](auto value) { return value == 0U; }))
+    WindowsRouteInterfaceGuid guid{};
+    std::memcpy(guid.data(), &identity.InterfaceGuid, guid.size());
+    if (std::ranges::all_of(guid, [](auto value) { return value == 0U; }))
         return WindowsLanUnderlayCreateResult::Failure;
-    // Allocate all receipt storage before the native write.
-    auto after = *before;
-    after.push_back(receipt);
-    auto row = bypassRow(route);
-    row.Immortal = FALSE;
-    row.ValidLifetime = BypassUnpublishedLifetimeSeconds;
-    row.PreferredLifetime = BypassUnpublishedLifetimeSeconds;
-    const auto result = nativeApi_->createRoute(&row);
-    if (result != NO_ERROR) return result == ERROR_OBJECT_ALREADY_EXISTS || result == ERROR_ALREADY_EXISTS
-        ? WindowsLanUnderlayCreateResult::AlreadyExists : WindowsLanUnderlayCreateResult::Failure;
-    if (bypassJournal_->replace(*before, after)) {
-        // Only a durable positive creation receipt permits a lasting route.
-        row.Immortal = TRUE;
-        row.ValidLifetime = 0xffffffffU;
-        row.PreferredLifetime = 0xffffffffU;
-        if (nativeApi_->setRoute(&row) == NO_ERROR) return WindowsLanUnderlayCreateResult::Created;
-        if (removeOwnedBypassRoute(receipt)) (void)bypassJournal_->replace(after, *before);
-        return WindowsLanUnderlayCreateResult::Failure;
+    if (std::ranges::any_of(*before, [&](const auto& receipt) { return receipt.route == route; }))
+        return WindowsLanUnderlayCreateResult::AlreadyExists;
+    return createReceiptedBypassRoutes(std::span{&route, 1U}, guid, *before, false);
+}
+
+WindowsLanUnderlayCreateResult WindowsWireGuardIpHelperApi::createReceiptedBypassRoutes(
+    const std::span<const WindowsBypassRoute> routes, const WindowsRouteInterfaceGuid& guid,
+    std::vector<WindowsBypassRouteReceipt>& before, const bool requireActiveInterface)
+{
+    using Result = WindowsLanUnderlayCreateResult;
+    auto pending = before;
+    pending.reserve(before.size() + routes.size());
+    for (const auto& route : routes) {
+        auto row = bypassRow(route);
+        const auto read = nativeApi_->getRoute(&row);
+        if (read == NO_ERROR) return Result::AlreadyExists;
+        if (!missingObject(read)) return Result::Failure;
+        pending.push_back({route, guid});
     }
-    // Optional bypass cannot publish permits without a durable Created receipt.
-    // Undo only this successful creation; never adopt an AlreadyExists row.
-    const bool removed = removeOwnedBypassRoute(receipt);
-    diagnostics::record(diagnostics::Event::RuntimeFailure, {
-        {diagnostics::Field::Operation, 119U}, {diagnostics::Field::Error, removed ? 3U : 4U},
-    });
-    return WindowsLanUnderlayCreateResult::Failure;
+    before.reserve(pending.size());
+    // Reserve ownership before any native mutation. Startup already retires
+    // an intent whose exact row is absent, including a crash before Create.
+    if (!bypassJournal_->replace(before, pending)) return Result::Failure;
+    const auto interfaceMatches = [&] {
+        MIB_IF_ROW2 identity{};
+        identity.InterfaceLuid.Value = routes.front().interfaceLuid;
+        return nativeApi_->getIfEntry(&identity) == NO_ERROR &&
+            identity.InterfaceLuid.Value == routes.front().interfaceLuid &&
+            (!requireActiveInterface || identity.OperStatus == IfOperStatusUp) &&
+            std::memcmp(&identity.InterfaceGuid, guid.data(), guid.size()) == 0;
+    };
+    if (!interfaceMatches()) {
+        (void)bypassJournal_->replace(pending, before);
+        return Result::Failure;
+    }
+    const auto first = before.size();
+    std::size_t created = 0U;
+    ULONG result = NO_ERROR;
+    for (const auto& route : routes) {
+        auto row = bypassRow(route);
+        row.Immortal = FALSE;
+        row.ValidLifetime = row.PreferredLifetime = BypassUnpublishedLifetimeSeconds;
+        result = nativeApi_->createRoute(&row);
+        if (result != NO_ERROR) break;
+        ++created;
+    }
+    if (result == NO_ERROR && interfaceMatches()) {
+        const bool finalized = std::ranges::all_of(routes, [&](const auto& route) {
+            auto row = bypassRow(route);
+            if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) ||
+                !row.ValidLifetime || !receiptedRouteLifetime(row)) return false;
+            row.Immortal = TRUE;
+            row.ValidLifetime = row.PreferredLifetime = 0xffffffffU;
+            return nativeApi_->setRoute(&row) == NO_ERROR;
+        });
+        if (finalized) {
+            before.swap(pending);
+            return Result::Created;
+        }
+    }
+    // A concurrent AlreadyExists result does not confer ownership. Roll back
+    // only successful creates and keep their receipts if deletion fails.
+    for (std::size_t i = 0; i < created; ++i) {
+        const auto& receipt = pending[first + i];
+        if (!removeOwnedBypassRoute(receipt)) before.push_back(receipt);
+    }
+    (void)bypassJournal_->replace(pending, before);
+    return result == ERROR_OBJECT_ALREADY_EXISTS || result == ERROR_ALREADY_EXISTS
+        ? Result::AlreadyExists : Result::Failure;
 }
 
 bool WindowsWireGuardIpHelperApi::observeBypassRoute(const WindowsBypassRoute& route)
@@ -1665,52 +1708,19 @@ bool WindowsWireGuardIpHelperApi::addRoutingRulesBypassRoutes(const std::vector<
                 route.nextHop != selected.nextHop || !unique.insert(route).second) return false;
         }
 
-        // Allocate both receipt buffers before the first native mutation. A
-        // failed CAS may leave a published receipt, so cleanup checks both
-        // the just-created rows and the journal rather than assuming either.
-        const auto capacity = current->size() + routes.size();
-        current->reserve(capacity);
-        std::vector<WindowsBypassRouteReceipt> next;
-        next.reserve(capacity);
-        std::size_t created = 0U, persisted = 0U;
+        std::size_t created = 0U;
         try {
-            const auto publish = [&] {
-                while (created < routes.size()) {
-                    next.assign(current->begin(), current->end());
-                    const auto end = std::min(created + RoutingRulesBypassChunkSize, routes.size());
-                    while (created < end) {
-                        const auto& route = routes[created];
-                        auto row = bypassRow(route);
-                        row.Immortal = FALSE;
-                        row.ValidLifetime = row.PreferredLifetime = BypassUnpublishedLifetimeSeconds;
-                        if (nativeApi_->createRoute(&row) != NO_ERROR) return false;
-                        next.push_back({route, guid});
-                        ++created;
-                    }
-                    if (!bypassJournal_->replace(*current, next)) return false;
-                    const auto start = persisted;
-                    persisted = created;
-                    current->swap(next);
-                    const auto live = activeBypassInterface(*nativeApi_, selected.interfaceLuid);
-                    if (!live || std::memcmp(&live->InterfaceGuid, guid.data(), guid.size()) != 0) return false;
-                    for (std::size_t i = start; i < persisted; ++i) {
-                        const auto& route = routes[i];
-                        auto row = bypassRow(route);
-                        if (nativeApi_->getRoute(&row) != NO_ERROR || !bypassRowMatches(row, route) ||
-                            !row.ValidLifetime || !receiptedRouteLifetime(row)) return false;
-                        row.Immortal = TRUE;
-                        row.ValidLifetime = row.PreferredLifetime = 0xffffffffU;
-                        if (nativeApi_->setRoute(&row) != NO_ERROR) return false;
-                    }
-                }
-                return true;
-            };
-            if (publish()) return true;
+            while (created < routes.size()) {
+                const auto count = std::min(RoutingRulesBypassChunkSize, routes.size() - created);
+                if (createReceiptedBypassRoutes(std::span{routes}.subspan(created, count), guid, *current, true) !=
+                    WindowsLanUnderlayCreateResult::Created) break;
+                created += count;
+            }
+            if (created == routes.size()) return true;
         } catch (...) {
-            // The backend may throw after a journal write. Only Created rows
-            // are candidates for rollback, and any debt remains in the journal.
+            // A journal error can retain intents, with any surviving rows
+            // still covered by the durable write-ahead receipts.
         }
-        for (std::size_t i = persisted; i < created; ++i) (void)removeOwnedBypassRoute({routes[i], guid});
         if (created != 0U) (void)retireBypassRoutesLocked(std::span{routes}.first(created));
         return false;
     } catch (...) { return false; }
@@ -1813,13 +1823,17 @@ bool WindowsWireGuardIpHelperApi::removeOwnedBypassRoute(const WindowsBypassRout
     if (identityResult != NO_ERROR || identity.InterfaceLuid.Value != route.interfaceLuid) return false;
     // LUIDs can be recycled after boot. A different GUID retires the receipt,
     // without touching any route on that replacement/foreign interface.
-    if (std::memcmp(&identity.InterfaceGuid, receipt.interfaceGuid.data(), receipt.interfaceGuid.size()) != 0) return true;
+    const bool sameInterface = std::memcmp(&identity.InterfaceGuid, receipt.interfaceGuid.data(), receipt.interfaceGuid.size()) == 0;
     auto row = bypassRow(route);
     const auto read = nativeApi_->getRoute(&row);
     if (read == ERROR_NOT_FOUND || read == ERROR_FILE_NOT_FOUND) return true;
-    // Only the exact row we created: same interface, prefix, gateway and marker.
-    if (read != NO_ERROR || !bypassRowMatches(row, route) ||
-        !receiptedRouteLifetime(row)) return false;
+    // A provisional row under a changed identity might be an interrupted
+    // Create. Wait for its bounded lifetime without deleting a foreign row.
+    if (!sameInterface) return read == NO_ERROR && (!bypassRowMatches(row, route) || permanentRoute(row) ||
+        !row.ValidLifetime || !receiptedRouteLifetime(row));
+    // A mismatch may be a finalized route changed in place. Keep its receipt
+    // pending and require an ownership match before deleting a row.
+    if (read != NO_ERROR || !bypassRowMatches(row, route) || !receiptedRouteLifetime(row)) return false;
     return deletionSucceeded(deleteRouteWithDiagnostics(*nativeApi_, row, 2U));
 }
 
@@ -1827,11 +1841,16 @@ bool WindowsWireGuardIpHelperApi::recoverJournaledBypassRoutes() noexcept
 {
     try {
         const std::scoped_lock lock(bypassMutex_);
-        bypassRecoveryReady_ = false;
-        if (!bypassJournal_) return true;
-        bypassRecoveryReady_ = retireBypassRoutesLocked({}, true);
-        return bypassRecoveryReady_;
+        if (startupBypassRouteRecoveryComplete()) return true;
+        if (!retireBypassRoutesLocked({}, true)) return false;
+        bypassRecoveryReady_.store(true, std::memory_order_release);
+        return true;
     } catch (...) { return false; }
+}
+
+bool WindowsWireGuardIpHelperApi::startupBypassRouteRecoveryComplete() const noexcept
+{
+    return !bypassJournal_ || bypassRecoveryReady_.load(std::memory_order_acquire);
 }
 
 bool WindowsWireGuardIpHelperApi::setBypassPermits(const std::uint64_t interfaceLuid,

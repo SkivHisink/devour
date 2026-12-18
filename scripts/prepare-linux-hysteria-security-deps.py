@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage the pinned security dependencies over the Linux Hysteria routing source."""
 
+import json
 import os
 from pathlib import Path
 import runpy
@@ -8,11 +9,14 @@ import shutil
 import tempfile
 
 
-def stage_dependencies(base, target, module_archives, go):
+def stage_dependencies(base, target, module_archives, go, record):
     """Create a fresh vendored Linux source tree using verified local archives."""
     helpers = runpy.run_path(str(Path(__file__).with_name("prepare-windows-engine-security-deps.py")))
-    modules = helpers["MODULES"]
+    reviewed = json.loads(record.read_text(encoding="utf-8"))
+    modules = reviewed["modules"]
     sha256_file = helpers["sha256_file"]
+    if modules != helpers["MODULES"] or sha256_file(go) != reviewed["goExeSha256"]:
+        raise RuntimeError("Linux Hysteria dependency record differs from the module or toolchain inputs")
     pion_module = helpers["PION"]
     archives = {}
     for module, entry in modules.items():

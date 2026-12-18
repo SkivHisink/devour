@@ -5,12 +5,14 @@ import android.app.PendingIntent;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.VpnService;
 import android.os.PowerManager;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -26,7 +28,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** Synthetic host contracts: no Android process, network, native engine or VPN is started. */
 public final class DevourProfileRenewalContractTests {
@@ -71,6 +75,8 @@ public final class DevourProfileRenewalContractTests {
         rejectedRenewalEnvelopesAreWiped();
         renewalContextRejectsDifferentServiceEpochWithoutConsumingTheAttempt();
         sameWireGuardTwoIssuancesAccepted();
+        renewalWhileAwaitingUnderlayPreservesPreparedBinding();
+        renewalPreparedBeforeUnderlaySwitchUsesSuccessor();
         changedPreparedNetworkDoesNotRebindTheRunningTunnel();
         renewalNetworkHintUsesActualUnderlayOnlyDuringActiveRequest();
         renewalNetworkHintNeverCreatesAnOwnerConnection();
@@ -88,7 +94,7 @@ public final class DevourProfileRenewalContractTests {
         revokedExactAlarmPermissionKeepsOldLease();
         renewalReasonIsPersistedWithoutChangingStatus();
         renewingActiveCandidateDoesNotAuthorizeOldReserve();
-        System.out.println("50/50 Java Android profile renewal contract tests passed");
+        System.out.println("52/52 Java Android profile renewal contract tests passed");
     }
 
     private static void firstAttemptUsesSignedRefreshAfter() {
@@ -147,7 +153,7 @@ public final class DevourProfileRenewalContractTests {
                 "hard expiry authorized a soft renewal attempt");
     }
 
-    private static final class Bridge implements DevourNativePacketEngine.NativeBridge {
+    private static class Bridge implements DevourNativePacketEngine.NativeBridge {
         boolean closed;
         @Override public int openEmptyDevice(int fd, int port) { throw new AssertionError("native start attempted"); }
         @Override public int socketV4(int handle) { return 21; }
@@ -161,7 +167,7 @@ public final class DevourProfileRenewalContractTests {
 
     private static final class Fixture implements AutoCloseable {
         final long clockOffset = SystemClock.contractOffsetMilliseconds;
-        final DevourVpnService service = new DevourVpnService();
+        final DevourVpnService service;
         final Bridge bridge = new Bridge();
         final DevourNativePacketEngine engine = new DevourNativePacketEngine(bridge, (network, fd) -> true);
         final DevourMobileProtocolHandoff.Validity originalValidity;
@@ -175,8 +181,12 @@ public final class DevourProfileRenewalContractTests {
         Fixture(boolean interactive) throws Exception { this(interactive, false); }
         Fixture(boolean interactive, boolean exactOwner) throws Exception { this(interactive, exactOwner, false); }
         Fixture(boolean interactive, boolean exactOwner, boolean wireGuard) throws Exception {
+            this(interactive, exactOwner, wireGuard, null);
+        }
+        Fixture(boolean interactive, boolean exactOwner, boolean wireGuard, Bridge recoveryBridge) throws Exception {
             this.exactOwner = exactOwner;
             this.wireGuard = wireGuard;
+            service = recoveryBridge == null ? new DevourVpnService() : new DevourVpnService(engine -> recoveryBridge);
             AlarmManager.permitted = true;
             AlarmManager.onSet = null;
             AlarmManager.failRenewal = false;
@@ -700,6 +710,75 @@ public final class DevourProfileRenewalContractTests {
         }
     }
 
+    private static void renewalPreparedBeforeUnderlaySwitchUsesSuccessor() throws Exception {
+        exercisePreparedRenewalAcrossUnderlayChange(false);
+    }
+
+    private static void renewalWhileAwaitingUnderlayPreservesPreparedBinding() throws Exception {
+        exercisePreparedRenewalAcrossUnderlayChange(true);
+    }
+
+    private static void exercisePreparedRenewalAcrossUnderlayChange(boolean loseSuccessor) throws Exception {
+        CountDownLatch probeEntered = new CountDownLatch(1);
+        Bridge recovery = new Bridge() {
+            @Override public int openOnMux(int muxId, int port) { return muxId == 9 ? 12 : -1; }
+            @Override public boolean setKeepalive(int handle, int seconds) { return true; }
+            @Override public int probe(int handle, byte[] address) { probeEntered.countDown(); return 0; }
+        };
+        try (Fixture f = new Fixture(false, false, true, recovery)) {
+            DevourTunnelMuxNativeBridge mux = DevourTunnelMuxNativeBridge.openOwnedTunnel(new ParcelFileDescriptor(502),
+                    new DevourTunnelMuxNativeBridge.NativeBridge() {
+                        @Override public int open(int fd) { return 9; }
+                        @Override public void close(int id) { }
+                    });
+            expect(mux != null, "could not create the held TUN fixture");
+            set(f.service, "tunnelMux", mux);
+            DevourVpnPreparedStartRegistry.PreparedStart start = f.originalPlan.decodeCandidate(0);
+            expect(start != null, "could not decode the original candidate");
+            try (DevourPreparedPacketSession session = start.session) {
+                mux.adoptTunMetadata(new DevourNativePacketEngine.TunMetadata(session.handoffForNativeEngine()));
+            }
+            Network original = f.originalPlan.networks[0];
+            List<String> successorBinds = new ArrayList<>();
+            Network successor = new Network(successorBinds);
+            List<String> resumedBinds = new ArrayList<>();
+            Network resumed = new Network(resumedBinds);
+            ConnectivityManager connectivity = f.service.getSystemService(ConnectivityManager.class);
+            synchronized (get(f.service, "lifecycleLock")) {
+                set(f.service, "currentUnderlay", original);
+                connectivity.availableForContract(original);
+                byte[] request = f.begin();
+                DevourVpnPlan renewed = DevourVpnPlan.validateOwned(new byte[][] {f.signed(8L)},
+                        new byte[][] {f.originalPlan.candidateHashes[0].clone()},
+                        new byte[][] {f.originalPlan.entryDigests[0].clone()}, new Network[] {original});
+                expect(renewed != null, "renewal plan failed validation on the original underlay");
+                connectivity.lostForContract(original);
+                connectivity.availableForContract(successor);
+                expect(get(f.service, "currentUnderlay") == successor && !(Boolean) get(f.service, "awaitingUnderlay"),
+                        "fixture did not resume on the successor underlay");
+                // A second loss makes the last current underlay different from the prepared binding.
+                if (loseSuccessor) connectivity.lostForContract(successor);
+                set(f.service, "nextReserveAttemptAt", 0L);
+                expect(f.service.completeProfileRenewal(request, renewed), "could not commit the prepared renewal");
+                expect(get(f.service, "ownedPlan") == renewed, "service did not install the renewed plan");
+                if (loseSuccessor) {
+                    expect((Boolean) get(f.service, "awaitingUnderlay") && renewed.networks[0] == original &&
+                                    get(f.service, "underlayRetry") == null && get(f.service, "reserveThread") == null,
+                            "renewal replaced the prepared binding or restarted recovery while awaiting an underlay");
+                    connectivity.availableForContract(resumed);
+                    expect(renewed.networks[0] == resumed, "later resume did not rebind the renewed plan");
+                } else {
+                    expect(renewed.networks[0] == successor, "renewal kept the lost underlay in the owned plan");
+                    expect(get(f.service, "underlayRetry") != null, "renewal did not schedule an underlay retry");
+                }
+            }
+            expect(probeEntered.await(5, TimeUnit.SECONDS), "renewed recovery did not reach its probe");
+            expect(loseSuccessor ? resumedBinds.equals(List.of("bind", "bind")) && successorBinds.isEmpty()
+                                : successorBinds.equals(List.of("bind", "bind")),
+                    "renewed recovery did not bind both sockets to the resumed underlay");
+        }
+    }
+
     private static void changedPreparedNetworkDoesNotRebindTheRunningTunnel() throws Exception {
         try (Fixture f = new Fixture(false, false, true)) {
             Network runningUnderlay = f.originalPlan.networks[0];
@@ -716,8 +795,8 @@ public final class DevourProfileRenewalContractTests {
             expect(replacement != null && f.service.completeProfileRenewal(request, replacement),
                     "unchanged effective configuration was rejected for a different prepared underlay");
             expectReason(0);
-            expect(get(f.service, "ownedPlan") == replacement && replacement.networks[0] == alternateUnderlay,
-                    "renewal did not retain the independently validated prepared network");
+            expect(get(f.service, "ownedPlan") == replacement && replacement.networks[0] == runningUnderlay,
+                    "renewal did not bind the replacement plan to the running underlay");
             expect(get(f.service, "currentUnderlay") == runningUnderlay
                     && get(f.service, "packetEngine") == f.engine && !f.bridge.closed
                     && f.service.builderState().establishCalls == tunnelEstablishments

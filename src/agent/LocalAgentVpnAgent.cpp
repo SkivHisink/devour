@@ -19,6 +19,23 @@ void LocalAgentVpnAgent::cancelPendingConnect() noexcept
     try { (void)client_.cancelConnect(); } catch (...) { }
 }
 
+void LocalAgentVpnAgent::retireExcludedPendingConnect(const std::unordered_set<std::string>& eligible)
+{
+    if (retiredConnectCleanupPending_ || !pendingConnect_ ||
+        eligible.contains(pendingConnect_->selection.candidateId)) return;
+    recoveryCleanupSelection_ = pendingConnect_->selection;
+    retiredConnectCleanupPending_ = true;
+    stopCleanupPending_ = true;
+}
+
+void LocalAgentVpnAgent::retryRetiredConnectCleanup()
+{
+    if (!retiredConnectCleanupPending_) return;
+    const diagnostics::RequestDeadlineScope cleanupDeadline(
+        diagnostics::SpanClock::now() + std::chrono::seconds{4});
+    disconnect(true);
+}
+
 void LocalAgentVpnAgent::setReconnectAuthority(std::optional<protection::Generation> authority) noexcept
 {
     // A local request snapshot, set while the serial bridge is quiescent.
@@ -448,6 +465,7 @@ bool LocalAgentVpnAgent::adoptExplicitOwnerRelease(const ProtectionSnapshot& sna
     standbyCapabilitiesRetryAt_ = {};
     standbyCapabilitiesRetryAttempt_ = 0U;
     stopCleanupPending_ = false;
+    retiredConnectCleanupPending_ = false;
     protectionEnabled_ = false;
     lastResult_ = {.state = LocalAgentConnectionState::Disconnected};
     return true;
@@ -460,6 +478,8 @@ failover::AgentConnectResult LocalAgentVpnAgent::connect(
         return failover::AgentConnectResult::failure(std::string(error));
     if (connectionSplitPolicy_.routingRulesEnabled && !routingRulesProtocolSupported(candidate.protocol))
         return failover::AgentConnectResult::failure("routing_rules_protocol_unavailable");
+    retryRetiredConnectCleanup();
+    if (retiredConnectCleanupPending_) return failover::AgentConnectResult::failure("stop_cleanup_pending");
     if (stopCleanupPending_) {
         // Standby receipts are a generation barrier. Only explicit all-role
         // Stop/release may retire those debts; starting a new generation must
@@ -501,9 +521,10 @@ failover::AgentConnectResult LocalAgentVpnAgent::connect(
                 return failover::AgentConnectResult::failure(
                     resultErrorCode(lastResult_));
             }
+            const auto sentPolicy = std::move(pendingConnect_->splitPolicy);
             pendingConnect_.reset();
             applyObservedState(lastResult_);
-            return connectResult(lastResult_, expected);
+            return connectResult(lastResult_, expected, sentPolicy);
         }
     }
 
@@ -529,7 +550,7 @@ failover::AgentConnectResult LocalAgentVpnAgent::connect(
             resultErrorCode(lastResult_));
     }
     applyObservedState(lastResult_);
-    return connectResult(lastResult_, expected);
+    return connectResult(lastResult_, expected, operation.splitPolicy);
 }
 
 void LocalAgentVpnAgent::disconnect()
@@ -550,7 +571,8 @@ void LocalAgentVpnAgent::disconnect(const bool requireInactiveSession)
         resolveRecoveryDisconnect();
         return;
     }
-    const bool checkRecoverySelection = requireInactiveSession && recoveryCleanupSelection_ && reconnectAuthority_;
+    const auto requestAuthority = retiredConnectCleanupPending_ ? pendingConnect_->reconnectAuthority : reconnectAuthority_;
+    const bool checkRecoverySelection = requireInactiveSession && recoveryCleanupSelection_ && requestAuthority;
     // The generation must precede the selection and health reads so a
     // concurrent replacement invalidates the resulting cleanup mutation.
     const auto authority = checkRecoverySelection ? client_.protectionStatus() : ProtectionSnapshot{};
@@ -560,13 +582,16 @@ void LocalAgentVpnAgent::disconnect(const bool requireInactiveSession)
     if (lastResult_.error == LocalAgentError::Unavailable) return;
     if (requireInactiveSession) {
         if (lastResult_.state == LocalAgentConnectionState::Connected) {
-            if (checkRecoverySelection) retryStaleRecoveryDisconnect(authority);
-            return;
-        }
-        const bool inactive = lastResult_.state == LocalAgentConnectionState::CleanupRequired ||
-            (lastResult_.state == LocalAgentConnectionState::Disconnected && lastResult_.succeeded());
-        if (!inactive || (recoveryCleanupSelection_ && lastResult_.selection &&
-                !matchesRecoverySelection(*lastResult_.selection))) return;
+            if (checkRecoverySelection) {
+                retryStaleRecoveryDisconnect(authority, *requestAuthority);
+                return;
+            }
+            // Legacy services have no typed generation. Only a matching
+            // retired Connect may be cleaned up on that lane.
+            if (!retiredConnectCleanupPending_ || !lastResult_.succeeded() || !lastResult_.selection) return;
+        } else if (lastResult_.state != LocalAgentConnectionState::CleanupRequired &&
+            (lastResult_.state != LocalAgentConnectionState::Disconnected || !lastResult_.succeeded())) return;
+        if (recoveryCleanupSelection_ && lastResult_.selection && !matchesRecoverySelection(*lastResult_.selection)) return;
         if (pendingDisconnectKey_) {
             if (resolvePendingDisconnect() && lastResult_.succeeded() &&
                 lastResult_.state == LocalAgentConnectionState::Disconnected)
@@ -578,7 +603,7 @@ void LocalAgentVpnAgent::disconnect(const bool requireInactiveSession)
     if (lastResult_.error == LocalAgentError::None &&
         lastResult_.state ==
             LocalAgentConnectionState::Disconnected) {
-        pendingConnect_.reset();
+        if (!retiredConnectCleanupPending_) pendingConnect_.reset();
         active_.reset();
         // A clean status can reflect a receipt written before an error was
         // returned. Explicit Stop must still finish the backend cleanup/WAL.
@@ -598,7 +623,7 @@ void LocalAgentVpnAgent::disconnect(const bool requireInactiveSession)
     if (lastResult_.error == LocalAgentError::None &&
         lastResult_.state ==
             LocalAgentConnectionState::Disconnected) {
-        pendingConnect_.reset();
+        if (!retiredConnectCleanupPending_) pendingConnect_.reset();
         active_.reset();
         if (lastResult_.succeeded()) {
             reconcileStoppedStandby();
@@ -1462,7 +1487,7 @@ bool LocalAgentVpnAgent::resolvePendingConnect()
     }
     // Resolving an ambiguous Connect can install a native session even when
     // the caller is now asking for a different candidate (already_active).
-    (void)connectResult(lastResult_, pendingConnect_->selection);
+    (void)connectResult(lastResult_, pendingConnect_->selection, pendingConnect_->splitPolicy);
     pendingConnect_.reset();
     applyObservedState(lastResult_);
     return true;
@@ -1494,26 +1519,29 @@ bool LocalAgentVpnAgent::matchesRecoverySelection(const LocalAgentSessionSelecti
         observed.manifestVersion <= profile_.manifestVersion;
 }
 
-void LocalAgentVpnAgent::retryStaleRecoveryDisconnect(const ProtectionSnapshot& authority)
+void LocalAgentVpnAgent::retryStaleRecoveryDisconnect(const ProtectionSnapshot& authority,
+    const protection::Generation& requestAuthority)
 {
     using namespace protection;
     if (!lastResult_.succeeded() || !lastResult_.selection || !matchesRecoverySelection(*lastResult_.selection) ||
         !authority.available || !validProtectionSnapshot(authority) ||
         (authority.error != ProtectionError::None && authority.error != ProtectionError::CleanupRequired &&
             authority.error != ProtectionError::RecoveryRequired && authority.error != ProtectionError::SafeModeActive) ||
-        authority.generation.machineSessionId != reconnectAuthority_->machineSessionId ||
-        authority.generation.value < reconnectAuthority_->value ||
+        authority.generation.machineSessionId != requestAuthority.machineSessionId ||
+        authority.generation.value < requestAuthority.value ||
         authority.generation.value == (std::numeric_limits<std::uint64_t>::max)() ||
-        (authority.lastOwnerStop && authority.lastOwnerStop->value > reconnectAuthority_->value)) return;
+        (authority.lastOwnerStop && authority.lastOwnerStop->value > requestAuthority.value)) return;
     // A stale Connected journal after failed cold teardown is not native
     // readiness. Confirm the failure before retrying the exact owned
     // generation. A recovered path or a different selection is untouched.
-    const auto health = client_.counterHealth();
-    const bool ownedFailure = health.succeeded() && health.snapshot->selection == lastResult_.selection &&
-        (health.snapshot->hardFailure || health.adapterErrorCode == "egress_probe_failed");
-    const bool fixedNativeFailure = health.error == LocalAgentError::None && !health.snapshot &&
-        knownNativeFailure(health.adapterErrorCode);
-    if (!ownedFailure && !fixedNativeFailure) return;
+    if (!retiredConnectCleanupPending_) {
+        const auto health = client_.counterHealth();
+        const bool ownedFailure = health.succeeded() && health.snapshot->selection == lastResult_.selection &&
+            (health.snapshot->hardFailure || health.adapterErrorCode == "egress_probe_failed");
+        const bool fixedNativeFailure = health.error == LocalAgentError::None && !health.snapshot &&
+            knownNativeFailure(health.adapterErrorCode);
+        if (!ownedFailure && !fixedNativeFailure) return;
+    }
     pendingRecoveryDisconnect_ = PendingRecoveryDisconnect{
         .mutation = {.expected = authority.generation},
         .idempotencyKey = nextIdempotencyKey("protected-reconnect:"),
@@ -1585,6 +1613,8 @@ void LocalAgentVpnAgent::reconcileStoppedStandby()
     lastStandbyError_.clear();
     recoveryCleanupSelection_.reset();
     pendingRecoveryDisconnect_.reset();
+    if (retiredConnectCleanupPending_) pendingConnect_.reset();
+    retiredConnectCleanupPending_ = false;
     stopCleanupPending_ = false;
 }
 
@@ -1904,7 +1934,7 @@ void LocalAgentVpnAgent::applyStandbyStatus(
 failover::AgentConnectResult
 LocalAgentVpnAgent::connectResult(
     const LocalAgentSessionResult& result,
-    const LocalAgentSessionSelection& expected)
+    const LocalAgentSessionSelection& expected, const SplitTunnelPolicy& sentPolicy)
 {
     if (result.succeeded() &&
         result.state ==
@@ -1912,6 +1942,9 @@ LocalAgentVpnAgent::connectResult(
         result.selection ==
             std::optional<LocalAgentSessionSelection>{
                 expected}) {
+        // An idempotent replay can accept the earlier request after the GUI
+        // has already bound the saved policy for a new connection attempt.
+        lastAcceptedConnectUsedBoundPolicy_ = sentPolicy == connectionSplitPolicy_;
         ++acceptedConnectSequence_;
         return failover::AgentConnectResult::success();
     }

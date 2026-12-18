@@ -649,6 +649,9 @@ file(READ
     "${DEVOUR_SOURCE_DIR}/tests/android/java/app/devour/client/DevourVpnServiceContractTests.java"
     android_vpn_service_java_contract_tests)
 file(READ
+    "${DEVOUR_SOURCE_DIR}/tests/android/java/app/devour/client/DevourHotReserveServiceContractTests.java"
+    android_hot_reserve_service_java_contract_tests)
+file(READ
     "${DEVOUR_SOURCE_DIR}/src/failover/android/AndroidPlatformRuntimeProtocol.cpp"
     android_runtime_protocol_source)
 file(READ
@@ -2899,6 +2902,7 @@ foreach(required_android_packet_engine_executable_contract IN ITEMS
         nativeApplyBinaryConfiguration
         DevourNativePacketEngineContractTests
         DevourVpnDataPlaneContractTests
+        "-cp [$]classes app[.]devour[.]client[.]DevourHotReserveServiceContractTests"
         DevourVpnServiceContractTests)
     if(NOT android_native_engine_java_verifier MATCHES
        "${required_android_packet_engine_executable_contract}")
@@ -2908,6 +2912,42 @@ foreach(required_android_packet_engine_executable_contract IN ITEMS
         )
     endif()
 endforeach()
+foreach(required_android_underlay_recovery_case IN ITEMS
+        singleWireGuardEntryResumesOnNewUnderlay
+        sameEntryAmneziaCandidatesResumeOnNewUnderlay
+        diverseEntryStillPreferredOnNewUnderlay
+        failedRecoveryProbeKeepsTunBlocked)
+    if(NOT android_hot_reserve_service_java_contract_tests MATCHES
+       "${required_android_underlay_recovery_case}[(][)];")
+        message(FATAL_ERROR
+            "Android hot reserve executable contract lost '${required_android_underlay_recovery_case}'")
+    endif()
+endforeach()
+if(CMAKE_HOST_WIN32)
+    find_package(Java 11 QUIET COMPONENTS Development)
+    if(Java_FOUND)
+        find_program(android_java_contract_powershell NAMES powershell.exe REQUIRED)
+        set(android_java_contract_output_args)
+        if(NOT "$ENV{DEVOUR_ANDROID_JAVA_CONTRACT_OUTPUT}" STREQUAL "")
+            list(APPEND android_java_contract_output_args
+                -OutputDirectory "$ENV{DEVOUR_ANDROID_JAVA_CONTRACT_OUTPUT}")
+        endif()
+        execute_process(
+            COMMAND "${android_java_contract_powershell}" -NoProfile -ExecutionPolicy Bypass -File
+                "${DEVOUR_SOURCE_DIR}/scripts/verify-android-native-engine-java.ps1"
+                -JavacExecutable "${Java_JAVAC_EXECUTABLE}"
+                -JavaExecutable "${Java_JAVA_EXECUTABLE}"
+                ${android_java_contract_output_args}
+            RESULT_VARIABLE android_java_contract_result
+            OUTPUT_VARIABLE android_java_contract_output
+            ERROR_VARIABLE android_java_contract_error)
+        message(STATUS "${android_java_contract_output}")
+        if(NOT android_java_contract_result STREQUAL "0")
+            message(FATAL_ERROR
+                "Android host Java contracts failed (${android_java_contract_result})\n${android_java_contract_error}")
+        endif()
+    endif()
+endif()
 foreach(required_android_vpn_service_failure_case IN ITEMS
         missingConsentWipesPreparedOwnership
         invalidPreparedNetworkWipesWithoutStartingAService

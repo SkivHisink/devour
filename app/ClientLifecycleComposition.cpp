@@ -140,12 +140,16 @@ public:
         const auto snapshot = splitPolicySnapshot();
         if (const auto error = bindSplitPolicy(snapshot, true); !error.empty())
             return failover::AgentConnectResult::failure(error);
+        const auto connectSequence = bridge_.acceptedConnectSequence();
         auto result = bridge_.connect(candidate);
         if (result.errorCode == "split_policy_recovery_required" && noIntentReleaseAllowed(snapshot)) {
             if (const auto error = recoverNoIntentSplitPolicy(snapshot, cancellationEpoch); !error.empty())
                 return failover::AgentConnectResult::failure(error);
             result = bridge_.connect(candidate);
         }
+        if (result.connected && splitTunnel_ && bridge_.acceptedConnectSequence() != connectSequence &&
+            bridge_.lastAcceptedConnectUsedBoundPolicy())
+            splitTunnel_->noteConnectedPolicy(snapshot.policy);
         return result;
     }
 
@@ -169,6 +173,9 @@ public:
 
     void setReconnectAuthority(std::optional<agent::protection::Generation> authority) noexcept override
     { bridge_.setReconnectAuthority(std::move(authority)); }
+    void retireExcludedPendingConnect(const std::unordered_set<std::string>& eligible) override
+    { bridge_.retireExcludedPendingConnect(eligible); }
+    void retryRetiredConnectCleanup() override { bridge_.retryRetiredConnectCleanup(); }
 
     [[nodiscard]] bool advanceProfile(const agent::LocalAgentVpnProfileBinding& profile) noexcept override
     { return bridge_.advanceProfile(profile); }
@@ -314,6 +321,7 @@ private:
         const auto snapshot = splitPolicySnapshot();
         if (const auto error = bindSplitPolicy(snapshot, primary); !error.empty())
             return failover::TunnelPrepareResult::failure(error);
+        const auto connectSequence = bridge_.acceptedConnectSequence();
         const auto prepareCandidate = [&] {
             return recovery ? bridge_.prepareForRecovery(candidate) : bridge_.prepare(candidate);
         };
@@ -328,6 +336,9 @@ private:
             if (auto error = repair(); !error.empty()) return failover::TunnelPrepareResult::failure(std::move(error));
             result = prepareCandidate();
         }
+        if (primary && result.prepared() && splitTunnel_ && bridge_.acceptedConnectSequence() != connectSequence &&
+            bridge_.lastAcceptedConnectUsedBoundPolicy())
+            splitTunnel_->noteConnectedPolicy(snapshot.policy);
         return result;
     }
 

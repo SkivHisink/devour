@@ -2337,6 +2337,7 @@ LocalAgentStandbyResult WindowsNamedPipeAgentClient::dropStandby(
 
 LocalAgentResult WindowsNamedPipeAgentClient::setSplitTunnelPolicy(SplitTunnelPolicy policy)
 {
+    bool outcomeUnknown = false;
     try {
         if (!isValidSplitTunnelPolicy(policy)) {
             return {.error = LocalAgentError::InvalidRequest};
@@ -2356,8 +2357,10 @@ LocalAgentResult WindowsNamedPipeAgentClient::setSplitTunnelPolicy(SplitTunnelPo
             applicationPolicyMayBeRetained_.load() || applicationExtension;
         if (policy.applicationsMode != SplitTunnelMode::Off) applicationPolicyMayBeRetained_.store(true);
         const auto context = requestContext({}, LocalAgentCommand::SetSplitTunnelPolicy);
-        auto response = call(encodeSetSplitTunnelPolicyRequest(context, policy, applicationUpdate), context);
-        if (!response) return {.error = LocalAgentError::Unavailable};
+        auto response = call(encodeSetSplitTunnelPolicyRequest(context, policy, applicationUpdate), context,
+            std::nullopt, false, false, nullptr, false,
+            policy.applicationsMode != SplitTunnelMode::Off ? &outcomeUnknown : nullptr);
+        if (!response) return {.error = LocalAgentError::Unavailable, .policyOutcomeUnknown = outcomeUnknown};
         if (response->protection)
             return {.error = response->protection->error == protection::ProtectionError::None
                 ? LocalAgentError::Rejected : protectionLocalError(response->protection->error)};
@@ -2365,7 +2368,7 @@ LocalAgentResult WindowsNamedPipeAgentClient::setSplitTunnelPolicy(SplitTunnelPo
             applicationPolicyMayBeRetained_.store(false);
         return {.error = response->error};
     } catch (...) {
-        return {.error = LocalAgentError::Unavailable};
+        return {.error = LocalAgentError::Unavailable, .policyOutcomeUnknown = outcomeUnknown};
     }
 }
 
@@ -2436,7 +2439,7 @@ WindowsNamedPipeAgentClient::call(
     const TimedRequestContext& context,
     std::optional<std::chrono::steady_clock::time_point> diagnosticDeadline,
     const bool protectionLane, const bool cancellationLane, LocalAgentError* admissionError,
-    const bool protectionModeLane)
+    const bool protectionModeLane, bool* policyOutcomeUnknown)
 {
     const auto trace = diagnostics::requestTrace(context.requestId, static_cast<std::uint64_t>(context.command));
     const auto standby = standbyPhase(context.command);
@@ -2599,6 +2602,9 @@ WindowsNamedPipeAgentClient::call(
         clearWireBytes(frame);
         return fail(WindowsNamedPipeClientError::HandshakeFailure,LocalAgentError::InvalidRequest);
     }
+    // SetPolicy can commit before the ACK receipt. An interrupted write can
+    // race delivery, so treat every unconfirmed exchange from here as unknown.
+    if (policyOutcomeUnknown) *policyOutcomeUnknown = true;
     const IoResult writeResult =
         writeFrame(pipe->get(), frame, deadline);
     clearWireBytes(frame);

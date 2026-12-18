@@ -185,7 +185,8 @@ private:
         bool protectionLane = false,
         bool cancellationLane = false,
         LocalAgentError* admissionError = nullptr,
-        bool protectionModeLane = false);
+        bool protectionModeLane = false,
+        bool* policyOutcomeUnknown = nullptr);
 
     [[nodiscard]] TimedRequestContext requestContext(
         std::string idempotencyKey,

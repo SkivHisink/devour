@@ -26,11 +26,22 @@ struct WindowsRoutingDnsAddress {
     bool allowProxy{true};
 };
 
+struct WindowsRoutingDnsPublication {
+    enum class Status { Failed, Published, Blocked, Suppressed };
+
+    WindowsRoutingDnsPublication(bool published) noexcept
+        : status(published ? Status::Published : Status::Failed) {}
+    WindowsRoutingDnsPublication(Status result) noexcept : status(result) {}
+
+    Status status;
+    std::vector<WireGuardIpPrefix> denied;
+};
+
 // Numeric, privacy-preserving query outcomes. Zero is an answered query.
 enum class WindowsInverseDnsReason : std::uint32_t {
     Answered, MalformedQuery, UnselectedName, NoNetwork, Unavailable, SuppressedType,
     UpstreamFailure, InvalidResponse, UpstreamRcode, AliasFailure, AddressCapacity,
-    PublicationFailure, ObservationCapacity, EncodingFailure,
+    PublicationFailure, ObservationCapacity, EncodingFailure, PolicyDenied,
 };
 struct WindowsInverseDnsExchangeStatus {
     std::uint32_t stage{0U};
@@ -100,9 +111,9 @@ class WindowsInverseDnsController final {
 public:
     using Protect = std::function<bool(const std::vector<WireGuardIpPrefix>&)>;
     using Diagnostic = std::function<void(const WindowsInverseDnsDiagnostic&)>;
-    using PublishRoutingAnswers = std::function<bool(std::string_view,
-        std::span<const WindowsRoutingDnsAddress>, WindowsInverseDnsTime, std::uint64_t tunnelLuid)>;
-    using BlockRoutingName = std::function<bool(std::string_view)>;
+    using PublishRoutingAnswers = std::function<WindowsRoutingDnsPublication(std::string_view,
+        std::span<const WindowsRoutingDnsAddress>, WindowsInverseDnsTime, std::uint64_t tunnelLuid, bool allowPartial)>;
+    using BlockRoutingName = std::function<bool(std::string_view, bool lan)>;
     WindowsInverseDnsController(std::shared_ptr<IWindowsInverseDnsBackend>, Protect, Diagnostic = {},
         PublishRoutingAnswers = {}, BlockRoutingName = {});
     // Include retains learned protection across edits because applications can
@@ -150,7 +161,7 @@ private:
 [[nodiscard]] bool windowsInverseDnsMatches(std::string_view name, std::span<const std::string> domains) noexcept;
 [[nodiscard]] std::vector<std::uint8_t> windowsInverseDnsHealthQuery(std::uint16_t id, std::string_view name = "example.com");
 [[nodiscard]] bool windowsInverseDnsHealthAnswer(std::span<const std::uint8_t> query,
-    std::span<const std::uint8_t> answer, bool expectLocalBlock = false);
+    std::span<const std::uint8_t> answer, WindowsInverseDnsReason reason = WindowsInverseDnsReason::Answered);
 
 #ifdef _WIN32
 enum class WindowsInverseDnsStartStage : std::uint32_t {
@@ -206,7 +217,7 @@ public:
     // Owns only the sockets. The supervisor publishes catch-all NRPT after
     // a real probe succeeds and withdraws it before stopping the listener.
     [[nodiscard]] WindowsInverseDnsStartResult startRoutingRules();
-    [[nodiscard]] WindowsInverseDnsProbeResult probeRoutingRules(std::string_view name, bool expectLocalBlock = false) const;
+    [[nodiscard]] WindowsInverseDnsProbeResult probeRoutingRules(std::string_view name) const;
     // Disarm without joining a worker that may still be unwinding I/O or a
     // native route transaction. Call again until the listener is retired.
     [[nodiscard]] bool stopRoutingRules(bool waitForWorker = false);

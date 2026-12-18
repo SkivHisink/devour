@@ -6,12 +6,16 @@ This script records byte provenance; it does not claim fresh Git identity.
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import shutil
 import runpy
 
 ROOT = Path(__file__).resolve().parents[2]
 DEST = ROOT / "out/android/combined-go"
+GO = Path(os.environ.get("DEVOUR_ANDROID_COMBINED_GO_EXECUTABLE") or
+          ROOT / "out/toolchains/go1.26.12-windows-amd64/go/bin/go.exe")
+GOFMT = GO.with_name("gofmt.exe")
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -211,7 +215,7 @@ for path in sorted((EXT / "a4").rglob("*")):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
 import subprocess
-subprocess.run([str(ROOT / "out/toolchains/go1.26.11-windows-amd64/go/bin/gofmt.exe"), "-w", str(DEST / "main.go"), str(DEST / "trafficjni/traffic.go"), str(DEST / "wgapi/traffic-android.go"), str(DEST / "awgapi/traffic-android.go")], check=True)
+subprocess.run([str(GOFMT), "-w", str(DEST / "main.go"), str(DEST / "trafficjni/traffic.go"), str(DEST / "wgapi/traffic-android.go"), str(DEST / "awgapi/traffic-android.go")], check=True)
 receipt = {"scope": "LIVE_FORKS_PLUS_HASHED_OFFLINE_UPSTREAM_NO_GIT_NO_NETWORK",
            "offlineImport": import_receipt.relative_to(ROOT).as_posix(),
            "offlineImportSha256": sha(import_receipt),

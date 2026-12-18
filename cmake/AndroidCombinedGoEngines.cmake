@@ -21,15 +21,15 @@ function(devour_validate_android_combined_go_engines)
     # android-0.2.4: device routing rules + traffic journal (ROADMAP 18/19) on the sing-box Xray engine.
     # 0.5.6 phase A: rebuild adds shared packet journal capture and v2 JNI.
     # 0.6.10: rebuild includes the updated routing rules and JNI handoff.
-    # 0.6.10 security refresh: Go 1.26.11 and the reviewed dependency graph.
+    # 0.6.11 security refresh: Go 1.26.12 and the reviewed dependency graph.
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_MANIFEST}" manifest_hash)
-    if(NOT manifest_hash STREQUAL "ce20bd1c742194625a4930417004729ddb0bd5060b42a3863bc616aa3a89e96f")
+    if(NOT manifest_hash STREQUAL "750a16836e34886232ef9910ac8e8a3ba444941a6dbc680428adce6f4627b8a9")
         message(FATAL_ERROR "Combined Go manifest differs from the reviewed receipt")
     endif()
     file(SHA256 "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_hash)
     file(SIZE "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" library_bytes)
-    if(NOT library_hash STREQUAL "2315fe433c9c106195fbcdc425999d56980f37f1d047408ad939bc8a466c1710" OR
-       NOT library_bytes EQUAL 48605272)
+    if(NOT library_hash STREQUAL "7134ee8ef3677009fc5dfbd0a81beb04f64e45c0c7ffb56ac0ae26432cd4e09a" OR
+       NOT library_bytes EQUAL 48619856)
         message(FATAL_ERROR "Combined Go library bytes/hash differ from the reviewed A4 candidate")
     endif()
     file(READ "${DEVOUR_ANDROID_COMBINED_GO_LIBRARY}" elf LIMIT 20 HEX)
@@ -38,8 +38,8 @@ function(devour_validate_android_combined_go_engines)
     endif()
     file(READ "${DEVOUR_ANDROID_COMBINED_GO_MANIFEST}" receipt)
     foreach(expected IN ITEMS "contract|RBGO0001" "abi|arm64-v8a" "apiLevel|28"
-            "library|libdevour-go-engines.so" "goVersion|1.26.11" "ndkRevision|27.2.12479018"
-            "goExecutableSha256|c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af"
+            "library|libdevour-go-engines.so" "goVersion|1.26.12" "ndkRevision|27.2.12479018"
+            "goExecutableSha256|a8fad7a4f4d426b19d6b2e6def4f2b244f1829aabfc68c80ea315e59f6210665"
             "singleGoRuntime|ON" "acceptance|CANDIDATE_ONLY_NOT_DEVICE_ACCEPTED")
         string(REPLACE "|" ";" pair "${expected}")
         list(GET pair 0 field)

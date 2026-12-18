@@ -541,9 +541,9 @@ public:
     // A false result leaves the gate closed and asks for a cleanup retry.
     [[nodiscard]] bool suspendRoutingAnswers();
     void resumeRoutingAnswers() noexcept;
-    [[nodiscard]] bool publishRoutingAnswers(std::string_view, std::span<const WindowsRoutingDnsAddress>,
-        WindowsInverseDnsTime, std::uint64_t tunnelLuid);
-    [[nodiscard]] bool routingDnsNameBlocked(std::string_view) const;
+    [[nodiscard]] WindowsRoutingDnsPublication publishRoutingAnswers(std::string_view, std::span<const WindowsRoutingDnsAddress>,
+        WindowsInverseDnsTime, std::uint64_t tunnelLuid, bool allowPartial);
+    [[nodiscard]] bool routingDnsNameBlocked(std::string_view, bool lan = false) const;
     [[nodiscard]] std::optional<WindowsInverseTunnelBinding> inverseTunnelBinding(std::uint64_t interfaceLuid) const;
     [[nodiscard]] std::optional<std::vector<WireGuardIpPrefix>> inversePlannedRoutes() const;
     WindowsWireGuardNetworkPolicy(
@@ -775,14 +775,19 @@ private:
     [[nodiscard]] bool releaseBypassLocked(std::uint64_t interfaceLuid) noexcept;
     struct RoutingHost {
         WireGuardIpPrefix prefix;
-        RoutingRuleAction action;
+        std::optional<RoutingRuleAction> action;
+        bool blockTcp{false};
+        bool blockUdp{false};
         bool operator==(const RoutingHost&) const = default;
     };
     struct RoutingAnswer {
         std::string name;
         WireGuardIpPrefix prefix;
         WindowsInverseDnsTime expires;
-        std::optional<RoutingRuleAction> named;
+        std::optional<RoutingRuleAction> action;
+        bool matchedName;
+        bool blockTcp;
+        bool blockUdp;
         bool allowDirect;
         bool allowProxy;
     };

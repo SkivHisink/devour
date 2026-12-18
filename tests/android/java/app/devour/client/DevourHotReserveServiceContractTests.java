@@ -1,6 +1,7 @@
 package app.devour.client;
 
 import android.net.Network;
+import android.net.ConnectivityManager;
 import android.app.AlarmManager;
 import android.app.PendingIntent;
 import android.net.VpnService;
@@ -41,6 +42,14 @@ public final class DevourHotReserveServiceContractTests {
         reserveAdmissionExpiryDoesNotPoisonPrimaryContinuation();
         nativeDeathWithoutReserveKeepsBlockedTun();
         underlayLossAndResumeKeepTheSameTun();
+        singleWireGuardEntryResumesOnNewUnderlay();
+        sameEntryAmneziaCandidatesResumeOnNewUnderlay();
+        diverseEntryStillPreferredOnNewUnderlay();
+        failedRecoveryProbeKeepsTunBlocked();
+        failedRecoveryRetriesWhileScreenOff();
+        failedRecoveryPromotionSchedulesRetry();
+        renewalInterruptingRecoverySchedulesRetry();
+        expiredRecoveryAdmissionWaitsForRenewal();
         deadReserveRetiresWithBoundedRetryBackoff();
         foregroundHasNoLifetimeWakeLock();
         operationWakeLockIsTimedAndReleased();
@@ -56,7 +65,7 @@ public final class DevourHotReserveServiceContractTests {
         clockChangeChecksValidityWhileAsleep();
         forwardClockObservationShortensTheSingleSleepingAlarm();
         destructionUnregistersPowerReceiver();
-        System.out.println("32/32 Java hot reserve service contract tests passed");
+        System.out.println("40/40 Java hot reserve service contract tests passed");
     }
 
     private static byte[] digest(int value) { byte[] bytes = new byte[32]; bytes[0] = (byte) value; return bytes; }
@@ -98,7 +107,7 @@ public final class DevourHotReserveServiceContractTests {
         final String name;
         final List<String> events;
         final long rx, tx;
-        boolean closed, active, healthy = true;
+        boolean closed, active, healthy = true, canActivate = true;
         int probe = 1, entry = 1;
         int probes, entries;
         Runnable onProbe;
@@ -108,13 +117,18 @@ public final class DevourHotReserveServiceContractTests {
             this.name = name; this.events = events; this.rx = rx; this.tx = tx;
         }
         @Override public int openEmptyDevice(int fd, int port) { return 11; }
+        @Override public int openOnMux(int muxId, int port) { return muxId == 9 ? 11 : -1; }
         @Override public int socketV4(int handle) { return 21; }
         @Override public int socketV6(int handle) { return 22; }
         @Override public boolean applyBinaryConfiguration(int handle, byte[] bytes) { return true; }
         @Override public boolean healthy(int handle) { return healthy && !closed; }
         @Override public int handshakeAgeSeconds(int handle) { return closed ? -1 : 0; }
         @Override public long[] trafficStatistics(int handle) { return new long[] {rx, tx}; }
-        @Override public boolean muxActivate(int handle) { events.add(name + ":activate"); active = true; return true; }
+        @Override public boolean muxActivate(int handle) {
+            events.add(name + ":activate");
+            active = canActivate;
+            return active;
+        }
         @Override public boolean muxIsActive(int handle) { return active; }
         @Override public boolean setKeepalive(int handle, int seconds) { return true; }
         @Override public int probe(int handle, byte[] address) {
@@ -416,7 +430,7 @@ public final class DevourHotReserveServiceContractTests {
             expect(f.primary.closed && f.standby.closed && !f.mux.isOpen(), "Stop leaked a port or sole TUN");
             expect(f.events.indexOf("primary:close") < f.events.indexOf("mux:close")
                     && f.events.indexOf("standby:close") < f.events.indexOf("mux:close"), "Stop closed mux before both engines");
-            call(f.service, "prepareReserve", new Class<?>[] {long.class}, 7L);
+            call(f.service, "prepareReserve", new Class<?>[] {long.class, PowerManager.WakeLock.class}, 7L, null);
             expect(!(Boolean) call(f.service, "promoteReserveLocked", new Class<?>[] {long.class}, 7L)
                     && !f.mux.isOpen(), "late worker revived stopped owner");
         }
@@ -511,6 +525,231 @@ public final class DevourHotReserveServiceContractTests {
                     "validated successor underlay did not reuse the existing TUN");
         }
     }
+    private static void singleWireGuardEntryResumesOnNewUnderlay() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 1, 0, 1);
+    }
+
+    private static void sameEntryAmneziaCandidatesResumeOnNewUnderlay() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_AMNEZIA_WIREGUARD, 1, 0, 1, 1);
+    }
+
+    private static void diverseEntryStillPreferredOnNewUnderlay() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 1, 1, 1, 2);
+    }
+
+    private static void failedRecoveryProbeKeepsTunBlocked() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 0, 0, 1);
+    }
+
+    private static void failedRecoveryRetriesWhileScreenOff() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 0, 0, RecoveryRetry.PROBE, 1);
+    }
+
+    private static void failedRecoveryPromotionSchedulesRetry() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 1, 0, RecoveryRetry.PROMOTION, 1);
+    }
+
+    private static void renewalInterruptingRecoverySchedulesRetry() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 1, 0, RecoveryRetry.RENEWAL, 1);
+    }
+
+    private static void expiredRecoveryAdmissionWaitsForRenewal() throws Exception {
+        exerciseUnderlayRecovery(DevourMobileProtocolHandoff.ENGINE_WIREGUARD, 0, 0, RecoveryRetry.EXPIRED_ADMISSION, 1);
+    }
+
+    private enum RecoveryRetry { NONE, PROBE, PROMOTION, RENEWAL, EXPIRED_ADMISSION }
+
+    private static void exerciseUnderlayRecovery(int engine, int probeResult, int expectedIndex,
+            int... entries) throws Exception {
+        exerciseUnderlayRecovery(engine, probeResult, expectedIndex, RecoveryRetry.NONE, entries);
+    }
+
+    private static void exerciseUnderlayRecovery(int engine, int probeResult, int expectedIndex,
+            RecoveryRetry retry, int... entries) throws Exception {
+        List<String> events = new ArrayList<>();
+        Bridge primary = new Bridge("old", events, 0L, 0L);
+        Bridge replacement = new Bridge("new", events, 0L, 0L);
+        Bridge retried = new Bridge("retry", events, 0L, 0L);
+        replacement.probe = probeResult;
+        replacement.canActivate = retry != RecoveryRetry.PROMOTION;
+        DevourVpnService service = new DevourVpnService(selected -> selected != engine ? null
+                : retry != RecoveryRetry.NONE && replacement.closed ? retried : replacement);
+        PowerManager power = service.getSystemService(PowerManager.class);
+        VpnService.setConsentRequiredForContract(false);
+        service.onCreate();
+        Network oldNetwork = new Network();
+        byte[] payload = engine == DevourMobileProtocolHandoff.ENGINE_WIREGUARD
+                ? DevourProtocolHandoffTestFixture.wrapWireGuardForRenewal()
+                : DevourNativePacketEngineContractTests.validAmneziaPayload();
+        byte[] signed = DevourProtocolHandoffTestFixture.withValidity(payload,
+                System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime());
+        if (retry == RecoveryRetry.EXPIRED_ADMISSION) {
+            ByteBuffer.wrap(signed).order(ByteOrder.LITTLE_ENDIAN).putLong(64, longAt(signed, 96) + 10L);
+        }
+        byte[][] handoffs = new byte[entries.length][];
+        byte[][] hashes = new byte[entries.length][];
+        byte[][] entryDigests = new byte[entries.length][];
+        Network[] networks = new Network[entries.length];
+        for (int i = 0; i < entries.length; ++i) {
+            handoffs[i] = signed.clone();
+            hashes[i] = digest(i + 11);
+            entryDigests[i] = digest(entries[i]);
+            networks[i] = oldNetwork;
+        }
+        DevourVpnPlan plan = DevourVpnPlan.validateOwned(handoffs, hashes, entryDigests, networks);
+        expect(plan != null, "valid native plan fixture rejected");
+        DevourTunnelMuxNativeBridge mux = DevourTunnelMuxNativeBridge.openOwnedTunnel(new ParcelFileDescriptor(502),
+                new DevourTunnelMuxNativeBridge.NativeBridge() {
+                    @Override public int open(int fd) { return 9; }
+                    @Override public void close(int id) { events.add("mux:close"); }
+                });
+        DevourNativePacketEngine active = new DevourNativePacketEngine(primary, new DevourAndroidSocketRouter(service));
+        long clockOffset = SystemClock.contractOffsetMilliseconds;
+        try {
+            set(service, "ownedPlan", plan);
+            set(service, "tunnelMux", mux);
+            set(service, "packetEngine", active);
+            DevourVpnPreparedStartRegistry.PreparedStart start = plan.decodeCandidate(0);
+            expect(start != null && active.startPreparedOnMux(mux, start.session, false) && active.activate(),
+                    "native fixture could not open the initial TUN port");
+            set(service, "activeValidity", start.validity);
+            set(service, "validityConnectionStarted", true);
+            set(service, "activationGeneration", 7L);
+            set(service, "sessionEpoch", 123L);
+            set(service, "observedEngine", engine);
+            set(service, "currentUnderlay", oldNetwork);
+            expect((Boolean) call(service, "promoteToForeground", new Class<?>[0]), "foreground fixture failed");
+            DevourVpnServiceContract.markActiveTunnel();
+
+            Object lock = get(service, "lifecycleLock");
+            Thread worker;
+            if (entries.length == 2 && entries[0] == entries[1]) {
+                synchronized (lock) {
+                    call(service, "prepareReserveLocked", new Class<?>[] {long.class}, 7L);
+                    worker = (Thread) get(service, "reserveThread");
+                }
+                joinReserveWorker(worker);
+                expect(replacement.probes == 0 && get(service, "reserveEngine") == null && !primary.closed,
+                        "same-entry candidate became a hot reserve while the primary was healthy");
+            }
+
+            call(service, "lostUnderlay", new Class<?>[] {Network.class}, oldNetwork);
+            expect(primary.closed && mux.isOpen()
+                            && service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_STARTING,
+                    "underlay loss did not keep the existing VPN route in recovery");
+            List<String> successorBinds = new ArrayList<>();
+            Network successor = new Network(successorBinds);
+            CountDownLatch probeEntered = new CountDownLatch(1);
+            CountDownLatch probeInterrupted = new CountDownLatch(1);
+            PowerManager.WakeLock[] firstOperation = new PowerManager.WakeLock[1];
+            replacement.onProbe = () -> {
+                expect(mux.isOpen() && !replacement.active, "replacement accepted traffic before egress proof");
+                firstOperation[0] = power.lastWakeLock;
+                if (retry == RecoveryRetry.RENEWAL) {
+                    probeEntered.countDown();
+                    try { new CountDownLatch(1).await(5, TimeUnit.SECONDS); }
+                    catch (InterruptedException stopped) {
+                        probeInterrupted.countDown();
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if (retry == RecoveryRetry.EXPIRED_ADMISSION) {
+                    SystemClock.contractOffsetMilliseconds += 11_000L;
+                }
+            };
+            byte[] request = null;
+            synchronized (lock) {
+                if (retry != RecoveryRetry.NONE) power.interactive = false;
+                if (retry == RecoveryRetry.RENEWAL || retry == RecoveryRetry.EXPIRED_ADMISSION) {
+                    DevourSecureRecordStore.reset();
+                    expect(DevourProfileValidityStore.acquire(service, start.validity), "could not pre-arm validity fixture");
+                    set(service, "expiryAlarms", service.getSystemService(AlarmManager.class));
+                    set(service, "renewalAt", SystemClock.elapsedRealtime());
+                    call(service, "startRenewalLocked", new Class<?>[0]);
+                    request = service.profileRenewalRequest();
+                    expect(request != null, "could not start renewal fixture");
+                }
+                service.getSystemService(ConnectivityManager.class).availableForContract(successor);
+                worker = (Thread) get(service, "reserveThread");
+            }
+            if (retry == RecoveryRetry.RENEWAL) {
+                expect(probeEntered.await(5, TimeUnit.SECONDS), "recovery did not reach the blocked probe");
+                expect(service.completeProfileRenewal(request, renewedWireGuardHandoff()), "could not renew during recovery");
+            }
+            joinReserveWorker(worker);
+            expect(replacement.probes == 1 && successorBinds.equals(List.of("bind", "bind")),
+                    "replacement did not use both protected sockets on the successor underlay");
+            boolean promoted = probeResult == 1 && retry == RecoveryRetry.NONE;
+            int expectedState = promoted
+                    ? DevourVpnServiceContract.STATE_ACTIVE : DevourVpnServiceContract.STATE_STARTING;
+            expect(replacement.active == promoted && plan.index == expectedIndex
+                            && service.ownedSessionSnapshot()[17] == expectedState,
+                    "underlay recovery selected an unexpected candidate or published the wrong state");
+            expect(get(service, "tunnelMux") == mux && mux.isOpen()
+                            && service.builderState().establishCalls == 0 && !service.isStoppedForContract(),
+                    "recovery replaced or released the sole VPN interface");
+            if (retry == RecoveryRetry.PROMOTION || retry == RecoveryRetry.RENEWAL) {
+                expect(replacement.closed && get(service, "reserveEngine") == null && get(service, "underlayRetry") != null,
+                        "unpromoted replacement was retained or no retry was scheduled");
+                expect(retry == RecoveryRetry.PROMOTION ? events.contains("new:activate") : probeInterrupted.getCount() == 0,
+                        "fixture did not fail promotion or interrupt the recovery probe");
+            }
+            if (retry == RecoveryRetry.EXPIRED_ADMISSION) {
+                expect(get(service, "underlayRetry") == null && power.lastWakeLock == firstOperation[0]
+                                && !firstOperation[0].isHeld() && mux.isOpen(),
+                        "expired admission scheduled a wake-locked retry or released the tunnel");
+                synchronized (lock) {
+                    // The retry delay was already exercised by the probe-failure contract.
+                    set(service, "nextReserveAttemptAt", 0L);
+                    expect(service.completeProfileRenewal(request, renewedWireGuardHandoff()),
+                            "expired admission poisoned continuation or prevented the renewal");
+                }
+            }
+            if (retry == RecoveryRetry.PROBE || retry == RecoveryRetry.EXPIRED_ADMISSION) {
+                PowerManager.WakeLock waiting = (PowerManager.WakeLock) get(service, "underlayRetryWake");
+                if (retry == RecoveryRetry.PROBE) {
+                    expect(waiting != null && waiting.isHeld() && firstOperation[0].anotherHeldAtRelease,
+                            "worker released its wake lock before acquiring the waiting lock");
+                }
+                long deadline = SystemClock.elapsedRealtime() + DevourHotReservePolicy.RETRY_INTERVAL_MS + 5_000L;
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    synchronized (lock) {
+                        if (retried.active) break;
+                    }
+                    Thread.sleep(100L);
+                }
+                synchronized (lock) {
+                    expect(retried.active && retried.probes == 1 && mux.isOpen()
+                                    && service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_ACTIVE
+                                    && successorBinds.equals(List.of("bind", "bind", "bind", "bind")),
+                            "screen-off underlay recovery did not retry and promote without another callback");
+                    if (retry == RecoveryRetry.PROBE) {
+                        expect(waiting.releases == 1 && waiting.anotherHeldAtRelease,
+                                "retry released the waiting lock before acquiring the worker lock");
+                    }
+                }
+            }
+        } finally {
+            service.stopFromOwner();
+            service.onDestroy();
+            SystemClock.contractOffsetMilliseconds = clockOffset;
+        }
+    }
+
+    private static byte[] renewedWireGuardHandoff() {
+        byte[] renewed = DevourProtocolHandoffTestFixture.withValidity(
+                DevourProtocolHandoffTestFixture.wrapWireGuardForRenewal(),
+                System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime());
+        ByteBuffer.wrap(renewed).order(ByteOrder.LITTLE_ENDIAN).putLong(240, 8L);
+        return renewed;
+    }
+
+    private static void joinReserveWorker(Thread worker) throws InterruptedException {
+        expect(worker != null, "service did not start its reserve worker");
+        worker.join(5_000L);
+        expect(!worker.isAlive(), "reserve worker did not finish");
+    }
+
     private static void deadReserveRetiresWithBoundedRetryBackoff() throws Exception {
         try (Fixture f = new Fixture()) {
             set(f.service, "reserveThread", null);

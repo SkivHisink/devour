@@ -308,17 +308,6 @@ final class DevourNativePacketEngine implements DevourRunningPacketEngine {
         }
     }
 
-    /** Whether the candidate's engine can share this engine's tun. */
-    synchronized boolean compatibleTun(DevourPreparedPacketSession candidate) {
-        TunMetadata tun = tunnelMux == null ? null : tunnelMux.tunMetadata();
-        if (tun == null || candidate == null) return false;
-        try {
-            return tun.addressMap(candidate.handoffForNativeEngine()) != null;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
     /** Atomic native port promotion, allowed only after authentication. */
     synchronized boolean activate() {
         if (tunnelMux == null || !isEntryAuthenticated()) return false;

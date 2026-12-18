@@ -4300,6 +4300,8 @@ void ClientOrchestrator::refreshServiceSession()
         if (recoveringService || restoringDesktopIntent)
             recoveryDeadline.emplace(diagnostics::SpanClock::now() + 3s);
         try {
+            if (auto* control = dynamic_cast<agent::ILocalAgentSessionControl*>(configuredAgent_.get()))
+                control->retryRetiredConnectCleanup();
             auto client = sessionControlClientFactory_();
             if (client) {
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -6058,10 +6060,10 @@ bool ClientOrchestrator::hasStandbyRouteConstraints() const noexcept
 }
 
 bool ClientOrchestrator::matchesEntryPreferences(const failover::Candidate& candidate,
-    const std::string& protocol) const
+    const std::string& protocol, const bool respectEntryPool) const
 {
     return (protocol.empty() || publicProtocolCode(candidate.protocol) == protocol) &&
-        (entryPool_.empty() || entryPool_.contains(candidate.entryCode));
+        (!respectEntryPool || entryPool_.empty() || entryPool_.contains(candidate.entryCode));
 }
 
 bool ClientOrchestrator::exitMatchesRoute(const client::ExitOption& option) const
@@ -6079,7 +6081,7 @@ bool ClientOrchestrator::exitMatchesRoute(const client::ExitOption& option) cons
 bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
     const QString& publicCatalogCode,
     std::unordered_set<std::string>& candidateIds,
-    QString& error) const
+    QString& error, const bool respectEntryPool) const
 {
     candidateIds.clear();
     error.clear();
@@ -6095,7 +6097,7 @@ bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
         return false;
     }
     for (const failover::Candidate& candidate : candidates_) {
-        if (!matchesEntryPreferences(candidate, requested)) continue;
+        if (!matchesEntryPreferences(candidate, requested, respectEntryPool)) continue;
         if (!exitEntries_.empty() &&
             !exitEntries_.contains(candidate.entryCode)) {
             continue;
@@ -6107,6 +6109,18 @@ bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
         return false;
     }
     return true;
+}
+
+std::unordered_set<std::string> ClientOrchestrator::candidateIdsForExitRecovery() const
+{
+    std::unordered_set<std::string> candidateIds;
+    if (connectionRequested_) {
+        // A catalog refresh can invalidate the preferred entry pool.
+        // Recovery still requires an entry that reaches the exit and uses the pinned protocol.
+        QString error;
+        (void)eligibleCandidateIdsForConstraints(managedProtocolPin_, candidateIds, error, false);
+    }
+    return candidateIds;
 }
 
 bool ClientOrchestrator::standbyCandidateIdsForConstraints(
@@ -6229,8 +6243,8 @@ bool ClientOrchestrator::adoptMobileServiceSession()
 {
     if (!exits || !exits->available) return {};
     const auto option = std::ranges::find(exits->options, exits->current, &client::ExitOption::code);
-    if (option == exits->options.end() || option->entries.empty() ||
-        std::ranges::all_of(plan, [&option](const auto& candidate) {
+    if (option == exits->options.end() || option->entries.empty()) return {};
+    if (!plan.empty() && std::ranges::all_of(plan, [&option](const auto& candidate) {
             return std::ranges::find(option->entries, candidate.entryCode) != option->entries.end();
         })) return {};
     return {option->entries.begin(), option->entries.end()};
@@ -6308,11 +6322,15 @@ void ClientOrchestrator::updateConfiguredProfile()
         QString constraintError;
         if (hasRouteConstraints() &&
             !eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible.emplace(), constraintError)) {
-            eligible.reset();
             routePreferenceError_ = constraintError;
+            if (connectionRequested_) {
+                eligible = candidateIdsForExitRecovery();
+                exitConstraintPending_ = true;
+            } else if (exitEntries_.empty()) eligible.reset();
         }
         if (hasStandbyRouteConstraints())
             (void)standbyCandidateIdsForConstraints(standbyEligible.emplace(), standbyConstraintReason_);
+        if (eligible) session->retireExcludedPendingConnect(*eligible);
         core_->refreshConnectedPlan(candidates_, policy_, profile.manifestVersion,
             std::move(eligible), std::move(standbyEligible));
         return;
@@ -6391,6 +6409,8 @@ void ClientOrchestrator::updateConfiguredProfile()
         retainedOperatorServers_.clear();
         configuredExitRegion_ = clientLifecycle_->connectionExitRegion();
         configuredLocalNetworkRoutesRevision_ = localNetworkRoutesRevision;
+        exitEntries_ = exitEntriesForPlan(clientLifecycle_->exits(), candidates_);
+        exitConstraintPending_ = false;
         // A replacement plan may drop entries the user had selected. Keep only
         // codes the new signed plan still offers; none left means automatic.
         std::erase_if(entryPool_, [this](const std::string& code) {
@@ -6496,9 +6516,11 @@ bool ClientOrchestrator::activatePersistentCore(
     // Constraints first: they can only be set while Disconnected.
     bool constrained =
         !hasRouteConstraints() || applyManagedProtocolConstraint();
-    if (!constrained && connectionRequested_) {
+    if (!constrained && (connectionRequested_ || !exitEntries_.empty())) {
         routePreferenceError_ = QStringLiteral("no_eligible_candidate");
-        constrained = core_->clearEligibleCandidateIds();
+        core_->setRecoveryCandidateConstraint(candidateIdsForExitRecovery());
+        exitConstraintPending_ = connectionRequested_;
+        constrained = true;
     }
     (void)applyStandbyCandidateConstraint();
     // Protection the agent still holds stays visible and releasable here
@@ -6994,10 +7016,23 @@ void ClientOrchestrator::updateExitConstraint()
     exitConstraintPending_ = true;
     std::unordered_set<std::string> eligible;
     QString constraintError;
-    if (hasRouteConstraints() &&
-        !eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible, constraintError)) {
+    const bool constrained = hasRouteConstraints();
+    const bool strictScopeAvailable = !constrained ||
+        eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible, constraintError);
+    if (state() != failover::ConnectionState::Disconnected && connectionRequested_) {
+        // Cold selection uses today's exit and pin even while the active
+        // path remains healthy outside the new preferred pool.
+        if (!constrained) core_->setRecoveryCandidateConstraint(std::nullopt);
+        else {
+            if (!strictScopeAvailable) eligible = candidateIdsForExitRecovery();
+            if (auto* control = dynamic_cast<agent::ILocalAgentSessionControl*>(configuredAgent_.get()))
+                control->retireExcludedPendingConnect(eligible);
+            core_->setRecoveryCandidateConstraint(eligible);
+        }
+    }
+    if (!strictScopeAvailable) {
         routePreferenceError_ = constraintError;
-        if (connectionRequested_) core_->clearRecoveryCandidateConstraint();
+        if (state() != failover::ConnectionState::Disconnected) (void)applyStandbyCandidateConstraint();
         (void)applyPendingExitConstraint();
         return;
     }
@@ -7070,7 +7105,12 @@ bool ClientOrchestrator::applyPendingExitConstraint()
     }
     routePreferenceError_ = QStringLiteral("no_eligible_candidate");
     (void)applyStandbyCandidateConstraint();
-    return connectionRequested_ && core_->clearEligibleCandidateIds() && core_->eligibleCandidateCount() > 0U;
+    if (connectionRequested_ || !exitEntries_.empty()) {
+        core_->setRecoveryCandidateConstraint(candidateIdsForExitRecovery());
+        exitConstraintPending_ = connectionRequested_;
+        return core_->eligibleCandidateCount() > 0U;
+    }
+    return false;
 }
 
 void ClientOrchestrator::refreshDisplayedTrafficSample() noexcept

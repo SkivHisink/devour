@@ -155,9 +155,10 @@ public:
     [[nodiscard]] bool setEligibleCandidateIds(
         std::unordered_set<std::string> candidateIds);
     [[nodiscard]] bool clearEligibleCandidateIds();
-    // Recover from a withdrawn preference using the current eligible signed
-    // plan while an existing request or active path is still owned.
-    void clearRecoveryCandidateConstraint() noexcept { eligibleCandidateIds_.reset(); }
+    // Install a scope computed from the signed plan for the next selection.
+    // The working tunnel can stay active even if it is outside this scope.
+    // An empty set prevents selection; nullopt allows the whole signed plan.
+    void setRecoveryCandidateConstraint(std::optional<std::unordered_set<std::string>> candidateIds);
     // Live updates keep a settled Online/Degraded tunnel eligible. They can
     // also adjust a pending offline recovery before its next selection.
     // No selection may be in flight. nullopt widens to the whole signed plan.

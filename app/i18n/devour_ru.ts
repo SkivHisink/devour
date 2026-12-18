@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>Изменения списка приложений применяются сразу.</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>Ожидаем подтверждения политики приложений от службы VPN.</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation>Devour не может точно применить правила, в которых одновременно указаны сайты и IP-адреса. Импорт отменён.</translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>Не правило: %1. Укажите сайт (example.com), geosite:категория, IP-адрес или сеть либо geoip:страна.</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation>Правило сохранено. Оно начнёт действовать, когда вы включите правила маршрутизации.</translation>
+        </message>
+        <message>
             <source>Direct</source>
             <translation>Напрямую</translation>
         </message>
@@ -8316,8 +8328,8 @@
             <translation>Правило для этого адреса: любой порт, все приложения</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>Правило для этого сайта и его поддоменов, все приложения</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>Правило для этого имени хоста действует на любом порту для всех приложений.</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

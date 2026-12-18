@@ -19,7 +19,7 @@ import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / 'out'
-RECORD = REPO / 'packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json'
+RECORD = REPO / 'packaging/hysteria-v2.12.1-security/windows-go-1.26.12-dependencies.json'
 PIN = json.loads(RECORD.read_text(encoding='utf-8'))
 # The RHY20005 receipt pins RECORD byte for byte. Xray source revisions have
 # their own staging record and keep the same dependency and module-file pins.
@@ -35,6 +35,7 @@ ENGINES = {
     'amneziawg-windows': NET_MODULES,
     'xray-core': NET_MODULES | {'github.com/andybalholm/brotli', 'github.com/klauspost/compress'},
     'hysteria': set(MODULES),
+    'client-api-udp': NET_MODULES,
 }
 ADDED_PACKAGES = {
     'golang.org/x/net': {'http2/hpack', 'http/internal/httpcommon'},
@@ -224,7 +225,8 @@ def rewrite_go_mod_files(source, output, active, go, environment):
 
 
 def prepare_engine(engine, staged, archives, pion_sources, go, environment):
-    source = REPO / 'third_party' / engine
+    source_parent = 'transport' if engine == 'client-api-udp' else 'third_party'
+    source = REPO / source_parent / engine
     target = staged / engine
     active = ENGINES[engine]
     excluded = set(PIN['hysteriaExcludedSources']) if engine == 'hysteria' else set()
@@ -254,12 +256,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=OUT / 'windows-engine-security',
                         help='Directory under the checkout out directory for new staged inputs.')
-    parser.add_argument('--go', type=Path, default=OUT / 'toolchains/go1.26.11-windows-amd64/go/bin/go.exe',
+    parser.add_argument('--go', type=Path, default=OUT / 'toolchains/go1.26.12-windows-amd64/go/bin/go.exe',
                         help='Path to the pinned Windows Go compiler.')
-    parser.add_argument('--engine', choices=('all', 'xray'), default='all',
-                        help='Prepare all release sources or just Xray in a separate output directory.')
+    parser.add_argument('--engine', choices=('all', 'xray', 'client-api-udp'), default='all',
+                        help='Prepare the three protocol engines, Xray, or the Client API UDP helper.')
     args = parser.parse_args()
-    engines = ('xray-core',) if args.engine == 'xray' else tuple(ENGINES)
+    if args.engine == 'client-api-udp':
+        helper_record = REPO / 'packaging/client-api-udp-windows-security/staging-inputs.json'
+        helper = json.loads(helper_record.read_text(encoding='utf-8'))
+        if helper['modules'] != {module: MODULES[module] for module in NET_MODULES}:
+            parser.error('Client API UDP stage and Windows module pins differ')
+        ENGINE_PINS['client-api-udp'] = helper
+        engines = ('client-api-udp',)
+    elif args.engine == 'xray':
+        engines = ('xray-core',)
+    else:
+        engines = ('amneziawg-windows', 'xray-core', 'hysteria')
     output = args.output.resolve()
     if not output.is_relative_to(OUT.resolve()) or output == OUT.resolve() or output.drive.casefold() == 'w:':
         parser.error('Output must be a child directory of checkout out')

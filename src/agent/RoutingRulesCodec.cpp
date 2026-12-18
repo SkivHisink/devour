@@ -82,58 +82,93 @@ std::optional<std::string> importIpValue(const std::string& raw)
     return isValidRoutingIpMatcher(value) ? std::optional{value} : std::nullopt;
 }
 
-Json routingDocumentJson(Json rules, const RoutingRuleAction finalAction, const int version)
+Json routingDocumentJson(const RoutingRulesDocument& document)
 {
+    Json rules = Json::array();
+    int version = 1;
+    for (const auto& rule : document.rules) {
+        Json entry{{"type", "field"}, {"outboundTag", std::string(tagForAction(rule.action))}};
+        if (!rule.domains.empty()) entry["domain"] = rule.domains;
+        if (!rule.ips.empty()) entry["ip"] = rule.ips;
+        if (rule.network == RoutingRuleNetwork::Tcp) entry["network"] = "tcp";
+        if (rule.network == RoutingRuleNetwork::Udp) entry["network"] = "udp";
+        // Consumers that only implement version 1 must refuse a document
+        // with transport selectors rather than apply those rules to all traffic.
+        if (rule.network != RoutingRuleNetwork::Any) version = 2;
+        rules.push_back(std::move(entry));
+    }
     return {{"routing", {{"domainStrategy", "AsIs"}, {"rules", std::move(rules)}}},
-            {"devour", {{"version", version}, {"final", std::string(tagForAction(finalAction))}}}};
+            {"devour", {{"version", version}, {"final", std::string(tagForAction(document.final))}}}};
 }
 
-} // namespace
+bool isExportableRuleTag(const std::string_view tag)
+{
+    // Match cleanRuleName and its 64 UTF-16 code unit limit in RoutingRulesController.
+    // The JSON parser has already validated the UTF-8 string.
+    constexpr std::size_t MaximumNameLength = 64U;
+    std::size_t length = 0U;
+    bool previousSpace = true;
+    for (std::size_t i = 0U; i < tag.size();) {
+        const auto lead = static_cast<unsigned char>(tag[i++]);
+        const auto width = lead < 0x80U ? 1U : lead < 0xe0U ? 2U : lead < 0xf0U ? 3U : 4U;
+        unsigned codePoint = width == 1U ? lead : lead & (0x7fU >> width);
+        for (unsigned byte = 1U; byte < width; ++byte) {
+            codePoint = (codePoint << 6U) | (static_cast<unsigned char>(tag[i++]) & 0x3fU);
+        }
+        length += codePoint > 0xffffU ? 2U : 1U;
+        if (length > MaximumNameLength) return false;
 
-RoutingRulesImport importRoutingRulesJson(const std::string_view text)
+        // Controls and Unicode separators other than plain space are replaced by the GUI.
+        if (codePoint < 0x20U || (codePoint >= 0x7fU && codePoint <= 0x9fU) || codePoint == 0xa0U ||
+            codePoint == 0x1680U || (codePoint >= 0x2000U && codePoint <= 0x200aU) || codePoint == 0x2028U ||
+            codePoint == 0x2029U || codePoint == 0x202fU || codePoint == 0x205fU || codePoint == 0x3000U) return false;
+        const bool space = codePoint == 0x20U;
+        if (space && previousSpace) return false;
+        previousSpace = space;
+    }
+    return !previousSpace;
+}
+
+bool isDevourExport(const Json& root, const Json& rules, const RoutingRulesDocument& document)
+{
+    auto exported = routingDocumentJson(document);
+    auto& exportedRules = exported["routing"]["rules"];
+    // The editor adds a label for named rules and a false flag for disabled rules.
+    for (std::size_t i = 0U; i < rules.size(); ++i) {
+        const auto& rule = rules[i];
+        const auto tag = rule.find("ruleTag");
+        if (tag != rule.end()) {
+            if (!tag->is_string() || !isExportableRuleTag(tag->get_ref<const std::string&>())) return false;
+            exportedRules[i]["ruleTag"] = *tag;
+        }
+        if (rule.contains("enabled") && rule["enabled"] == false) exportedRules[i]["enabled"] = false;
+    }
+    return root == exported;
+}
+
+RoutingRulesImport importRules(const Json& rules, const bool preserveRuleMarks)
 {
     RoutingRulesImport result;
-    if (text.size() > MaximumRoutingRulesDocumentBytes) {
-        result.error = "limits";
-        return result;
-    }
-    Json root;
-    try {
-        root = Json::parse(text.begin(), text.end());
-    } catch (...) {
-        result.error = "json";
-        return result;
-    }
-    const Json* rules = nullptr;
     RoutingRulesDocument document;
-    if (root.is_array()) {
-        rules = &root;
-    } else if (root.is_object()) {
-        const Json* routing = root.contains("routing") && root["routing"].is_object() ? &root["routing"] : &root;
-        if (routing->contains("rules") && (*routing)["rules"].is_array()) rules = &(*routing)["rules"];
-        if (root.contains("devour") && root["devour"].is_object() && root["devour"].contains("final") &&
-            root["devour"]["final"].is_string() && root["devour"]["final"] == "direct")
-            document.final = RoutingRuleAction::Direct;
-    }
-    if (rules == nullptr) {
-        result.error = "shape";
-        return result;
-    }
     std::size_t total = 0U;
-    for (const auto& rule : *rules) {
+    for (const auto& rule : rules) {
         if (!rule.is_object()) { ++result.skippedRules; continue; }
         // Only destination rules have a Devour meaning; rules that also key
         // on ports, protocols, users or inbounds would change their sense.
         bool unsupported = false;
         for (const auto& [key, value] : rule.items()) {
             static_cast<void>(value);
+            if (key == "enabled" && preserveRuleMarks) continue;
             if (key != "type" && key != "domain" && key != "domains" && key != "ip" && key != "network" && key != "outboundTag" &&
                 key != "ruleTag" && key != "balancerTag") unsupported = true;
         }
         const auto tag = rule.contains("outboundTag") && rule["outboundTag"].is_string()
             ? actionForTag(rule["outboundTag"].get<std::string>()) : std::nullopt;
         const auto network = importNetwork(rule);
-        if (unsupported || !tag || !network) { ++result.skippedRules; continue; }
+        if (unsupported || !tag || !network) {
+            ++result.skippedRules;
+            continue;
+        }
         RoutingRule imported{.action = *tag, .network = *network};
         std::set<std::string> seenDomains, seenIps;
         std::size_t count = 0U;
@@ -174,15 +209,6 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
         }
         document.rules.push_back(std::move(imported));
     }
-    if (document.rules.empty()) {
-        // Only a Devour export explicitly represents a policy with no rules.
-        // An arbitrary empty list or a list of skipped rules must not clear it.
-        if (!rules->empty() || root != routingDocumentJson(Json::array(), document.final, 1) ||
-            !root.at("devour").at("version").is_number_unsigned()) {
-            result.error = "empty";
-            return result;
-        }
-    }
     if (!isValidSplitTunnelPolicy(routingRulesPolicy(document))) {
         result.error = "limits";
         return result;
@@ -191,22 +217,63 @@ RoutingRulesImport importRoutingRulesJson(const std::string_view text)
     return result;
 }
 
+} // namespace
+
+RoutingRulesImport importRoutingRulesJson(const std::string_view text, const bool preserveRuleMarks)
+{
+    if (text.size() > MaximumRoutingRulesDocumentBytes) return {.error = "limits"};
+    Json root;
+    try {
+        root = Json::parse(text.begin(), text.end());
+    } catch (...) {
+        return {.error = "json"};
+    }
+    const Json* rules = nullptr;
+    if (root.is_array()) {
+        rules = &root;
+    } else if (root.is_object()) {
+        const Json& routing = root.contains("routing") && root["routing"].is_object() ? root["routing"] : root;
+        if (routing.contains("rules") && routing["rules"].is_array()) rules = &routing["rules"];
+    }
+    if (!rules) return {.error = "shape"};
+
+    const bool marked = root.contains("devour") && root["devour"].is_object();
+    const bool compound = std::ranges::any_of(*rules, [](const Json& rule) {
+        return rule.contains("ip") && (rule.contains("domain") || rule.contains("domains"));
+    });
+    if (!marked && compound) return {.error = "compound"};
+
+    auto result = importRules(*rules, preserveRuleMarks || marked);
+    const auto final = marked && root["devour"].contains("final") && root["devour"]["final"] == "direct"
+        ? RoutingRuleAction::Direct : RoutingRuleAction::Proxy;
+    bool devourExport = false;
+    if (marked && result.document && result.skippedRules == 0U && result.skippedValues == 0U) {
+        result.document->final = final;
+        devourExport = isDevourExport(root, *rules, *result.document);
+    }
+    // Importing the remaining rules could expose traffic protected by the
+    // compound rule. Xray combines domain and IP conditions with AND.
+    if (!devourExport && compound) return {.error = "compound"};
+
+    // The CLI has no disabled-rule editor. Preserve its existing handling
+    // after checking the entire marked export for exact equality.
+    if (!preserveRuleMarks && marked && std::ranges::any_of(*rules, [](const Json& rule) {
+            return rule.contains("enabled");
+        })) result = importRules(*rules, false);
+    if (result.document) {
+        if (result.document->rules.empty() && (!devourExport || !rules->empty())) {
+            result.document.reset();
+            result.error = "empty";
+        } else {
+            result.document->final = devourExport ? final : RoutingRuleAction::Proxy;
+        }
+    }
+    return result;
+}
+
 std::string exportRoutingRulesJson(const RoutingRulesDocument& document)
 {
-    Json rules = Json::array();
-    int version = 1;
-    for (const auto& rule : document.rules) {
-        Json entry{{"type", "field"}, {"outboundTag", std::string(tagForAction(rule.action))}};
-        if (!rule.domains.empty()) entry["domain"] = rule.domains;
-        if (!rule.ips.empty()) entry["ip"] = rule.ips;
-        if (rule.network == RoutingRuleNetwork::Tcp) entry["network"] = "tcp";
-        if (rule.network == RoutingRuleNetwork::Udp) entry["network"] = "udp";
-        // Consumers that only implement version 1 must refuse a document
-        // with transport selectors rather than apply those rules to all traffic.
-        if (rule.network != RoutingRuleNetwork::Any) version = 2;
-        rules.push_back(std::move(entry));
-    }
-    return routingDocumentJson(std::move(rules), document.final, version).dump(2);
+    return routingDocumentJson(document).dump(2);
 }
 
 std::optional<RoutingMatcherInput> normalizeRoutingMatcher(const std::string_view text)

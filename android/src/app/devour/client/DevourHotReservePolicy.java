@@ -29,6 +29,10 @@ final class DevourHotReservePolicy {
             boolean compatible) {
         if (!digest(activeEntry) || !digest(candidateEntry)) return DROP_INVALID;
         if (Arrays.equals(activeEntry, candidateEntry)) return DROP_SAME_ENTRY;
+        return nativeAdmission(engine, compatible);
+    }
+
+    static int nativeAdmission(int engine, boolean compatible) {
         if (!nativeEngine(engine)) return DROP_UNSUPPORTED;
         return compatible ? 0 : DROP_TUN;
     }

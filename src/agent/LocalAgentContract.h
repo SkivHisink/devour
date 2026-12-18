@@ -203,6 +203,8 @@ struct LocalAgentResult {
     // subset of an unchanged signed version. Empty means the full request.
     // This is local response metadata; it does not extend the IPC wire.
     std::vector<std::string> effectiveStagedCandidateIds;
+    // The local transport sent a live policy mutation without confirming its outcome.
+    bool policyOutcomeUnknown{false};
 
     [[nodiscard]] bool succeeded() const noexcept
     {

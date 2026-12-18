@@ -383,24 +383,28 @@ bool inversePrefixContains(const WireGuardIpPrefix& prefix, const WireGuardIpAdd
     return true;
 }
 
-// Keep the transport's exact destination out of Proxy routing. The existing
-// endpoint exception still restricts the outer protocol/port and interface.
-void removeRoutingHost(std::vector<WireGuardIpPrefix>& ranges, const WireGuardIpAddress& address)
+void removeRoutingHost(auto& ranges, const WireGuardIpAddress& address, auto prefixOf, auto selected)
 {
     const auto hostLength = address.family == WireGuardAddressFamily::Ipv4 ? 32U : 128U;
     for (std::size_t i = ranges.size(); i > 0U;) {
         auto range = ranges[--i];
-        if (!inversePrefixContains(range, address)) continue;
+        auto& prefix = prefixOf(range);
+        if (!selected(range) || !inversePrefixContains(prefix, address)) continue;
         ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
-        while (range.prefixLength < hostLength) {
-            const auto bit = range.prefixLength++;
+        while (prefix.prefixLength < hostLength) {
+            const auto bit = prefix.prefixLength++;
             const auto mask = static_cast<std::uint8_t>(0x80U >> (bit % 8U));
             auto sibling = range;
-            if (address.bytes[bit / 8U] & mask) range.address.bytes[bit / 8U] |= mask;
-            else sibling.address.bytes[bit / 8U] |= mask;
+            if (address.bytes[bit / 8U] & mask) prefix.address.bytes[bit / 8U] |= mask;
+            else prefixOf(sibling).address.bytes[bit / 8U] |= mask;
             ranges.push_back(sibling);
         }
     }
+}
+
+void removeRoutingHost(std::vector<WireGuardIpPrefix>& ranges, const WireGuardIpAddress& address)
+{
+    removeRoutingHost(ranges, address, [](auto& prefix) -> auto& { return prefix; }, [](const auto&) { return true; });
 }
 }
 
@@ -2272,10 +2276,15 @@ LocalAgentError WindowsWireGuardNetworkPolicy::replaceRoutingRules(const SplitTu
         const auto now = std::chrono::steady_clock::now();
         std::erase_if(answers, [now](const auto& answer) { return answer.expires <= now; });
         if (program) {
+            std::map<std::string_view, WindowsRoutingNameMatches> matches;
             for (auto& answer : answers) {
-                const auto named = program->domainDecision(answer.name);
-                answer.named = named.blockTcp || named.blockUdp ? RoutingRuleAction::Block
-                    : named.action;
+                const auto [match, inserted] = matches.try_emplace(answer.name);
+                if (inserted) match->second = program->matchName(answer.name);
+                const auto decision = program->resolvedDecision(match->second, answer.prefix.address);
+                answer.action = decision.action;
+                answer.matchedName = decision.matchedName;
+                answer.blockTcp = decision.blockTcp;
+                answer.blockUdp = decision.blockUdp;
             }
         }
         auto projected = program ? projectRoutingAnswersLocked(*program, answers) : std::vector<RoutingHost>{};
@@ -2299,10 +2308,13 @@ bool WindowsWireGuardNetworkPolicy::routingRulesSelected() const
     return routingRules_ != nullptr;
 }
 
-bool WindowsWireGuardNetworkPolicy::routingDnsNameBlocked(const std::string_view name) const
+bool WindowsWireGuardNetworkPolicy::routingDnsNameBlocked(const std::string_view name, const bool lan) const
 {
     const std::lock_guard lock(mutex_);
     if (!routingRules_) return false;
+    if (!lan) return routingRules_->blocksNameWithoutAddress(routingRules_->matchName(name));
+    // LAN DNS is forwarded without a tunnel address projection. Keep name
+    // denials local before consulting a physical resolver.
     const auto named = routingRules_->domainDecision(name);
     // DNS cannot distinguish the transport the caller will open next.
     return named.action == RoutingRuleAction::Block || named.blockTcp || named.blockUdp;
@@ -2313,13 +2325,11 @@ bool WindowsWireGuardNetworkPolicy::routingRulesTunnelTarget(const std::string_v
 {
     const std::lock_guard lock(mutex_);
     if (!routingRules_) return true;
-    const auto named = routingRules_->domainDecision(host);
-    if (named.blockTcp || named.blockUdp || std::ranges::any_of(routingRules_->blocked(), [&](const auto& rule) {
-            return !rule.fallback && rule.network != RoutingRuleNetwork::Udp &&
-                inversePrefixContains(rule.prefix, address);
-        })) return false;
-    if (named.action == RoutingRuleAction::Direct && address.family == WireGuardAddressFamily::Ipv6) return true;
-    return named.action.value_or(routingRules_->addressAction(address, RoutingRuleNetwork::Tcp)) ==
+    const auto decision = routingRules_->resolvedDecision(routingRules_->matchName(host), address);
+    if (decision.blockTcp) return false;
+    if (decision.matchedName && decision.action == RoutingRuleAction::Direct &&
+        address.family == WireGuardAddressFamily::Ipv6) return true;
+    return decision.action.value_or(routingRules_->addressAction(address, RoutingRuleNetwork::Tcp)) ==
         RoutingRuleAction::Proxy;
 }
 
@@ -2371,12 +2381,25 @@ bool WindowsWireGuardNetworkPolicy::routingFiltersLocked(const Leg& leg,
     std::erase_if(block, [](const auto& selector) { return selector.fallback; });
     for (const auto& host : hosts) {
         if (contains(leg.record.plan.dnsServers, host.prefix.address)) continue;
+        constexpr std::array networks{RoutingRuleNetwork::Any, RoutingRuleNetwork::Tcp, RoutingRuleNetwork::Udp};
+        const auto blocked = [&](const RoutingRuleNetwork network) {
+            if (host.action == RoutingRuleAction::Block) return true;
+            return (network == RoutingRuleNetwork::Tcp && host.blockTcp) ||
+                (network == RoutingRuleNetwork::Udp && host.blockUdp);
+        };
+        const auto numericBlock = [&](const auto network) {
+            return program.addressExplicitlyBlocked(host.prefix.address, network);
+        };
+        for (const auto network : networks) {
+            if (!blocked(network) || (host.action == RoutingRuleAction::Block && network != RoutingRuleNetwork::Any)) continue;
+            if (!numericBlock(network)) block.push_back({host.prefix, network});
+        }
         if (host.action == RoutingRuleAction::Direct) {
             removeRoutingHost(fallback, host.prefix.address);
             removeRoutingHost(proxy, host.prefix.address);
-        } else {
-            // The tunnel permit is above fallback Block and below explicit
-            // IP Block. Splitting a fallback IPv6 CIDR for each host is both
+        } else if (host.action == RoutingRuleAction::Proxy) {
+            // The tunnel permit is above fallback Block. Splitting a
+            // fallback IPv6 CIDR for each host is both
             // unnecessary and unbounded in the number of derived selectors.
             appendInversePrefix(proxy, host.prefix);
         }
@@ -2457,7 +2480,7 @@ LocalAgentError WindowsWireGuardNetworkPolicy::applyRoutingRulesLocked(Leg& leg,
                 };
                 if (!std::ranges::binary_search(program->direct(), host.prefix, byAddress))
                     filters.direct.push_back(host.prefix);
-            } else std::erase(filters.direct, host.prefix);
+            } else if (host.action) std::erase(filters.direct, host.prefix);
             if (host.action == RoutingRuleAction::Proxy &&
                 std::ranges::any_of(baseline, [&](const auto& allowed) {
                     return inversePrefixContains(allowed, host.prefix.address);
@@ -2635,6 +2658,7 @@ WindowsWireGuardNetworkPolicy::projectRoutingAnswersLocked(const WindowsWireGuar
         std::size_t latest{};
         std::size_t count{};
         bool direct{}, proxy{}, proxyObservation{}, blockedFallback{};
+        bool block{}, blockTcp{}, blockUdp{};
     };
     const auto byAddress = [](const WireGuardIpPrefix& a, const WireGuardIpPrefix& b) {
         return std::tie(a.address.family, a.address.bytes) < std::tie(b.address.family, b.address.bytes);
@@ -2645,17 +2669,23 @@ WindowsWireGuardNetworkPolicy::projectRoutingAnswersLocked(const WindowsWireGuar
         auto& group = groups[answer.prefix];
         group.latest = index;
         ++group.count;
-        if (answer.named == RoutingRuleAction::Block) {
-            // A live edit can block an already cached name. It cannot revoke
-            // the address for another name, but it can revoke a Direct permit.
+        if (!answer.allowProxy) {
+            // LAN DNS provides observations, with no route authority.
             group.proxyObservation = true;
-        } else if (answer.named == RoutingRuleAction::Proxy && answer.allowProxy) {
+            group.block |= program.addressAction(answer.prefix.address) == RoutingRuleAction::Block;
+            group.blockTcp |= program.addressAction(answer.prefix.address, RoutingRuleNetwork::Tcp) == RoutingRuleAction::Block;
+            group.blockUdp |= program.addressAction(answer.prefix.address, RoutingRuleNetwork::Udp) == RoutingRuleAction::Block;
+            continue;
+        }
+        group.block |= answer.action == RoutingRuleAction::Block;
+        group.blockTcp |= answer.blockTcp;
+        group.blockUdp |= answer.blockUdp;
+        if (answer.matchedName && answer.action == RoutingRuleAction::Proxy) {
             group.proxy = true;
         } else if (!answer.allowDirect) {
             group.proxyObservation = true;
-        } else if (answer.named) {
-            group.direct |= answer.named == RoutingRuleAction::Direct &&
-                answer.prefix.address.family == WireGuardAddressFamily::Ipv4;
+        } else if (answer.matchedName && answer.action == RoutingRuleAction::Direct) {
+            group.direct |= answer.prefix.address.family == WireGuardAddressFamily::Ipv4;
             group.proxy |= answer.prefix.address.family == WireGuardAddressFamily::Ipv6;
         } else {
             const auto action = program.addressAction(answer.prefix.address);
@@ -2683,11 +2713,22 @@ WindowsWireGuardNetworkPolicy::projectRoutingAnswersLocked(const WindowsWireGuar
     }
     std::vector<RoutingHost> hosts;
     for (const auto& [prefix, group] : groups) {
-        if ((!group.direct && !group.proxy) || program.addressExplicitlyBlocked(prefix.address)) continue;
-        if (group.proxy || (group.direct && group.proxyObservation))
-            hosts.push_back({prefix, RoutingRuleAction::Proxy});
-        else if (!group.blockedFallback)
-            hosts.push_back({prefix, RoutingRuleAction::Direct});
+        const auto numeric = program.addressAction(prefix.address);
+        std::optional<RoutingRuleAction> action;
+        // Windows cannot discriminate two observed names sharing an address.
+        // Keep a denial, or choose the tunnel when Direct and Proxy conflict.
+        if (group.block) {
+            if (numeric == RoutingRuleAction::Block) continue;
+            action = RoutingRuleAction::Block;
+        } else if (group.proxy || (group.direct && group.proxyObservation)) {
+            action = RoutingRuleAction::Proxy;
+        } else if (group.direct && !group.blockedFallback) {
+            action = RoutingRuleAction::Direct;
+        }
+        if (action || (numeric != RoutingRuleAction::Block &&
+                (group.blockTcp != (program.addressAction(prefix.address, RoutingRuleNetwork::Tcp) == RoutingRuleAction::Block) ||
+                    group.blockUdp != (program.addressAction(prefix.address, RoutingRuleNetwork::Udp) == RoutingRuleAction::Block))))
+            hosts.push_back({prefix, action, group.blockTcp, group.blockUdp});
     }
     if (hosts.size() > MaximumWindowsRoutingRuleHosts) {
         auto recency = hosts;
@@ -2700,9 +2741,9 @@ WindowsWireGuardNetworkPolicy::projectRoutingAnswersLocked(const WindowsWireGuar
     return hosts;
 }
 
-bool WindowsWireGuardNetworkPolicy::publishRoutingAnswers(const std::string_view name,
+WindowsRoutingDnsPublication WindowsWireGuardNetworkPolicy::publishRoutingAnswers(const std::string_view name,
     const std::span<const WindowsRoutingDnsAddress> addresses, const WindowsInverseDnsTime now,
-    const std::uint64_t tunnelLuid)
+    const std::uint64_t tunnelLuid, const bool allowPartial)
 {
     try {
         if (routingAnswersSuspended_.load(std::memory_order_acquire) ||
@@ -2725,14 +2766,23 @@ bool WindowsWireGuardNetworkPolicy::publishRoutingAnswers(const std::string_view
             api_->ownedRouteInterfaceExists(tunnelLuid, *active->inverseInterfaceGuid) != std::optional<bool>{true}) return false;
         auto answers = routingAnswers_;
         std::erase_if(answers, [&](const auto& answer) { return answer.expires <= now; });
-        const auto named = name.empty() ? WindowsRoutingDomainDecision{} : routingRules_->domainDecision(name);
-        if (named.action == RoutingRuleAction::Block || named.blockTcp || named.blockUdp) return false;
+        const auto matches = name.empty() ? WindowsRoutingNameMatches{} : routingRules_->matchName(name);
+        if (routingRules_->blocksNameWithoutAddress(matches)) return WindowsRoutingDnsPublication::Status::Blocked;
+        WindowsRoutingDnsPublication publication(true);
         for (const auto& result : addresses) {
             const auto& prefix = result.prefix;
             const auto family = prefix.address.family;
             if ((family != WireGuardAddressFamily::Ipv4 && family != WireGuardAddressFamily::Ipv6) ||
                 prefix.prefixLength != (family == WireGuardAddressFamily::Ipv4 ? 32U : 128U) ||
                 windowsWireGuardRoutingIsIpv4Mapped(prefix.address)) return false;
+            const auto decision = routingRules_->resolvedDecision(matches, prefix.address);
+            // Withhold only the denied addresses. A numeric transport block
+            // can still leave the address usable by the other transport.
+            if (decision.nameBlocked || decision.action.value_or(routingRules_->addressAction(prefix.address)) ==
+                    RoutingRuleAction::Block || (decision.blockTcp && decision.blockUdp)) {
+                publication.denied.push_back(prefix);
+                continue;
+            }
             // Tunnel transports have independently verified route/identity.
             if (std::ranges::any_of(legs_, [&](const Leg& leg) {
                 return leg.record.plan.endpoint.address == prefix.address;
@@ -2747,14 +2797,19 @@ bool WindowsWireGuardNetworkPolicy::publishRoutingAnswers(const std::string_view
                 expires = std::max(expires, prior->expires);
                 answers.erase(prior);
             }
-            answers.push_back({std::string(name), prefix, expires, named.action, result.allowDirect, result.allowProxy});
+            answers.push_back({std::string(name), prefix, expires, decision.action, decision.matchedName,
+                decision.blockTcp, decision.blockUdp, result.allowDirect, result.allowProxy});
+        }
+        if (!publication.denied.empty()) {
+            if (publication.denied.size() == addresses.size()) return WindowsRoutingDnsPublication::Status::Blocked;
+            if (!allowPartial) return WindowsRoutingDnsPublication::Status::Suppressed;
         }
         auto projected = projectRoutingAnswersLocked(*routingRules_, answers);
         if (projected != routingHosts_ &&
             applyRoutingRulesLocked(*active, routingRules_.get(), projected, true) != LocalAgentError::None) return false;
         routingAnswers_ = std::move(answers);
         routingHosts_ = std::move(projected);
-        return true;
+        return publication;
     } catch (...) { return false; }
 }
 

@@ -11,6 +11,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace devour::agent {
@@ -31,6 +32,10 @@ class ILocalAgentSessionControl {
 public:
     virtual ~ILocalAgentSessionControl() = default;
     virtual void cancelPendingConnect() noexcept = 0;
+    // Called while the serial bridge is quiescent. Retire only a pending
+    // Connect that is outside the newly published eligibility scope.
+    virtual void retireExcludedPendingConnect(const std::unordered_set<std::string>&) {}
+    virtual void retryRetiredConnectCleanup() {}
     // Only an explicit request may replace this baseline. Legacy controls
     // have no reconnect admission state to update.
     virtual void setReconnectAuthority(std::optional<protection::Generation>) noexcept {}
@@ -89,10 +94,14 @@ public:
     [[nodiscard]] bool adoptExplicitOwnerRelease(const ProtectionSnapshot&) override;
     [[nodiscard]] bool adoptProtectedDisconnect(const ProtectionSnapshot&) override;
     void cancelPendingConnect() noexcept override;
+    void retireExcludedPendingConnect(const std::unordered_set<std::string>&) override;
+    void retryRetiredConnectCleanup() override;
     void setReconnectAuthority(std::optional<protection::Generation> authority) noexcept override;
     [[nodiscard]] bool advanceProfile(const LocalAgentVpnProfileBinding&) noexcept override;
     [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
     { return acceptedConnectSequence_.load(); }
+    [[nodiscard]] bool lastAcceptedConnectUsedBoundPolicy() const noexcept
+    { return lastAcceptedConnectUsedBoundPolicy_; }
     // Local snapshot only. Connect/Prepare transmit this value atomically;
     // changing it cannot mutate the policy of an already admitted operation.
     [[nodiscard]] bool setConnectionSplitTunnelPolicy(SplitTunnelPolicy policy);
@@ -197,7 +206,8 @@ private:
     [[nodiscard]] bool resolvePendingConnect();
     [[nodiscard]] bool resolvePendingDisconnect();
     [[nodiscard]] bool matchesRecoverySelection(const LocalAgentSessionSelection&) const noexcept;
-    void retryStaleRecoveryDisconnect(const ProtectionSnapshot& authority);
+    void retryStaleRecoveryDisconnect(const ProtectionSnapshot& authority,
+        const protection::Generation& requestAuthority);
     void resolveRecoveryDisconnect();
     [[nodiscard]] bool resolvePendingReleaseProtection();
     [[nodiscard]] bool resolvePendingStandbyPrepare(bool dropFailedPrepare = true);
@@ -214,7 +224,7 @@ private:
     [[nodiscard]] failover::AgentConnectResult
     connectResult(
         const LocalAgentSessionResult& result,
-        const LocalAgentSessionSelection& expected);
+        const LocalAgentSessionSelection& expected, const SplitTunnelPolicy& sentPolicy);
     [[nodiscard]] LocalAgentStandbyCapabilities
     standbyCapabilities() const;
     [[nodiscard]] Instance* findInstance(failover::TunnelHandle handle);
@@ -241,11 +251,13 @@ private:
     client::IRequestIdGenerator& operationIds_;
     std::function<std::chrono::steady_clock::time_point()> healthClock_;
     std::atomic<std::uint64_t> acceptedConnectSequence_{0U};
+    bool lastAcceptedConnectUsedBoundPolicy_{false};
     std::optional<UnavailableHealthObservation> activeHealthUnavailable_;
     std::optional<protection::Generation> observedServiceGeneration_;
     std::optional<UnavailableHealthObservation> reserveHealthUnavailable_;
     bool protectionEnabled_{false};
     bool stopCleanupPending_{false};
+    bool retiredConnectCleanupPending_{false};
     std::optional<std::string> activeCandidateId_;
     // Protocol of each candidate this agent was asked to connect, so health
     // knows what readiness means for the active one.

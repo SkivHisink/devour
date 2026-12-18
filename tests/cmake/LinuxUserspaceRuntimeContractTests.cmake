@@ -190,8 +190,24 @@ foreach(required IN ITEMS
         "DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256"
         "DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256"
         "securityDependenciesSha256"
-        "dependencyDtlsVersion|github.com/pion/dtls/v3|v3.1.14")
+        "dependencyDtlsVersion|github.com/pion/dtls/v3|v3.1.14"
+        "dependencyNetVersion|golang.org/x/net|v0.64.0")
     require_contains("${receipt_source}" "${required}" "engine receipt token ${required}")
 endforeach()
+
+set(linux_dependencies "packaging/hysteria-v2.12.1-security/linux-go-1.26.12-dependencies.json")
+read_required("${linux_dependencies}" linux_dependencies_json)
+file(SHA256 "${DEVOUR_SOURCE_DIR}/${linux_dependencies}" linux_dependencies_sha)
+file(SIZE "${DEVOUR_SOURCE_DIR}/${linux_dependencies}" linux_dependencies_bytes)
+if(NOT linux_dependencies_sha STREQUAL DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_SHA256
+        OR NOT linux_dependencies_bytes EQUAL DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_BYTES)
+    message(FATAL_ERROR "Linux Hysteria dependency record differs from its pinned bytes")
+endif()
+string(JSON linux_dependencies_go GET "${linux_dependencies_json}" goVersion)
+string(JSON linux_dependencies_snapshot GET "${linux_dependencies_json}" hysteria sourceSnapshot sha256)
+if(NOT linux_dependencies_go STREQUAL DEVOUR_LINUX_GO_RELEASE_VERSION
+        OR NOT linux_dependencies_snapshot STREQUAL DEVOUR_HYSTERIA_LINUX_RELEASE_SNAPSHOT_SHA256)
+    message(FATAL_ERROR "Linux Hysteria dependency record differs from its pinned provenance")
+endif()
 
 message(STATUS "Linux userspace Hysteria2 runtime contract verified")

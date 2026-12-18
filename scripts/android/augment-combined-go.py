@@ -1,10 +1,13 @@
 """Exact, offline A1-only overlays on the combined engine staging tree."""
 from pathlib import Path
+import os
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE = ROOT / "out/android/combined-go"
-GOFMT = ROOT / "out/toolchains/go1.26.11-windows-amd64/go/bin/gofmt.exe"
+GO = Path(os.environ.get("DEVOUR_ANDROID_COMBINED_GO_EXECUTABLE") or
+          ROOT / "out/toolchains/go1.26.12-windows-amd64/go/bin/go.exe")
+GOFMT = GO.with_name("gofmt.exe")
 
 def exact_replace(path, old, new):
     text = path.read_text(encoding="utf-8")

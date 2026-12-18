@@ -113,6 +113,10 @@ public:
     // Returns {error, added, moved, folder (its index after the change)}.
     Q_INVOKABLE QVariantMap addTargetsToFolder(const QStringList& targets, int folder, const QString& name,
         const QString& action);
+    // Override one journal hostname or address without moving existing entries.
+    // Returns the same fields as addTargetsToFolder.
+    Q_INVOKABLE QVariantMap applyJournalQuickAction(const QString& target, const QString& name, const QString& action,
+        const QString& destination = {});
     // A rule that is turned off stays in the list (and in exports, marked
     // "enabled": false) but never reaches the connection policy.
     Q_INVOKABLE QString setRuleEnabled(int index, bool enabled);

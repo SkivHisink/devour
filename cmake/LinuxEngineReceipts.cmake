@@ -184,22 +184,22 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
     if(architecture STREQUAL "amd64")
         set(machine "3e00")
         set(architecture_flag "GOAMD64=v1")
-        set(go_version "${DEVOUR_LINUX_GO_12611_VERSION}")
-        set(go_bytes "${DEVOUR_LINUX_GO_12611_ARCHIVE_BYTES}")
-        set(go_archive_sha "${DEVOUR_LINUX_GO_12611_ARCHIVE_SHA256}")
-        set(go_compiler_sha "${DEVOUR_LINUX_GO_12611_GO_SHA256}")
+        set(go_version "${DEVOUR_LINUX_GO_RELEASE_VERSION}")
+        set(go_bytes "${DEVOUR_LINUX_GO_RELEASE_ARCHIVE_BYTES}")
+        set(go_archive_sha "${DEVOUR_LINUX_GO_RELEASE_ARCHIVE_SHA256}")
+        set(go_compiler_sha "${DEVOUR_LINUX_GO_RELEASE_GO_SHA256}")
         set(source_sha "${DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_SHA256}")
         set(source_files "${DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_FILES}")
-        set(security_record "windows-go-1.26.11-dependencies.json")
+        set(security_record "linux-go-1.26.12-dependencies.json")
         set(security_record_sha "${DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_SHA256}")
         set(security_record_bytes "${DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_BYTES}")
         set(dependencies
             "dependencyBrotliVersion|github.com/andybalholm/brotli|v1.2.7"
             "dependencyCompressVersion|github.com/klauspost/compress|v1.20.2"
             "dependencyDtlsVersion|github.com/pion/dtls/v3|v3.1.14"
-            "dependencyCryptoVersion|golang.org/x/crypto|v0.58.0"
-            "dependencyNetVersion|golang.org/x/net|v0.62.0"
-            "dependencyTextVersion|golang.org/x/text|v0.43.0")
+            "dependencyCryptoVersion|golang.org/x/crypto|v0.60.0"
+            "dependencyNetVersion|golang.org/x/net|v0.64.0"
+            "dependencyTextVersion|golang.org/x/text|v0.44.0")
     elseif(architecture STREQUAL "arm64")
         set(machine "b700")
         set(architecture_flag "GOARM64=v8.0")
@@ -289,20 +289,29 @@ function(devour_validate_linux_hysteria_reviewed_bundle executable manifest outp
     _devour_l2_expect("${json}" dockerExecuted BOOLEAN OFF)
     _devour_l2_expect("${json}" goOpenPgpLinked BOOLEAN OFF)
     _devour_l2_expect("${json}" reproducibilityVerified BOOLEAN ON)
-    string(JSON exclusions LENGTH "${json}" sourceTreeExcludedFiles)
-    if(NOT exclusions EQUAL 4)
-        message(FATAL_ERROR "RHY2L004 requires exactly the four sanitized fixture markers")
-    endif()
     set(excluded core/internal/integration_tests/test.key app/internal/http/test.key
         vendor/github.com/subosito/gotenv/.env vendor/github.com/subosito/gotenv/.env.invalid)
-    foreach(index RANGE 0 3)
+    set(snapshot_sha "e31e2f2f93cb5b69881ebe41c2e7d269bf0cc6d50ddb6bd4b3434c325ce72a92")
+    set(snapshot_files 3288)
+    if(security_record)
+        list(APPEND excluded vendor/github.com/go-viper/mapstructure/v2/.envrc
+            vendor/github.com/libdns/porkbun/.env_template vendor/github.com/sagikazarmark/locafero/.envrc
+            vendor/github.com/spf13/viper/.envrc)
+        set(snapshot_sha "${DEVOUR_HYSTERIA_LINUX_RELEASE_SNAPSHOT_SHA256}")
+        set(snapshot_files 3284)
+    endif()
+    string(JSON exclusions LENGTH "${json}" sourceTreeExcludedFiles)
+    list(LENGTH excluded expected_exclusions)
+    if(NOT exclusions EQUAL expected_exclusions)
+        message(FATAL_ERROR "RHY2L004 requires the complete sanitized fixture markers")
+    endif()
+    math(EXPR last_exclusion "${expected_exclusions}-1")
+    foreach(index RANGE 0 "${last_exclusion}")
         list(GET excluded ${index} name)
         _devour_l2_expect("${json}" "sourceTreeExcludedFiles.${index}" STRING "${name}")
     endforeach()
-    # 2026-11-18 sanitized Devour tree snapshot (/opt/devour-l2/source-initial.sha256).
-    _devour_l2_expect("${json}" snapshotInputManifest.sha256 STRING
-        "e31e2f2f93cb5b69881ebe41c2e7d269bf0cc6d50ddb6bd4b3434c325ce72a92")
-    _devour_l2_expect("${json}" snapshotInputManifest.verifiedFiles NUMBER 3288)
+    _devour_l2_expect("${json}" snapshotInputManifest.sha256 STRING "${snapshot_sha}")
+    _devour_l2_expect("${json}" snapshotInputManifest.verifiedFiles NUMBER "${snapshot_files}")
     set(source_archive "${bundle}/hysteria-app-v2.12.1.tar.gz")
     set(patch "${bundle}/compress-v1.18.7-crypto-v0.56.0.patch")
     set(routing_patch "${bundle}/linux-agent-owned-routing.patch")

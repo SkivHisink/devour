@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.10
+    VERSION 0.6.11
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -9120,6 +9120,13 @@ if(DEVOUR_BUILD_TESTS)
                 devour_application
                 Qt6::Core
         )
+        if(WIN32)
+            target_sources(devour_client_lifecycle_controller_tests PRIVATE
+                app/SplitTunnelController.cpp app/SplitTunnelController.h
+                app/InverseSplitDraft.cpp app/InverseSplitDraft.h
+                app/ApplicationSplitDraft.cpp app/ApplicationSplitDraft.h)
+            target_link_libraries(devour_client_lifecycle_controller_tests PRIVATE Qt6::Network)
+        endif()
         target_compile_features(
             devour_client_lifecycle_controller_tests
             PRIVATE

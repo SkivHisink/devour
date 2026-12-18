@@ -12,6 +12,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -342,9 +343,10 @@ class WindowsWireGuardIpHelperApi final
 public:
     void beginPlanObservation(std::uint64_t interfaceLuid) noexcept override;
     void endPlanObservation(std::uint64_t interfaceLuid) noexcept override;
-    // Service-start cleanup, before any session may create new bypass rows.
-    // Does not enumerate or sweep unrelated routes by metric.
+    // Service-start cleanup of exact receipts. A successful sweep is final for
+    // this instance because later receipts belong to live sessions.
     [[nodiscard]] bool recoverJournaledBypassRoutes() noexcept;
+    [[nodiscard]] bool startupBypassRouteRecoveryComplete() const noexcept;
     [[nodiscard]] bool installUserspaceLeakGuard(
         std::uint64_t interfaceLuid, const WireGuardEndpoint& endpoint, bool endpointOnly) override;
     [[nodiscard]] bool configureSessionIpv6Protection(std::uint64_t,
@@ -535,6 +537,9 @@ private:
     // blocks IPv6 outside the tunnel.
     [[nodiscard]] bool ipv6Absent(std::uint64_t interfaceLuid, bool requireAbsence = false) noexcept;
     [[nodiscard]] bool removeOwnedBypassRoute(const WindowsBypassRouteReceipt&) noexcept;
+    [[nodiscard]] WindowsLanUnderlayCreateResult createReceiptedBypassRoutes(
+        std::span<const WindowsBypassRoute>, const WindowsRouteInterfaceGuid&,
+        std::vector<WindowsBypassRouteReceipt>&, bool requireActiveInterface);
     [[nodiscard]] bool retireBypassRoutesLocked(std::span<const WindowsBypassRoute>, bool all = false);
     [[nodiscard]] bool observeInternal(std::uint64_t, const WindowsWireGuardNetworkPlan&, bool requireRouteSafety);
     [[nodiscard]] bool userspacePayloadRoutesPreferred(std::uint64_t,
@@ -567,7 +572,7 @@ private:
     std::unordered_map<std::uint64_t, PlanFamilyObservation> familyObservations_;
     std::mutex bypassMutex_;
     std::shared_ptr<IWindowsBypassRouteJournal> bypassJournal_;
-    bool bypassRecoveryReady_{false};
+    std::atomic<bool> bypassRecoveryReady_{false};
 };
 
 } // namespace devour::agent

@@ -543,12 +543,13 @@ protected:
     void rebuildCore();
     [[nodiscard]] bool disconnectForReconnect();
     [[nodiscard]] bool matchesEntryPreferences(const failover::Candidate& candidate,
-        const std::string& protocol) const;
+        const std::string& protocol, bool respectEntryPool = true) const;
     [[nodiscard]] bool exitMatchesRoute(const client::ExitOption& option) const;
     [[nodiscard]] bool eligibleCandidateIdsForConstraints(
         const QString& publicCatalogCode,
         std::unordered_set<std::string>& candidateIds,
-        QString& error) const;
+        QString& error, bool respectEntryPool = true) const;
+    [[nodiscard]] std::unordered_set<std::string> candidateIdsForExitRecovery() const;
     [[nodiscard]] bool standbyCandidateIdsForConstraints(
         std::unordered_set<std::string>& candidateIds,
         QString& emptyReason) const;

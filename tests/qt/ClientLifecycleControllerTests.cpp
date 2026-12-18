@@ -3,6 +3,7 @@
 #include "app/ClientAccounts.h"
 #include "app/ConfiguredClientLifecycleRuntime.h"
 #include "app/ResponsiveTunnelAgent.h"
+#include "app/SplitTunnelSettings.h"
 #include "app/ApplicationController.h"
 #include "agent/LocalAgentVpnAgent.h"
 #include "client/AccessKey.h"
@@ -10,6 +11,8 @@
 #include "diagnostics/DiagnosticLog.h"
 #include "failover/SingleTunnelAgentAdapter.h"
 #ifdef _WIN32
+#include "app/SplitTunnelController.h"
+#include "app/ApplicationSplitDraft.h"
 #include "client/WindowsDpapiCatalogRefreshStateStore.h"
 #include "client/WindowsDpapiClientControlOperationJournal.h"
 #include "client/WindowsDpapiDeviceCredentialStore.h"
@@ -5477,6 +5480,7 @@ struct ApplicationRefreshObservation {
     std::atomic<std::int64_t> firstProfileStartMilliseconds{0};
     std::vector<std::uint64_t> boundVersions;
     std::vector<std::uint64_t> connectedVersions;
+    std::unordered_set<std::string> latestPendingConnectEligibility;
     std::vector<std::string> events;
     std::string connectedCandidate;
     std::string connectFailureCode;
@@ -5717,6 +5721,8 @@ public:
     }
 
     void cancelPendingConnect() noexcept override {}
+    void retireExcludedPendingConnect(const std::unordered_set<std::string>& eligible) override
+    { observation_->latestPendingConnectEligibility = eligible; }
     bool adoptServiceSession(const devour::agent::LocalAgentSessionResult&,
         const std::vector<devour::failover::Candidate>&) override { return false; }
     bool advanceProfile(const devour::agent::LocalAgentVpnProfileBinding& binding) noexcept override
@@ -6510,6 +6516,11 @@ void explicitConnectionActionsCancelExitSwitch()
 }
 
 struct StopConfirmationObservation {
+    bool applicationPolicyAvailable{false};
+    std::atomic<bool> connectUnavailable{false};
+    std::mutex applicationPolicyMutex;
+    devour::agent::SplitTunnelPolicy retainedPolicy;
+    std::atomic<int> mismatchedConnects{0};
     std::atomic<int> disconnects{0}, releases{0}, statuses{0}, protectionReads{0}, connects{0}, typedReleases{0}, localHealthReads{0};
     bool cleanupFails{false};
     bool disconnectReplyLost{false};
@@ -6550,7 +6561,8 @@ class StopConfirmationClient final : public devour::agent::ILocalAgentClient {
 public:
     explicit StopConfirmationClient(std::shared_ptr<StopConfirmationObservation> value)
         : value_(std::move(value)) {}
-    devour::agent::LocalAgentCapabilities capabilities() override { return {.available = true}; }
+    devour::agent::LocalAgentCapabilities capabilities() override
+    { return {.available = true, .applicationSplitTunnelAvailable = value_->applicationPolicyAvailable}; }
     devour::agent::LocalAgentResult stageProfile(devour::agent::StageProfileRequest) override { return {}; }
     devour::agent::LocalAgentSessionResult sessionStatus() override
     {
@@ -6686,12 +6698,32 @@ public:
         devour::agent::LocalAgentSessionSelection selection, std::string) override
     {
         ++value_->connects;
+        if (value_->connectUnavailable) return {.error = devour::agent::LocalAgentError::Unavailable};
         if (value_->cleanupFails) return value_->session;
         value_->protection.phase = devour::agent::protection::ProtectionPhase::OnlineProtected;
         value_->protection.observed = devour::agent::ProtectionObservation::Protected;
         value_->session = {.state = devour::agent::LocalAgentConnectionState::Connected,
             .selection = std::move(selection)};
         return value_->session;
+    }
+    devour::agent::LocalAgentSessionResult connectSession(devour::agent::LocalAgentSessionSelection selection,
+        std::string key, devour::agent::SplitTunnelPolicy policy) override
+    {
+        if (value_->applicationPolicyAvailable && !value_->connectUnavailable) {
+            const std::lock_guard lock(value_->applicationPolicyMutex);
+            if (policy != value_->retainedPolicy) {
+                ++value_->mismatchedConnects;
+                return {.error = devour::agent::LocalAgentError::Rejected};
+            }
+        }
+        return connectSession(std::move(selection), std::move(key));
+    }
+    devour::agent::LocalAgentResult setSplitTunnelPolicy(devour::agent::SplitTunnelPolicy policy) override
+    {
+        if (!value_->applicationPolicyAvailable) return {.error = devour::agent::LocalAgentError::CapabilityUnavailable};
+        const std::lock_guard lock(value_->applicationPolicyMutex);
+        value_->retainedPolicy = std::move(policy);
+        return {};
     }
     devour::agent::LocalAgentHealthResult sessionHealth() override
     {
@@ -6782,12 +6814,93 @@ void productionWrapperExplicitStopRetiresAmbiguousReceipt()
 }
 #endif
 
+#ifdef _WIN32
+void lostApplicationReceiptReconcilesAfterAutomaticReconnect()
+{
+    using namespace devour;
+    QTemporaryDir directory;
+    expect(directory.isValid(), "could not isolate application policy settings");
+    const auto shared = std::make_shared<app::SplitTunnelSettings>();
+    app::SplitTunnelController split(shared, {.settingsFile = directory.filePath("split.ini")});
+    auto* draft = qobject_cast<app::ApplicationSplitDraft*>(split.applicationDraft());
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    service->session = {};
+    service->applicationPolicyAvailable = true;
+    const auto runtime = std::make_shared<ApplicationRefreshObservation>();
+    const auto network = std::make_shared<NetworkObservation>();
+    auto profile = applicationRefreshProfile(42U);
+    profile.connectionCandidates.front().protocol = "xray_client";
+    ApplicationController controller([profile, runtime] {
+        return std::make_unique<ApplicationRefreshRuntime>(profile, profile, runtime);
+    }, [service, shared](agent::LocalAgentVpnProfileBinding binding) {
+        return app::makeLocalAgentVpnAgentForClient(std::move(binding),
+            std::make_unique<StopConfirmationClient>(service), shared);
+    }, persistenceFactory(network));
+    controller.setForeignVpnSourceForTesting([] { return QString{}; });
+    QObject::connect(&controller, &ApplicationController::connectionChanged, &split, [&] {
+        split.setApplicationConnectionState(controller.canDisconnect() || controller.stopping(),
+            controller.online() && !controller.stopping());
+    });
+    split.setApplicationProtocol(QStringLiteral("xray_client"));
+    auto admit = app::makeSplitTunnelPolicyAdmission(std::make_shared<StopConfirmationClient>(service));
+    split.setPolicyAdmission([&](const auto& policy) {
+        return app::SplitTunnelController::agentPolicyError(admit(policy).error);
+    });
+    expect(draft && draft->addExecutable("C:\\Apps\\first.exe").isEmpty() &&
+        split.requestApplicationsEnabled(true).isEmpty(), "could not save the initial application policy");
+    const auto saved = shared->policy();
+    controller.startClientLifecycle();
+    waitUntilCondition([&] { return controller.canStart(); }, "application recovery profile was not ready");
+    controller.start();
+    const auto retainedPolicy = [&] {
+        const std::lock_guard lock(service->applicationPolicyMutex);
+        return service->retainedPolicy;
+    };
+    expect(controller.online() && retainedPolicy() == saved && service->mismatchedConnects == 0,
+        "initial Connect omitted the saved policy");
+    split.setApplicationRoutingCapabilities({.available = true, .applicationSplitTunnelAvailable = true,
+        .liveApplicationPolicyAvailable = true});
+    std::vector<agent::SplitTunnelPolicy> liveRequests;
+    split.setLiveApplicationPolicyAdmission([&](const auto& policy) {
+        liveRequests.push_back(policy);
+        expect(liveRequests.size() == 1U && admit(policy).succeeded(), "fixture did not commit the edit");
+        service->connectUnavailable = true;
+        controller.submitHealthSampleForTesting(failover::HealthSnapshot::hardFailureSample());
+        return QStringLiteral("pending");
+    }, [&](const auto& policy) {
+        if (service->mismatchedConnects == 0) return QStringLiteral("pending");
+        expect(!controller.online() && controller.canDisconnect(), "receipt replay did not use the offline policy path");
+        liveRequests.push_back(policy);
+        return app::SplitTunnelController::agentPolicyError(admit(policy).error);
+    });
+    expect(draft->addExecutable("C:\\Apps\\browser.exe") == "pending" &&
+        controller.canDisconnect() && !controller.online() && split.liveApplicationPolicyRecoveryPending() &&
+        shared->validationError().empty() && shared->policy() == saved && liveRequests.size() == 1U &&
+        draft->clear() == "busy", "offline receipt loss fenced Connect, replayed the edit, or ungated edits");
+    service->connectUnavailable = false;
+    network->events.networkChanged = true;
+    network->scope.scopeId = std::string(64U, 'b');
+    controller.processNetworkChangeForTesting();
+    controller.pollHealthForTesting();
+    waitUntilCondition([&] { return controller.online() && !split.liveApplicationPolicyRecoveryPending(); },
+        "automatic recovery did not bind the acknowledged replay", 11000);
+    expect(service->mismatchedConnects > 0 && liveRequests.size() == 2U && liveRequests[0] == liveRequests[1] &&
+        retainedPolicy() == liveRequests[0] && shared->policy() == liveRequests[0] &&
+        draft->entries() == QStringList{QStringLiteral("C:\\Apps\\first.exe"), QStringLiteral("C:\\Apps\\browser.exe")} &&
+        app::ApplicationSplitDraft(directory.filePath("split.ini")).entries() == draft->entries() &&
+        !split.mutationPending() && service->typedReleases == 0 && service->releases == 0,
+        "automatic recovery did not persist the identical committed edit and reconnect without Stop");
+    controller.shutdownForTesting();
+}
+#endif
+
 
 #if defined(__linux__) && !defined(__ANDROID__)
 struct LinuxOwnedSessionFixture {
     std::shared_ptr<StopConfirmationObservation> service = std::make_shared<StopConfirmationObservation>();
     std::atomic_bool available{true};
     std::atomic<int> cancellations{0};
+    std::optional<devour::agent::SplitTunnelPolicy> receivedConnectPolicy;
 };
 
 // A real Linux production wrapper must adopt with legacy authenticated
@@ -6808,6 +6921,12 @@ public:
     devour::agent::LocalAgentHealthResult counterHealth() override { return sessionHealth(); }
     devour::agent::LocalAgentSessionResult connectSession(devour::agent::LocalAgentSessionSelection selection, std::string key) override
     { return legacy_.connectSession(std::move(selection), std::move(key)); }
+    devour::agent::LocalAgentSessionResult connectSession(devour::agent::LocalAgentSessionSelection selection,
+        std::string key, devour::agent::SplitTunnelPolicy policy) override
+    {
+        fixture_->receivedConnectPolicy = std::move(policy);
+        return legacy_.connectSession(std::move(selection), std::move(key));
+    }
     devour::agent::LocalAgentSessionResult disconnectSession(std::string key) override
     { return legacy_.disconnectSession(std::move(key)); }
     devour::agent::LocalAgentSessionResult releaseProtection(std::string) override
@@ -6821,6 +6940,42 @@ private:
     std::shared_ptr<LinuxOwnedSessionFixture> fixture_;
     StopConfirmationClient legacy_;
 };
+
+void linuxProductionPrepareBindsCurrentRoutingPolicy()
+{
+    using namespace devour;
+    const auto profile = applicationRefreshProfile(42U);
+    auto candidate = profile.connectionCandidates.front();
+    candidate.protocol = "xray_client";
+    const agent::SplitTunnelPolicy policy{
+        .routingRulesEnabled = true,
+        .routingRules = {{.action = agent::RoutingRuleAction::Block, .domains = {"domain:example.org"}}},
+    };
+
+    for (const bool recovery : {false, true}) {
+        const auto fixture = std::make_shared<LinuxOwnedSessionFixture>();
+        fixture->service->session = {};
+        const auto settings = std::make_shared<app::SplitTunnelSettings>();
+        auto wrapper = app::makeLocalAgentVpnAgentForClient(*profile.connectionProfile,
+            std::make_unique<LinuxOwnedSessionClient>(fixture), settings);
+        wrapper->enableKillSwitch();
+        app::ResponsiveTunnelAgent responsive(*wrapper);
+        const auto prepare = [&] {
+            return recovery ? responsive.prepareForRecovery(candidate) : responsive.prepare(candidate);
+        };
+
+        settings->set(policy);
+        expect(prepare().prepared() && fixture->service->connects == 1 &&
+            fixture->receivedConnectPolicy == policy,
+            "responsive Linux prepare omitted the saved routing rules from Connect");
+
+        settings->set(policy, "invalid routing rules");
+        expect(prepare().errorCode == "split_policy_invalid" &&
+            responsive.prepareStandby(candidate).errorCode == "split_policy_invalid" &&
+            fixture->service->connects == 1,
+            "Linux prepare accepted an invalid policy snapshot");
+    }
+}
 
 void linuxProductionWrapperForwardsExactReadOnlyAdoption()
 {
@@ -7774,9 +7929,14 @@ void exitChoiceRespectsEntryAndProtocolBeforeSubmission()
 void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
 {
     using devour::app::ClientLifecycleIdleHarness;
-    for (const unsigned scenario : {0U, 1U, 2U}) {
-        const bool updateExit = scenario != 0U;
-        const bool offline = scenario == 2U;
+    enum class Scenario { RefreshProfile, ExitWhileOnline, ExitWhileOffline, UnreachableExit, IncompatibleProtocol, SecondExit };
+    for (const auto scenario : {Scenario::RefreshProfile, Scenario::ExitWhileOnline,
+             Scenario::ExitWhileOffline, Scenario::UnreachableExit, Scenario::IncompatibleProtocol, Scenario::SecondExit}) {
+        const bool updateExit = scenario != Scenario::RefreshProfile;
+        const bool offline = scenario == Scenario::ExitWhileOffline;
+        const bool unreachableExit = scenario == Scenario::UnreachableExit;
+        const bool incompatibleProtocol = scenario == Scenario::IncompatibleProtocol;
+        const bool secondExit = scenario == Scenario::SecondExit;
         const auto observation = std::make_shared<ApplicationRefreshObservation>();
         observation->localNetworkFixture = true; // Keep the signed timer out of the forced refresh.
         observation->permitInPlaceRefresh = true;
@@ -7786,15 +7946,33 @@ void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
         auto replacement = applicationRefreshProfile(43U);
         replacement.connectionCandidates.front().id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
         replacement.connectionCandidates.front().entryCode = "entry_b";
+        if (!updateExit) replacement.connectionCandidates.front().protocol = "xray_client";
         const auto expectedReplacement = replacement.connectionCandidates.front().id;
-        if (updateExit) initial.connectionCandidates.push_back(replacement.connectionCandidates.front());
+        if (updateExit) {
+            initial.connectionCandidates.front().faultDomain = "a";
+            initial.connectionCandidates.push_back({
+                .id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                .entryCode = "entry_c",
+                .protocol = "xray_client",
+                .priority = secondExit ? 2U : 1U,
+                .faultDomain = "c",
+            });
+            auto reachable = replacement.connectionCandidates.front();
+            if (!incompatibleProtocol) reachable.protocol = "xray_client";
+            reachable.priority = secondExit ? 1 : 2;
+            reachable.faultDomain = "b";
+            initial.connectionCandidates.push_back(std::move(reachable));
+        }
         auto controller = applicationWithRefresh(observation, network, replacement, initial);
         controller->startClientLifecycle();
         waitForApplicationRefresh([&] { return controller->canStart(); });
         expect(controller->setManagedProtocolPin(QStringLiteral("xray")),
             "intersection fixture failed to pin the old protocol");
+        expect(controller->setEntryPool({QStringLiteral("enx_01")}),
+            "intersection fixture failed to prefer entry A");
         controller->start();
-        expect(controller->online(), "intersection fixture did not connect the old signed route");
+        expect(controller->online() && observation->connectedCandidate == initial.connectionCandidates.front().id,
+            "intersection fixture did not connect entry A");
         if (offline) {
             observation->connectFailureCode = "engine_start_failure";
             controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
@@ -7804,26 +7982,54 @@ void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
         auto* lifecycle = controller->findChild<ClientLifecycleController*>();
         expect(lifecycle != nullptr, "intersection fixture is missing its lifecycle controller");
         if (updateExit) {
+            auto entries = std::vector<std::string>{unreachableExit ? "entry_d" : "entry_b"};
+            if (secondExit) entries.push_back("entry_c");
             ClientLifecycleIdleHarness::publishExits(*lifecycle,
                 {.available = true, .current = "fixture-exit",
-                    .options = {{.code = "fixture-exit", .region = "de", .entries = {"entry_b"}}}});
+                    .options = {{.code = "fixture-exit", .region = "de",
+                        .entries = std::move(entries)}}});
         } else ClientLifecycleIdleHarness::publishProfile(*lifecycle, replacement);
         expect(controller->online() != offline && controller->connectionRequestedForTesting() &&
-            controller->eligibleCandidateCount() == (updateExit ? 2 : 1) &&
             controller->routePreferenceError() == QStringLiteral("no_eligible_candidate"),
             "empty candidate intersection tore down the working path or failed to surface the conflict");
         if (offline) {
             expect(controller->automaticReconnectSeconds() >= 0,
                 "empty offline intersection retired the scheduled recovery");
+            observation->connectFailureCode.clear();
+            network->scope.scopeId = std::string(64U, 'b');
+            network->events.networkChanged = true;
+            controller->processNetworkChangeForTesting();
+            controller->pollHealthForTesting();
+        } else {
+            expect(observation->connectedVersions.size() == 1,
+                "working path was replaced in response to the empty intersection");
+            controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+        }
+        if (unreachableExit || incompatibleProtocol) {
+            expect(!controller->online() && controller->eligibleCandidateCount() == 0 &&
+                observation->connectedVersions.size() == 1 && observation->protectionEnabled,
+                "recovery ignored the exit or the protocol pin");
             controller->stop();
             continue;
         }
-        expect(observation->connectedVersions.size() == 1,
-            "working path was replaced in response to the empty intersection");
-        controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
         waitForApplicationRefresh([&] { return controller->online(); });
-        expect(observation->connectedCandidate == expectedReplacement && controller->connectionRequestedForTesting(),
-            "empty candidate intersection prevented native recovery through a published candidate");
+        expect(observation->connectedCandidate == expectedReplacement && observation->connectedVersions.size() == 2 &&
+            controller->eligibleCandidateCount() == (secondExit ? 2 : 1) && controller->connectionRequestedForTesting(),
+            "cold recovery did not select only the entry that reaches the exit");
+        if (secondExit) {
+            ClientLifecycleIdleHarness::publishExits(*lifecycle,
+                {.available = true, .current = "fixture-exit",
+                    .options = {{.code = "fixture-exit", .region = "de", .entries = {"enx_01", "entry_b"}}}});
+            expect(controller->online() && observation->connectedCandidate == expectedReplacement &&
+                observation->connectedVersions.size() == 2, "second exit refresh unnecessarily replaced B");
+            expect(observation->latestPendingConnectEligibility ==
+                std::unordered_set<std::string>{initial.connectionCandidates.front().id},
+                "the latest cold scope did not reach pending agent Connect cleanup");
+            controller->submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+            expect(controller->eligibleCandidateCount() == 1 &&
+                observation->connectedCandidate != "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "cold recovery after the second exit refresh still considered C");
+        }
         controller->stop();
     }
 }
@@ -10061,8 +10267,12 @@ int main(int argc, char* argv[])
             {"Strict service Stop releases through real bridge and preserves selected mode", strictServiceStopReleasesProtectionThroughRealBridge},
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
             {"production wrapper explicit Stop retires ambiguous receipt", productionWrapperExplicitStopRetiresAmbiguousReceipt},
+#ifdef _WIN32
+            {"lost application policy receipt reconciles through automatic reconnect", lostApplicationReceiptReconcilesAfterAutomaticReconnect},
+#endif
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
+            {"Linux production prepare binds current routing policy", linuxProductionPrepareBindsCurrentRoutingPolicy},
             {"Linux production wrapper exact read-only adoption", linuxProductionWrapperForwardsExactReadOnlyAdoption},
             {"Linux production adoption and agent outage discovery", linuxProductionAdoptionAndOutageUseIndependentAuthenticatedDiscovery},
 #endif

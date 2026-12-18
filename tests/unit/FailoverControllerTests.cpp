@@ -7095,26 +7095,36 @@ void preOnlineCleanupDebtKeepsRecoveryPending()
 
 void withdrawnActiveConstraintFallsBackToPublishedPlan()
 {
-    FakeClock clock;
-    FakeVpnAgent agent;
-    SingleTunnelAgentAdapter adapter{agent};
-    auto plan = candidates();
-    auto policy = fastPolicy();
-    FailoverController controller(plan, policy, adapter, clock);
-    expect(controller.setEligibleCandidateIds({plan.front().id}), "could not pin the initial path");
-    connectAndObserveOnline(controller);
-    const auto* active = controller.activeCandidate();
-    const auto activeId = active->id;
-    plan.erase(plan.begin());
-    controller.refreshConnectedPlan(plan, policy, 2U, std::unordered_set<std::string>{}, std::nullopt);
-    expect(controller.activeCandidate()->id == activeId &&
-        controller.eligibleCandidateCount() == plan.size(),
-        "empty intersection discarded a working path or the replacement roster");
-    controller.onHealthSample(HealthSnapshot::hardFailureSample());
-    controller.pollHealth();
-    expectState(controller, ConnectionState::Online);
-    expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id,
-        "withdrawn pin left no route after the retained path failed");
+    for (const bool exitUnreachable : {false, true}) {
+        FakeClock clock;
+        FakeVpnAgent agent;
+        SingleTunnelAgentAdapter adapter{agent};
+        auto plan = candidates();
+        auto policy = fastPolicy();
+        FailoverController controller(plan, policy, adapter, clock);
+        expect(controller.setEligibleCandidateIds({plan.front().id}), "could not pin the initial path");
+        connectAndObserveOnline(controller);
+        const auto activeId = controller.activeCandidate()->id;
+        plan.erase(plan.begin());
+        std::optional<std::unordered_set<std::string>> eligible;
+        if (exitUnreachable) eligible.emplace();
+        controller.refreshConnectedPlan(plan, policy, 2U, std::move(eligible), std::nullopt);
+        expect(controller.activeCandidate()->id == activeId &&
+            controller.eligibleCandidateCount() == (exitUnreachable ? 0U : plan.size()),
+            "refresh discarded a working path or its new recovery scope");
+        const auto beforeFailure = connectsSince(agent, 0U).size();
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        controller.pollHealth();
+        if (exitUnreachable) {
+            expectState(controller, ConnectionState::OfflineProtected);
+            expect(connectsSince(agent, 0U).size() == beforeFailure,
+                "recovery attempted a candidate from outside the empty exit scope");
+        } else {
+            expectState(controller, ConnectionState::Online);
+            expect(controller.activeCandidate() && controller.activeCandidate()->id == plan.front().id,
+                "withdrawn pin left no route after the retained path failed");
+        }
+    }
 }
 
 void transientEngineAndAdapterStartFailuresRetryBeforeCooldown()
@@ -7311,10 +7321,9 @@ void connectedIntentInvariantAcrossRandomRecoveryEventsUntilStop()
                     }
                     stageFailure("engine_start_failure");
                     break;
-                case 3U: // in-place signed profile and exit-intersection refresh
+                case 3U: // in-place signed refresh with all entries still eligible for recovery
                     std::swap(plan.front().priority, plan.back().priority);
-                    core->refreshConnectedPlan(plan, policy, 1U + second,
-                        std::unordered_set<std::string>{}, std::nullopt);
+                    core->refreshConnectedPlan(plan, policy, 1U + second, std::nullopt, std::nullopt);
                     break;
                 case 4U: // automatic cleanup debt under retained protection
                     markOutage();

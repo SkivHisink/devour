@@ -44,10 +44,10 @@ bool samePath(const auto& first, const auto& second)
 WindowsNativeDnsSupervisor::WindowsNativeDnsSupervisor(std::shared_ptr<WindowsWireGuardNetworkPolicy> policy,
     std::shared_ptr<WindowsWireGuardWfpLeakGuard> guard, std::function<bool()> admitted)
     : networkPolicy_(std::move(policy)), guard_(std::move(guard)), admitted_(std::move(admitted)),
-      listener_([policy = networkPolicy_](auto name, auto addresses, auto now, auto tunnelLuid) {
-          return policy->publishRoutingAnswers(name, addresses, now, tunnelLuid);
-      }, [policy = networkPolicy_](auto name) {
-          return policy->routingDnsNameBlocked(name);
+      listener_([policy = networkPolicy_](auto name, auto addresses, auto now, auto tunnelLuid, bool allowPartial) {
+          return policy->publishRoutingAnswers(name, addresses, now, tunnelLuid, allowPartial);
+      }, [policy = networkPolicy_](auto name, const bool lan) {
+          return policy->routingDnsNameBlocked(name, lan);
       }) { }
 
 WindowsRoutingDnsWatchdog::Operations WindowsNativeDnsSupervisor::operations()
@@ -138,18 +138,14 @@ bool WindowsNativeDnsSupervisor::probe()
         return !lan_ || !windowsInverseDnsMatches(name, lan_->namespaces);
     };
     auto host = std::ranges::find_if(canaries, [&](const auto name) {
-        return publicName(name) && !networkPolicy_->routingDnsNameBlocked(name);
+        return publicName(name) && !networkPolicy_->routingDnsNameBlocked(name, true);
     });
-    const bool expectLocalBlock = host == canaries.end();
-    if (expectLocalBlock) host = std::ranges::find_if(canaries, publicName);
+    if (host == canaries.end()) host = std::ranges::find_if(canaries, publicName);
     if (host == canaries.end()) {
         failure(512U, 7U, ERROR_NOT_FOUND);
         return false;
     }
-    // A name-blocking policy may intentionally deny every public probe
-    // name. Prove the loopback listener without demanding an upstream
-    // answer for a name whose query must stay local.
-    const auto result = listener_.probeRoutingRules(*host, expectLocalBlock);
+    const auto result = listener_.probeRoutingRules(*host);
     if (!result) {
         if (!requested_.load()) return false;
         bool busy = false;

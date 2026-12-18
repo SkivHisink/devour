@@ -10,7 +10,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $JavaExecutable,
 
-    [switch] $EngineOnly
+    [switch] $EngineOnly,
+
+    [string] $OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,10 +27,11 @@ foreach ($entry in @(
 }
 
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$classes = Join-Path $repositoryRoot `
-    'out\.codex-tmp\android-native-engine-java\classes'
-$headers = Join-Path $repositoryRoot `
-    'out\.codex-tmp\android-native-engine-java\headers'
+if (-not $OutputDirectory) {
+    $OutputDirectory = Join-Path $repositoryRoot 'out\.codex-tmp\android-native-engine-java'
+}
+$classes = Join-Path $OutputDirectory 'classes'
+$headers = Join-Path $OutputDirectory 'headers'
 New-Item -ItemType Directory -Path $classes,$headers -Force | Out-Null
 
 $sources = @(
@@ -268,7 +271,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Android traffic journal contracts failed.' }
 & $JavaExecutable -cp $classes app.devour.client.DevourHotReserveServiceContractTests
 if ($LASTEXITCODE -ne 0) { throw 'Android hot reserve service contracts failed.' }
 & $JavaExecutable -cp $classes app.devour.client.DevourDiagnosticLogStoreTests `
-    (Join-Path $repositoryRoot ('out\.codex-tmp\android-diagnostic-java-' + [Guid]::NewGuid().ToString('N')))
+    (Join-Path $OutputDirectory ('diagnostic-' + [Guid]::NewGuid().ToString('N')))
 if ($LASTEXITCODE -ne 0) { throw 'Android diagnostic log store contracts failed.' }
 & $JavaExecutable -cp $classes app.devour.client.DevourProfileRenewalContractTests
 if ($LASTEXITCODE -ne 0) { throw 'Android profile renewal contracts failed.' }

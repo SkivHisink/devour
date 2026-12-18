@@ -231,10 +231,10 @@ bool windowsInverseDnsOwnsRule(const std::wstring_view marker) noexcept
 std::vector<std::uint8_t> windowsInverseDnsHealthQuery(const std::uint16_t id, const std::string_view name)
 { return makeQuery(name, 1U, id); }
 bool windowsInverseDnsHealthAnswer(const std::span<const std::uint8_t> query,
-    const std::span<const std::uint8_t> answer, const bool expectLocalBlock)
+    const std::span<const std::uint8_t> answer, const WindowsInverseDnsReason reason)
 {
     const auto parsed = parse(answer, query);
-    if (expectLocalBlock && parsed && !parsed->truncated && parsed->rcode == 3U &&
+    if (reason == WindowsInverseDnsReason::PolicyDenied && parsed && !parsed->truncated && parsed->rcode == 3U &&
         word(answer, 6U) == 0U && word(answer, 8U) == 0U && word(answer, 10U) == 0U) return true;
     return parsed && parsed->rcode == 0U && !parsed->truncated &&
         std::ranges::any_of(parsed->records, [](const auto& record) {
@@ -326,6 +326,8 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     if (network_) { detail.interfaceIndex = network_->interfaceIndex; detail.interfaceLuid = network_->interfaceLuid; }
     const auto finish = [&](std::vector<std::uint8_t> response, WindowsInverseDnsReason reason,
                             const std::uint32_t stage) {
+        const bool ok = reason == WindowsInverseDnsReason::Answered || reason == WindowsInverseDnsReason::SuppressedType ||
+            reason == WindowsInverseDnsReason::PolicyDenied;
         detail.reason = reason; detail.stage = stage;
         if (!routingRules_) detail.addressCount = static_cast<std::uint32_t>(learned_.size());
         if (diagnosticCount_ == 0U || now < diagnosticWindow_ || now - diagnosticWindow_ >= std::chrono::seconds(10)) {
@@ -338,8 +340,7 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         if (diagnosticCount_ < 8U) {
             ++diagnosticCount_; suppressedDiagnostics_ = 0U;
             if (diagnostic_) diagnostic_(detail);
-            else diagnostics::record(reason == WindowsInverseDnsReason::Answered || reason == WindowsInverseDnsReason::SuppressedType
-                    ? diagnostics::Event::ConnectPhase : diagnostics::Event::RuntimeFailure, {
+            else diagnostics::record(ok ? diagnostics::Event::ConnectPhase : diagnostics::Event::RuntimeFailure, {
                 {diagnostics::Field::Operation, 120U}, {diagnostics::Field::NativeSubstep, static_cast<std::uint32_t>(reason)},
                 {diagnostics::Field::ProbeStage, stage}, {diagnostics::Field::Error, detail.upstreamRcode},
                 {diagnostics::Field::SystemError, detail.exchange.error}, {diagnostics::Field::ProbeResolver, detail.exchange.resolver},
@@ -348,7 +349,7 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
                 {diagnostics::Field::Configured, detail.questionType}, {diagnostics::Field::Count, detail.addressCount},
                 {diagnostics::Field::InterfaceIndex, detail.interfaceIndex}, {diagnostics::Field::InterfaceLuid, detail.interfaceLuid},
                 {diagnostics::Field::RetryAttempt, detail.suppressedRecords},
-                {diagnostics::Field::Success, reason == WindowsInverseDnsReason::Answered || reason == WindowsInverseDnsReason::SuppressedType},
+                {diagnostics::Field::Success, ok},
             });
         } else if (suppressedDiagnostics_ != std::numeric_limits<std::uint32_t>::max()) ++suppressedDiagnostics_;
         return response;
@@ -366,11 +367,26 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     if (!network_) return routingRules_ ? finish({}, WindowsInverseDnsReason::NoNetwork, 1U) :
         refuse(WindowsInverseDnsReason::NoNetwork, 1U);
     if (!backend_ || (!routingRules_ && !protect_)) return refuse(WindowsInverseDnsReason::Unavailable, 1U);
-    const auto nameBlocked = [&] { return routingRules_ && blockRoutingName_ && blockRoutingName_(q->name); };
-    if (nameBlocked())
-        return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 1U);
+    const bool lanQuery = routingRules_ && lan_ && windowsInverseDnsMatches(q->name, lan_->suffixes);
+    const auto nameBlocked = [&] { return routingRules_ && blockRoutingName_ && blockRoutingName_(q->name, lanQuery); };
+    const auto nameBlockedWithoutAnswer = [&] { return blockRoutingName_ && blockRoutingName_(q->name, true); };
+    const auto policyDenial = [&](const std::uint32_t stage) {
+        return finish(failure(query, 3U), WindowsInverseDnsReason::PolicyDenied, stage);
+    };
+    if (nameBlocked()) return policyDenial(1U);
     auto publicationRefusal = WindowsInverseDnsReason::PublicationFailure;
-    const auto publish = [&](std::vector<WindowsRoutingDnsAddress>& addresses) {
+    auto publicationStatus = WindowsRoutingDnsPublication::Status::Failed;
+    std::vector<WireGuardIpPrefix> denied;
+    const auto publicationFailure = [&] {
+        if (publicationStatus == WindowsRoutingDnsPublication::Status::Blocked)
+            return policyDenial(4U);
+        // Mixed packets with opaque RDATA cannot be safely shortened without
+        // rewriting compression pointers and invalidating signed RRsets.
+        if (publicationStatus == WindowsRoutingDnsPublication::Status::Suppressed)
+            return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 4U);
+        return refuse(publicationRefusal, 4U);
+    };
+    const auto publish = [&](std::vector<WindowsRoutingDnsAddress>& addresses, const bool allowPartial) {
         if (addresses.empty()) return true;
         const auto byObservation = [](const auto& address) {
             return std::tie(address.prefix.address.family, address.prefix.address.bytes,
@@ -391,7 +407,10 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         detail.addressCount = static_cast<std::uint32_t>(addresses.size());
         windowsInverseDnsSetPublicationFailure(0U);
         const auto observed = now + (std::chrono::steady_clock::now() - started);
-        if (!publishRoutingAnswers_(q->name, addresses, observed, network_->interfaceLuid)) {
+        auto result = publishRoutingAnswers_(q->name, addresses, observed, network_->interfaceLuid, allowPartial);
+        publicationStatus = result.status;
+        denied = std::move(result.denied);
+        if (result.status != WindowsRoutingDnsPublication::Status::Published) {
             detail.publicationStage = publicationStage; detail.publicationError = publicationError;
             return false;
         }
@@ -411,24 +430,13 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
             for (const auto& hint : record.hints) addresses.push_back({hint, ttl,
                 !lan && record.answerSection && record.owner == q->name, !lan});
         }
-        return publish(addresses);
+        if (addresses.empty() && nameBlockedWithoutAnswer()) {
+            publicationStatus = WindowsRoutingDnsPublication::Status::Blocked;
+            return false;
+        }
+        return publish(addresses, false);
     };
     backend_->beginQuery();
-    // AD SRV, PTR and other LAN records are returned intact. A matching user
-    // routing rule must not project an address route for a local DNS answer.
-    if (routingRules_ && lan_ && windowsInverseDnsMatches(q->name, lan_->suffixes)) {
-        auto response = backend_->exchange(lan_->network, query, tcp);
-        if (const auto first = parse(response, query); first && first->truncated && !tcp)
-            response = backend_->exchange(lan_->network, query, true);
-        detail.exchange = backend_->lastExchangeStatus();
-        const auto parsed = parse(response, query, true);
-        if (!parsed || parsed->truncated) return finish({}, response.empty() ? WindowsInverseDnsReason::UpstreamFailure :
-            WindowsInverseDnsReason::InvalidResponse, 2U);
-        detail.upstreamRcode = parsed->rcode;
-        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
-        if (!publishPacket(*parsed, response, true)) return refuse(publicationRefusal, 4U);
-        return finish(std::move(response), WindowsInverseDnsReason::Answered, 5U);
-    }
     // Exclude has IPv4 route/permit authority. Do not hand out IPv6 or
     // non-address alias/hint data which could take an unbypassed path.
     if (ipv4Only_ && q->type != 1U) return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 1U);
@@ -436,10 +444,11 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     // A/AAAA resolution. NODATA makes clients use the guarded address path.
     if (!routingRules_ && (q->type == 5U || q->type == 64U || q->type == 65U))
         return finish(failure(query, 0U), WindowsInverseDnsReason::SuppressedType, 1U);
+    const auto& upstream = lanQuery ? lan_->network : *network_;
     auto exchange = [&](std::span<const std::uint8_t> request) {
-        auto response = backend_->exchange(*network_, request, routingRules_ && tcp);
+        auto response = backend_->exchange(upstream, request, routingRules_ && tcp);
         const auto first = parse(response, request);
-        if (first && first->truncated && (!routingRules_ || !tcp)) response = backend_->exchange(*network_, request, true);
+        if (first && first->truncated && (!routingRules_ || !tcp)) response = backend_->exchange(upstream, request, true);
         detail.exchange = backend_->lastExchangeStatus();
         if (response.size() >= 4U) detail.upstreamRcode = word(response, 2U) & 15U;
         return response;
@@ -448,12 +457,13 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     auto parsed = parse(response, query, routingRules_);
     if (response.empty()) return routingRules_ ? finish({}, WindowsInverseDnsReason::UpstreamFailure, 2U) :
         refuse(WindowsInverseDnsReason::UpstreamFailure, 2U);
-    if (!parsed || parsed->truncated) return refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
+    if (!parsed || parsed->truncated) return lanQuery ? finish({}, WindowsInverseDnsReason::InvalidResponse, 2U) :
+        refuse(WindowsInverseDnsReason::InvalidResponse, 3U);
     // Keep offsets and opaque RDATA intact for non-address records, including
     // CNAME, DNSSEC and negative answers. Guard any glue and hints in-band.
-    if (routingRules_ && q->type != 1U && q->type != 28U) {
-        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
-        if (!publishPacket(*parsed, response, false)) return refuse(publicationRefusal, 4U);
+    if (routingRules_ && ((q->type != 1U && q->type != 28U) || (lanQuery && parsed->rcode != 0U))) {
+        if (nameBlocked()) return policyDenial(5U);
+        if (!publishPacket(*parsed, response, lanQuery)) return publicationFailure();
         return finish(std::move(response), WindowsInverseDnsReason::Answered, 5U);
     }
     if (parsed->rcode != 0U && parsed->rcode != 3U) return refuse(WindowsInverseDnsReason::UpstreamRcode, 2U);
@@ -486,6 +496,9 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
         if (std::any_of(parsed->records.begin(), parsed->records.end(), [&](const auto& r) {
             return r.owner == current && (!routingRules_ || (r.answerSection && (!r.prefix || r.type == q->type)));
         })) continue;
+        // Let the client resolve a LAN alias target absent from this packet
+        // under its own namespace rules, as with the original LAN reply.
+        if (lanQuery) { completed = true; break; }
         const auto follow = makeQuery(current, q->type, static_cast<std::uint16_t>(word(query, 0U) + hop + 1U));
         auto nextResponse = exchange(follow); auto next = parse(nextResponse, follow);
         if (!next || next->truncated) return refuse(WindowsInverseDnsReason::AliasFailure, nextResponse.empty() ? 2U : 3U);
@@ -500,17 +513,32 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
     const bool addresses = std::any_of(selected.begin(), selected.end(), [](const auto& r) { return r.prefix.has_value(); });
     if (aliases && !addressQuestion) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
     if (routingRules_) {
-        if (nameBlocked()) return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+        if (nameBlocked()) return policyDenial(5U);
         // A verified alias target can legitimately have no address records.
-        if (!addresses) return finish(failure(query, parsed->rcode), WindowsInverseDnsReason::Answered, 5U);
+        if (!addresses) {
+            if (parsed->rcode == 3U)
+                return finish(failure(query, 3U), WindowsInverseDnsReason::Answered, 5U);
+            if (nameBlockedWithoutAnswer()) return policyDenial(5U);
+            if (!lanQuery || !aliases)
+                return finish(failure(query, parsed->rcode), WindowsInverseDnsReason::Answered, 5U);
+        }
         std::vector<WindowsRoutingDnsAddress> hosts;
         for (auto& record : selected) {
             record.ttl = std::min(record.ttl, MaximumWindowsRoutingDnsTtl);
-            if (record.prefix) hosts.push_back({*record.prefix, record.ttl});
+            if (record.prefix) hosts.push_back({*record.prefix, record.ttl, !lanQuery, !lanQuery});
         }
         auto encoded = combined(query, *q, selected);
         if (encoded.empty()) return refuse(WindowsInverseDnsReason::EncodingFailure, 5U);
-        if (!publish(hosts)) return refuse(publicationRefusal, 4U);
+        if (!publish(hosts, true)) return publicationFailure();
+        if (!denied.empty()) {
+            std::erase_if(selected, [&](const auto& record) {
+                return record.prefix && std::ranges::find(denied, *record.prefix) != denied.end();
+            });
+            if (std::ranges::none_of(selected, [](const auto& record) { return record.prefix.has_value(); }))
+                return policyDenial(4U);
+            encoded = combined(query, *q, selected);
+            if (encoded.empty()) return refuse(WindowsInverseDnsReason::EncodingFailure, 5U);
+        }
         return finish(std::move(encoded), WindowsInverseDnsReason::Answered, 5U);
     }
     if (aliases && !addresses) return refuse(WindowsInverseDnsReason::AliasFailure, 3U);
@@ -552,7 +580,7 @@ void WindowsInverseDnsController::refresh(WindowsInverseDnsTime now)
     if (routingRules_) {
         if (now >= nextRoutingExpirySweep_) {
             nextRoutingExpirySweep_ = now + std::chrono::seconds(1);
-            (void)publishRoutingAnswers_({}, {}, now, network_->interfaceLuid);
+            (void)publishRoutingAnswers_({}, {}, now, network_->interfaceLuid, true);
         }
         return;
     }

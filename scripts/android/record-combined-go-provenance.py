@@ -8,6 +8,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -15,8 +16,9 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "out/android/combined-go"
 ARTIFACTS = WORK / "artifacts"
-GO_VERSION = "1.26.11"
-GO = ROOT / f"out/toolchains/go{GO_VERSION}-windows-amd64/go/bin/go.exe"
+GO_VERSION = "1.26.12"
+GO = Path(os.environ.get("DEVOUR_ANDROID_COMBINED_GO_EXECUTABLE") or
+          ROOT / f"out/toolchains/go{GO_VERSION}-windows-amd64/go/bin/go.exe")
 NDK = ROOT / "out/toolchains/android-sdk/ndk/27.2.12479018"
 BIN = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin"
 parser = argparse.ArgumentParser(description=__doc__)

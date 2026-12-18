@@ -26,7 +26,7 @@ struct RoutingRulesDocument {
 
 struct RoutingRulesImport {
     std::optional<RoutingRulesDocument> document;
-    // Stable reason codes for the UI: "json", "shape", "empty", "limits".
+    // Stable reason codes for the UI: "json", "shape", "compound", "empty", "limits".
     std::string error;
     // Xray rules/values that have no Devour equivalent (ports, protocols,
     // inbound tags, ext: lists...). They are reported, never silently mixed in.
@@ -34,7 +34,8 @@ struct RoutingRulesImport {
     std::size_t skippedValues{0U};
 };
 
-[[nodiscard]] RoutingRulesImport importRoutingRulesJson(std::string_view json);
+// Only the editor restores disabled marks on the rules it imports.
+[[nodiscard]] RoutingRulesImport importRoutingRulesJson(std::string_view json, bool preserveRuleMarks = false);
 [[nodiscard]] std::string exportRoutingRulesJson(const RoutingRulesDocument& document);
 
 // One matcher typed by a person: "music.yandex.ru", "geosite:category-ru",

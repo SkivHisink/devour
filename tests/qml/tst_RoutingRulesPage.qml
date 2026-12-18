@@ -35,6 +35,7 @@ TestCase {
         property string lastAction: ""
         property string lastImport: ""
         property string lastName: ""
+        property string quickActionError: ""
         function setJournalActive(active) {}
         function setJournalEnabled(value) { journalEnabled = value; journalState = value ? "recording" : "off" }
         function clearJournal() { lastAction = "clear"; journal = [] }
@@ -47,6 +48,14 @@ TestCase {
                           count: targets.length, kinds: ["address"], network: "any", enabled: true})
             rules = next
             return {error: "", added: targets.length, moved: 0, folder: 0}
+        }
+        property string quickActionDestination: ""
+        function applyJournalQuickAction(target, name, action, destination) {
+            quickActionDestination = destination
+            const result = quickActionError.length > 0 ? {error: quickActionError}
+                : addTargetsToFolder([target], -1, name, action)
+            lastAction = "quick:" + target + ":" + name + ":" + action
+            return result
         }
         function renameRule(index, name) { lastAction = "rename:" + index + ":" + name; return "" }
         function removeMatcher(index, matcher) { lastAction = "removeMatcher:" + index + ":" + matcher; return "" }
@@ -72,7 +81,12 @@ TestCase {
             rules = next
             return ""
         }
-        function importJson(text) { lastImport = text; return {error: "", count: 3, skippedRules: 1, skippedValues: 0} }
+        function importJson(text) {
+            lastImport = text
+            if (text.indexOf("full:files.example") >= 0)
+                return {error: "compound", count: 0, skippedRules: 0, skippedValues: 0}
+            return {error: "", count: 3, skippedRules: 1, skippedValues: 0}
+        }
         function exportJson() { return "{\"routing\":{\"rules\":[]}}" }
         function importFromFile(url) { return {error: "", count: 0, skippedRules: 0, skippedValues: 0} }
         function exportToFile(url) { return "" }
@@ -672,6 +686,10 @@ TestCase {
         tryVerify(() => dialog.opened)
         const area = findChild(dialog, "routingRulesJson")
         verify(!findChild(dialog, "routingRulesImportApply").enabled)
+        area.text = '[{"outboundTag":"direct","domain":["full:files.example"],"ip":["8.8.8.0/24"]}]'
+        mouseClick(findChild(dialog, "routingRulesImportApply"))
+        verify(dialog.opened)
+        compare(dialog.importError, "Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.")
         area.text = "{\"routing\":{\"rules\":[]}}"
         mouseClick(findChild(dialog, "routingRulesImportApply"))
         tryVerify(() => !dialog.visible)
@@ -975,7 +993,7 @@ TestCase {
             mouseClick(findChild(menu, "trafficJournalAction_block"))
             tryVerify(() => !menu.visible)
             // A quick action collects its rows in the folder of that action.
-            compare(fakeRules.lastAction, "folder:172.30.159.255:137:-1:From the journal: blocked:block")
+            compare(fakeRules.lastAction, "quick:172.30.159.255:137:From the journal: blocked:block")
             compare(journalPage.actionError, "added")
             const notice = findChild(journalPage, "trafficJournalActionNotice")
             verify(notice.visible)
@@ -989,13 +1007,27 @@ TestCase {
             site.pressAndHold()
             tryVerify(() => menu.opened)
             compare(findChild(menu, "trafficJournalMenuTarget").text, "example.com")
-            verify(findChild(menu, "trafficJournalMenuScope").text.indexOf("subdomains") >= 0)
-            menu.close()
+            compare(findChild(menu, "trafficJournalMenuScope").text, "Rule for this hostname: any port, every app")
+            fakeRules.quickActionError = "limits"
+            mouseClick(findChild(menu, "trafficJournalAction_proxy"))
             tryVerify(() => !menu.visible)
+            compare(fakeRules.lastAction, "quick:example.com:From the journal: via VPN:proxy")
+            compare(journalPage.actionError, "error")
+            compare(notice.text, "Too many rules or entries. Remove some first.")
+            compare(fakeRules.quickActionDestination, "93.184.216.34:443")
+            fakeRules.enabled = false
+            fakeRules.quickActionError = ""
+            mouseClick(site, 40, site.height / 2, Qt.RightButton)
+            tryVerify(() => menu.opened)
+            mouseClick(findChild(menu, "trafficJournalAction_proxy"))
+            tryVerify(() => !menu.visible)
+            compare(notice.text, "Rule saved. It will take effect when you turn on routing rules.")
         } finally {
             menu.close()
+            fakeRules.enabled = true
             journalPage.actionError = ""
             fakeRules.lastAction = ""
+            fakeRules.quickActionError = ""
             fakeRules.journal = []
             setJournal(false, "off", "")
             journalPage.visible = false

@@ -19,7 +19,8 @@ ColumnLayout {
     readonly property bool routingAvailable: controller !== null && controller.applicationRoutingAvailable === true
     property string errorCode: ""
     readonly property bool editable: draft !== null && draft.editable === true
-    readonly property bool mutationPending: draft !== null && draft.mutationPending === true
+    readonly property bool recovering: controller !== null && controller.liveApplicationPolicyRecoveryPending === true
+    readonly property bool mutationPending: recovering || (draft !== null && draft.mutationPending === true)
     readonly property bool validDraft: editable && !mutationPending && !listLocked && !draft.invalidStoredDraft
     readonly property var unavailableEntries: visible && draft ? draft.unavailableEntries : []
     spacing: Theme.spacingSmall
@@ -114,7 +115,7 @@ ColumnLayout {
     Label {
         objectName: "applicationSplitDisconnectNotice"
         Layout.fillWidth: true
-        visible: panel.activeList
+        visible: panel.activeList && !panel.recovering
         text: panel.liveList ? qsTr("Changes to the application list apply immediately.")
                              : qsTr("Disconnect VPN to change the application list.")
         color: Theme.textSecondary
@@ -165,7 +166,7 @@ ColumnLayout {
     AppButton {
         objectName: "applicationSplitReleaseButton"
         Layout.fillWidth: true
-        visible: panel.controller !== null && panel.controller.applicationsRecoveryNeeded
+        visible: panel.controller !== null && panel.controller.applicationsRecoveryNeeded && !panel.recovering
         enabled: !panel.mutationPending
         text: qsTr("Turn off application routing")
         onClicked: panel.errorCode = panel.controller.requestApplicationsEnabled(false)
@@ -237,8 +238,9 @@ ColumnLayout {
         objectName: "applicationSplitError"
         Layout.fillWidth: true
         visible: text.length > 0
-        text: panel.errorText(panel.errorCode)
-        color: Theme.danger
+        text: panel.recovering ? qsTr("Waiting for the VPN service to confirm the application policy.")
+                               : panel.errorCode === "pending" ? "" : panel.errorText(panel.errorCode)
+        color: panel.recovering ? Theme.textSecondary : Theme.danger
         font.pixelSize: Theme.fontCaption
         wrapMode: Text.WordWrap
     }

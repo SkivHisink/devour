@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>Les modifications de la liste des applications s’appliquent immédiatement.</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>En attente de la confirmation de la politique des applications par le service VPN.</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>Règle invalide : %1. Utilisez un site (example.com), geosite:catégorie, une IP ou un réseau, ou geoip:pays.</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Direct</source>
             <translation>Direct</translation>
         </message>
@@ -8316,8 +8328,8 @@
             <translation>Règle pour cette adresse : tous les ports, toutes les applications</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>Règle pour ce site et ses sous-domaines, toutes les applications</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>Règle pour ce nom d’hôte : tous les ports et toutes les applications</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

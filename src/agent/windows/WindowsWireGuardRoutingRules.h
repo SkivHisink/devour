@@ -2,6 +2,7 @@
 
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -20,11 +21,17 @@ struct WindowsRoutingDomainDecision {
     std::optional<RoutingRuleAction> action;
     bool blockTcp{false};
     bool blockUdp{false};
+    bool matchedName{false};
+    bool nameBlocked{false};
+};
+
+struct WindowsRoutingNameMatches {
+    std::array<std::size_t, 3U> indices{MaximumRoutingRules, MaximumRoutingRules, MaximumRoutingRules};
+    bool failed{false};
 };
 
 // A connection owns an immutable compilation. Numeric selectors use ordered,
-// disjoint CIDRs. DNS names use first-match independently of resolved IPs,
-// because Windows routes cannot distinguish two names using the same address.
+// disjoint CIDRs. Resolving a name merges its rule order with that of the IP.
 class WindowsWireGuardRoutingRules final {
 public:
     [[nodiscard]] static std::optional<WindowsWireGuardRoutingRules> compile(
@@ -39,13 +46,19 @@ public:
     [[nodiscard]] bool needsDns() const noexcept;
     [[nodiscard]] RoutingRuleAction addressAction(const WireGuardIpAddress&,
         RoutingRuleNetwork network = RoutingRuleNetwork::Any) const noexcept;
-    [[nodiscard]] bool addressExplicitlyBlocked(const WireGuardIpAddress&) const noexcept;
+    [[nodiscard]] bool addressExplicitlyBlocked(const WireGuardIpAddress&, RoutingRuleNetwork) const noexcept;
     // A matching resource failure is Block, so callers never fall through
     // from an unevaluable earlier matcher to a potentially permissive rule.
     [[nodiscard]] WindowsRoutingDomainDecision domainDecision(std::string_view) const noexcept;
+    [[nodiscard]] WindowsRoutingNameMatches matchName(std::string_view) const noexcept;
+    [[nodiscard]] bool blocksNameWithoutAddress(const WindowsRoutingNameMatches&) const noexcept;
+    [[nodiscard]] WindowsRoutingDomainDecision resolvedDecision(const WindowsRoutingNameMatches&,
+        const WireGuardIpAddress&) const noexcept;
 
 private:
     struct Program;
+    [[nodiscard]] WindowsRoutingDomainDecision decision(const WindowsRoutingNameMatches&,
+        const WireGuardIpAddress*) const noexcept;
     explicit WindowsWireGuardRoutingRules(std::shared_ptr<const Program> program) noexcept;
     std::shared_ptr<const Program> program_;
 };

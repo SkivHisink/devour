@@ -7,6 +7,7 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -71,9 +72,7 @@ QJsonArray* rulesArrayOf(QJsonDocument& json, QJsonObject& root, QJsonObject& ro
     return &bare;
 }
 
-// Devour's own per-rule mark ("enabled": false) is not Xray's: read it, take
-// it out, and hand the codec plain Xray rules. A rule's name is Xray's own
-// ruleTag. One flag and one name per surviving rule.
+// Keep one enabled flag and name per surviving rule.
 struct MarkedImport {
     agent::RoutingRulesImport imported;
     std::vector<bool> disabled;
@@ -94,7 +93,6 @@ MarkedImport importWithMarks(const QString& text)
     std::vector<QString> names;
     bool anyOff = false;
     bool anyName = false;
-    bool stripped = false;
     for (qsizetype index = 0; index < rules->size(); ++index) {
         auto entry = rules->at(index).toObject();
         const bool off = entry.contains(QStringLiteral("enabled")) && !entry.value(QStringLiteral("enabled")).toBool(true);
@@ -103,28 +101,9 @@ MarkedImport importWithMarks(const QString& text)
         const auto tag = entry.value(QStringLiteral("ruleTag"));
         names.push_back(tag.isString() ? cleanRuleName(tag.toString()).left(MaximumRuleNameLength) : QString{});
         anyName = anyName || !names.back().isEmpty();
-        if (entry.contains(QStringLiteral("enabled"))) {
-            entry.remove(QStringLiteral("enabled"));
-            rules->replace(index, entry);
-            stripped = true;
-        }
     }
     MarkedImport result;
-    if (!stripped) {
-        result.imported = agent::importRoutingRulesJson(text.toStdString());
-    } else {
-        // Rebuild the same shape without the marks.
-        if (json.isArray()) json = QJsonDocument(*rules);
-        else if (root.value(QStringLiteral("routing")).isObject()) {
-            routing.insert(QStringLiteral("rules"), *rules);
-            root.insert(QStringLiteral("routing"), routing);
-            json = QJsonDocument(root);
-        } else {
-            root.insert(QStringLiteral("rules"), *rules);
-            json = QJsonDocument(root);
-        }
-        result.imported = agent::importRoutingRulesJson(json.toJson(QJsonDocument::Compact).toStdString());
-    }
+    result.imported = agent::importRoutingRulesJson(text.toStdString(), true);
     if (!result.imported.document) return result;
     const auto count = result.imported.document->rules.size();
     if (!anyOff && !anyName) {
@@ -142,8 +121,14 @@ MarkedImport importWithMarks(const QString& text)
     agent::RoutingRulesDocument document;
     document.final = result.imported.document->final;
     for (qsizetype index = 0; index < rules->size(); ++index) {
-        const QJsonObject single{{QStringLiteral("rules"), QJsonArray{rules->at(index)}}};
-        const auto one = agent::importRoutingRulesJson(QJsonDocument(single).toJson(QJsonDocument::Compact).toStdString());
+        const QJsonArray oneRule{rules->at(index)};
+        QJsonDocument single(oneRule);
+        if (root.value(QStringLiteral("routing")).isObject()) {
+            routing.insert(QStringLiteral("rules"), oneRule);
+            root.insert(QStringLiteral("routing"), routing);
+            single = QJsonDocument(root);
+        }
+        const auto one = agent::importRoutingRulesJson(single.toJson(QJsonDocument::Compact).toStdString(), true);
         if (!one.document || one.document->rules.size() != 1U) continue;
         document.rules.push_back(one.document->rules.front());
         result.disabled.push_back(marks[static_cast<std::size_t>(index)]);
@@ -151,6 +136,34 @@ MarkedImport importWithMarks(const QString& text)
     }
     result.imported.document = std::move(document);
     return result;
+}
+
+bool mayMatchJournalTarget(const agent::RoutingRule& rule, const QString& host, const QHostAddress& destination)
+{
+    if (!host.isEmpty() && std::ranges::any_of(rule.domains, [&](const auto& matcher) {
+            const auto text = QString::fromStdString(matcher);
+            const auto colon = text.indexOf(QLatin1Char(':'));
+            const auto kind = text.left(colon);
+            const auto value = text.mid(colon + 1);
+            if (kind == QStringLiteral("full")) return host == value;
+            if (kind == QStringLiteral("domain")) return host == value || host.endsWith(QLatin1Char('.') + value);
+            if (kind == QStringLiteral("keyword")) return host.contains(value);
+            if (kind == QStringLiteral("regexp")) {
+                const QRegularExpression pattern(value);
+                return !pattern.isValid() || pattern.match(host).hasMatch();
+            }
+            return true;
+        })) return true;
+    return std::ranges::any_of(rule.ips, [&](const auto& matcher) {
+        if (destination.isNull() || matcher.starts_with("geoip:")) return true;
+        const auto subnet = QHostAddress::parseSubnet(QString::fromStdString(matcher));
+        if (subnet.first.isNull()) return true;
+        if (!host.isEmpty()) {
+            const int addressBits = subnet.first.protocol() == QAbstractSocket::IPv4Protocol ? 32 : 128;
+            return subnet.second < addressBits || destination == subnet.first;
+        }
+        return destination.isInSubnet(subnet);
+    });
 }
 
 } // namespace
@@ -728,6 +741,86 @@ QVariantMap RoutingRulesController::addTargetsToFolder(const QStringList& target
     const auto error = commit(std::move(document), std::move(disabled), std::move(names), QStringLiteral("custom"),
         std::nullopt);
     if (!error.isEmpty()) return fail(error);
+    return result;
+}
+
+QVariantMap RoutingRulesController::applyJournalQuickAction(const QString& target, const QString& name,
+    const QString& action, const QString& destination)
+{
+    QVariantMap result{{QStringLiteral("error"), QString{}}, {QStringLiteral("added"), 0},
+        {QStringLiteral("moved"), 0}, {QStringLiteral("folder"), -1}};
+    const auto fail = [&result](const QString& error) {
+        result[QStringLiteral("error")] = error;
+        return result;
+    };
+    const auto parsedAction = actionFromString(action);
+    if (!parsedAction) return fail(QStringLiteral("action"));
+    const auto cleanName = cleanRuleName(name);
+    if (cleanName.size() > MaximumRuleNameLength) return fail(QStringLiteral("name"));
+
+    const auto targetText = targetMatcherText(target);
+    auto matcher = agent::normalizeRoutingMatcher(targetText.toStdString());
+    if (!matcher || (matcher->ip ? matcher->matcher.starts_with("geoip:") || matcher->matcher.find('/') != std::string::npos
+                               : !matcher->matcher.starts_with("domain:")))
+        return fail(QStringLiteral("invalid:") + targetText);
+    if (!matcher->ip) matcher->matcher.replace(0U, std::string_view("domain:").size(), "full:");
+
+    auto document = document_;
+    auto disabled = disabled_;
+    disabled.resize(document.rules.size(), false);
+    auto names = names_;
+    names.resize(document.rules.size());
+    const auto host = matcher->ip ? QString{} : QString::fromStdString(matcher->matcher.substr(5U));
+    const QHostAddress observed(matcher->ip ? targetText : targetMatcherText(destination));
+    const auto matches = [&matcher](agent::RoutingRule& rule) -> auto& {
+        return matcher->ip ? rule.ips : rule.domains;
+    };
+    int moved = 0;
+    for (auto index = document.rules.size(); index > 0U;) {
+        --index;
+        auto& rule = document.rules[index];
+        if (disabled[index] || rule.action == *parsedAction) continue;
+        const auto removed = std::erase(matches(rule), matcher->matcher);
+        moved += static_cast<int>(removed);
+        if (removed && rule.domains.empty() && rule.ips.empty()) {
+            document.rules.erase(document.rules.begin() + index);
+            names.erase(names.begin() + index);
+            disabled.erase(disabled.begin() + index);
+        }
+    }
+
+    auto place = document.rules.size();
+    bool shadowed = false;
+    for (std::size_t index = 0; index < document.rules.size(); ++index) {
+        if (disabled[index]) continue;
+        const auto& rule = document.rules[index];
+        if (rule.action == *parsedAction) {
+            if (names[index] == cleanName && rule.network == agent::RoutingRuleNetwork::Any) {
+                if (!shadowed) place = index;
+                break;
+            }
+        } else if (mayMatchJournalTarget(rule, host, observed)) {
+            shadowed = true;
+        }
+    }
+    if (place == document.rules.size()) {
+        if (document.rules.size() >= agent::MaximumRoutingRules) return fail(QStringLiteral("limits"));
+        document.rules.insert(document.rules.begin(), agent::RoutingRule{.action = *parsedAction});
+        disabled.insert(disabled.begin(), false);
+        names.insert(names.begin(), cleanName);
+        place = 0U;
+    }
+    auto& list = matches(document.rules[place]);
+    const bool added = std::ranges::find(list, matcher->matcher) == list.end();
+    if (added) list.push_back(std::move(matcher->matcher));
+    if (added || moved) {
+        const auto error = commit(std::move(document), std::move(disabled), std::move(names),
+            QStringLiteral("custom"), std::nullopt);
+        if (!error.isEmpty()) return fail(error);
+    }
+    result[QStringLiteral("added")] = added ? 1 : 0;
+    result[QStringLiteral("moved")] = moved;
+    result[QStringLiteral("folder")] = static_cast<int>(place);
     return result;
 }
 

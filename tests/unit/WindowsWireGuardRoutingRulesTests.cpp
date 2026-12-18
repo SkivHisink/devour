@@ -172,11 +172,43 @@ void domainMatchers()
     expect(rules->domainDecision("goodnews.test").action == Action::Direct, "keyword matcher searches within labels");
     expect(rules->domainDecision("blocked27.test").action == Action::Block && !rules->domainDecision("unblocked27.test").action,
         "regexp matcher uses bounded native evaluation and anchors");
-    expect(rules->addressAction(v4(203, 0, 113, 7)) == Action::Direct && rules->domainDecision("x.example").action == Action::Proxy,
-        "first matching DNS rule is independent of a numeric-only rule");
+    expect(rules->resolvedDecision(rules->matchName("x.example"), v4(203, 0, 113, 7)).action == Action::Direct &&
+        rules->resolvedDecision(rules->matchName("x.example"), v4(203, 0, 112, 7)).action == Action::Proxy,
+        "a resolved name uses the numeric rule only when its answer matches the earlier prefix");
     auto invalid = policy;
     invalid.routingRules.back().domains = {"regexp:["};
     expect(!WindowsWireGuardRoutingRules::compile(invalid, {}), "invalid regex refuses the policy");
+}
+
+void orderedResolvedRules()
+{
+    const auto address = v4(11, 55, 66, 9);
+    for (const auto& actions : {std::pair{Action::Proxy, Action::Direct}, std::pair{Action::Direct, Action::Proxy},
+            std::pair{Action::Block, Action::Direct}, std::pair{Action::Direct, Action::Block}}) {
+        SplitTunnelPolicy policy{.routingRulesEnabled = true, .routingRules = {
+            {.action = actions.first, .ips = {"11.55.66.0/24"}},
+            {.action = actions.second, .domains = {"full:files.example"}},
+        }};
+        const auto numericFirst = WindowsWireGuardRoutingRules::compile(policy, {});
+        expect(numericFirst && numericFirst->resolvedDecision(numericFirst->matchName("files.example"), address).action ==
+            actions.first, "earlier address selector did not win over matching name");
+        std::ranges::reverse(policy.routingRules);
+        const auto nameFirst = WindowsWireGuardRoutingRules::compile(policy, {});
+        expect(nameFirst && nameFirst->resolvedDecision(nameFirst->matchName("files.example"), address).action ==
+            (actions.first == Action::Block ? Action::Block : actions.second),
+            "earlier name selector did not win over forwarding address rule, or overrode an address block");
+    }
+    SplitTunnelPolicy qualified{.routingRulesEnabled = true, .routingRules = {
+        {.action = Action::Block, .domains = {"full:files.example"}, .network = Network::Tcp},
+        {.action = Action::Direct, .ips = {"11.55.66.0/24"}},
+    }};
+    const auto first = WindowsWireGuardRoutingRules::compile(qualified, {});
+    expect(first && first->resolvedDecision(first->matchName("files.example"), address).blockTcp,
+        "earlier qualified TCP block was lost");
+    std::ranges::reverse(qualified.routingRules);
+    const auto second = WindowsWireGuardRoutingRules::compile(qualified, {});
+    expect(second && !second->resolvedDecision(second->matchName("files.example"), address).blockTcp,
+        "later qualified TCP block overrode the earlier address rule");
 }
 
 void bundledGeodata(const std::filesystem::path& assets)
@@ -242,6 +274,7 @@ int main(int argc, char** argv)
     orderedNetworkBlocks();
     finalActionAndIpv6();
     domainMatchers();
+    orderedResolvedRules();
     bundledGeodata(assets);
     bounds(assets);
     std::cout << "PASS: ordered WireGuard routing compilation, DNS selectors, pinned geodata and expansion bounds\n";

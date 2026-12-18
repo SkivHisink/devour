@@ -661,13 +661,23 @@ int main(int argc, char* argv[])
             splitTunnel.get(), updateApplicationProtocol);
         QObject::connect(&applicationController, &devour::app::ApplicationController::routeDataChanged,
             splitTunnel.get(), updateApplicationProtocol);
-        splitTunnel->setLiveApplicationPolicyAdmission(
-            [&applicationController, admit = devour::app::makeSplitTunnelPolicyAdmission()](
+        const auto admitLiveApplicationPolicy =
+            [admit = devour::app::makeSplitTunnelPolicyAdmission()](
                 const devour::agent::SplitTunnelPolicy& policy) mutable -> QString {
+            const auto result = devour::app::runAgentCall([&] { return admit(policy); });
+            if (result.policyOutcomeUnknown) return QStringLiteral("pending");
+            return devour::app::SplitTunnelController::agentPolicyError(result.error);
+        };
+        splitTunnel->setLiveApplicationPolicyAdmission(
+            [&applicationController, admit = admitLiveApplicationPolicy](const auto& policy) mutable {
                 if (!applicationController.online() || applicationController.stopping())
                     return QStringLiteral("disconnect");
-                const auto result = devour::app::runAgentCall([&] { return admit(policy); });
-                return devour::app::SplitTunnelController::agentPolicyError(result.error);
+                return admit(policy);
+            },
+            [&applicationController, admit = admitLiveApplicationPolicy](const auto& policy) mutable {
+                if (!applicationController.canDisconnect() || applicationController.stopping())
+                    return QStringLiteral("disconnect");
+                return admit(policy);
             });
         const auto refreshApplicationCapabilities = [controller = QPointer(splitTunnel.get()),
             probe = request.kind == devour::app::CommandLineRequest::Kind::None,

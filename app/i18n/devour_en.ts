@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>Changes to the application list apply immediately.</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>Waiting for the VPN service to confirm the application policy.</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation>Rule saved. It will take effect when you turn on routing rules.</translation>
+        </message>
+        <message>
             <source>Tunnel ingress</source>
             <translation>Tunnel ingress</translation>
         </message>
@@ -8324,8 +8336,8 @@
             <translation>Rule for this address: any port, every app</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>Rule for this site and its subdomains, every app</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>Rule for this hostname: any port, every app</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

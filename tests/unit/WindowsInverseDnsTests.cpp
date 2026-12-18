@@ -325,7 +325,7 @@ void routingAnswersPublishOriginalNameAndSanitizeRecords()
     std::vector<WireGuardIpPrefix> publishedHosts;
     unsigned publications = 0U;
     bool allow = false;
-    WindowsInverseDnsController controller(backend, {}, {}, [&](const auto name, const auto hosts, auto, auto) {
+    WindowsInverseDnsController controller(backend, {}, {}, [&](const auto name, const auto hosts, auto, auto, bool) {
         if (hosts.empty()) return true;
         ++publications;
         publishedName = name;
@@ -376,7 +376,7 @@ void routingAliasesPreserveNegativeAnswers()
     auto backend = std::make_shared<Backend>();
     unsigned publications = 0U;
     WindowsInverseDnsController controller(backend, {}, {},
-        [&](auto, const auto&, auto, auto) { ++publications; return true; });
+        [&](auto, const auto&, auto, auto, bool) { ++publications; return true; });
     expect(controller.setRoutingRules(), "routing rules DNS mode refused");
     controller.setNetwork(network());
     const auto now = WindowsInverseDnsTime{};
@@ -409,7 +409,7 @@ void routingDnsForwardsNonAddressRecordsAndObservesHints()
 {
     const auto backend = std::make_shared<Backend>();
     std::vector<WireGuardIpPrefix> published;
-    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto) {
+    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto, bool) {
         published.clear();
         for (const auto& host : hosts) published.push_back(host.prefix);
         return true;
@@ -546,7 +546,7 @@ void routingListenerStartsAndStopsWithoutPublishing()
         return domains.empty();
     }};
     WindowsInverseDnsService service(std::make_shared<Backend>(), {}, operations,
-        [](const auto, const auto&, auto, auto) { return true; });
+        [](const auto, const auto&, auto, auto, bool) { return true; });
     for (unsigned cycle = 0U; cycle < 6U; ++cycle) {
         service.setNetwork(network());
         expect(static_cast<bool>(service.startRoutingRules()), "routing listener did not restart after Stop");
@@ -593,7 +593,7 @@ void firstRoutingQueryAndLanTraffic()
     auto backend = std::make_shared<Backend>();
     unsigned publications = 0U;
     bool lanAddressCanBeDirect = true;
-    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto) {
+    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto, bool) {
         ++publications;
         if (publications == 3U) lanAddressCanBeDirect = hosts.front().allowDirect;
         return true;
@@ -611,9 +611,10 @@ void firstRoutingQueryAndLanTraffic()
         "TCP proof did not traverse real upstream TCP");
     expect(!windowsInverseDnsHealthAnswer(probe, base(probe, 0U, 3U)), "negative answer admitted the listener");
     const auto policyBlock = base(probe, 0U, 3U);
-    expect(windowsInverseDnsHealthAnswer(probe, policyBlock, true) &&
-        !windowsInverseDnsHealthAnswer(windowsInverseDnsHealthQuery(11U), policyBlock, true) &&
-        !windowsInverseDnsHealthAnswer(probe, base(probe, 0U, 2U), true),
+    constexpr auto denied = WindowsInverseDnsReason::PolicyDenied;
+    expect(windowsInverseDnsHealthAnswer(probe, policyBlock, denied) &&
+        !windowsInverseDnsHealthAnswer(windowsInverseDnsHealthQuery(11U), policyBlock, denied) &&
+        !windowsInverseDnsHealthAnswer(probe, base(probe, 0U, 2U), denied),
         "blocked probe name did not require a matching local NXDOMAIN");
 
     WindowsInverseDnsNetwork lan{18U, {{.bytes = {192U, 168U, 77U, 3U}}, {.bytes = {192U, 168U, 77U, 8U}}},
@@ -637,13 +638,56 @@ void firstRoutingQueryAndLanTraffic()
     const auto before = backend->calls;
     expect(rcode(controller.answer(query("example.local.invalid"), now)) == 3U && backend->seen == network() &&
         backend->calls == before + 1U, "public NXDOMAIN retried on LAN DNS");
+    WindowsInverseDnsController conditionalBlock(backend, {}, {}, [](auto, auto, auto, auto, bool) { return true; },
+        [](auto, const bool withoutAddress) { return withoutAddress; });
+    expect(conditionalBlock.setRoutingRules(), "conditional name-block setup failed");
+    conditionalBlock.setNetwork(network());
+    const auto upstreamDenial = conditionalBlock.answer(probe, now);
+    expect(!windowsInverseDnsHealthAnswer(probe, upstreamDenial, conditionalBlock.lastDiagnostic().reason),
+        "upstream NXDOMAIN was marked as local when the name decision depended on its addresses");
+}
+void mixedLanAddressRepliesKeepUsableAnswers()
+{
+    auto backend = std::make_shared<Backend>();
+    bool denyBoth = false;
+    WindowsInverseDnsController controller(backend, {}, {}, [&](auto, const auto hosts, auto, auto, bool allowPartial) {
+        expect(hosts.size() == 2U && allowPartial && std::ranges::none_of(hosts, [](const auto& host) {
+            return host.allowDirect || host.allowProxy;
+        }), "LAN address filtering lost its separate publication authority");
+        if (denyBoth) return WindowsRoutingDnsPublication{WindowsRoutingDnsPublication::Status::Blocked};
+        WindowsRoutingDnsPublication result{true};
+        result.denied.push_back(hosts.front().prefix);
+        return result;
+    });
+    expect(controller.setRoutingRules(), "routing rules DNS mode refused");
+    controller.setNetwork(network());
+    auto lan = network();
+    lan.interfaceLuid = 70U;
+    controller.setLanNamespace(WindowsInverseDnsLanNamespace{lan, {"example.local"}});
+    backend->action = [](auto q, bool) {
+        auto reply = address(q, 10U, 9U);
+        const auto second = address(q, 10U, 10U);
+        reply.insert(reply.end(), second.begin() + static_cast<std::ptrdiff_t>(q.size()), second.end());
+        reply[7] = 2U;
+        return reply;
+    };
+    for (const auto type : {1U, 28U}) {
+        const auto request = query("manager.example.local", type);
+        denyBoth = false;
+        expect(controller.answer(request, {}) == address(request, 10U, 10U) && backend->seen == lan,
+            "mixed LAN A/AAAA reply did not keep its allowed address");
+        denyBoth = true;
+        expect(controller.answer(request, {}) == base(request, 0U, 3U) &&
+            controller.lastDiagnostic().reason == WindowsInverseDnsReason::PolicyDenied,
+            "completely denied LAN A/AAAA reply did not return policy NXDOMAIN");
+    }
 }
 void firefoxCanaryUsesLocalNegativeAnswerOnlyInRoutingMode()
 {
     auto backend = std::make_shared<Backend>();
     unsigned publications = 0U;
     WindowsInverseDnsController controller(backend, [](const auto&) { return true; }, {},
-        [&](auto, const auto&, auto, auto) { ++publications; return true; });
+        [&](auto, const auto&, auto, auto, bool) { ++publications; return true; });
     const auto now = WindowsInverseDnsTime{};
     controller.setNetwork(network());
     expect(controller.setRoutingRules(), "routing rules DNS mode refused");
@@ -674,6 +718,7 @@ int main()
         routingAnswersPublishOriginalNameAndSanitizeRecords();
         routingAliasesPreserveNegativeAnswers();
         firstRoutingQueryAndLanTraffic();
+        mixedLanAddressRepliesKeepUsableAnswers();
 #ifdef _WIN32
         nativeLifecycleCleansMarkedRulesForBothDirectionsAndRetriesReload();
         admittedNativeStartCannotUndoNewerStop();

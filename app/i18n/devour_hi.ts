@@ -6448,6 +6448,10 @@
             <source>Changes to the application list apply immediately.</source>
             <translation>ऐप सूची में बदलाव तुरंत लागू होते हैं।</translation>
         </message>
+        <message>
+            <source>Waiting for the VPN service to confirm the application policy.</source>
+            <translation>ऐप नीति की पुष्टि के लिए VPN सेवा का इंतज़ार है।</translation>
+        </message>
     </context>
     <context>
         <name>InverseSplitDraftPanel</name>
@@ -7689,6 +7693,10 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
             <translation>यह नियम नहीं है: %1. साइट (example.com), geosite:श्रेणी, IP या नेटवर्क, या geoip:देश लिखें।</translation>
         </message>
@@ -8236,6 +8244,10 @@
     <context>
         <name>TrafficJournalPage</name>
         <message>
+            <source>Rule saved. It will take effect when you turn on routing rules.</source>
+            <translation type="unfinished"></translation>
+        </message>
+        <message>
             <source>Direct</source>
             <translation>सीधे</translation>
         </message>
@@ -8316,8 +8328,8 @@
             <translation>इस पते के लिए नियम: कोई भी पोर्ट, सभी ऐप</translation>
         </message>
         <message>
-            <source>Rule for this site and its subdomains, every app</source>
-            <translation>इस साइट और इसके सबडोमेन के लिए नियम, सभी ऐप</translation>
+            <source>Rule for this hostname: any port, every app</source>
+            <translation>इस होस्टनाम के लिए नियम: सभी पोर्ट और सभी ऐप</translation>
         </message>
         <message>
             <source>Show new connections: %1</source>

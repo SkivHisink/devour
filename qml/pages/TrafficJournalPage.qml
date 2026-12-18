@@ -143,7 +143,9 @@ Page {
             : qsTr("From the journal: via VPN")
     }
     function addToFolder(targets, folder, name, action) {
-        const result = routingRules.addTargetsToFolder(targets, folder, name, action)
+        return showFolderResult(routingRules.addTargetsToFolder(targets, folder, name, action))
+    }
+    function showFolderResult(result, quickAction) {
         const error = result && result.error !== undefined ? String(result.error) : "error"
         actionCode = error
         if (error.length > 0) {
@@ -153,7 +155,7 @@ Page {
         }
         const rule = (routingRules.rules || [])[result.folder]
         actionFolder = rule && rule.name ? rule.name : qsTr("rule %1").arg(result.folder + 1)
-        actionError = result.added > 0 || result.moved > 0 ? "added" : "already"
+        actionError = quickAction && !routingRules.enabled ? "savedOff" : result.added > 0 || result.moved > 0 ? "added" : "already"
         return ""
     }
     function openFolderDialog(targets) {
@@ -420,6 +422,7 @@ Page {
             Layout.rightMargin: Theme.spacingLarge
             objectName: "trafficJournalActionNotice"
             text: page.actionError === "" ? ""
+                : page.actionError === "savedOff" ? qsTr("Rule saved. It will take effect when you turn on routing rules.")
                 : page.actionError === "added"
                 ? (Qt.platform.os === "windows"
                     ? qsTr("Added to “%1”. It takes effect immediately.").arg(page.actionFolder)
@@ -682,10 +685,11 @@ Page {
         property var row: null
         readonly property string target: row ? page.ruleTarget(row.target) : ""
 
-        // Quick actions collect their rows in one folder per action.
+        // The controller gives each quick action priority over earlier conflicts.
         function add(action) {
             if (!row) return
-            page.addToFolder([row.target], -1, page.journalFolderName(action), action)
+            page.showFolderResult(page.routingRules.applyJournalQuickAction(row.target, page.journalFolderName(action), action,
+                row.destination), true)
         }
 
         // Not a MenuItem: the menu sizes it to its width and keyboard
@@ -716,7 +720,7 @@ Page {
                     Layout.fillWidth: true
                     text: page.isAddressTarget(rowMenu.target)
                         ? qsTr("Rule for this address: any port, every app")
-                        : qsTr("Rule for this site and its subdomains, every app")
+                        : qsTr("Rule for this hostname: any port, every app")
                     color: Theme.textSecondary
                     font.pixelSize: Theme.fontCaption
                     wrapMode: Text.WordWrap

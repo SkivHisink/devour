@@ -72,15 +72,8 @@ public:
     [[nodiscard]] failover::AgentConnectResult connect(
         const failover::Candidate& candidate) override
     {
-        if (splitTunnel_) {
-            // The rules policy is bound per Connect: the agent renders it into
-            // the engine at start and refuses it for non-Xray candidates.
-            const auto snapshot = splitTunnel_->snapshot();
-            if (!snapshot.validationError.empty() ||
-                !bridge_.setConnectionSplitTunnelPolicy(snapshot.policy)) {
-                return failover::AgentConnectResult::failure("split_policy_invalid");
-            }
-        }
+        if (!bindSplitPolicy())
+            return failover::AgentConnectResult::failure("split_policy_invalid");
         return bridge_.connect(candidate);
     }
     void disconnect() override { bridge_.disconnect(); }
@@ -93,6 +86,9 @@ public:
     { bridge_.cancelPendingConnect(); }
     void setReconnectAuthority(std::optional<agent::protection::Generation> authority) noexcept override
     { bridge_.setReconnectAuthority(std::move(authority)); }
+    void retireExcludedPendingConnect(const std::unordered_set<std::string>& eligible) override
+    { bridge_.retireExcludedPendingConnect(eligible); }
+    void retryRetiredConnectCleanup() override { bridge_.retryRetiredConnectCleanup(); }
     [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
     { return bridge_.acceptedConnectSequence(); }
     [[nodiscard]] bool adoptServiceSession(const agent::LocalAgentSessionResult& result,
@@ -112,11 +108,25 @@ public:
     [[nodiscard]] failover::TunnelAgentCapabilities capabilities() const override
     { return bridge_.capabilities(); }
     [[nodiscard]] failover::TunnelPrepareResult prepare(const failover::Candidate& candidate) override
-    { return bridge_.prepare(candidate); }
+    {
+        if (!bindSplitPolicy())
+            return failover::TunnelPrepareResult::failure("split_policy_invalid");
+        return bridge_.prepare(candidate);
+    }
+    [[nodiscard]] failover::TunnelPrepareResult prepareForRecovery(const failover::Candidate& candidate) override
+    {
+        if (!bindSplitPolicy())
+            return failover::TunnelPrepareResult::failure("split_policy_invalid");
+        return bridge_.prepareForRecovery(candidate);
+    }
     [[nodiscard]] failover::StandbySupportStatus standbySupport(const failover::Candidate& candidate) const override
     { return bridge_.standbySupport(candidate); }
     [[nodiscard]] failover::TunnelPrepareResult prepareStandby(const failover::Candidate& candidate) override
-    { return bridge_.prepareStandby(candidate); }
+    {
+        if (!bindSplitPolicy())
+            return failover::TunnelPrepareResult::failure("split_policy_invalid");
+        return bridge_.prepareStandby(candidate);
+    }
     [[nodiscard]] failover::TunnelPromotionResult promoteStandby(
         failover::TunnelHandle active, failover::TunnelHandle reserve) override
     { return bridge_.promoteStandby(active, reserve); }
@@ -138,6 +148,15 @@ public:
     { return bridge_.activeTunnel(); }
 
 private:
+    [[nodiscard]] bool bindSplitPolicy()
+    {
+        if (!splitTunnel_) return true;
+        // The agent renders the rules into the engine when it starts.
+        auto snapshot = splitTunnel_->snapshot();
+        return snapshot.validationError.empty() &&
+            bridge_.setConnectionSplitTunnelPolicy(std::move(snapshot.policy));
+    }
+
     std::unique_ptr<agent::ILocalAgentClient> client_;
     client::OpenSslRequestIdGenerator operationIds_;
     agent::LocalAgentVpnAgent bridge_;

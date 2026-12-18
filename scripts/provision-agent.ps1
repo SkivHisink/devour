@@ -2956,9 +2956,9 @@ function Install-WireGuardDll {
 function Read-DevourWindowsEngineReleaseReceipt {
     param([string] $Path, [string] $Contract)
     $pinnedSha256 = switch -CaseSensitive ($Contract) {
-        'RAWG0007' { '35dc30ce3daa485a1ae73e3920c0ab4c044d37f0807032f14feeecc22759de79' }
-        'RHY20005' { 'dc44e690fbbbb97ff621e99659cf5883643fffa9a6601704775e1faee674ea6b' }
-        'RXRY0005' { '481361cf8a15900ed6f74a76d26dd7fe412769592dca6779a759bc8c2f49a6ab' }
+        'RAWG0007' { '4285e9efc1b570f4ca49bd7111bf2e5ddf1f435a1b10f3b5dbe277aa054b0f88' }
+        'RHY20005' { '4d6c453766ce265279aa2038afc936618e460ea70d28b3c3e8382cf568246a05' }
+        'RXRY0005' { 'af69d8e7b4468e42832310c6f95c13cb6d73e9de65c0e361ccf47c46837fe0b6' }
         default { throw "Unknown Windows engine release receipt '$Contract'." }
     }
     $receiptBytes = [IO.File]::ReadAllBytes($Path)
@@ -2974,10 +2974,10 @@ function Read-DevourWindowsEngineReleaseReceipt {
 
     $receipt = [Text.UTF8Encoding]::new($false, $true).GetString($receiptBytes) | ConvertFrom-Json
     if ($receipt.contract -cne $Contract -or $receipt.platform -cne 'windows' -or
-        $receipt.goVersion -cne 'go1.26.11' -or
-        $receipt.goExecutableSha256 -cne 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af' -or
-        $receipt.goArchive -cne 'go1.26.11.windows-amd64.zip' -or $receipt.goArchiveBytes -ne 75074581 -or
-        $receipt.goArchiveSha256 -cne '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0' -or
+        $receipt.goVersion -cne 'go1.26.12' -or
+        $receipt.goExecutableSha256 -cne 'a8fad7a4f4d426b19d6b2e6def4f2b244f1829aabfc68c80ea315e59f6210665' -or
+        $receipt.goArchive -cne 'go1.26.12.windows-amd64.zip' -or $receipt.goArchiveBytes -ne 75203661 -or
+        $receipt.goArchiveSha256 -cne '9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4' -or
         $receipt.signature -cne 'VENDORED_SOURCE_TREE_AND_TOOLCHAIN_DIGEST_PINNED_REPRODUCIBLE_BUILD' -or
         $receipt.authenticode -cne 'NOT_SIGNED_REPRODUCIBLE_SOURCE_BUILD' -or
         $receipt.acceptance -cne 'ENGINE_BUNDLE_VERIFIED_NOT_LIVE_ACCEPTED' -or

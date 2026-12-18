@@ -1,13 +1,17 @@
 param(
  [ValidateSet('tidy','build','headers','test','test-safe','audit')][string]$Step='build',
- [ValidateRange(1,64)][int]$Jobs=6
+ [ValidateRange(1,64)][int]$Jobs=6,
+ [string]$GoExecutable=$env:DEVOUR_ANDROID_COMBINED_GO_EXECUTABLE
 )
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $work=Join-Path $root 'out\android\combined-go'
-$go=Join-Path $root 'out\toolchains\go1.26.11-windows-amd64\go\bin\go.exe'
+if (!$GoExecutable) {
+ $GoExecutable=Join-Path $root 'out\toolchains\go1.26.12-windows-amd64\go\bin\go.exe'
+}
+$go=$GoExecutable
 $ndk=Join-Path $root 'out\toolchains\android-sdk\ndk\27.2.12479018'
-if((Get-FileHash -LiteralPath $go -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c0ea949d000a24883f37b1dd2db794a9fb2b824fbcff11facb469615a50ca6af'){throw 'Pinned Go executable hash mismatch'}
+if((Get-FileHash -LiteralPath $go -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'a8fad7a4f4d426b19d6b2e6def4f2b244f1829aabfc68c80ea315e59f6210665'){throw 'Pinned Go executable hash mismatch'}
 if((Get-Content -LiteralPath (Join-Path $ndk 'source.properties') -Raw) -notmatch 'Pkg.Revision\s*=\s*27[.]2[.]12479018'){throw 'Pinned NDK mismatch'}
 $bin=Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'out\diag\tmp')|Out-Null

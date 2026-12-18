@@ -5025,30 +5025,73 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
     public:
         std::uint8_t lastOctet{8U};
         std::array<std::uint8_t, 3U> firstOctets{8U, 8U, 8U};
+        std::optional<std::array<std::uint8_t, 4U>> secondAddress;
         std::uint64_t lastLuid{0U};
+        bool returnNxDomain{false};
+        bool unavailable{false};
         std::vector<std::uint8_t> exchange(const WindowsInverseDnsNetwork& network,
             std::span<const std::uint8_t> query, bool) override
         {
             lastLuid = network.interfaceLuid;
+            if (unavailable) return {};
             std::vector<std::uint8_t> reply(query.begin(), query.end());
+            if (returnNxDomain) {
+                reply[2] = 0x81U; reply[3] = 0x83U;
+                return reply;
+            }
             reply[2] = 0x81U; reply[3] = 0x80U; reply[7] = 1U;
+            if (query[query.size() - 3U] == 65U && secondAddress) {
+                // HTTPS ServiceMode record with two ipv4hint addresses.
+                reply.insert(reply.end(), {0xc0U, 0x0cU, 0U, 65U, 0U, 1U, 0U, 0U, 0U, 60U,
+                    0U, 15U, 0U, 1U, 0U, 0U, 4U, 0U, 8U, firstOctets[0], firstOctets[1], firstOctets[2], lastOctet});
+                reply.insert(reply.end(), secondAddress->begin(), secondAddress->end());
+                return reply;
+            }
             const std::array<std::uint8_t, 16U> answer{0xc0U, 0x0cU, 0U, 1U, 0U, 1U,
                 0U, 0U, 0U, 60U, 0U, 4U, firstOctets[0], firstOctets[1], firstOctets[2], lastOctet};
             reply.insert(reply.end(), answer.begin(), answer.end());
+            if (secondAddress) {
+                reply[7] = 2U;
+                reply.insert(reply.end(), answer.begin(), answer.end() - 4);
+                reply.insert(reply.end(), secondAddress->begin(), secondAddress->end());
+            }
             return reply;
         }
     };
     SplitTunnelPolicy rules{.routingRulesEnabled = true, .routingRules = {
         {.action = Action::Proxy, .domains = {"domain:api.anthropic.com", "domain:chatgpt.com"}},
         {.action = Action::Direct, .domains = {"domain:desktop.app.music.yandex.net"}},
-        {.action = Action::Direct, .ips = {"8.8.8.0/24"}},
         {.action = Action::Proxy, .domains = {"full:proxy.test"}},
         {.action = Action::Block, .domains = {"full:tcp.test"}, .network = Network::Tcp},
         {.action = Action::Block, .domains = {"full:udp.test"}, .network = Network::Udp},
         {.action = Action::Block, .domains = {"full:deny.test"}},
         {.action = Action::Direct, .domains = {"domain:test"}},
+        {.action = Action::Direct, .ips = {"8.8.8.0/24"}},
     }};
     if (regression == 1U) rules.routingRules.push_back({.action = Action::Direct, .ips = {"geoip:ru"}});
+    if (regression == 5U) rules.routingRules = {
+        {.action = Action::Proxy, .ips = {"11.55.66.0/24"}},
+        {.action = Action::Direct, .domains = {"full:files.example"}},
+        {.action = Action::Direct, .ips = {"11.55.67.0/24"}},
+        {.action = Action::Proxy, .domains = {"full:cdn.example"}},
+        {.action = Action::Block, .ips = {"11.55.68.0/24"}},
+        {.action = Action::Direct, .domains = {"full:blocked.example", "full:exception.example"}},
+        {.action = Action::Block, .ips = {"11.55.69.0/24"}},
+        {.action = Action::Block, .domains = {"full:permitted.example", "full:denied.example", "full:denied.lan.test",
+            "full:mixed.example"}},
+        {.action = Action::Direct, .ips = {"11.55.70.0/24"}},
+        {.action = Action::Direct, .domains = {"full:tcp-exception.example", "full:early-direct.example"}},
+        {.action = Action::Block, .ips = {"11.55.71.0/24"}, .network = Network::Tcp},
+        {.action = Action::Direct, .domains = {"full:tcp-denied.example"}},
+        {.action = Action::Proxy, .ips = {"11.55.72.0/24"}},
+    };
+    if (regression == 6U) {
+        rules.routingFinal = Action::Direct;
+        rules.routingRules = {
+            {.action = Action::Block, .ips = {"11.55.69.0/24"}},
+            {.action = Action::Proxy, .domains = {"full:proxy.example"}},
+        };
+    }
     const auto compiled = WindowsWireGuardRoutingRules::compile(rules, assets);
     expect(compiled.has_value(), "rules integration policy compilation");
     const auto program = std::make_shared<WindowsWireGuardRoutingRules>(*compiled);
@@ -5144,17 +5187,20 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
             continue;
         }
         const auto backend = std::make_shared<DnsBackend>();
-        WindowsInverseDnsController dns(backend, {}, {}, [&](const auto name, const auto hosts, auto now, auto tunnelLuid) {
-            return policy.publishRoutingAnswers(name, hosts, now, tunnelLuid);
-        }, [&](auto name) {
-            return policy.routingDnsNameBlocked(name);
+        WindowsInverseDnsController dns(backend, {}, {}, [&](const auto name, const auto hosts, auto now, auto tunnelLuid,
+                bool allowPartial) {
+            return policy.publishRoutingAnswers(name, hosts, now, tunnelLuid, allowPartial);
+        }, [&](auto name, const bool lan) {
+            return policy.routingDnsNameBlocked(name, lan);
         });
         expect(dns.setRoutingRules(), "rules DNS setup");
         dns.setNetwork(WindowsInverseDnsNetwork{7U, binding->dnsServers, binding->interfaceLuid, binding->sourceAddresses});
         dns.setLanNamespace(WindowsInverseDnsLanNamespace{
             {900U, {ipv4(192U, 168U, 77U, 3U)}, 900U, {ipv4(192U, 168U, 77U, 140U)}}, {"lan.test"}});
         const auto clock = std::chrono::steady_clock::now();
-        const auto resolveName = [&](std::string_view name, WindowsInverseDnsTime now = WindowsInverseDnsTime{}) {
+        std::vector<std::uint8_t> reply;
+        const auto resolveName = [&](std::string_view name, WindowsInverseDnsTime now = WindowsInverseDnsTime{},
+                std::uint8_t type = 1U) {
             std::vector<std::uint8_t> query{0x12U, 0x34U, 1U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 0U,
             };
             while (!name.empty()) {
@@ -5165,8 +5211,8 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
                 if (dot == std::string_view::npos) break;
                 name.remove_prefix(dot + 1U);
             }
-            query.insert(query.end(), {0U, 0U, 1U, 0U, 1U});
-            const auto reply = dns.answer(query, now == WindowsInverseDnsTime{} ? clock : now);
+            query.insert(query.end(), {0U, 0U, type, 0U, 1U});
+            reply = dns.answer(query, now == WindowsInverseDnsTime{} ? clock : now);
             expect(reply.size() >= 12U, "rules DNS reply");
             return reply[3] & 15U;
         };
@@ -5233,6 +5279,139 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
                 }), "domain Block did not stay in DNS");
             return;
         }
+        if (regression == 5U) {
+            const auto open = [&](const std::string_view name, const std::uint8_t subnet) {
+                backend->firstOctets = {11U, 55U, subnet};
+                backend->lastOctet = 9U;
+                expect(resolveName(name) == 0U, "mixed name and IP rules did not return a guarded DNS answer");
+                return ipv4(11U, 55U, subnet, 9U);
+            };
+            const auto usesPhysical = [&](const auto& address) {
+                return std::ranges::any_of(api->physicalRoutes, [&](const auto& route) {
+                    return windowsWireGuardRoutingPrefixContains(route.prefix, address);
+                });
+            };
+            const auto proxy = [&](const auto& address) {
+                return std::ranges::any_of(api->proxy, [&](const auto& prefix) {
+                    return windowsWireGuardRoutingPrefixContains(prefix, address);
+                });
+            };
+            const auto blocked = [&](const auto& address, const Network network = Network::Any) {
+                return std::ranges::any_of(api->blocks, [&](const auto& block) {
+                    return block.network == network && windowsWireGuardRoutingPrefixContains(block.prefix, address);
+                });
+            };
+            const auto files = open("files.example", 66U);
+            expect(proxy(files) && !usesPhysical(files) && !blocked(files) &&
+                policy.routingRulesTunnelTarget("files.example", files), "earlier Proxy IP lost to a later Direct name");
+            const auto cdn = open("cdn.example", 67U);
+            expect(usesPhysical(cdn) && !proxy(cdn) && !blocked(cdn), "earlier Direct IP lost to a later Proxy name");
+            backend->firstOctets = {11U, 55U, 68U};
+            const auto deniedIp = ipv4(11U, 55U, 68U, 9U);
+            expect(resolveName("blocked.example") == 3U && blocked(deniedIp) && !usesPhysical(deniedIp),
+                "earlier Block IP lost to a later Direct name");
+            backend->firstOctets = {11U, 55U, 69U};
+            const auto stillBlocked = ipv4(11U, 55U, 69U, 9U);
+            const auto permitsDirect = [&](const auto& address) {
+                return std::ranges::any_of(api->direct, [&](const auto& prefix) {
+                    return windowsWireGuardRoutingPrefixContains(prefix, address);
+                });
+            };
+            expect(resolveName("exception.example") == 3U && blocked(stillBlocked) && !usesPhysical(stillBlocked) &&
+                !permitsDirect(stillBlocked), "earlier Direct name opened an explicit numeric Block");
+            const auto permittedIp = open("permitted.example", 67U);
+            expect(usesPhysical(permittedIp) && !blocked(permittedIp), "earlier Direct IP lost to a later Block name");
+            backend->firstOctets = {11U, 55U, 70U};
+            expect(resolveName("denied.example") == 3U && backend->lastLuid == 7U &&
+                dns.lastDiagnostic().reason == WindowsInverseDnsReason::PolicyDenied && !blocked(ipv4(11U, 55U, 70U, 9U)),
+                "earlier Block name did not withhold the resolved address from the caller");
+            expect(resolveName("denied.lan.test") == 3U && backend->lastLuid == 7U,
+                "blocked LAN name was disclosed to the physical resolver");
+            for (const auto* name : {"tcp-denied.example", "tcp-exception.example"}) {
+                const auto tcpDenied = open(name, 71U);
+                expect(!usesPhysical(tcpDenied) && !permitsDirect(tcpDenied) && blocked(tcpDenied, Network::Tcp) &&
+                    !blocked(tcpDenied, Network::Udp) && !blocked(tcpDenied),
+                    "numeric TCP Block was lost, widened, or opened a physical Direct route");
+            }
+            backend->firstOctets = {11U, 55U, 72U};
+            api->failNextRules = true;
+            expect(resolveName("early-direct.example") == 2U && !usesPhysical(ipv4(11U, 55U, 72U, 9U)) &&
+                !permitsDirect(ipv4(11U, 55U, 72U, 9U)), "failed WFP publication left a new name-based bypass");
+            const auto earlyDirect = open("early-direct.example", 72U);
+            expect(usesPhysical(earlyDirect) && permitsDirect(earlyDirect) && !proxy(earlyDirect),
+                "earlier Direct name lost to a later Proxy IP");
+            backend->firstOctets = {11U, 55U, 70U};
+            backend->secondAddress = std::array<std::uint8_t, 4U>{11U, 55U, 66U, 19U};
+            expect(resolveName("mixed.example") == 0U && reply[7] == 1U &&
+                std::ranges::equal(std::span(reply).last(4U), *backend->secondAddress),
+                "a denied answer removed the usable address or escaped in the reply");
+            expect(resolveName("mixed.example", clock, 255U) == 0U && reply[7] == 0U,
+                "opaque mixed reply should fall back to ordinary guarded address lookups");
+            expect(resolveName("mixed.example", clock, 65U) == 0U && reply[7] == 0U,
+                "an HTTPS record exposed a denied address through an ipv4hint");
+            backend->firstOctets = {11U, 55U, 69U};
+            expect(resolveName("mixed.lan.test") == 0U && backend->lastLuid == 900U && reply[7] == 1U &&
+                std::ranges::equal(std::span(reply).last(4U), *backend->secondAddress),
+                "LAN address reply lost the allowed address or returned a blocked address");
+            expect(resolveName("mixed.lan.test", clock, 65U) == 0U && reply[7] == 0U,
+                "opaque LAN reply exposed a denied hint");
+            backend->secondAddress = std::array<std::uint8_t, 4U>{11U, 55U, 69U, 19U};
+            expect(resolveName("mixed.lan.test") == 3U && backend->lastLuid == 900U && reply[7] == 0U,
+                "LAN address reply retained an answer when all addresses were blocked");
+            expect(policy.release(7U), "ordered name and address projection was not retired");
+            continue;
+        }
+        if (regression == 6U) {
+            expect(!policy.routingDnsNameBlocked("example.com", true), "health probe canary was blocked by name");
+            bool loopback = false;
+            WindowsRoutingDnsWatchdog watchdog;
+            const WindowsRoutingDnsWatchdog::Operations operations{
+                [&] { loopback = false; return true; },
+                [&] { policy.resumeRoutingAnswers(); return true; },
+                [&] {
+                    const auto query = windowsInverseDnsHealthQuery(7U);
+                    for (const bool tcp : {false, true}) {
+                        const auto response = dns.answer(query, clock, tcp);
+                        if (!windowsInverseDnsHealthAnswer(query, response, dns.lastDiagnostic().reason)) return false;
+                    }
+                    return true;
+                },
+                [&] { loopback = true; return true; },
+                [&] { expect(policy.suspendRoutingAnswers(), "could not retire DNS host routes"); }};
+            const auto selectDeniedAddresses = [&] {
+                backend->firstOctets = {11U, 55U, 69U};
+                backend->secondAddress = std::array<std::uint8_t, 4U>{11U, 55U, 69U, 19U};
+            };
+            const WireGuardIpPrefix proxyHost{ipv4(11U, 55U, 73U, 8U), 32U};
+            const auto learnProxy = [&] {
+                backend->firstOctets = {11U, 55U, 73U};
+                backend->secondAddress.reset();
+                expect(resolveName("proxy.example") == 0U && std::ranges::find(api->proxy, proxyHost) != api->proxy.end(),
+                    "could not learn the Via VPN host route");
+            };
+            selectDeniedAddresses();
+            watchdog.poll(clock, operations);
+            expect(watchdog.active() && loopback, "numeric canary Block prevented guarded DNS admission");
+            learnProxy();
+            selectDeniedAddresses();
+            watchdog.poll(clock + std::chrono::seconds(3), operations);
+            expect(watchdog.active() && loopback && std::ranges::find(api->proxy, proxyHost) != api->proxy.end(),
+                "numeric canary Block withdrew guarded DNS or its learned Via VPN route");
+            backend->returnNxDomain = true;
+            watchdog.poll(clock + std::chrono::seconds(6), operations);
+            expect(!watchdog.active() && !loopback && std::ranges::find(api->proxy, proxyHost) == api->proxy.end(),
+                "an upstream NXDOMAIN was mistaken for a locally synthesized denial");
+            backend->returnNxDomain = false;
+            watchdog.poll(clock + std::chrono::seconds(9), operations);
+            expect(watchdog.active() && loopback, "guarded DNS did not re-arm");
+            learnProxy();
+            backend->unavailable = true;
+            watchdog.poll(clock + std::chrono::seconds(12), operations);
+            expect(!watchdog.active() && !loopback && std::ranges::find(api->proxy, proxyHost) == api->proxy.end(),
+                "an unavailable upstream did not trigger guarded DNS fallback");
+            expect(policy.release(7U), "canary guard policy was not retired");
+            continue;
+        }
         const auto resolve = [&](const std::string_view label) {
             return resolveName(std::string(label) + ".test");
         };
@@ -5274,7 +5453,7 @@ void routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(
             return result;
         };
         auto reordered = rules;
-        std::swap(reordered.routingRules[1], reordered.routingRules.back());
+        std::swap(reordered.routingRules[1], reordered.routingRules[reordered.routingRules.size() - 2U]);
         expect(apply(reordered) == LocalAgentError::None &&
             std::ranges::find(api->proxy, proxyHost) == api->proxy.end() && policy.observe(7U, config),
             "reorder failed to reclassify an already learned answer");
@@ -5549,6 +5728,10 @@ int main(int argc, char** argv)
         }},
         {"Rules DNS CDN collision", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(2U); }},
         {"Rules DNS name-only Block", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(3U); }},
+        {"Rules DNS address and name order", [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(5U); }},
+        {"Rules DNS watchdog keeps policy-denied canaries guarded", [] {
+            routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(6U);
+        }},
         {"WG and managed AWG full-size routing compile, live apply and rollback",
             [] { routingRulesDnsPublishesBeforeAnswerOnNativeWireGuardAndAwg(4U); }},
         {"LAN routes and DNS isolation", lanRoutesAndTransportPreserveMainDns},

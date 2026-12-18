@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
+#include "agent/windows/WindowsBootstrapProtectionRelease.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/windows/WindowsUserspaceRuntimeSupport.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -2038,32 +2039,145 @@ void bypassReceiptsSurviveRestartAndNeverAdoptForeignRows()
         "a recycled LUID authorized removal on a different interface GUID");
 }
 
-void failedBypassRecoveryOnlyDisablesOptionalBypass()
+void staleBypassRoutesBlockFullTunnelAdmissionUntilRecovered()
 {
+    using devour::agent::protection::ProtectionError;
     std::vector<std::string> events;
     auto guard = std::make_shared<FakeLeakGuard>(events);
     auto native = std::make_shared<FakeNativeApi>(events);
     auto journal = std::make_shared<FakeBypassJournal>();
-    journal->failLoad = true;
-    WindowsWireGuardIpHelperApi api(guard, native, journal);
     const devour::agent::WindowsBypassRoute route{.interfaceLuid = 7U,
-        .prefix = prefix(ipv4(8U, 8U, 8U, 0U), 24U), .nextHop = ipv4(192U, 0U, 2U, 1U)};
-    expect(!api.recoverJournaledBypassRoutes() && api.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Failure &&
-        native->routes.empty(), "unreadable bypass journal allowed new unjournaled routes");
-    expect(api.addRoute(7U, prefix(ipv4(0U, 0U, 0U, 0U), 0U)),
-        "optional bypass-journal failure blocked the base tunnel route");
-    journal->failLoad = false;
-    expect(api.recoverJournaledBypassRoutes() && api.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created,
-        "repaired bypass journal could not be recovered without touching foreign state");
+        .prefix = prefix(ipv4(8U, 8U, 8U, 9U), 32U), .nextHop = ipv4(192U, 0U, 2U, 1U)};
+    {
+        WindowsWireGuardIpHelperApi first(guard, native, journal);
+        expect(first.recoverJournaledBypassRoutes() && first.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created &&
+            native->routes.size() == 1U && native->routes.front().Immortal == TRUE,
+            "pre-crash session did not leave a durable physical bypass host route");
+    }
+    auto foreignRow = native->routes.front();
+    foreignRow.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_un_b.s_b1 = 9U;
+    native->routes.push_back(foreignRow);
 
     WindowsWireGuardIpHelperApi restarted(guard, native, journal);
-    native->failOnce = "delete-route4";
-    expect(!restarted.recoverJournaledBypassRoutes() && journal->receipts.size() == 1U &&
-        restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Failure && native->routes.size() == 2U,
-        "a transient removal failure lost the receipt or enabled new bypass rows");
-    expect(restarted.recoverJournaledBypassRoutes() && journal->receipts.empty() && native->routes.size() == 1U &&
-        restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created,
-        "retry after restart did not restore bypass admission or preserve the other route");
+    std::atomic<bool> authorizationBlocked{false};
+    const auto admission = [&] {
+        return devour::agent::revalidateWindowsBootstrapConnectionAdmission(authorizationBlocked,
+            !restarted.startupBypassRouteRecoveryComplete(), [] { return true; });
+    };
+    journal->failLoad = true;
+    expect(!restarted.recoverJournaledBypassRoutes() && admission() == ProtectionError::CleanupRequired,
+        "unreadable bypass journal admitted a new tunnel");
+    journal->failLoad = false;
+    for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
+        native->failOnce = "delete-route4";
+        expect(!restarted.recoverJournaledBypassRoutes() && admission() == ProtectionError::CleanupRequired &&
+            journal->receipts.size() == 1U && native->routes.size() == 2U &&
+            restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Failure,
+            "incomplete bypass recovery allowed a tunnel or lost the exact physical route receipt");
+    }
+    expect(restarted.recoverJournaledBypassRoutes() && journal->receipts.empty() &&
+        native->routes.size() == 1U && sameRouteKey(native->routes.front(), foreignRow) &&
+        admission() == ProtectionError::None,
+        "successful retry did not admit a new tunnel or deleted a foreign route");
+    expect(restarted.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created &&
+        restarted.recoverJournaledBypassRoutes() && journal->receipts.size() == 1U && native->routes.size() == 2U,
+        "a later startup retry retired a newly created live bypass route");
+}
+
+void finalizedBypassWithChangedMetricBlocksStartupAdmission()
+{
+    using namespace devour::agent;
+    using protection::ProtectionError;
+    std::vector<std::string> events;
+    auto guard = std::make_shared<FakeLeakGuard>(events);
+    auto native = std::make_shared<FakeNativeApi>(events);
+    auto journal = std::make_shared<FakeBypassJournal>();
+    const WindowsBypassRoute route{.interfaceLuid = 7U,
+        .prefix = prefix(ipv4(8U, 8U, 8U, 9U), 32U), .nextHop = ipv4(192U, 0U, 2U, 1U)};
+    {
+        WindowsWireGuardIpHelperApi first(guard, native, journal);
+        expect(first.recoverJournaledBypassRoutes() && first.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created &&
+            native->routes.size() == 1U && native->routes.front().Immortal == TRUE && journal->receipts.size() == 1U,
+            "pre-crash session did not finalize a receipted physical bypass host route");
+    }
+    const auto receipt = journal->receipts;
+    const auto metric = ++native->routes.front().Metric;
+    events.clear();
+    WindowsWireGuardIpHelperApi restarted(guard, native, journal);
+    std::atomic<bool> authorizationBlocked{false};
+    expect(!restarted.recoverJournaledBypassRoutes() &&
+        revalidateWindowsBootstrapConnectionAdmission(authorizationBlocked,
+            !restarted.startupBypassRouteRecoveryComplete(), [] { return true; }) == ProtectionError::CleanupRequired &&
+        journal->receipts == receipt && native->routes.size() == 1U && native->routes.front().Metric == metric &&
+        std::ranges::find(events, "delete-route4") == events.end(),
+        "startup forgot or deleted its finalized bypass route after an in-place metric change");
+}
+
+void crashBoundariesKeepBypassRowsReceipted()
+{
+    using namespace devour::agent;
+    using protection::ProtectionError;
+    for (const bool batch : {false, true}) {
+        std::vector<std::string> events;
+        auto guard = std::make_shared<FakeLeakGuard>(events);
+        auto native = std::make_shared<FakeNativeApi>(events);
+        auto journal = std::make_shared<FakeBypassJournal>();
+        const WindowsBypassRoute route{.interfaceLuid = 7U,
+            .prefix = prefix(ipv4(8U, 8U, 8U, 9U), 32U), .nextHop = ipv4(192U, 0U, 2U, 1U)};
+        native->onInterfaceRead = [](auto& row) { row.OperStatus = IfOperStatusUp; };
+        WindowsWireGuardIpHelperApi api(guard, native, journal);
+        expect(api.recoverJournaledBypassRoutes(), "empty route journal blocked fixture startup");
+
+        const auto recoverCrashSnapshot = [&](const bool rowCreated) {
+            if (journal->receipts.size() != 1U || journal->receipts.front().route != route ||
+                native->routes.size() != (rowCreated ? 1U : 0U)) return false;
+            std::vector<std::string> restartEvents;
+            auto restartedNative = std::make_shared<FakeNativeApi>(restartEvents);
+            auto restartedJournal = std::make_shared<FakeBypassJournal>();
+            restartedNative->routes = native->routes;
+            restartedJournal->receipts = journal->receipts;
+            WindowsWireGuardIpHelperApi restarted(guard, restartedNative, restartedJournal);
+            return !restarted.startupBypassRouteRecoveryComplete() && restarted.recoverJournaledBypassRoutes() &&
+                restarted.startupBypassRouteRecoveryComplete() && restartedNative->routes.empty() &&
+                restartedJournal->receipts.empty();
+        };
+        bool beforeCreate = false, afterCreate = false;
+        std::vector<WindowsBypassRouteReceipt> intents;
+        journal->onCommitted = [&] {
+            beforeCreate = recoverCrashSnapshot(false);
+            intents = journal->receipts;
+        };
+        native->onRouteCreate = [&](const auto& row) {
+            if (!row.Immortal) afterCreate = recoverCrashSnapshot(true);
+        };
+        expect((batch ? api.addRoutingRulesBypassRoutes({route}) :
+            api.addBypassRoute(route) == WindowsLanUnderlayCreateResult::Created) && beforeCreate && afterCreate,
+            "bypass route publication did not exercise both crash boundaries");
+
+        std::vector<std::string> restartEvents;
+        auto restartedNative = std::make_shared<FakeNativeApi>(restartEvents);
+        auto restartedJournal = std::make_shared<FakeBypassJournal>();
+        auto foreign = native->routes.front();
+        ++foreign.Metric;
+        restartedNative->routes = {foreign};
+        restartedJournal->receipts = intents;
+        WindowsWireGuardIpHelperApi restarted(guard, restartedNative, restartedJournal);
+        std::atomic<bool> authorizationBlocked{false};
+        const auto admission = [&] {
+            return revalidateWindowsBootstrapConnectionAdmission(authorizationBlocked,
+                !restarted.startupBypassRouteRecoveryComplete(), [] { return true; });
+        };
+        expect(!restarted.recoverJournaledBypassRoutes() && admission() == ProtectionError::CleanupRequired &&
+            restartedJournal->receipts == intents &&
+            restartedNative->routes.size() == 1U && sameRouteKey(restartedNative->routes.front(), foreign) &&
+            restartedNative->routes.front().Metric == foreign.Metric &&
+            std::ranges::find(restartEvents, "delete-route4") == restartEvents.end(),
+            "startup touched a foreign row or admitted a tunnel while its exact-key intent was pending");
+        restartedNative->routes.clear();
+        expect(restarted.recoverJournaledBypassRoutes() && restartedJournal->receipts.empty() &&
+            admission() == ProtectionError::None && std::ranges::find(restartEvents, "delete-route4") == restartEvents.end(),
+            "retry did not retire the intent and reopen admission after the foreign row disappeared");
+    }
 }
 
 void routingRulesBatchPublishesAndRecoversOnlyCreatedRoutes()
@@ -4055,7 +4169,9 @@ int main()
         {"PPP on-link bypass route durable cleanup", pppOnLinkBypassRoutesRetainExactCleanupAuthority},
         {"durable Created bypass receipts", bypassReceiptsSurviveRestartAndNeverAdoptForeignRows},
         {"routing rule batch publication and retryable cleanup", routingRulesBatchPublishesAndRecoversOnlyCreatedRoutes},
-        {"optional bypass recovery failure", failedBypassRecoveryOnlyDisablesOptionalBypass},
+        {"stale bypass route gates tunnel admission", staleBypassRoutesBlockFullTunnelAdmissionUntilRecovered},
+        {"changed finalized bypass route gates tunnel admission", finalizedBypassWithChangedMetricBlocksStartupAdmission},
+        {"write-ahead bypass receipts survive both creation crash boundaries", crashBoundariesKeepBypassRowsReceipted},
         {"canonical DNS observation preserves write order", dnsObservationUsesCanonicalSetsAndPreservesWriterPriority},
         {"positive disabled IPv6 family proof", disabledIpv6RequiresPositiveFamilyAndIdentityProof},
         {"dual stack plan with disabled IPv6", dualStackPlanRetainsIpv4WhenIpv6FamilyIsAbsent},

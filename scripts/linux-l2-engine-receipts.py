@@ -29,6 +29,12 @@ GO_METADATA_URL = "https://go.dev/dl/?mode=json&include=all"
 EXCLUDED = ("core/internal/integration_tests/test.key",
             "app/internal/http/test.key", "vendor/github.com/subosito/gotenv/.env",
             "vendor/github.com/subosito/gotenv/.env.invalid")
+RELEASE_EXCLUDED = EXCLUDED + (
+    "vendor/github.com/go-viper/mapstructure/v2/.envrc",
+    "vendor/github.com/libdns/porkbun/.env_template",
+    "vendor/github.com/sagikazarmark/locafero/.envrc",
+    "vendor/github.com/spf13/viper/.envrc",
+)
 SOURCE_SCOPE = "BUILD_INPUTS_EXCLUDING_SECRET_TEST_FIXTURES_V2_SANITIZED_L2"
 HYSTERIA_MANAGED_SOURCE = Path("sources/hysteria/third_party/hysteria")
 HYSTERIA_ROUTING_PATCH = "linux-agent-owned-routing.patch"
@@ -218,16 +224,21 @@ def run(command, output, env=None, cwd=None, allow_failure=False, timeout=None):
 def prepare_hysteria_source(source, root, pins, snapshot_manifest, security_archives=None):
     directory = pins["DEVOUR_HYSTERIA_WINDOWS_SOURCE_DIRECTORY"]
     original = source / directory
-    original_tree, _ = source_tree(original, EXCLUDED)
-    if original_tree != {"files": 3292, "sha256": pins["DEVOUR_HYSTERIA_LINUX_MANAGED_BASE_SHA256"]}:
+    release = security_archives is not None
+    exclusions = RELEASE_EXCLUDED if release else EXCLUDED
+    pin = "DEVOUR_HYSTERIA_LINUX_RELEASE" if release else "DEVOUR_HYSTERIA_LINUX_MANAGED"
+    original_tree, _ = source_tree(original, exclusions)
+    if original_tree != {"files": 3292, "sha256": pins[pin + "_BASE_SHA256"]}:
         raise RuntimeError("Managed Hysteria requires the exact reviewed base source")
     snapshot = verify_snapshot_inputs(source, directory, snapshot_manifest)
+    if release and snapshot["sha256"] != pins[pin + "_SNAPSHOT_SHA256"]:
+        raise RuntimeError("Linux Hysteria release snapshot inventory differs from its pin")
     patch = exact(source / "packaging/hysteria-linux-routing" / HYSTERIA_ROUTING_PATCH,
                   pins["DEVOUR_HYSTERIA_LINUX_MANAGED_PATCH_SHA256"])
     staged = root / HYSTERIA_MANAGED_SOURCE
     if security_archives is not None:
         staged = root / "routing-base" / HYSTERIA_MANAGED_SOURCE
-    expected = {"files": 3292, "sha256": pins["DEVOUR_HYSTERIA_LINUX_MANAGED_SOURCE_SHA256"]}
+    expected = {"files": 3292, "sha256": pins[pin + "_SOURCE_SHA256"]}
     if not staged.exists():
         temporary = staged.with_name(staged.name + ".staging")
         if temporary.exists():
@@ -236,15 +247,15 @@ def prepare_hysteria_source(source, root, pins, snapshot_manifest, security_arch
 
         def ignore_fixtures(current, names):
             return [name for name in names
-                    if (Path(current) / name).relative_to(original).as_posix() in EXCLUDED]
+                    if (Path(current) / name).relative_to(original).as_posix() in exclusions]
 
         shutil.copytree(original, temporary, ignore=ignore_fixtures, dirs_exist_ok=True)
         run(["/usr/bin/patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", patch["file"]],
             root / "receipts/hysteria-agent-routing-patch.log", cwd=temporary)
-        if source_tree(temporary, EXCLUDED)[0] != expected:
+        if source_tree(temporary, exclusions)[0] != expected:
             raise RuntimeError("Applied routing overlay does not match the managed source pin")
         temporary.replace(staged)
-    tree, manifest = source_tree(staged, EXCLUDED)
+    tree, manifest = source_tree(staged, exclusions)
     if tree != expected:
         raise RuntimeError("Staged Hysteria no longer matches the managed source pin")
     dependency = source / "packaging/hysteria-v2.12.1-security" / pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH"]
@@ -252,7 +263,7 @@ def prepare_hysteria_source(source, root, pins, snapshot_manifest, security_arch
               "hysteriaOverlay": exact(dependency, pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_SHA256"],
                                        pins["DEVOUR_HYSTERIA_WINDOWS_DEPENDENCY_PATCH_BYTES"])}
     if security_archives is not None:
-        record = source / "packaging/hysteria-v2.12.1-security/windows-go-1.26.11-dependencies.json"
+        record = source / "packaging/hysteria-v2.12.1-security/linux-go-1.26.12-dependencies.json"
         result["hysteriaSecurityDependencies"] = exact(
             record, pins["DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_SHA256"],
             pins["DEVOUR_HYSTERIA_LINUX_SECURITY_DEPENDENCIES_BYTES"])
@@ -260,8 +271,9 @@ def prepare_hysteria_source(source, root, pins, snapshot_manifest, security_arch
         if not target.exists():
             stage = runpy.run_path(str(source / "scripts/prepare-linux-hysteria-security-deps.py"))
             stage["stage_dependencies"](staged, target, security_archives,
-                                       root / "toolchains" / pins["DEVOUR_LINUX_GO_12611_VERSION"] / "bin/go")
-        tree, manifest = source_tree(target, EXCLUDED)
+                                       root / "toolchains" / pins["DEVOUR_LINUX_GO_RELEASE_VERSION"] / "bin/go",
+                                       record)
+        tree, manifest = source_tree(target, exclusions)
         if tree != {"files": int(pins["DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_FILES"]),
                     "sha256": pins["DEVOUR_HYSTERIA_LINUX_MANAGED_AMD64_SOURCE_SHA256"]}:
             raise RuntimeError("Linux Hysteria dependency stage differs from reviewed source")
@@ -308,7 +320,7 @@ def prepare(source, root, pins, snapshot_manifest, module_cache=None, security_a
                 "xray": "go" + pins["DEVOUR_XRAY_GO_VERSION"],
                 "awg": pins["DEVOUR_AMNEZIAWG_GO_TOOLCHAIN_VERSION"]}
     if offline:
-        versions = dict.fromkeys(versions, pins["DEVOUR_LINUX_GO_12611_VERSION"])
+        versions = dict.fromkeys(versions, pins["DEVOUR_LINUX_GO_RELEASE_VERSION"])
         result["moduleDownloadCache"] = str(module_cache / "cache/download")
         if not Path(result["moduleDownloadCache"]).is_dir():
             raise RuntimeError("Missing prefetched Go module download cache")
@@ -326,13 +338,13 @@ def prepare(source, root, pins, snapshot_manifest, module_cache=None, security_a
         archive_receipt = fetch("https://go.dev/dl/" + item["filename"], archive,
                                 item["sha256"], item["size"], offline=offline)
         if offline:
-            exact(archive, pins["DEVOUR_LINUX_GO_12611_ARCHIVE_SHA256"],
-                  pins["DEVOUR_LINUX_GO_12611_ARCHIVE_BYTES"])
+            exact(archive, pins["DEVOUR_LINUX_GO_RELEASE_ARCHIVE_SHA256"],
+                  pins["DEVOUR_LINUX_GO_RELEASE_ARCHIVE_BYTES"])
         toolchain = root / "toolchains" / version
         skipped = extract_archive(archive, toolchain) if not toolchain.exists() else None
         go = toolchain / "bin/go"
         if offline:
-            exact(go, pins["DEVOUR_LINUX_GO_12611_GO_SHA256"])
+            exact(go, pins["DEVOUR_LINUX_GO_RELEASE_GO_SHA256"])
         version_log = root / "receipts" / (version + "-version.txt")
         run([go, "version"], version_log, env={"PATH": "/usr/bin:/bin", "GOENV": "off", "GOTOOLCHAIN": "local"})
         if version_log.read_text().strip() != "go version " + version + " linux/amd64":
@@ -458,6 +470,8 @@ def executable_pin(prepared, engine):
 def build(source, root, pins, stage, jobs):
     engine, number = stage.split("-")
     prepared = json.loads((root / "receipts/prepare.json").read_text())
+    if "moduleDownloadCache" not in prepared and datetime.datetime.now(datetime.timezone.utc).time() >= datetime.time(12, 15):
+        raise RuntimeError("No new heavy L2 acquisition stage after 12:15Z")
     if digest(source / "cmake/ProtocolEnginePins.cmake") != prepared["pinsSha256"]:
         raise RuntimeError("Engine pins changed after prepare")
     architecture = prepared.get("hysteriaArchitecture", "amd64") if engine == "hysteria" else "amd64"
@@ -473,7 +487,10 @@ def build(source, root, pins, stage, jobs):
     for name, sha256 in toolchain["goToolSha256"].items():
         exact(go_root / "pkg/tool/linux_amd64" / name, sha256)
     src = root / HYSTERIA_MANAGED_SOURCE if engine == "hysteria" else root / "sources" / engine
-    source_receipt, _ = source_tree(src, EXCLUDED if engine == "hysteria" else ())
+    exclusions = ()
+    if engine == "hysteria":
+        exclusions = RELEASE_EXCLUDED if "hysteriaSecurityDependencies" in prepared else EXCLUDED
+    source_receipt, _ = source_tree(src, exclusions)
     if source_receipt["sha256"] != prepared[engine + "Source"]["sha256"]:
         raise RuntimeError("Engine source changed after prepare")
     if engine == "awg":
@@ -580,7 +597,7 @@ def build(source, root, pins, stage, jobs):
         twin.unlink()  # Never package the audit twin; keep its hash and raw nm report.
     else:
         receipt["symbolAudit"] = {"result": "REFER_TO_IDENTICAL_SOURCE_PASS_1"}
-    after, _ = source_tree(src, EXCLUDED if engine == "hysteria" else ())
+    after, _ = source_tree(src, exclusions)
     if after != source_receipt:
         raise RuntimeError("Engine source/lock files changed during build")
     receipt["sourceAfterBuild"] = after
@@ -718,7 +735,8 @@ def finalize(source, root, pins, hysteria_only=False):
                 agentRoutingPatchSha256=routing_patch["sha256"],
                 sourceDirectory=pins[prefix + "_WINDOWS_SOURCE_DIRECTORY"],
                 sourceTreeDigest=prepared["hysteriaSource"]["sha256"], sourceTreeFiles=prepared["hysteriaSource"]["files"],
-                sourceTreeDigestScope=SOURCE_SCOPE, sourceTreeExcludedFiles=list(EXCLUDED),
+                sourceTreeDigestScope=SOURCE_SCOPE,
+                sourceTreeExcludedFiles=list(RELEASE_EXCLUDED if "hysteriaSecurityDependencies" in prepared else EXCLUDED),
                 snapshotInputManifest=prepared["hysteriaSource"]["snapshot"],
                 dependencyPatch=pins[prefix + "_WINDOWS_DEPENDENCY_PATCH"],
                 dependencyPatchBytes=int(pins[prefix + "_WINDOWS_DEPENDENCY_PATCH_BYTES"]),
@@ -775,8 +793,6 @@ def main():
         raise RuntimeError("Requires Linux, existing snapshot source, and an owned /opt/devour-l2 subdirectory")
     if Path("/var/tmp/devour-pause").exists():
         raise RuntimeError("Pause flag exists; stage not started (flag preserved)")
-    if not args.stage.startswith(("prepare", "finalize")) and datetime.datetime.now(datetime.timezone.utc).time() >= datetime.time(12, 15):
-        raise RuntimeError("No new heavy L2 stage after 12:15Z")
     root.mkdir(parents=True, exist_ok=True)
     (root / "receipts").mkdir(exist_ok=True)
     with (root / ".stage.lock").open("a") as lock:
