@@ -60,6 +60,7 @@ enum class LinuxStartupRecoveryPhase { Pending, Ready, Failed };
 [[nodiscard]] inline bool linuxAgentReplyIsStateless(const LocalAgentWireResponse& response) noexcept
 {
     return response.error != LocalAgentError::None || response.capabilities.has_value() ||
+        response.diagnosticsLogging.has_value() ||
         (response.session && !response.session->succeeded()) ||
         (response.health && !response.health->succeeded());
 }

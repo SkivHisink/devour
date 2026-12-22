@@ -1484,6 +1484,27 @@ void liveRoutingRulesNegotiationUsesAnOptionalCommand()
 #endif
 }
 
+void diagnosticsSwitchCarriesOneExplicitChoice()
+{
+    using namespace devour::agent;
+    const LocalAgentRequestContext context{"11111111-1111-4111-8111-111111111111", 1234, {}};
+    for (const bool enabled : {false, true}) {
+        const auto request = decodeLocalAgentRequest(encodeSetDiagnosticsLoggingRequest(context, enabled));
+        expect(request.decoded() && request.value->command == LocalAgentCommand::SetDiagnosticsLogging &&
+            request.value->diagnosticsLogging == enabled, "log switch request did not round trip");
+        const auto response = decodeLocalAgentResponse(encodeLocalAgentResponse({
+            .requestId = context.requestId, .diagnosticsLogging = enabled}));
+        expect(response.decoded() && response.value->diagnosticsLogging == enabled,
+            "log switch response did not round trip");
+    }
+    bool refused = false;
+    try {
+        (void)encodeLocalAgentResponse({.requestId = context.requestId, .error = LocalAgentError::Unavailable,
+            .diagnosticsLogging = true});
+    } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "a failed log switch claimed a stored choice");
+}
+
 void liveApplicationPolicyNegotiationKeepsLegacyCapabilitiesUnchanged()
 {
     using namespace devour::agent;
@@ -3830,6 +3851,10 @@ int main()
             {
                 "context and profile fail closed",
                 malformedContextAndProfileFailClosed,
+            },
+            {
+                "diagnostics switch carries one explicit choice",
+                diagnosticsSwitchCarriesOneExplicitChoice,
             },
             {
                 "typed error response",

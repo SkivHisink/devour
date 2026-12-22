@@ -67,7 +67,10 @@ enum class LocalAgentCommand {
     TrafficJournal = 41,
     LiveRoutingRulesCapabilities = 42,
     LiveApplicationPolicyCapabilities = 43,
+    // The user's diagnostic log switch; the agent remembers it.
+    SetDiagnosticsLogging = 44,
 };
+inline constexpr auto LastLocalAgentCommand = LocalAgentCommand::SetDiagnosticsLogging;
 
 struct LocalAgentRequestContext {
     std::string requestId;
@@ -104,6 +107,7 @@ struct LocalAgentWireRequest {
     std::optional<UpdatePrepareRequest> updatePrepare;
     std::optional<protection::Generation> reconnectEpoch;
     std::optional<TrafficJournalQuery> trafficJournalQuery;
+    std::optional<bool> diagnosticsLogging;
     std::optional<protection::Generation> connectAuthority;
     // A legacy null-payload status request must retain the old reply shape.
     bool includeConnectAuthority{false};
@@ -136,6 +140,8 @@ struct LocalAgentWireResponse {
     std::optional<TrafficJournalSnapshot> trafficJournal;
     std::optional<bool> liveRoutingRulesCapabilities;
     std::optional<bool> liveApplicationPolicyCapabilities;
+    // Echoes the stored choice.
+    std::optional<bool> diagnosticsLogging;
     // Presentation/proof extensions are sent only for negotiated commands.
     bool includeEgressProof{false};
     LocalAgentStandbyProofDetails standbyProofDetails{LocalAgentStandbyProofDetails::None};
@@ -243,6 +249,8 @@ encodeDisconnectSessionRequest(
     const LocalAgentRequestContext& context, bool includeProtocols);
 [[nodiscard]] LocalAgentWireBytes encodeTrafficJournalRequest(
     const LocalAgentRequestContext& context, const TrafficJournalQuery& query);
+[[nodiscard]] LocalAgentWireBytes encodeSetDiagnosticsLoggingRequest(
+    const LocalAgentRequestContext& context, bool enabled);
 
 [[nodiscard]] LocalAgentWireBytes encodeGetTunnelRouteRequest(
     const LocalAgentRequestContext& context);

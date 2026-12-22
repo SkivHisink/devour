@@ -239,6 +239,8 @@ public:
             } else if (command == LocalAgentCommand::TrafficJournal) {
                 response.trafficJournal = devour::agent::TrafficJournalSnapshot{.enabled = true, .nextSequence = 1U,
                     .state = devour::agent::TrafficJournalState::Recording, .generation = 1U};
+            } else if (command == LocalAgentCommand::SetDiagnosticsLogging) {
+                response.diagnosticsLogging = requests.back().diagnosticsLogging;
             } else if (command == LocalAgentCommand::GetTunnelRoute) {
                 response.error = routeError;
                 if (!omitRoute && routeError == LocalAgentError::None) {
@@ -415,6 +417,14 @@ void deviceRoutingRulesRideConnectAndOtherModesStayLocal()
                 transport->requests.front().trafficJournalQuery ==
                     devour::agent::TrafficJournalQuery{.since = 3U, .setEnabled = true},
             "traffic journal read did not use the pinned transport");
+    }
+    {
+        auto transport = std::make_shared<FakeTransport>();
+        LinuxSystemBusAgentClient client(configuration(), transport);
+        expect(client.setDiagnosticsLogging(false) == LocalAgentError::None && transport->requests.size() == 1U &&
+                transport->requests.front().diagnosticsLogging == false &&
+                transport->methods == std::vector<std::string>{"Exchange"},
+            "log switch did not use one stateless request");
     }
 }
 

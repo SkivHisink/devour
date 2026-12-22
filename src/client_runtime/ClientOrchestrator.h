@@ -334,6 +334,12 @@ public:
     // Moves this device to another offered exit. Server-side and seamless:
     // allowed while connected.
     Q_INVOKABLE void selectExit(const QString& code);
+    // "automatic", "preferred" or "required", for the exit in use now.
+    Q_INVOKABLE bool setExitMode(const QString& mode);
+    // The fastest exit is chosen once, when the user asks for Automatic, from
+    // fresh round trips to the entries. Later measurements never move it.
+    Q_INVOKABLE QStringList automaticExitHosts() const;
+    Q_INVOKABLE void chooseAutomaticExit(const QVariantMap& entryRoundTrips);
 
     Q_INVOKABLE void start();
     Q_INVOKABLE void startOnApplicationStartup();
@@ -563,9 +569,31 @@ protected:
     [[nodiscard]] const failover::Candidate* activeCandidate() const noexcept;
     void rebuildCore();
     [[nodiscard]] bool disconnectForReconnect();
+    // What the exit leaves of the signed plan.
+    struct ExitConstraint {
+        // Entries that reach the exit in use, when only some do; empty when
+        // every entry of the plan reaches it.
+        std::unordered_set<std::string> entries;
+        // The user accepts no other exit: only `protocols` (public codes) may
+        // carry traffic, and with none of them nothing connects.
+        bool required{false};
+        std::unordered_set<std::string> protocols;
+
+        bool operator==(const ExitConstraint&) const = default;
+        [[nodiscard]] bool active() const noexcept { return required || !entries.empty(); }
+        [[nodiscard]] bool blocked() const noexcept { return required && protocols.empty(); }
+    };
     [[nodiscard]] bool matchesEntryPreferences(const failover::Candidate& candidate,
         const std::string& protocol, bool respectEntryPool = true) const;
-    [[nodiscard]] bool exitMatchesRoute(const client::ExitOption& option) const;
+    // `required`: also through a protocol that never leaves elsewhere.
+    [[nodiscard]] bool exitMatchesRoute(const client::ExitOption& option, bool required = false) const;
+    [[nodiscard]] bool exitAdmits(const failover::Candidate& candidate) const;
+    // The tunnel in use leaves through an exit the user does not accept.
+    [[nodiscard]] bool forbiddenExitActive() const;
+    // Nothing may connect until the required exit is back.
+    [[nodiscard]] bool waitingForRequiredExit() const;
+    [[nodiscard]] std::vector<std::pair<QString, int>> exitPaths(const client::ExitOption& option) const;
+    [[nodiscard]] ExitConstraint currentExitConstraint() const;
     [[nodiscard]] bool eligibleCandidateIdsForConstraints(
         const QString& publicCatalogCode,
         std::unordered_set<std::string>& candidateIds,
@@ -947,9 +975,7 @@ protected:
     QString lastDiagnosticsState_;
     QString managedProtocolPin_;
     std::unordered_set<std::string> entryPool_;
-    // Entries that reach the exit in use, when only some do; empty when every
-    // entry of the plan reaches it.
-    std::unordered_set<std::string> exitEntries_;
+    ExitConstraint exitConstraint_;
     bool exitConstraintPending_{false};
     QString routePreferenceError_;
     QString standbyConstraintReason_;

@@ -61,6 +61,8 @@ static_assert(LocalAgentNativeConnectBudget >=
 {
     switch (command) {
     case LocalAgentCommand::CancelConnect: return std::chrono::milliseconds{2000};
+    // Quitting the window waits for this one; it is asked again later.
+    case LocalAgentCommand::SetDiagnosticsLogging: return (std::min)(readBudget, std::chrono::milliseconds{3000});
     case LocalAgentCommand::ReleaseOwnedProtection: return LocalAgentOwnerReleaseBudget;
     case LocalAgentCommand::ConnectSession:
     case LocalAgentCommand::PrepareStandby: return connectBudget;

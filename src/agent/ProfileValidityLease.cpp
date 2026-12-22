@@ -97,6 +97,17 @@ bool isValidProfileValidityClockSample(
         });
 }
 
+bool isElapsedProfileValidityAdvance(
+    const ProfileValidityClockSample& stored,
+    const ProfileValidityClockSample& current) noexcept
+{
+    return current.bootId == stored.bootId &&
+        current.elapsedMilliseconds >= stored.elapsedMilliseconds &&
+        current.wallUnixSeconds >= stored.wallUnixSeconds &&
+        current.wallUnixSeconds - stored.wallUnixSeconds <=
+            (current.elapsedMilliseconds - stored.elapsedMilliseconds) / 1000U + 1U;
+}
+
 bool isValidProfileValidityAcceptancePolicy(
     const ProfileValidityAcceptancePolicy& policy,
     const AgentProfileValidity& validity) noexcept

@@ -3760,6 +3760,14 @@
             <source>Exit points (%1)</source>
             <translation>Puntos de salida (%1)</translation>
         </message>
+        <message>
+            <source>Measuring the exit points…</source>
+            <translation>Midiendo los puntos de salida…</translation>
+        </message>
+        <message>
+            <source>Cannot be the required exit point</source>
+            <translation>No puede ser obligatorio</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4407,6 +4415,38 @@
         <message>
             <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
             <translation>El servicio aún estaba cambiando el punto de salida cuando terminó la espera. Vuelve a comprobar la salida en un minuto.</translation>
+        </message>
+        <message>
+            <source>Your provider moved this device to another exit point. The VPN waits for the required one.</source>
+            <translation>Tu proveedor movió este dispositivo a otro punto de salida. La VPN espera al obligatorio.</translation>
+        </message>
+        <message>
+            <source>The required exit point is unavailable now. The VPN waits for it.</source>
+            <translation>El punto de salida obligatorio no está disponible ahora. La VPN lo espera.</translation>
+        </message>
+        <message>
+            <source>The required exit point has no suitable protocol now. The VPN waits for it.</source>
+            <translation>El punto de salida obligatorio no tiene ahora un protocolo adecuado. La VPN lo espera.</translation>
+        </message>
+        <message>
+            <source>Getting the addresses of the required exit point. The VPN connects by itself.</source>
+            <translation>Obteniendo las direcciones del punto de salida obligatorio. La VPN se conectará sola.</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be checked yet. The VPN waits for the exit list.</source>
+            <translation>Aún no se puede comprobar el punto de salida obligatorio. La VPN espera la lista de puntos de salida.</translation>
+        </message>
+        <message>
+            <source>Your preferred exit point is %1. Traffic leaves through %2 now.</source>
+            <translation>Tu punto de salida preferido es %1. Ahora el tráfico sale por %2.</translation>
+        </message>
+        <message>
+            <source>Waiting for the required exit</source>
+            <translation>Esperando la salida obligatoria</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be changed until your provider&apos;s service is reachable.</source>
+            <translation>El punto de salida obligatorio no se puede cambiar hasta que el servicio de tu proveedor esté accesible.</translation>
         </message>
     </context>
     <context>
@@ -8889,6 +8929,37 @@
         <message>
             <source>Clear search</source>
             <translation>Borrar la búsqueda</translation>
+        </message>
+    </context>
+    <context>
+        <name>ExitModeChoice</name>
+        <message>
+            <source>Automatic</source>
+            <translation>Automático</translation>
+        </message>
+        <message>
+            <source>Picks the fastest exit point once, when you choose this. Your provider may replace it if it fails.</source>
+            <translation>Elige una sola vez el punto de salida más rápido, al seleccionar esta opción. Tu proveedor puede sustituirlo si falla.</translation>
+        </message>
+        <message>
+            <source>Preferred</source>
+            <translation>Preferido</translation>
+        </message>
+        <message>
+            <source>The exit point you pick. If it fails, the VPN continues through another one.</source>
+            <translation>El punto de salida que elijas. Si falla, la VPN continúa a través de otro.</translation>
+        </message>
+        <message>
+            <source>Required</source>
+            <translation>Obligatorio</translation>
+        </message>
+        <message>
+            <source>Only the exit point you pick. If it is unavailable, the VPN waits for it. Protection settings decide whether the internet is blocked meanwhile.</source>
+            <translation>Solo el punto de salida que elijas. Si no está disponible, la VPN lo espera. Los ajustes de protección deciden si internet se bloquea mientras tanto.</translation>
+        </message>
+        <message>
+            <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
+            <translation>Este punto de salida no puede ser obligatorio con los puntos de entrada y el protocolo actuales. Ponlos en automático o elige otro punto de salida.</translation>
         </message>
     </context>
 </TS>

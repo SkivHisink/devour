@@ -1,4 +1,5 @@
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticLogSwitch.h"
 #include "diagnostics/DiagnosticPhaseLog.h"
 #include "diagnostics/DiagnosticSpan.h"
 #include "diagnostics/DiagnosticLogPathPolicy.h"
@@ -353,6 +354,40 @@ void connectSubspansPreserveOrdinalsAndWorkerCorrelation()
         "fake-clock duration/offset accounting changed");
 }
 
+void userSwitchHoldsAcrossRestartsAndLeavesTheDiskAlone()
+{
+    Fixture fixture;
+    bool off = true;
+    unsigned stores = 0U;
+    bool storageWorks = true;
+    const auto make = [&] {
+        return std::make_unique<DiagnosticLogSwitch>([&off] { return off; }, [&](const bool value) {
+            ++stores;
+            if (storageWorks) off = value;
+            return storageWorks;
+        });
+    };
+    const Options options{fixture.directory, Role::Agent, 2U * 1024U * 1024U};
+    auto log = make();
+    expect(!log->setEnabled(true), "the switch acted before the agent had its log directory");
+    expect(log->start(options, 1U) && !status().active && !std::filesystem::exists(fixture.directory),
+        "a log the user turned off was opened at start");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(log->setEnabled(true) && status().active && !off, "turning the log on did not open it");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(log->setEnabled(true) && stores == 1U, "repeating the same choice wrote to disk");
+    expect(log->setEnabled(false) && !status().active && off && stores == 2U, "turning the log off left it open");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(records(fixture.directory).size() == 3U, "the log holds more than start, one event and stop");
+    log->stop();
+    log = make();
+    expect(log->start(options, 1U) && !status().active, "the choice was lost over a restart");
+    storageWorks = false;
+    expect(!log->setEnabled(true) && status().active, "an unsaved choice was reported as saved or not applied");
+    log->stop();
+    expect(!status().active && !log->setEnabled(true), "the log reopened after the agent stopped");
+}
+
 void steadyPollsCoalesceOnlyPhaseDetail()
 {
     Fixture fixture;
@@ -380,18 +415,32 @@ void steadyPollsCoalesceOnlyPhaseDetail()
         expect(batch.required(), "protection release did not preserve its enclosing phase detail");
         batch.discard();
     }
+    {
+        // A quiet poll loses its timings, not the change it reported.
+        DiagnosticPhaseBatch batch;
+        record(Event::ConnectPhase, {{Field::Configured, 1U}, {Field::SpanPhase, 7U}});
+        record(Event::ConnectPhase, {{Field::Configured, 2U}});
+        batch.discardTimings();
+    }
     stop();
 
-    unsigned requestSpans = 0U, connectPhases = 0U, standbyEvents = 0U;
+    unsigned requestSpans = 0U, connectPhases = 0U, standbyEvents = 0U, reportedChanges = 0U;
     std::vector<Json> summaries;
     for (const auto& entry : records(fixture.directory)) {
         validate(entry);
         if (entry.at("event") == "agent_request_span") ++requestSpans;
-        if (entry.at("event") == "connect_phase") ++connectPhases;
+        if (entry.at("event") == "connect_phase") {
+            ++connectPhases;
+            const auto& fields = entry.at("fields");
+            if (fields.contains("configured")) {
+                ++reportedChanges;
+                expect(!fields.contains("span_phase"), "discarded poll timing reached the log");
+            }
+        }
         if (entry.at("event") == "standby_transition") ++standbyEvents;
         if (entry.at("event") == "poll_summary") summaries.push_back(entry.at("fields"));
     }
-    expect(requestSpans == 3U && connectPhases == 4U && standbyEvents == 6U,
+    expect(requestSpans == 3U && connectPhases == 5U && standbyEvents == 6U && reportedChanges == 1U,
         "poll did not retain first, periodic and changed spans or suppressed other events");
     expect(summaries.size() == 2U && summaries[0].at("command") == 34U &&
         summaries[0].at("count") == 2U && summaries[0].at("duration_microseconds") == 5000U &&
@@ -1328,6 +1377,7 @@ int main(int argc, char* argv[])
         {"correlated monotonic spans and context restoration", correlatedSpansUseMonotonicNumericFieldsAndRestoreContext},
         {"connect subspans keep ordinals and worker correlation", connectSubspansPreserveOrdinalsAndWorkerCorrelation},
         {"steady poll summaries preserve changed spans and safety events", steadyPollsCoalesceOnlyPhaseDetail},
+        {"user log switch holds across restarts", userSwitchHoldsAcrossRestartsAndLeavesTheDiskAlone},
         {"stable LAN DNS polls produce a periodic summary", stableLanDnsPollsProduceOneMinuteSummary},
         {"crash flush drains without stopping", crashFlushDrainsWithoutStopping},
 #ifdef _WIN32

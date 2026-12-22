@@ -3760,6 +3760,14 @@
             <source>Exit points (%1)</source>
             <translation>出口（%1）</translation>
         </message>
+        <message>
+            <source>Measuring the exit points…</source>
+            <translation>正在测量出口节点…</translation>
+        </message>
+        <message>
+            <source>Cannot be the required exit point</source>
+            <translation>无法设为必须</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4407,6 +4415,38 @@
         <message>
             <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
             <translation>等待结束时服务仍在切换出口节点。请一分钟后再检查出口。</translation>
+        </message>
+        <message>
+            <source>Your provider moved this device to another exit point. The VPN waits for the required one.</source>
+            <translation>服务提供商已将此设备切换到其他出口节点。VPN 正在等待必须使用的节点。</translation>
+        </message>
+        <message>
+            <source>The required exit point is unavailable now. The VPN waits for it.</source>
+            <translation>必须使用的出口节点目前不可用。VPN 正在等待它恢复。</translation>
+        </message>
+        <message>
+            <source>The required exit point has no suitable protocol now. The VPN waits for it.</source>
+            <translation>必须使用的出口节点目前没有合适的协议。VPN 正在等待它恢复。</translation>
+        </message>
+        <message>
+            <source>Getting the addresses of the required exit point. The VPN connects by itself.</source>
+            <translation>正在获取必须使用的出口节点的地址。VPN 会自动连接。</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be checked yet. The VPN waits for the exit list.</source>
+            <translation>暂时无法检查必须使用的出口节点。VPN 正在等待出口列表。</translation>
+        </message>
+        <message>
+            <source>Your preferred exit point is %1. Traffic leaves through %2 now.</source>
+            <translation>您的首选出口节点是 %1。目前流量通过 %2 出口。</translation>
+        </message>
+        <message>
+            <source>Waiting for the required exit</source>
+            <translation>正在等待必须使用的出口</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be changed until your provider&apos;s service is reachable.</source>
+            <translation>在能够连接到服务提供商的服务之前，无法更改必须使用的出口节点。</translation>
         </message>
     </context>
     <context>
@@ -8889,6 +8929,37 @@
         <message>
             <source>Clear search</source>
             <translation>清除搜索</translation>
+        </message>
+    </context>
+    <context>
+        <name>ExitModeChoice</name>
+        <message>
+            <source>Automatic</source>
+            <translation>自动</translation>
+        </message>
+        <message>
+            <source>Picks the fastest exit point once, when you choose this. Your provider may replace it if it fails.</source>
+            <translation>选择此项时，一次性选出最快的出口节点。如果它发生故障，服务提供商可能会更换它。</translation>
+        </message>
+        <message>
+            <source>Preferred</source>
+            <translation>首选</translation>
+        </message>
+        <message>
+            <source>The exit point you pick. If it fails, the VPN continues through another one.</source>
+            <translation>您选择的出口节点。如果它发生故障，VPN 会通过其他节点继续运行。</translation>
+        </message>
+        <message>
+            <source>Required</source>
+            <translation>必须</translation>
+        </message>
+        <message>
+            <source>Only the exit point you pick. If it is unavailable, the VPN waits for it. Protection settings decide whether the internet is blocked meanwhile.</source>
+            <translation>仅使用您选择的出口节点。如果它不可用，VPN 会等待它恢复。在此期间是否阻断网络由保护设置决定。</translation>
+        </message>
+        <message>
+            <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
+            <translation>使用当前的入口节点和协议时，无法将此出口节点设为必须。请将它们设为自动，或选择其他出口节点。</translation>
         </message>
     </context>
 </TS>

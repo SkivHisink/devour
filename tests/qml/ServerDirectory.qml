@@ -37,6 +37,17 @@ TestCase {
         property var appliedEntries: []
         property string requestedExit: ""
         function selectExit(code) { requestedExit = code }
+        property var requestedModes: []
+        property bool acceptModes: true
+        property var automaticHosts: []
+        property var automaticResults: null
+        function setExitMode(mode) {
+            requestedModes = requestedModes.concat([mode])
+            if (acceptModes) exits = Object.assign({}, exits, { mode: mode })
+            return acceptModes
+        }
+        function automaticExitHosts() { return automaticHosts }
+        function chooseAutomaticExit(results) { automaticResults = results }
         function setEntryPool(codes) { appliedEntries = codes; return true }
         function countryName(code) { return code === "de" ? "Germany" : code }
         function flagSource(code) {
@@ -79,6 +90,10 @@ TestCase {
         controller.keyPool = controller.samplePool
         controller.appliedEntries = []
         controller.requestedExit = ""
+        controller.requestedModes = []
+        controller.acceptModes = true
+        controller.automaticHosts = []
+        controller.automaticResults = null
         controller.entryServers = controller.defaultEntryServers
         controller.exits = { available: false, source: "profile" }
         route.entryMode = "auto"
@@ -426,6 +441,112 @@ TestCase {
         compare(controller.requestedExit, "")
         route.selectExit("de1")
         compare(controller.requestedExit, "de1")
+    }
+
+    function exitsWithMode(mode, extra) {
+        return Object.assign({ available: true, source: "operator", chooseExit: true,
+            current: "de1", chosenCode: "de1", mode: mode, blocked: "",
+            options: [{ code: "de1", region: "de", label: "Berlin", compatible: true, exact: true },
+                      { code: "dk1", region: "dk", label: "Copenhagen", compatible: true, exact: false }] },
+            extra || {})
+    }
+
+    function test_exitModeFollowsTheController() {
+        const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 900 })
+        verify(locations !== null)
+        const choice = findChild(locations, "exitModeChoice")
+        const status = findChild(locations, "locationsStatus")
+        // A plan without the choice and an own server have no modes.
+        controller.exits = exitsWithMode(undefined)
+        verify(!choice.visible)
+        controller.exits = exitsWithMode("automatic", { chooseExit: false })
+        verify(!choice.visible)
+
+        controller.exits = exitsWithMode("automatic")
+        tryVerify(() => choice.visible)
+        const automatic = findChild(locations, "exitMode_automatic")
+        const preferred = findChild(locations, "exitMode_preferred")
+        const required = findChild(locations, "exitMode_required")
+        verify(automatic.checked && !preferred.checked && !required.checked)
+        verify(waitForPolish(locations.Window.window))
+        for (const row of [automatic, preferred, required]) {
+            verify(row.height >= row.contentItem.implicitHeight)
+            verify(row.x + row.width <= choice.width + 1)
+        }
+
+        mouseClick(required)
+        compare(controller.requestedModes, ["required"])
+        verify(required.checked && !automatic.checked)
+        tryVerify(() => !!findChild(locations, "location_dk1"))
+        compare(findChild(locations, "location_dk1").reach, "Cannot be the required exit point")
+        compare(findChild(locations, "location_de1").reach, "")
+
+        controller.exits = exitsWithMode("required", { blocked: "exit_unavailable" })
+        compare(status.text, "The required exit point is unavailable now. The VPN waits for it.")
+        compare(route.exitSummary, "Waiting for the required exit")
+        // Without a list the mode can still be given up.
+        controller.exits = { available: false, source: "profile", mode: "required", blocked: "list_unavailable" }
+        verify(choice.visible)
+        compare(status.text, "The required exit point cannot be checked yet. The VPN waits for the exit list.")
+        controller.exits = exitsWithMode("preferred", { chosenCode: "dk1" })
+        compare(status.text, "Your preferred exit point is Copenhagen. Traffic leaves through Berlin now.")
+        // An older service names no exact exit, so none can be required.
+        verify(required.visible)
+        controller.exits = exitsWithMode("preferred", { options: [
+            { code: "de1", region: "de", label: "Berlin", compatible: true, exact: false },
+            { code: "dk1", region: "dk", label: "Copenhagen", compatible: true, exact: false }] })
+        verify(preferred.visible && !required.visible)
+    }
+
+    function test_refusedExitModeKeepsTheSelection() {
+        const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 900 })
+        verify(locations !== null)
+        controller.exits = exitsWithMode("preferred")
+        controller.acceptModes = false
+        const refused = findChild(locations, "exitModeRefused")
+        verify(!refused.visible)
+        route.setExitMode("required")
+        verify(refused.visible)
+        verify(findChild(locations, "exitMode_preferred").checked)
+        verify(!findChild(locations, "exitMode_required").checked)
+        // The refusal belongs to the exit it was checked against.
+        controller.exits = exitsWithMode("preferred", { current: "dk1", chosenCode: "dk1" })
+        verify(!refused.visible)
+    }
+
+    function test_pickingTheAutomaticExitKeepsIt() {
+        const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 900 })
+        verify(locations !== null)
+        controller.exits = exitsWithMode("automatic")
+        tryVerify(() => !!findChild(locations, "location_de1"))
+        findChild(locations, "location_de1").clicked()
+        compare(controller.requestedModes, ["preferred"])
+        compare(controller.requestedExit, "")
+        findChild(locations, "location_de1").clicked()
+        compare(controller.requestedModes, ["preferred"])
+    }
+
+    function test_automaticExitMeasuresOnlyWhenChosen() {
+        const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 900 })
+        verify(locations !== null)
+        controller.exits = exitsWithMode("preferred")
+        route.setExitMode("required")
+        verify(!route.choosingExit)
+        compare(controller.automaticResults, null)
+        // Connected, there is nothing to ping: the reported delays decide.
+        route.setExitMode("automatic")
+        verify(!route.choosingExit)
+        compare(controller.automaticResults, {})
+        controller.automaticResults = null
+        controller.automaticHosts = ["127.0.0.1"]
+        if (!route.exitProbe.available) skip("No ICMP on this system")
+        route.setExitMode("automatic")
+        verify(route.choosingExit)
+        compare(findChild(locations, "locationsStatus").text, "Measuring the exit points…")
+        verify(!findChild(locations, "exitMode_preferred").enabled)
+        tryVerify(() => controller.automaticResults !== null, 10000)
+        verify(!route.choosingExit)
+        verify(controller.automaticResults["127.0.0.1"] !== undefined)
     }
 
     function test_locationsDistinguishFallbackFromOperatorList() {

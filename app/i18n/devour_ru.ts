@@ -3760,6 +3760,14 @@
             <source>Exit points (%1)</source>
             <translation>Точки выхода (%1)</translation>
         </message>
+        <message>
+            <source>Measuring the exit points…</source>
+            <translation>Измеряем точки выхода…</translation>
+        </message>
+        <message>
+            <source>Cannot be the required exit point</source>
+            <translation>Нельзя сделать обязательной</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4407,6 +4415,38 @@
         <message>
             <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
             <translation>Сервис ещё переключал точку выхода, когда ожидание закончилось. Проверьте выход через минуту.</translation>
+        </message>
+        <message>
+            <source>Your provider moved this device to another exit point. The VPN waits for the required one.</source>
+            <translation>Провайдер перевёл это устройство на другую точку выхода. VPN ждёт обязательную.</translation>
+        </message>
+        <message>
+            <source>The required exit point is unavailable now. The VPN waits for it.</source>
+            <translation>Обязательная точка выхода сейчас недоступна. VPN её ждёт.</translation>
+        </message>
+        <message>
+            <source>The required exit point has no suitable protocol now. The VPN waits for it.</source>
+            <translation>Для обязательной точки выхода сейчас нет подходящего протокола. VPN её ждёт.</translation>
+        </message>
+        <message>
+            <source>Getting the addresses of the required exit point. The VPN connects by itself.</source>
+            <translation>Получаем адреса обязательной точки выхода. VPN подключится сам.</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be checked yet. The VPN waits for the exit list.</source>
+            <translation>Обязательную точку выхода пока нельзя проверить. VPN ждёт список точек.</translation>
+        </message>
+        <message>
+            <source>Your preferred exit point is %1. Traffic leaves through %2 now.</source>
+            <translation>Желаемая точка выхода: %1. Сейчас трафик выходит через %2.</translation>
+        </message>
+        <message>
+            <source>Waiting for the required exit</source>
+            <translation>Ждём обязательную точку выхода</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be changed until your provider&apos;s service is reachable.</source>
+            <translation>Обязательную точку выхода нельзя сменить, пока сервис провайдера недоступен.</translation>
         </message>
     </context>
     <context>
@@ -8889,6 +8929,37 @@
         <message>
             <source>Clear search</source>
             <translation>Очистить поиск</translation>
+        </message>
+    </context>
+    <context>
+        <name>ExitModeChoice</name>
+        <message>
+            <source>Automatic</source>
+            <translation>Автоматически</translation>
+        </message>
+        <message>
+            <source>Picks the fastest exit point once, when you choose this. Your provider may replace it if it fails.</source>
+            <translation>Один раз, в момент выбора, берёт самую быструю точку. Если она откажет, провайдер может её заменить.</translation>
+        </message>
+        <message>
+            <source>Preferred</source>
+            <translation>Желаемая</translation>
+        </message>
+        <message>
+            <source>The exit point you pick. If it fails, the VPN continues through another one.</source>
+            <translation>Точка, которую вы выбрали. Если она откажет, VPN продолжит работать через другую.</translation>
+        </message>
+        <message>
+            <source>Required</source>
+            <translation>Обязательная</translation>
+        </message>
+        <message>
+            <source>Only the exit point you pick. If it is unavailable, the VPN waits for it. Protection settings decide whether the internet is blocked meanwhile.</source>
+            <translation>Только та точка, которую вы выбрали. Если она недоступна, VPN её ждёт. Блокировать ли интернет на это время, решают настройки защиты.</translation>
+        </message>
+        <message>
+            <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
+            <translation>С текущими точками входа и протоколом эту точку выхода нельзя сделать обязательной. Верните автоматический выбор или возьмите другую точку выхода.</translation>
         </message>
     </context>
 </TS>

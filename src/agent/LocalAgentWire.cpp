@@ -2107,6 +2107,13 @@ LocalAgentWireBytes encodeTrafficJournalRequest(const LocalAgentRequestContext& 
         Json::array({query.since, query.setEnabled ? Json(*query.setEnabled) : Json(nullptr)})}));
 }
 
+LocalAgentWireBytes encodeSetDiagnosticsLoggingRequest(const LocalAgentRequestContext& context, const bool enabled)
+{
+    if (!context.idempotencyKey.empty()) throw std::invalid_argument("diagnostics switch takes no operation key");
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::SetDiagnosticsLogging), encodeContext(context), enabled}));
+}
+
 LocalAgentWireBytes encodeGetTunnelRouteRequest(
     const LocalAgentRequestContext& context)
 {
@@ -2412,8 +2419,7 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame, const bool allowLinuxP
         message != WireMessageRequest ||
         !readUnsigned(
             value[2],
-            static_cast<std::uint64_t>(
-                LocalAgentCommand::LiveApplicationPolicyCapabilities),
+            static_cast<std::uint64_t>(LastLocalAgentCommand),
             command)) {
         return {};
     }
@@ -2498,6 +2504,9 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame, const bool allowLinuxP
         if (value[4][1].is_boolean()) query.setEnabled = value[4][1].get<bool>();
         else if (!value[4][1].is_null()) return {};
         request.trafficJournalQuery = query;
+    } else if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
+        if (!request.context.idempotencyKey.empty() || !value[4].is_boolean()) return {};
+        request.diagnosticsLogging = value[4].get<bool>();
     } else if (request.command == LocalAgentCommand::ReconnectProtectionStatus) {
         protection::Generation epoch;
         if (!request.context.idempotencyKey.empty() || !decodeProtectionGeneration(value[4], epoch) ||
@@ -2672,6 +2681,8 @@ LocalAgentWireBytes encodeLocalAgentResponse(
     const LocalAgentWireResponse& response)
 {
     Json payload = nullptr;
+    if (response.diagnosticsLogging && response.error != LocalAgentError::None)
+        throw std::invalid_argument("conflicting diagnostics switch response payload");
     if ((response.liveRoutingRulesCapabilities || response.liveApplicationPolicyCapabilities) &&
         (response.error != LocalAgentError::None || response.capabilities ||
         response.encryptionIdentity || response.session || response.health || response.counterHealth || response.tunnelRoute ||
@@ -2772,6 +2783,8 @@ LocalAgentWireBytes encodeLocalAgentResponse(
         payload = Json::array({"live_application_policy_capabilities_v1", *response.liveApplicationPolicyCapabilities});
     } else if (response.egressProofCapabilities) {
         payload = Json::array({"egress_proof_capabilities_v1", *response.egressProofCapabilities});
+    } else if (response.diagnosticsLogging) {
+        payload = Json::array({"diagnostics_logging_v1", *response.diagnosticsLogging});
     }
     return toCbor(Json::array({
         LocalAgentProtocolVersion,
@@ -2840,6 +2853,9 @@ decodeLocalAgentResponse(const LocalAgentWireBytes& frame)
         } else if (isExactArray(value[4], 2U) && value[4][0] == "live_application_policy_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.liveApplicationPolicyCapabilities = value[4][1].get<bool>();
+        } else if (isExactArray(value[4], 2U) && value[4][0] == "diagnostics_logging_v1") {
+            if (!value[4][1].is_boolean()) return {};
+            response.diagnosticsLogging = value[4][1].get<bool>();
         } else if (isExactArray(value[4], 2U) && value[4][0].is_string() && value[4][0] == "egress_proof_capabilities_v1") {
             if (!value[4][1].is_boolean()) return {};
             response.egressProofCapabilities = value[4][1].get<bool>();

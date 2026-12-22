@@ -145,6 +145,8 @@ Page {
                 text: {
                     if (page.routeSettings.deviceExits.refreshing && !page.routeSettings.exitChoiceAvailable)
                         return qsTr("Loading exit points…")
+                    if (page.routeSettings.exitBlocked && !page.routeSettings.exitChoiceAvailable)
+                        return page.routeSettings.exitBlockedText
                     if (page.rows.length === 0) {
                         if (page.routeSettings.ownServersOnly)
                             return qsTr("The saved server handles both entry and exit.")
@@ -159,10 +161,15 @@ Page {
                         return page.routeSettings.exitSwitchBusyText + " "
                             + qsTr("The connection comes back by itself when the switch finishes.")
                     }
+                    if (page.routeSettings.choosingExit)
+                        return qsTr("Measuring the exit points…")
                     if (page.routeSettings.deviceExits.error
                             && page.routeSettings.deviceExits.error.length > 0) {
                         return page.routeSettings.exitSwitchFailureText
                     }
+                    if (page.routeSettings.exitBlocked) return page.routeSettings.exitBlockedText
+                    if (page.routeSettings.exitReplacementText.length > 0)
+                        return page.routeSettings.exitReplacementText
                     if (page.routeSettings.planFixesExit)
                         return qsTr("Automatic - set by your plan")
                     switch (page.routeSettings.deviceExits.source) {
@@ -175,7 +182,7 @@ Page {
                 color: page.routeSettings.deviceExits.error
                     && page.routeSettings.deviceExits.error.length > 0
                     ? Theme.danger
-                    : Theme.textSecondary
+                    : page.routeSettings.exitBlocked ? Theme.warning : Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap
             }
@@ -230,6 +237,16 @@ Page {
                 font.letterSpacing: Theme.letterSpacingWide
             }
 
+            ExitModeChoice {
+                objectName: "exitModeChoice"
+                Layout.fillWidth: true
+                Layout.leftMargin: Theme.spacingLarge
+                Layout.rightMargin: Theme.spacingLarge
+                Layout.bottomMargin: Theme.spacingSmall
+                visible: page.routeSettings.exitModeAvailable
+                routeSettings: page.routeSettings
+            }
+
             Repeater {
                 model: page.displayRows
 
@@ -280,6 +297,8 @@ Page {
                         ? qsTr("Switching the exit point...")
                         : locked
                         ? qsTr("Not included in your plan")
+                        : page.routeSettings.exitMode === "required" && modelData.exact === false
+                        ? qsTr("Cannot be the required exit point")
                         : modelData.compatible === false
                         ? page.routeSettings.exitRouteConflictText
                         : modelData.limited === true
@@ -317,7 +336,11 @@ Page {
                             page.expandedRegion = expanded ? "" : modelData.region
                             return
                         }
-                        if (!current && !page.switching) {
+                        if (current) {
+                            // Picking the automatic exit by hand keeps it.
+                            if (page.routeSettings.exitMode === "automatic")
+                                page.routeSettings.setExitMode("preferred")
+                        } else if (!page.switching) {
                             page.localPendingCode = modelData.code
                             page.routeSettings.selectExit(modelData.code)
                         }

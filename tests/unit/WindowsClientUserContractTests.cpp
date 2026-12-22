@@ -265,6 +265,8 @@ void commandAdmissionIsolatesOwnersAndGenerations()
 {
     expect(windowsUserCommandForAgentCommand(LocalAgentCommand::StageLocalKeys) == WindowsUserCommand::ScopeStage,
         "local key staging acquired machine network mutation authority");
+    expect(windowsUserCommandForAgentCommand(LocalAgentCommand::SetDiagnosticsLogging) == WindowsUserCommand::ScopeIdentity,
+        "the log switch acquired machine network mutation authority");
     const auto p = policy();
     const auto a = actorFor(SidA, 'a');
     const auto b = actorFor(SidB, 'b');

@@ -100,7 +100,9 @@ class IMobileVpnSessionControl {
 public:
     [[nodiscard]] virtual std::optional<failover::Candidate> serviceOwnedCandidate(
         const std::vector<failover::Candidate>& signedCandidates) = 0;
-    virtual void setServiceFailoverCandidates(std::vector<failover::Candidate> candidates) = 0;
+    // `restricted`: the user's route choice left part of the profile out.
+    virtual void setServiceFailoverCandidates(
+        std::vector<failover::Candidate> candidates, bool restricted = false) = 0;
     [[nodiscard]] virtual MobileVpnStandbyObservation serviceStandby(
         const std::vector<failover::Candidate>&) const { return {}; }
     [[nodiscard]] virtual bool serviceSessionStarting() const noexcept { return false; }
@@ -129,7 +131,8 @@ public:
     [[nodiscard]] failover::HealthSnapshot health() override;
     [[nodiscard]] std::optional<failover::Candidate> serviceOwnedCandidate(
         const std::vector<failover::Candidate>& signedCandidates) override;
-    void setServiceFailoverCandidates(std::vector<failover::Candidate> candidates) override;
+    void setServiceFailoverCandidates(
+        std::vector<failover::Candidate> candidates, bool restricted = false) override;
     [[nodiscard]] MobileVpnStandbyObservation serviceStandby(
         const std::vector<failover::Candidate>& signedCandidates) const override;
     [[nodiscard]] bool serviceSessionStarting() const noexcept override;

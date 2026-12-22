@@ -539,6 +539,14 @@ QVariantMap RuntimePresentationView::exits() const
     result.insert(QStringLiteral("busy"), runtime_.clientLifecycle_->exitBusy());
     result.insert(QStringLiteral("pendingCode"), runtime_.clientLifecycle_->pendingExitCode());
     result.insert(QStringLiteral("error"), runtime_.clientLifecycle_->exitError());
+    const auto preference = runtime_.clientLifecycle_->exitPreference();
+    const bool required = preference.mode == ExitMode::Required;
+    result.insert(QStringLiteral("mode"), required ? QStringLiteral("required")
+        : preference.mode == ExitMode::Preferred ? QStringLiteral("preferred") : QStringLiteral("automatic"));
+    result.insert(QStringLiteral("chosenCode"), QString::fromStdString(preference.code));
+    // Why the required exit admits no connection now; empty while it does.
+    if (const auto requirement = runtime_.clientLifecycle_->exitRequirement())
+        result.insert(QStringLiteral("blocked"), requirement->reason);
     if (!exits.has_value() || !exits->available || exits->options.empty()) {
         return result;
     }
@@ -557,7 +565,7 @@ QVariantMap RuntimePresentationView::exits() const
                 ++reachable;
             }
         }
-        const bool compatible = runtime_.exitMatchesRoute(option);
+        const bool compatible = runtime_.exitMatchesRoute(option, required && exits->chooseExit);
         if (!compatible && option.code == exits->current) {
             result.insert(QStringLiteral("error"), QStringLiteral("exit_route_conflict"));
         }
@@ -570,6 +578,7 @@ QVariantMap RuntimePresentationView::exits() const
             {QStringLiteral("limited"),
                 reachable < static_cast<int>(planEntries.size())},
             {QStringLiteral("locked"), option.locked},
+            {QStringLiteral("exact"), !option.exactProtocols.empty()},
         };
         addServerDescription(row, option.description);
         QVariantList entryPings;

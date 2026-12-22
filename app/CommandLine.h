@@ -30,6 +30,7 @@ struct CommandLineRequest {
         Exits,     // list the locations offered to this device
         Protocols, // list public codes from the accepted protocol catalog
         SelectExit, // switch the location
+        ExitMode,  // choose who decides the location
         Help,
     };
 
@@ -37,6 +38,8 @@ struct CommandLineRequest {
     QString accessKey;
     // --select-exit <code>, or --connect --exit <code>.
     QString exitCode;
+    // --exit-mode automatic|preferred|required, for the location in use.
+    QString exitMode;
     // A public catalog code, applied through the same pin as the interface
     // for this command only. Never an engine-specific bypass.
     QString protocolCode;

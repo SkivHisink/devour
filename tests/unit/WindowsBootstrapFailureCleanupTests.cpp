@@ -230,6 +230,15 @@ try {
     expect(lifetime == std::vector<int>{1, 5, 6, 8},
         "worker exception published STOPPED before ordered shutdown");
 
+    // Windows refuses service control during its own shutdown. The next boot
+    // finishes the tunnel stop; anything else left behind is never excused.
+    expect(windowsAgentTeardownWaitsForNextBoot(WindowsAgentTeardown::TunnelStop, true),
+        "system shutdown was reported as a failed Devour service");
+    expect(!windowsAgentTeardownWaitsForNextBoot(WindowsAgentTeardown::Other, true) &&
+        !windowsAgentTeardownWaitsForNextBoot(WindowsAgentTeardown::TunnelStop, false) &&
+        !windowsAgentTeardownWaitsForNextBoot(WindowsAgentTeardown::Other, false),
+        "an ordinary stop or a surviving block hid its cleanup failure");
+
     unsigned unavailable = 0U;
     const auto quarantined = loadWindowsIndependentEngine<std::optional<int>>(
         []() -> std::optional<int> { throw std::runtime_error("engine quarantined"); },

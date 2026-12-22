@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
+#include "agent/windows/WindowsWfpObservationReuse.h"
 #include "agent/windows/WindowsBootstrapProtectionRelease.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/windows/WindowsInversePolicyService.h"
@@ -7454,6 +7455,51 @@ void terminalStopRequiresDnsGuardWithdrawalAndPositiveReadbackBeforeOpenCompleti
     }
 }
 
+void periodicObservationsShareOneRecentProofOnly()
+{
+    using namespace devour::agent;
+    using Reuse = WindowsWfpObservationReuse;
+    using Scope = WindowsPeriodicObservationScope;
+    using namespace std::chrono_literals;
+    expect(!Scope::active(), "commands inherited the status poll scope");
+    {
+        const Scope poll;
+        bool worker = true;
+        std::thread([&] { worker = Scope::active(); }).join();
+        expect(Scope::active() && !worker, "status poll scope left its own thread");
+        { const Scope command(false); expect(!Scope::active(), "a nested command kept reusing poll proofs"); }
+        expect(Scope::active(), "status poll scope was not restored");
+    }
+    expect(!Scope::active(), "status poll scope outlived its poll");
+
+    const auto state = [](const std::uint64_t luid) {
+        return *makeWindowsWfpGuardDesiredState(std::vector<WindowsWfpGuardTunnel>{
+            {.interfaceLuid = luid, .endpoint = ipv4Endpoint()}}, {}, true);
+    };
+    const auto desired = state(7U);
+    const auto start = Reuse::Clock::now();
+    Reuse reuse;
+    expect(!reuse.matches(desired, 1U, start), "an empty cache proved a policy");
+    reuse.rememberMatch(desired, 1U, start);
+    expect(reuse.matches(desired, 1U, start) && reuse.matches(desired, 1U, start + 999ms) &&
+        !reuse.matches(desired, 1U, start + 1s) && !reuse.matches(desired, 1U, start - 1ms),
+        "a proof outlived one second from its own native read");
+    expect(!reuse.matches(state(8U), 1U, start), "one policy proved another");
+    expect(!reuse.matches(desired, 2U, start), "a proof survived a blocking interruption");
+    reuse.clear();
+    expect(!reuse.matches(desired, 1U, start), "a mutation kept the earlier proof");
+    for (std::uint64_t luid = 1U; luid <= Reuse::MaximumEntries + 1U; ++luid) reuse.rememberMatch(state(luid), 1U, start);
+    expect(!reuse.matches(state(1U), 1U, start) && reuse.matches(state(Reuse::MaximumEntries + 1U), 1U, start),
+        "the proof cache is not bounded");
+
+    expect(!reuse.policy(1U, start), "an exact proof answered the general policy question");
+    reuse.rememberPolicy(WindowsWfpProtectionObservation::Protected, 1U, start);
+    expect(reuse.policy(1U, start + 999ms) == WindowsWfpProtectionObservation::Protected &&
+        !reuse.policy(1U, start + 1s) && !reuse.policy(2U, start), "the policy answer outlived its proof");
+    reuse.clear();
+    expect(!reuse.policy(1U, start), "a mutation kept the earlier policy answer");
+}
+
 } // namespace
 
 int main()
@@ -7462,6 +7508,7 @@ int main()
         std::string,
         std::function<void()>>> tests{
         {"WG routing rules arbitrate Direct, Proxy and absolute dual-stack Block", routingRuleFiltersEnforceEachForwardingAction},
+        {"status polls share one recent firewall proof", periodicObservationsShareOneRecentProofOnly},
         {"WG routing blocks project exact native protocols and have distinct durable identities", routingRuleBlocksUseNativeProtocolAndDistinctIdentities},
         {"WG active and reserve routing rules respect NoBlocking and Strict", liveRoutingRulesKeepExplicitBlocksAndRespectKillSwitch},
         {"NoBlocking routing rules die with their owner", noBlockingRoutingRulesLeaveNoBlocksAfterOwnerLifetime},

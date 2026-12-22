@@ -72,7 +72,7 @@ std::optional<WindowsAgentCallerRole> windowsAgentCallerRole(const WindowsClient
 }
 bool windowsAgentCallerCommandAllowed(WindowsAgentCallerRole role,LocalAgentCommand command) noexcept {
     return (role==WindowsAgentCallerRole::LegacyGui||role==WindowsAgentCallerRole::Runtime)&&
-        static_cast<unsigned>(command)<=static_cast<unsigned>(LocalAgentCommand::LiveApplicationPolicyCapabilities);
+        static_cast<unsigned>(command)<=static_cast<unsigned>(LastLocalAgentCommand);
 }
 bool windowsAgentTrustCleanupCommand(LocalAgentCommand command) noexcept {
     // No mode change, reconnect, Stage, Prepare or arbitrary privileged call

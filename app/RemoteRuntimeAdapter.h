@@ -308,6 +308,9 @@ public:
     Q_INVOKABLE void reportConnectPreparationFailure() { refuse("capability_unavailable"); }
     Q_INVOKABLE void reportConnectionButtonPress() { refuse("capability_unavailable"); }
     Q_INVOKABLE void selectExit(const QString& code) { refuse("capability_unavailable"); }
+    Q_INVOKABLE bool setExitMode(const QString& mode) { Q_UNUSED(mode) refuse("capability_unavailable"); return false; }
+    Q_INVOKABLE QStringList automaticExitHosts() const { return {}; }
+    Q_INVOKABLE void chooseAutomaticExit(const QVariantMap& entryRoundTrips) { Q_UNUSED(entryRoundTrips) refuse("capability_unavailable"); }
     Q_INVOKABLE bool reconnectWithProtocol(const QString& publicCatalogCode) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool setManagedProtocolPin( const QString& publicCatalogCode) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool setEntryPool(const QStringList& entryCodes) { refuse("capability_unavailable"); return false; }

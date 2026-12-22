@@ -18,9 +18,12 @@ public:
     DiagnosticPhaseBatch& operator=(const DiagnosticPhaseBatch&) = delete;
     [[nodiscard]] bool required() const noexcept;
     void discard() noexcept { keep_ = false; }
+    // Drops only the timings; phase events that report a change still go out.
+    void discardTimings() noexcept { keep_ = false; keepEvents_ = true; }
 private:
     bool ownsCapture_;
     bool keep_{true};
+    bool keepEvents_{false};
 };
 
 // One instance per read command or maintenance operation. Timestamps and

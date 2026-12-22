@@ -531,7 +531,7 @@ std::optional<failover::Candidate> MobileVpnAgent::serviceOwnedCandidate(
     return *candidate;
 }
 
-void MobileVpnAgent::setServiceFailoverCandidates(std::vector<failover::Candidate> candidates)
+void MobileVpnAgent::setServiceFailoverCandidates(std::vector<failover::Candidate> candidates, bool)
 {
     serviceCandidates_ = std::move(candidates);
 }

@@ -393,6 +393,41 @@ private:
     std::shared_ptr<CliStartupDiscovery> state_;
 };
 
+void cliExitModeReportsTheChoiceAndItsRefusal(const QString& directory)
+{
+    using namespace devour::app;
+    for (const auto* mode : {"automatic", "preferred", "required"}) {
+        const auto request = parseCommandLine({"Devour", "--exit-mode", mode});
+        expect(request.kind == CommandLineRequest::Kind::ExitMode && request.exitMode == mode &&
+            request.error.isEmpty(), "location mode rejected by the command line");
+    }
+    for (const auto& invalid : {QStringList{"Devour", "--exit-mode"},
+            QStringList{"Devour", "--exit-mode", "best"}}) {
+        const auto request = parseCommandLine(invalid);
+        expect(request.kind == CommandLineRequest::Kind::Help && !request.error.isEmpty(),
+            "unknown location mode accepted");
+    }
+    const auto previousSettingsFormat = QSettings::defaultFormat();
+    struct RestoreSettingsFormat {
+        QSettings::Format value;
+        ~RestoreSettingsFormat() { QSettings::setDefaultFormat(value); }
+    } restoreSettingsFormat{previousSettingsFormat};
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory + "/exit-mode-settings");
+    int bootstrapCalls = 0;
+    ApplicationController controller([&] {
+        return std::make_unique<CatalogRuntime>(bootstrapCalls, true, true, false, true);
+    });
+    expect(runCommandLine(parseCommandLine({"Devour", "--exit-mode", "preferred"}), controller) == 0 &&
+        controller.exits().value("mode").toString() == "preferred",
+        "CLI could not prefer the location in use");
+    // This service names no protocol that stays on the chosen location.
+    expect(runCommandLine(parseCommandLine({"Devour", "--exit-mode", "required"}), controller) == 1 &&
+        controller.exits().value("mode").toString() == "preferred",
+        "CLI required a location that nothing can guarantee");
+    std::cout << "[PASS] location mode and its refusal are reported by the command line\n";
+}
+
 void cliConnectWaitsForStartupDiscovery(const QString& directory, const bool exerciseLinuxOwner = false)
 {
     using namespace devour::app;
@@ -3398,6 +3433,7 @@ int main(int argc, char** argv)
             QTemporaryDir temporary;
             expect(temporary.isValid(), "temporary directory unavailable");
             cliExitSwitchReportsProgressAndServerRefusal(temporary.path());
+            cliExitModeReportsTheChoiceAndItsRefusal(temporary.path());
             return 0;
         }
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -3611,6 +3647,7 @@ int main(int argc, char** argv)
         QTemporaryDir temporary;
         expect(temporary.isValid(), "temporary directory unavailable");
         cliExitSwitchReportsProgressAndServerRefusal(temporary.path());
+        cliExitModeReportsTheChoiceAndItsRefusal(temporary.path());
 #ifdef _WIN32
         productionCompositionAuthoritySmoke(temporary.path(), false);
         productionCompositionAuthoritySmoke(temporary.path(), true);

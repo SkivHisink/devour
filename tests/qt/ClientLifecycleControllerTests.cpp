@@ -85,6 +85,16 @@ struct ClientLifecycleIdleHarness {
         c.exits_ = std::move(exits);
         emit c.changed();
     }
+    static void receiveExits(ClientLifecycleController& c, client::DeviceExits exits)
+    { c.applyExits(std::move(exits)); }
+    static void rememberExits(ClientLifecycleController& c, const client::DeviceExits& exits)
+    { c.storeCachedExits(exits); }
+    static void forgetExits(ClientLifecycleController& c)
+    { c.storeCachedExits(std::nullopt); c.storeExitPreference(std::nullopt); }
+    static void rememberMode(ClientLifecycleController& c, const devour::app::ExitPreference& preference)
+    { c.storeExitPreference(preference); }
+    static void refreshCatalog(ClientLifecycleController& c)
+    { c.requestCatalogRefresh(); }
     static std::optional<client::DeviceExits> roundTripExits(
         ClientLifecycleController& c, const client::DeviceExits& exits)
     {
@@ -5484,6 +5494,8 @@ struct ApplicationRefreshObservation {
     std::vector<std::string> events;
     std::string connectedCandidate;
     std::string connectFailureCode;
+    // Paths of older profiles no longer work.
+    std::uint64_t oldestWorkingVersion{0};
     // Mirrors the latest protection change of any agent; each agent keeps
     // its own flag, as LocalAgentVpnAgent does in production.
     bool protectionEnabled{false};
@@ -5494,6 +5506,11 @@ struct ApplicationRefreshObservation {
     bool rejectReplacement{false};
     bool permitInPlaceRefresh{false};
     int persistenceCreations{0};
+    // The operator's exits; every accepted switch moves `current`.
+    std::optional<devour::client::DeviceExits> exits;
+    std::atomic<bool> refuseExits{false}, serveExits{false};
+    std::vector<std::string> selectedExits;
+    std::vector<std::uint64_t> supersededVersions;
 };
 
 class ApplicationRefreshRuntime final : public IClientLifecycleRuntime {
@@ -5613,6 +5630,28 @@ public:
         return replacement;
     }
 
+    [[nodiscard]] ClientLifecycleSnapshot refreshProfileAfterExitChange(
+        const devour::agent::LocalAgentVpnProfileBinding& superseded) override
+    {
+        observation_->supersededVersions.push_back(superseded.manifestVersion);
+        return refreshProfile();
+    }
+
+    [[nodiscard]] std::optional<devour::client::DeviceExits> refreshExits() override
+    {
+        return observation_->serveExits ? observation_->exits : std::nullopt;
+    }
+
+    [[nodiscard]] devour::client::ClientApiResult<devour::client::DeviceExits> selectExit(
+        const std::string& code) override
+    {
+        if (!observation_->exits) return {.error = devour::client::ClientApiError::CapabilityUnavailable};
+        observation_->selectedExits.push_back(code);
+        if (observation_->refuseExits) return {.error = devour::client::ClientApiError::ServerUnavailable};
+        observation_->exits->current = code;
+        return {.value = *observation_->exits};
+    }
+
     devour::client::ClientApiResult<devour::client::LocalNetworks> executeLocalNetworks(
         const devour::client::LocalNetworkCommand& command) override
     {
@@ -5703,6 +5742,8 @@ public:
         observation_->events.push_back("connect:" + std::to_string(version_));
         if (!observation_->connectFailureCode.empty())
             return devour::failover::AgentConnectResult::failure(observation_->connectFailureCode);
+        if (version_ < observation_->oldestWorkingVersion)
+            return devour::failover::AgentConnectResult::failure("authentication_failure");
         return devour::failover::AgentConnectResult::success();
     }
 
@@ -6522,6 +6563,7 @@ struct StopConfirmationObservation {
     devour::agent::SplitTunnelPolicy retainedPolicy;
     std::atomic<int> mismatchedConnects{0};
     std::atomic<int> disconnects{0}, releases{0}, statuses{0}, protectionReads{0}, connects{0}, typedReleases{0}, localHealthReads{0};
+    bool supportsProtectedReconnect{false};
     bool cleanupFails{false};
     bool disconnectReplyLost{false};
     bool typedReleaseFails{false};
@@ -6629,6 +6671,14 @@ public:
     {
         using namespace devour::agent;
         using namespace devour::agent::protection;
+        if (value_->supportsProtectedReconnect && operation == ProtectionOperation::DisconnectProtected) {
+            ++value_->disconnects;
+            ++value_->protection.generation.value;
+            value_->session = {};
+            auto retained = value_->protection;
+            retained.reconnectEpoch = retained.generation;
+            return retained;
+        }
         ++value_->typedReleases;
         expect(operation == ProtectionOperation::Release && mutation.expected == value_->protection.generation,
             "Stop did not use a fresh generation for typed Release");
@@ -7282,6 +7332,33 @@ void linuxPendingDesktopStopReplaysWithoutTypedProtection()
             !QSettings(settingsFile, QSettings::IniFormat).contains(QStringLiteral("runtime/desktopOwnerStopPending"));
     }, "restarted Linux desktop did not replay the native Stop and clear its receipt", 7500);
     expect(fixture->service->connects == 0 && !desktop->online(), "pending Linux Stop allowed a replacement Connect");
+}
+#endif
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+void adoptedTunnelOutsideTheRequiredExitIsDropped()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    // The choice was made while an earlier session kept running.
+    ClientLifecycleController choice;
+    struct Forget {
+        ClientLifecycleController& choice;
+        ~Forget() { ClientLifecycleIdleHarness::forgetExits(choice); }
+    } forget{choice};
+    ClientLifecycleIdleHarness::rememberExits(choice, {.available = true, .current = "one", .options = {
+        {.code = "one", .region = "de", .label = "One", .entries = {"enx_01"}, .exactProtocols = {"hysteria2"}}}});
+    ClientLifecycleIdleHarness::rememberMode(choice, {.mode = devour::app::ExitMode::Required, .code = "one"});
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    service->supportsProtectedReconnect = true;
+    auto controller = applicationWithStopConfirmation(service);
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return service->disconnects > 0 && !controller->online(); },
+        "an adopted tunnel outside the required exit stayed in use");
+    expect(controller->connectionRequestedForTesting() && controller->eligibleCandidateCount() == 0 && service->connects == 0,
+        "the adopted request was lost or left through another exit");
+    controller->stop();
+    controller->shutdownForTesting();
 }
 #endif
 
@@ -8660,6 +8737,386 @@ void exitChoiceRespectsEntryAndProtocolBeforeSubmission()
             controller->eligibleCandidateCount() == 1, "resolved exit conflict left stale state");
         controller->stop();
     }
+}
+
+// Two exits; WireGuard first and Hysteria2 second in the signed plan. Only
+// Hysteria2 is exact.
+struct ExitModeFixture {
+    std::shared_ptr<ApplicationRefreshObservation> observation = std::make_shared<ApplicationRefreshObservation>();
+    ClientLifecycleSnapshot initial = applicationRefreshProfile(42U);
+    ClientLifecycleSnapshot replacement;
+    std::unique_ptr<ApplicationController> controller;
+    ClientLifecycleController* lifecycle{};
+
+    static constexpr auto ExactId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+    explicit ExitModeFixture(const bool connect = true, const char* const nextRegion = "nl",
+        const std::uint64_t nextVersion = 43U)
+    {
+        observation->localNetworkFixture = true;
+        observation->permitInPlaceRefresh = true;
+        auto exact = initial.connectionCandidates.front();
+        exact.id = ExactId;
+        exact.protocol = "hysteria2";
+        exact.priority = 1;
+        exact.faultDomain = "b";
+        initial.connectionCandidates.push_back(exact);
+        initial.connectionExitRegion = "de";
+        initial.connectionEntryLabels["enx_01"].pingHost = "entry-a.example.test";
+        replacement = initial;
+        replacement.connectionProfile->manifestVersion = nextVersion;
+        replacement.connectionExitRegion = nextRegion;
+        observation->localNetworkRepeatProfile = nextVersion == 42U;
+        observation->exits = devour::client::DeviceExits{.available = true, .current = "one", .options = {
+            {.code = "one", .region = "de", .label = "One", .entries = {"enx_01"},
+                .entryPings = {{"enx_01", 60}}, .exactProtocols = {"hysteria2"}},
+            {.code = "two", .region = "nl", .label = "Two", .entries = {"enx_01"},
+                .entryPings = {{"enx_01", 30}}, .exactProtocols = {"hysteria2"}},
+            {.code = "locked", .region = "fr", .label = "Three", .entries = {"enx_01"}, .locked = true},
+        }};
+        controller = applicationWithRefresh(observation, std::make_shared<NetworkObservation>(), replacement, initial);
+        controller->startClientLifecycle();
+        waitForApplicationRefresh([&] { return controller->canStart(); });
+        lifecycle = controller->findChild<ClientLifecycleController*>();
+        expect(lifecycle != nullptr, "exit mode fixture has no lifecycle");
+        devour::app::ClientLifecycleIdleHarness::receiveExits(*lifecycle, *observation->exits);
+        if (connect) {
+            controller->start();
+            expect(controller->online() && observation->connectedCandidate == initial.connectionCandidates.front().id,
+                "exit mode fixture did not connect its first candidate");
+        }
+    }
+    ~ExitModeFixture()
+    {
+        controller->stop();
+        devour::app::ClientLifecycleIdleHarness::forgetExits(*lifecycle);
+    }
+    [[nodiscard]] QString mode() const { return controller->exits().value("mode").toString(); }
+    [[nodiscard]] QString blocked() const { return controller->exits().value("blocked").toString(); }
+    [[nodiscard]] std::string describe() const
+    {
+        std::string text = " online=" + std::to_string(controller->online()) + " busy=" + std::to_string(controller->busy()) +
+            " requested=" + std::to_string(controller->connectionRequestedForTesting()) +
+            " eligible=" + std::to_string(controller->eligibleCandidateCount()) + " blocked=" + blocked().toStdString() +
+            " route=" + controller->routePreferenceError().toStdString() + " exit=" + observation->exits->current +
+            " asked=" + std::to_string(observation->selectedExits.size()) + " lifecycle=" + lifecycle->error().toStdString() + " events:";
+        for (const auto& event : observation->events) text += ' ' + event;
+        return text;
+    }
+    void serverMovesTo(const char* code)
+    {
+        observation->exits->current = code;
+        devour::app::ClientLifecycleIdleHarness::receiveExits(*lifecycle, *observation->exits);
+    }
+};
+
+void requiredExitUsesOnlyItsExactProtocols()
+{
+    ExitModeFixture fixture;
+    auto& controller = *fixture.controller;
+    expect(fixture.mode() == QStringLiteral("automatic"), "a new device did not start in the automatic mode");
+    expect(controller.eligibleCandidateCount() == 2, "automatic mode restricted the plan");
+    expect(controller.setExitMode(QStringLiteral("preferred")) && controller.online() &&
+        controller.eligibleCandidateCount() == 2 && fixture.observation->connectedVersions.size() == 1U,
+        "preferred mode touched a working connection");
+    expect(controller.setExitMode(QStringLiteral("required")), "required mode was refused");
+    waitForApplicationRefresh([&] { return controller.online(); });
+    expect(fixture.observation->connectedCandidate == ExitModeFixture::ExactId &&
+        fixture.observation->connectedVersions.size() == 2U && controller.eligibleCandidateCount() == 1 &&
+        controller.standbyEligibleCandidateCount() == 1 && fixture.blocked().isEmpty(),
+        "required mode kept a protocol that can leave elsewhere");
+
+    controller.submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+    controller.pollHealthForTesting();
+    expect(controller.eligibleCandidateCount() == 1 &&
+        fixture.observation->connectedCandidate == ExitModeFixture::ExactId,
+        "a failed required exit fell back to another protocol");
+}
+
+void requiredExitDropsTheTunnelWhenTheOperatorMovesTheDevice()
+{
+    ExitModeFixture fixture;
+    auto& controller = *fixture.controller;
+    expect(controller.setExitMode(QStringLiteral("required")), "required mode was refused");
+    waitForApplicationRefresh([&] { return controller.online(); });
+    const auto connections = fixture.observation->connectedVersions.size();
+    fixture.serverMovesTo("two");
+    expect(!controller.online() && controller.connectionRequestedForTesting() &&
+        controller.eligibleCandidateCount() == 0 && !fixture.blocked().isEmpty(),
+        "required exit kept a tunnel through the replacement:" + fixture.describe());
+    controller.pollHealthForTesting();
+    controller.start();
+    expect(!controller.online() && fixture.observation->connectedVersions.size() == connections,
+        "an unavailable required exit still connected");
+    // Start asks the operator for the exit back; its profile follows.
+    waitForApplicationRefresh([&] { return !fixture.observation->selectedExits.empty(); });
+    expect(fixture.observation->selectedExits.front() == "one", "another exit was requested back");
+}
+
+void waitingForTheRequiredExitEndsByItself()
+{
+    enum class Return { Asked, Listed, Catalog };
+    for (const auto way : {Return::Asked, Return::Listed, Return::Catalog}) {
+        ExitModeFixture fixture(true, "de");
+        auto& controller = *fixture.controller;
+        auto& observation = *fixture.observation;
+        expect(controller.setExitMode(QStringLiteral("required")), "required mode was refused");
+        waitForApplicationRefresh([&] { return controller.online(); });
+        const auto connections = observation.connectedVersions.size();
+        if (way == Return::Catalog) {
+            // The regular refresh notices the replacement and asks for the exit.
+            observation.exits->current = "two";
+            observation.refuseExits = true;
+            observation.serveExits = true;
+            devour::app::ClientLifecycleIdleHarness::refreshCatalog(*fixture.lifecycle);
+            waitForApplicationRefresh([&] { return !observation.selectedExits.empty() && !controller.online(); });
+            observation.refuseExits = false;
+            controller.start();
+        } else {
+            observation.refuseExits = way == Return::Listed;
+            fixture.serverMovesTo("two");
+            // The request for the exit can already be on its way.
+            expect(!controller.online() && !fixture.blocked().isEmpty(),
+                "required exit kept a tunnel through the replacement:" + fixture.describe());
+            controller.start();
+            waitForApplicationRefresh([&] { return !observation.selectedExits.empty() && !fixture.lifecycle->exitBusy(); });
+        }
+        if (way == Return::Listed) {
+            // Refused now, listed again later: the waiting device looks itself.
+            auto* const check = fixture.lifecycle->findChild<QTimer*>(QStringLiteral("requiredExitTimer"));
+            expect(!controller.online() && controller.connectionRequestedForTesting() && check && check->isActive(),
+                "nothing looks for the required exit while the device waits");
+            observation.exits->current = "one";
+            observation.serveExits = true;
+            check->start(0);
+        }
+        try {
+            waitForApplicationRefresh([&] {
+                return controller.online() && observation.exits->current == "one" && fixture.blocked().isEmpty() &&
+                    observation.connectedVersions.size() > connections;
+            });
+        } catch (const std::exception&) {
+            throw std::runtime_error("the wait for the required exit never ended, way " +
+                std::to_string(static_cast<int>(way)) + ":" + fixture.describe());
+        }
+        expect(observation.selectedExits.front() == "one" && observation.connectedCandidate == ExitModeFixture::ExactId &&
+            (way == Return::Listed || observation.connectedVersions.back() != 42U),
+            "the returned required exit was not used, or was used with the profile of the replacement");
+    }
+}
+
+void requiredExitThatStopsAnsweringIsLookedUpAgain()
+{
+    // The operator replaced the exit, or reissued its paths, and this device
+    // still works from the list and the profile of before.
+    enum class Change { Replaced, Reissued };
+    for (const auto change : {Change::Replaced, Change::Reissued}) for (const bool coldStart : {false, true}) {
+        ExitModeFixture fixture(false, "de");
+        auto& controller = *fixture.controller;
+        auto& observation = *fixture.observation;
+        expect(controller.setExitMode(QStringLiteral("required")), "required mode was refused");
+        const auto lose = [&] {
+            observation.serveExits = true;
+            if (change == Change::Reissued) { observation.oldestWorkingVersion = 43U; return; }
+            observation.exits->current = "two";
+            observation.refuseExits = true;
+            observation.connectFailureCode = "handshake_timeout";
+        };
+        if (coldStart) lose();
+        controller.start();
+        if (!coldStart) {
+            expect(controller.online(), "the required exit did not connect:" + fixture.describe());
+            lose();
+            controller.submitHealthSampleForTesting(devour::failover::HealthSnapshot::hardFailureSample());
+            controller.pollHealthForTesting();
+        }
+        const std::string way = " change " + std::to_string(static_cast<int>(change)) + " cold " + std::to_string(coldStart);
+        try {
+            if (change == Change::Replaced) {
+                waitForApplicationRefresh([&] { return !observation.selectedExits.empty() && !fixture.lifecycle->exitBusy(); });
+                expect(observation.selectedExits.front() == "one" && !fixture.blocked().isEmpty(),
+                    "the replaced exit was not noticed:" + fixture.describe());
+                observation.refuseExits = false;
+                observation.connectFailureCode.clear();
+                controller.start();
+            }
+            waitForApplicationRefresh([&] {
+                if (!controller.online()) controller.pollHealthForTesting();
+                return controller.online() && fixture.blocked().isEmpty();
+            });
+        } catch (const std::exception& error) {
+            throw std::runtime_error(error.what() + way + fixture.describe());
+        }
+        expect(observation.connectedCandidate == ExitModeFixture::ExactId && observation.exits->current == "one",
+            "the required exit came back through another path," + way + fixture.describe());
+    }
+}
+
+void exitSwitchAsksAgainOnlyForAProfileOfAnotherExit()
+{
+    const auto settle = [] {
+        QEventLoop loop;
+        QTimer::singleShot(100, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    {
+        // The newer profile was issued for the switch before this one.
+        ExitModeFixture fixture;
+        fixture.observation->exits->options[2].locked = false;
+        fixture.serverMovesTo("one");
+        expect(fixture.controller->setExitMode(QStringLiteral("preferred")), "preferred mode was refused");
+        fixture.controller->selectExit(QStringLiteral("locked"));
+        waitForApplicationRefresh([&] { return fixture.observation->supersededVersions.size() >= 2U; });
+        settle();
+        expect(fixture.observation->supersededVersions == std::vector<std::uint64_t>{42U, 43U},
+            "a profile of another exit was taken for the new one, or was asked for without end");
+    }
+    // A service that keeps one version for every exit is asked once.
+    ExitModeFixture fixture(true, "de", 42U);
+    expect(fixture.controller->setExitMode(QStringLiteral("preferred")), "preferred mode was refused");
+    fixture.controller->selectExit(QStringLiteral("two"));
+    waitForApplicationRefresh([&] { return !fixture.observation->supersededVersions.empty(); });
+    settle();
+    expect(fixture.observation->supersededVersions == std::vector<std::uint64_t>{42U} && fixture.controller->online() &&
+        fixture.lifecycle->error() == QStringLiteral("none"),
+        "an unchanged profile version became a failure");
+}
+
+void exitModeSetByAnotherProcessIsKept()
+{
+    ExitModeFixture fixture(false);
+    ClientLifecycleController commandLine;
+    devour::app::ClientLifecycleIdleHarness::rememberMode(commandLine,
+        {.mode = devour::app::ExitMode::Preferred, .code = "one"});
+    fixture.serverMovesTo("one");
+    expect(fixture.mode() == QStringLiteral("preferred"), "the window wrote its old exit mode back");
+}
+
+void exitsOfOneCountryCannotBeRequired()
+{
+    ExitModeFixture fixture;
+    fixture.observation->exits->options[1].region = "de";
+    fixture.serverMovesTo("one");
+    expect(!fixture.controller->setExitMode(QStringLiteral("required")) && fixture.controller->online(),
+        "an exit was required that the signed profile cannot tell from another");
+}
+
+void leavingTheRequiredModeResumesTheWaitingConnection()
+{
+    ExitModeFixture fixture;
+    auto& controller = *fixture.controller;
+    expect(controller.setExitMode(QStringLiteral("required")), "required mode was refused");
+    waitForApplicationRefresh([&] { return controller.online(); });
+    // An entry's own list cannot bring the exit back, so nothing else helps.
+    fixture.observation->exits->fromEntry = true;
+    fixture.serverMovesTo("two");
+    expect(!controller.online() && fixture.blocked() == QStringLiteral("exit_replaced"),
+        "required exit accepted the entry's replacement");
+    controller.selectExit(QStringLiteral("two"));
+    expect(fixture.observation->selectedExits.empty() && controller.exits().value("error").toString() ==
+        QStringLiteral("required_exit_needs_service"), "a required exit was changed without its profile");
+    expect(controller.setExitMode(QStringLiteral("preferred")), "the required mode could not be left");
+    waitForApplicationRefresh([&] { return controller.online(); });
+    expect(fixture.blocked().isEmpty() && controller.eligibleCandidateCount() == 2,
+        "leaving the required mode kept its restriction");
+}
+
+void exitSwitchWaitsForTheProfileOfTheNewExit()
+{
+    for (const bool required : {true, false}) {
+        ExitModeFixture fixture;
+        auto& controller = *fixture.controller;
+        expect(controller.setExitMode(required ? QStringLiteral("required") : QStringLiteral("preferred")),
+            "exit mode was refused");
+        waitForApplicationRefresh([&] { return controller.online(); });
+        const auto before = fixture.observation->connectedVersions.size();
+        controller.selectExit(QStringLiteral("two"));
+        waitForApplicationRefresh([&] {
+            return fixture.observation->boundVersions.back() != 42U && controller.online();
+        });
+        expect(fixture.observation->selectedExits == std::vector<std::string>{"two"} &&
+            fixture.observation->supersededVersions == std::vector<std::uint64_t>{42U},
+            "an exit switch did not ask for the profile of the new exit exactly once");
+        const auto& connected = fixture.observation->connectedVersions;
+        expect(!required || std::none_of(connected.begin() + static_cast<std::ptrdiff_t>(before), connected.end(),
+                [](const auto version) { return version == 42U; }),
+            "a required exit connected with the profile of the previous one");
+        const auto preference = fixture.lifecycle->exitPreference();
+        expect(preference.code == "two" && fixture.blocked().isEmpty() &&
+            fixture.mode() == (required ? QStringLiteral("required") : QStringLiteral("preferred")),
+            "the picked exit was not remembered with its mode");
+    }
+}
+
+void requiredModeIsRefusedWithoutAnExactRoute()
+{
+    ExitModeFixture fixture;
+    auto& controller = *fixture.controller;
+    expect(controller.reconnectWithProtocol(QStringLiteral("wireguard")), "protocol pin was refused");
+    waitForApplicationRefresh([&] { return controller.online(); });
+    const auto connections = fixture.observation->connectedVersions.size();
+    expect(!controller.setExitMode(QStringLiteral("required")) && controller.online() &&
+        fixture.mode() == QStringLiteral("automatic") &&
+        fixture.observation->connectedVersions.size() == connections,
+        "required mode accepted a protocol that can leave elsewhere");
+    expect(!controller.setExitMode(QStringLiteral("anything")), "an unknown mode was accepted");
+    // The plan lost the choice: the stored mode stays, but is not applied.
+    expect(controller.reconnectWithProtocol(QString{}) && controller.setExitMode(QStringLiteral("required")),
+        "required mode was refused without a pin");
+    fixture.observation->exits->chooseExit = false;
+    fixture.serverMovesTo("two");
+    expect(fixture.blocked().isEmpty() && controller.eligibleCandidateCount() == 2,
+        "a plan without a choice was still restricted");
+}
+
+void automaticExitIsChosenOnceByMeasuredDelay()
+{
+    ExitModeFixture fixture(false);
+    auto& controller = *fixture.controller;
+    const auto host = QStringLiteral("entry-a.example.test");
+    expect(controller.setExitMode(QStringLiteral("automatic")) &&
+        controller.automaticExitHosts() == QStringList{host}, "automatic mode has nothing to measure");
+    controller.chooseAutomaticExit({});
+    controller.chooseAutomaticExit({{host, -1}});
+    expect(fixture.observation->selectedExits.empty() && !fixture.lifecycle->exitBusy(),
+        "an exit was moved without a measurement");
+    controller.chooseAutomaticExit({{host, 20}});
+    waitForApplicationRefresh([&] { return !fixture.observation->selectedExits.empty() && !fixture.lifecycle->exitBusy(); });
+    expect(fixture.observation->selectedExits == std::vector<std::string>{"two"} &&
+        fixture.mode() == QStringLiteral("automatic"), "the fastest exit was not chosen or the mode changed");
+    // Within the noise the exit in use stays.
+    fixture.observation->exits->options[0].entryPings[0].milliseconds = 25;
+    fixture.serverMovesTo("two");
+    controller.chooseAutomaticExit({{host, 20}});
+    expect(fixture.observation->selectedExits.size() == 1U && !fixture.lifecycle->exitBusy(),
+        "a few milliseconds moved the device");
+    expect(controller.setExitMode(QStringLiteral("preferred")) && controller.automaticExitHosts().isEmpty(),
+        "a fixed exit still measures");
+
+    // Connected, a ping would measure the tunnel: the reported delays decide.
+    ExitModeFixture connected;
+    connected.serverMovesTo("one");
+    expect(connected.controller->setExitMode(QStringLiteral("automatic")) &&
+        connected.controller->automaticExitHosts().isEmpty(), "a live tunnel is still measured from inside");
+    connected.controller->chooseAutomaticExit({});
+    waitForApplicationRefresh([&] { return !connected.observation->selectedExits.empty(); });
+    expect(connected.observation->selectedExits.front() == "two", "the shorter path from the entry in use was not chosen");
+}
+
+void exitModeOfEarlierVersionsIsPreferred()
+{
+    using devour::app::ClientLifecycleIdleHarness;
+    using devour::app::ExitMode;
+    ClientLifecycleController controller;
+    ClientLifecycleIdleHarness::forgetExits(controller);
+    expect(controller.exitPreference().mode == ExitMode::Automatic, "a new device has a fixed exit");
+    const devour::client::DeviceExits exits{.available = true, .current = "ams",
+        .options = {{.code = "ams", .region = "nl", .label = "Amsterdam"}}};
+    ClientLifecycleIdleHarness::rememberExits(controller, exits);
+    const auto preference = controller.exitPreference();
+    expect(preference.mode == ExitMode::Preferred && preference.code == "ams",
+        "the exit picked in an earlier version was not kept");
+    ClientLifecycleIdleHarness::forgetExits(controller);
 }
 
 void emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery()
@@ -10543,12 +11000,15 @@ void cachedExitLabelsRetainUnicodeCodePoints()
     std::string fullLabel;
     for (int i = 0; i < 64; ++i) fullLabel += globe;
     devour::client::DeviceExits exits{.available = true, .current = "ams", .options = {
-        {.code = "ams", .region = "nl", .label = std::string(63U, 'a') + globe},
+        {.code = "ams", .region = "nl", .label = std::string(63U, 'a') + globe,
+            .exactProtocols = {"hysteria2", "openvpn"}},
         {.code = "par", .region = "fr", .label = fullLabel},
     }};
     const auto restored = ClientLifecycleIdleHarness::roundTripExits(controller, exits);
     expect(restored && restored->options.size() == 2U &&
-            restored->options[0].label == exits.options[0].label && restored->options[1].label == fullLabel,
+            restored->options[0].label == exits.options[0].label && restored->options[1].label == fullLabel &&
+            restored->options[0].exactProtocols == exits.options[0].exactProtocols &&
+            restored->options[1].exactProtocols.empty(),
         "cached exit label was split or truncated at a UTF-16 boundary");
     exits.options[0].label += 'x';
     expect(!ClientLifecycleIdleHarness::roundTripExits(controller, exits),
@@ -11224,6 +11684,27 @@ int main(int argc, char* argv[])
                 "exit choice respects entry and protocol before submission",
                 exitChoiceRespectsEntryAndProtocolBeforeSubmission,
             },
+            {"required exit uses only its exact protocols", requiredExitUsesOnlyItsExactProtocols},
+            {
+                "required exit drops the tunnel when the operator moves the device",
+                requiredExitDropsTheTunnelWhenTheOperatorMovesTheDevice,
+            },
+            {
+                "leaving the required mode resumes the waiting connection",
+                leavingTheRequiredModeResumesTheWaitingConnection,
+            },
+            {"exit switch waits for the profile of the new exit", exitSwitchWaitsForTheProfileOfTheNewExit},
+            {"required mode is refused without an exact route", requiredModeIsRefusedWithoutAnExactRoute},
+            {"automatic exit is chosen once by measured delay", automaticExitIsChosenOnceByMeasuredDelay},
+            {"exit mode of earlier versions is preferred", exitModeOfEarlierVersionsIsPreferred},
+            {"waiting for the required exit ends by itself", waitingForTheRequiredExitEndsByItself},
+            {"required exit that stops answering is looked up again", requiredExitThatStopsAnsweringIsLookedUpAgain},
+            {"exit switch asks again only for a profile of another exit", exitSwitchAsksAgainOnlyForAProfileOfAnotherExit},
+            {"exit mode set by another process is kept", exitModeSetByAnotherProcessIsKept},
+            {"exits of one country cannot be required", exitsOfOneCountryCannotBeRequired},
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+            {"adopted tunnel outside the required exit is dropped", adoptedTunnelOutsideTheRequiredExitIsDropped},
+#endif
             {
                 "empty refresh or exit intersection keeps working path and allows signed recovery",
                 emptyRefreshOrExitIntersectionKeepsWorkingPathAndAllowsSignedRecovery,

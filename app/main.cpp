@@ -16,6 +16,7 @@
 #include "app/SplitTunnelSettings.h"
 #include "client/UpdateProductionTrustConfiguration.h"
 #ifdef DEVOUR_DESKTOP_CLI
+#include "app/AgentLogSwitch.h"
 #include "app/AgentMcp.h"
 #include "app/AppPreferences.h"
 #include "app/GuiInstanceIdentity.h"
@@ -927,6 +928,14 @@ int main(int argc, char* argv[])
         &applicationController, synchronizeMetadataLocale);
     QObject::connect(&preferences, &devour::app::AppPreferences::languageChanged,
         &applicationController, &devour::app::ApplicationController::retranslate);
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    // The same switch covers the window's own log and the VPN service's.
+    devour::app::AgentLogSwitch agentLogSwitch(
+        devour::app::makeTrafficJournalClientFactory(), &devour::app::diagnosticsChoiceByUser);
+    QObject::connect(&preferences, &devour::app::AppPreferences::changed,
+        &agentLogSwitch, [&agentLogSwitch] { agentLogSwitch.synchronize(); });
+    QTimer::singleShot(0, &agentLogSwitch, [&agentLogSwitch] { agentLogSwitch.synchronize(); });
+#endif
     devour::app::OpenVpnComponentReport openVpnComponent;
     QObject::disconnect(startingInstanceHandler);
 #ifdef _WIN32

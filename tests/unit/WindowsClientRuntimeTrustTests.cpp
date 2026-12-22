@@ -214,7 +214,10 @@ void frontend() {
     require(!windowsAgentCallerRole(trust,unpinned),"arbitrary frontend obtained agent role");
     require(daemon && windowsAgentCallerCommandAllowed(*daemon, LocalAgentCommand::TrafficJournal) &&
         !windowsAgentTrustCleanupCommand(LocalAgentCommand::TrafficJournal), "journal must require current caller trust");
-    for(unsigned command=0;command<=static_cast<unsigned>(LocalAgentCommand::TrafficJournal);++command)
+    require(daemon && windowsAgentCallerCommandAllowed(*daemon, LocalAgentCommand::SetDiagnosticsLogging) &&
+        !windowsAgentTrustCleanupCommand(LocalAgentCommand::SetDiagnosticsLogging),
+        "log switch must require current caller trust");
+    for(unsigned command=0;command<=static_cast<unsigned>(LastLocalAgentCommand);++command)
         require(!windowsAgentCallerCommandAllowed(WindowsAgentCallerRole::Frontend,static_cast<LocalAgentCommand>(command)),
             "frontend privileged passthrough accepted");
     actualDispatch();receiptBinding();

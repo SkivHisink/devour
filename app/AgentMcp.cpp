@@ -153,7 +153,8 @@ QJsonObject exitCheck(const ApplicationController& app)
     return {{"source", exits.value("source").toString()}, {"refreshing", exits.value("refreshing").toBool()},
         {"profile_region", app.exitRegion()}, {"listed", options.size()}, {"reachable", selectable},
         {"can_choose", exits.value("chooseExit").toBool() && selectable > 1},
-        {"current", exits.value("current").toString()}};
+        {"current", exits.value("current").toString()}, {"mode", exits.value("mode").toString()},
+        {"blocked", exits.value("blocked").toString()}};
 }
 
 QJsonObject directory(const ApplicationController& app)

@@ -68,9 +68,15 @@ QString diagnosticsDirectoryPath()
     return base.isEmpty() ? QString{} : QDir(base).filePath(QStringLiteral("diagnostics"));
 }
 
+std::optional<bool> diagnosticsChoiceByUser()
+{
+    const auto value = QSettings().value(QString::fromLatin1(DiagnosticsEnabledKey));
+    return value.isValid() ? std::optional<bool>{value.toBool()} : std::nullopt;
+}
+
 bool diagnosticsEnabledByUser()
 {
-    return QSettings().value(QString::fromLatin1(DiagnosticsEnabledKey), true).toBool();
+    return diagnosticsChoiceByUser().value_or(true);
 }
 
 void setClientDiagnosticsRunning(const bool running)

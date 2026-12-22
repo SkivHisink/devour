@@ -115,6 +115,7 @@ void commandBudgetsCoverLegalNativeWorkWithoutExtendingReads()
         localAgentCommandBudget(LocalAgentCommand::CounterHealth, 10s) == 10s &&
         localAgentCommandBudget(LocalAgentCommand::SessionStatus, 80ms) == 80ms &&
         localAgentCommandBudget(LocalAgentCommand::CancelConnect, 10s) == 2s &&
+        localAgentCommandBudget(LocalAgentCommand::SetDiagnosticsLogging, 10s) == 3s &&
         localAgentCommandBudget(LocalAgentCommand::ReleaseOwnedProtection, 10s) == 1500ms &&
         localAgentCommandHorizon(LocalAgentCommand::ReleaseOwnedProtection, 30s) == 60s &&
         LocalAgentOwnerReleaseStatusBudget + LocalAgentOwnerReleaseBudget == 2s &&
@@ -6156,6 +6157,43 @@ void steadyCapabilitiesAndReconnectPollsKeepOnlyChangedDetail()
     expect(decisions == 1U, "poll suppression lost the failover decision");
 }
 
+void diagnosticsSwitchReachesTheServiceLogOnly()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    // With protection control, as in the product, the server identifies its caller.
+    struct Identified final : IProtectionControl {
+        protection::Generation captureGeneration() const noexcept override { return {}; }
+        LocalAgentWireResponse handle(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest&,
+            const protection::Generation&, const std::function<LocalAgentWireResponse()>& dispatch) override
+        { return dispatch(); }
+    };
+    std::vector<bool> choices;
+    bool stored = true;
+    const auto ask = [&](const bool configured, const bool enabled, const bool identified = true) {
+        WindowsNamedPipeServerConfiguration options{.pipeName = pipeName, .allowedClientSid = identity.sid,
+            .allowedClientImageSha256 = identity.clientHash, .capabilities = {.available = true,
+                .protocolVersion = LocalAgentProtocolVersion, .maximumRequestBytes = MaximumAgentRequestBytes},
+            .acceptTimeout = 2s};
+        if (identified) options.protectionControl = std::make_shared<Identified>();
+        if (configured) options.setDiagnosticsLogging = [&](const bool value) { choices.push_back(value); return stored; };
+        WindowsNamedPipeAgentServer server(std::move(options));
+        auto agent = client(pipeName, identity, identity.clientHash);
+        std::jthread serve([&] { (void)server.serveOne(); });
+        return static_cast<ILocalAgentClient&>(agent).setDiagnosticsLogging(enabled);
+    };
+    expect(ask(true, false) == LocalAgentError::None && ask(true, true) == LocalAgentError::None &&
+        choices == std::vector<bool>({false, true}), "the log switch did not reach the service");
+    stored = false;
+    expect(ask(true, false) == LocalAgentError::Unavailable, "a choice that was not stored looked successful");
+    expect(ask(false, false) == LocalAgentError::CapabilityUnavailable && choices.size() == 3U,
+        "a service without the switch did not say so");
+    expect(ask(true, false, false) == LocalAgentError::AuthenticationRequired && choices.size() == 3U,
+        "an unidentified caller turned the service log off");
+}
+
 void pendingFirstHealthPrecedesOptionalRequestsWithBoundedFairness()
 {
     using Queue = devour::agent::detail::WindowsNamedPipeRequestQueue;
@@ -6674,6 +6712,7 @@ int main(const int argc, char* argv[])
             {"steady capability and reconnect polls retain change detail", steadyCapabilitiesAndReconnectPollsKeepOnlyChangedDetail},
             {"primed listener and first proof priority retain fresh environment fence",
                 primedListenerAndFirstProofPriorityRetainFreshEnvironmentFence},
+            {"diagnostics switch reaches the service log only", diagnosticsSwitchReachesTheServiceLogOnly},
             {"pending first health precedes optional requests with bounded fairness",
                 pendingFirstHealthPrecedesOptionalRequestsWithBoundedFairness},
             {"queued requests retain absolute deadlines and remove expired waiters",

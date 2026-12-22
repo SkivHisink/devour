@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -735,6 +736,8 @@ private:
     // generic endpoint hole, which the selected-destination block outranks.
     [[nodiscard]] bool lanEndpointSelectedLocked(const WireGuardIpAddress& address) const;
     [[nodiscard]] std::optional<WindowsInverseTunnelBinding> inverseBindingLocked(const Leg& leg) const;
+    [[nodiscard]] std::optional<std::uint64_t> profileDnsUnderlayLocked(const WireGuardEndpoint& endpoint,
+        const std::vector<WindowsRouteInterfaceGuid>& adapterGuids) const;
     [[nodiscard]] bool promoteStandbyInternal(
         std::uint64_t interfaceLuid, const WireGuardConfiguration& configuration,
         bool adoptExistingAddresses);
@@ -811,6 +814,14 @@ private:
     std::shared_ptr<IWindowsWireGuardNetworkJournal> journal_;
     mutable std::mutex mutex_;
     std::vector<Leg> legs_;
+    // The last physical adapter chosen for LAN DNS; positive results only.
+    struct ProfileDnsUnderlay {
+        WireGuardEndpoint endpoint;
+        std::vector<WindowsRouteInterfaceGuid> adapterGuids;
+        std::uint64_t interfaceLuid{0U};
+        std::chrono::steady_clock::time_point selectedAt{};
+    };
+    mutable std::optional<ProfileDnsUnderlay> profileDnsUnderlay_;
     std::vector<std::uint64_t> managedEndpointLuids_;
     bool journalHealthy_{false};
     std::shared_ptr<SplitTunnelPolicyStore> splitTunnel_;

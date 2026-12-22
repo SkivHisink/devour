@@ -592,6 +592,13 @@ public:
         return std::nullopt;
     }
 
+    // The user's diagnostic log switch. The agent stores the choice, so it
+    // also holds before the next sign-in. Older agents report no capability.
+    [[nodiscard]] virtual LocalAgentError setDiagnosticsLogging(bool)
+    {
+        return LocalAgentError::CapabilityUnavailable;
+    }
+
     [[nodiscard]] virtual AgentEncryptionIdentityResult
     encryptionIdentity();
 

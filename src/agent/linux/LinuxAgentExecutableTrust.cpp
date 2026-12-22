@@ -9,7 +9,10 @@
 
 #include <array>
 #include <cerrno>
+#include <ctime>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <utility>
 #endif
 
@@ -57,6 +60,23 @@ private:
         before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
         before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
         before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+}
+
+// The window proves the service on every exchange, several times a second. The
+// file is root-owned and nobody else can write it, so the same inode with the
+// same times still has the digest read before. A file that changed a moment
+// ago is read again: its next change could fall on the same timestamp.
+struct KnownExecutable {
+    struct stat status {};
+    std::string sha256;
+};
+std::mutex knownExecutableMutex;
+std::optional<KnownExecutable> knownExecutable;
+
+[[nodiscard]] bool settled(const struct stat& status) noexcept
+{
+    struct timespec now {};
+    return clock_gettime(CLOCK_REALTIME, &now) == 0 && now.tv_sec - status.st_ctim.tv_sec >= 2;
 }
 
 } // namespace
@@ -108,6 +128,11 @@ LinuxAgentExecutableHashResult trustedLinuxAgentExecutableSha256(
         (before.st_mode & (S_IWGRP | S_IWOTH)) != 0 || before.st_size <= 0) {
         return {.failure = LinuxAgentIdentityFailure::UnsafeFile};
     }
+    {
+        const std::lock_guard lock(knownExecutableMutex);
+        if (knownExecutable && unchanged(knownExecutable->status, before))
+            return {.sha256 = knownExecutable->sha256, .failure = LinuxAgentIdentityFailure::None};
+    }
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(
         EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
@@ -145,6 +170,10 @@ LinuxAgentExecutableHashResult trustedLinuxAgentExecutableSha256(
     for (const unsigned char value : result) {
         encoded.push_back(hex[value >> 4U]);
         encoded.push_back(hex[value & 0x0fU]);
+    }
+    if (settled(after)) {
+        const std::lock_guard lock(knownExecutableMutex);
+        knownExecutable = KnownExecutable{after, encoded};
     }
     return {.sha256 = std::move(encoded), .failure = LinuxAgentIdentityFailure::None};
 #else

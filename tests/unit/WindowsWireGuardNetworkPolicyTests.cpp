@@ -1,5 +1,6 @@
 #include "agent/ProtocolConfiguration.h"
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
+#include "agent/windows/WindowsPeriodicObservation.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/windows/WindowsWireGuardNetworkJournal.h"
 #include "agent/windows/WindowsAmneziaWireGuardRuntime.h"
@@ -1537,6 +1538,18 @@ void signedLanPolicySurvivesPromotionResumeAndClearsOnNormalProfile()
     api->selectedPhysicalUnderlay = changedUnderlay;
     expect(policy.activeProfileDnsTunnel(true)->lanUnderlayLuid == changedUnderlay.interfaceLuid,
         "DNS binding retained a stale underlay after a physical network change");
+    {
+        const auto selections = [&] { return std::ranges::count(events, "physical-select"); };
+        const auto before = selections();
+        const devour::agent::WindowsPeriodicObservationScope poll;
+        for (unsigned index = 0U; index < 4U; ++index)
+            expect(policy.activeProfileDnsTunnel(true)->lanUnderlayLuid == changedUnderlay.interfaceLuid,
+                "a repeated DNS poll lost its physical underlay");
+        expect(selections() == before, "every DNS poll walked the whole routing table again");
+        const devour::agent::WindowsPeriodicObservationScope command(false);
+        expect(policy.activeProfileDnsTunnel(true).has_value() && selections() == before + 1,
+            "a promotion reused the underlay of an earlier poll");
+    }
     const auto expectedGuid = api->currentRouteGuid;
     api->currentRouteGuid.front() ^= 0x42U;
     expect(!policy.activeProfileDnsTunnel(true), "a replacement adapter inherited the prior DNS binding");

@@ -1,6 +1,7 @@
 #include "agent/windows/WindowsNativeDnsSupervisor.h"
 
 #ifdef _WIN32
+#include "agent/windows/WindowsPeriodicObservation.h"
 #include "agent/windows/WindowsProfileDnsPolicy.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -61,6 +62,8 @@ bool WindowsNativeDnsSupervisor::publish(bool loopback)
     if (!binding_ || !admitted_()) return false;
     if (loopback) {
         if (!requested_.load()) return false;
+        // This read revalidates the path about to be published.
+        const WindowsPeriodicObservationScope fresh(false);
         const auto observed = networkPolicy_->activeProfileDnsTunnel(guard_->blockingEnabled());
         if (!observed || !observed->routingRulesNeedDns || !samePath(*binding_, *observed)) {
             failure(509U, 0U, ERROR_NOT_FOUND);
@@ -189,8 +192,14 @@ void WindowsNativeDnsSupervisor::synchronize(const bool waitForBinding)
     if (!admitted_()) { (void)clearLocked(); return; }
     const auto now = Clock::now();
     bool busy = false;
-    auto observed = networkPolicy_->activeProfileDnsTunnel(guard_->blockingEnabled(),
-        waitForBinding ? nullptr : &busy);
+    auto observed = [&] {
+        // LAN discovery below grants permits for the adapter found here, so
+        // the poll that is due for it reads the adapter anew.
+        const WindowsPeriodicObservationScope observation(
+            WindowsPeriodicObservationScope::active() && now < nextDiscovery_);
+        return networkPolicy_->activeProfileDnsTunnel(guard_->blockingEnabled(),
+            waitForBinding ? nullptr : &busy);
+    }();
     // A promotion or a DNS answer can hold the route lock. Wait for the
     // next poll instead of testing a listener bound to the previous owner.
     if (busy) return;

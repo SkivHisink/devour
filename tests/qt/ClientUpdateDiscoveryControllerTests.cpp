@@ -491,18 +491,18 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion
 
 void gitHubDoesNotOfferSupersededReleases()
 {
-    for (const std::string_view tag : {"v0.6.11", "v0.6.12"}) {
+    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0"}) {
         QTemporaryDir directory;
         Clock clock;
         std::atomic<unsigned> requests{0};
         auto configuration = githubOptions(directory, clock, requests,
             R"({"tag_name":")" + std::string(tag) + R"(","draft":false,"prerelease":false})");
-        configuration.installedVersion = "0.7.0";
+        configuration.installedVersion = "0.7.1";
         ClientUpdateDiscoveryController controller(configuration);
         controller.checkDue();
         settle(controller);
         expect(requests == 1 && !controller.available() && controller.errorCode() == "none",
-            "a valid stable tag older than 0.7.0 must not offer an update");
+            "a valid stable tag older than 0.7.1 must not offer an update");
     }
 }
 
@@ -892,7 +892,8 @@ int main(int argc, char* argv[])
         {"0.6.2 detects a stable 0.6.4 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.4")); }},
         {"GitHub compares versions numerically", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.10")); }},
         {"0.6.11 detects a stable 0.7.0 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.0"), "0.6.11"); }},
-        {"0.7.0 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
+        {"0.7.0 detects a stable 0.7.1 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.1"), "0.7.0"); }},
+        {"0.7.1 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},

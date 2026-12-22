@@ -64,6 +64,17 @@ private:
     bool succeeded_{true};
 };
 
+// Once a system shutdown begins, Windows refuses every service-control request
+// (ERROR_SHUTDOWN_IN_PROGRESS), so tunnels and their helpers cannot be stopped.
+// Their protected journals carry that work into the next boot, and Windows is
+// ending the processes anyway: this is not a failed service. Everything else
+// (an unreadable journal, our own image, a firewall block that stayed) outlives
+// the boot and is always a failure.
+enum class WindowsAgentTeardown { TunnelStop, Other };
+[[nodiscard]] constexpr bool windowsAgentTeardownWaitsForNextBoot(
+    const WindowsAgentTeardown unfinished, const bool systemShutdown) noexcept
+{ return systemShutdown && unfinished == WindowsAgentTeardown::TunnelStop; }
+
 // Declared outside the service's runtime scope. Sessions/native runtime owners
 // and their workers are destroyed before STOPPED is published. A coordinator's
 // immutable negative writer may retain only its own store/IO and completion

@@ -290,7 +290,15 @@ void numericDiagnosticsIdentifyEveryGateAndRemainBounded()
         controller.lastDiagnostic().publicationStage == 20U && controller.lastDiagnostic().addressCount == 1U &&
         controller.lastDiagnostic().interfaceIndex == network().interfaceIndex,
         "successful guarded answer lacks binding/count evidence");
-    for (unsigned i = 0U; i < 20U; ++i) (void)controller.answer(query("api.ipify.org"), now);
+    const auto beforeProbe = diagnostics.size();
+    (void)controller.answer(query("api.ipify.org"), now, false, true);
+    expect(diagnostics.size() == beforeProbe &&
+        controller.lastDiagnostic().reason == WindowsInverseDnsReason::Answered, "healthy own probe was logged");
+    backend->action = [](auto, bool) { return Bytes{}; };
+    (void)controller.answer(query("api.ipify.org"), now, false, true);
+    expect(diagnostics.size() == beforeProbe + 1U, "failed own probe was not logged");
+    backend->action = [](auto q, bool) { return address(q); };
+    for (unsigned i = 0U; i < 19U; ++i) (void)controller.answer(query("api.ipify.org"), now);
     expect(diagnostics.size() == 8U, "query diagnostics not rate limited");
     (void)controller.answer(query("api.ipify.org"), now + std::chrono::seconds(10));
     expect(diagnostics.size() == 9U && diagnostics.back().suppressedRecords == 17U,

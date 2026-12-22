@@ -2240,11 +2240,13 @@ public:
         }
         const auto schema = document->find("schema");
         // Schema 2 lists, per exit, the entries that reach it; schema 3 also
-        // marks the exits this plan cannot select.
+        // marks the exits this plan cannot select; schema 4 names the
+        // protocols that never leave through another exit.
         const std::uint64_t schemaVersion =
             schema->is_number_unsigned() ? schema->get<std::uint64_t>() : 0U;
-        const bool perExitEntries = schemaVersion == 2U || schemaVersion == 3U;
-        const bool lockedExits = schemaVersion == 3U;
+        const bool perExitEntries = schemaVersion >= 2U && schemaVersion <= 4U;
+        const bool lockedExits = schemaVersion == 3U || schemaVersion == 4U;
+        const bool exactExits = schemaVersion == 4U;
         const auto chooseEntry = document->find("choose_entry");
         const auto chooseExit = document->find("choose_exit");
         const auto& options = (*document)["options"];
@@ -2265,11 +2267,12 @@ public:
         }
         for (const auto& item : options) {
             ExitOption option;
-            const auto fields = (lockedExits ? 5U : perExitEntries ? 4U : 3U) +
+            const auto fields = (exactExits ? 6U : lockedExits ? 5U : perExitEntries ? 4U : 3U) +
                 (item.contains("description") ? 1U : 0U) +
                 (item.contains("ping_host") ? 1U : 0U) +
                 (item.contains("entry_pings") ? 1U : 0U);
             if (item.size() != fields ||
+                (exactExits && !item.contains("exact_protocols")) ||
                 !(lockedExits
                         ? hasRequiredKeys(item, {"code", "region", "label", "entries", "locked"})
                         : perExitEntries
@@ -2305,6 +2308,22 @@ public:
                     return {.error = ClientApiError::InvalidResponse};
                 }
                 option.locked = locked.get<bool>();
+            }
+            if (exactExits) {
+                const auto& protocols = item["exact_protocols"];
+                if (!protocols.is_array() || protocols.size() > 8U) {
+                    return {.error = ClientApiError::InvalidResponse};
+                }
+                for (const auto& protocol : protocols) {
+                    // Same alphabet and length as an exit code. A protocol
+                    // this version does not know simply matches nothing.
+                    if (!protocol.is_string() || !isExitCode(protocol.get<std::string>()) ||
+                        std::ranges::find(option.exactProtocols, protocol.get<std::string>()) !=
+                            option.exactProtocols.end()) {
+                        return {.error = ClientApiError::InvalidResponse};
+                    }
+                    option.exactProtocols.push_back(protocol.get<std::string>());
+                }
             }
             if (const auto pings = item.find("entry_pings"); pings != item.end()) {
                 if (!perExitEntries || option.locked || item.contains("ping_host") ||

@@ -27,6 +27,8 @@
 #include <QJniEnvironment>
 #include <QJniObject>
 #include <QScopeGuard>
+#include <QSettings>
+#include <QStringList>
 #include <android/log.h>
 
 #include <algorithm>
@@ -39,6 +41,9 @@
 
 namespace devour::app {
 namespace {
+
+// Routes the service may fail over to, when the user's choice left some out.
+constexpr auto ServiceRoutesKey = "android/serviceRoutes";
 
 [[nodiscard]] std::filesystem::path clientRootDirectory()
 {
@@ -151,15 +156,26 @@ public:
             .state = failover::PathState::Active};
         return candidate;
     }
-    void setServiceFailoverCandidates(std::vector<failover::Candidate> candidates) override
+    void setServiceFailoverCandidates(std::vector<failover::Candidate> candidates, bool restricted) override
     {
         // The service fails over on its own; with device routing rules on it
         // may only reach engines that apply them (ROADMAP 19).
         if (androidRoutingRulesActive())
-            std::erase_if(candidates, [](const failover::Candidate& candidate) {
+            restricted |= std::erase_if(candidates, [](const failover::Candidate& candidate) {
                 return !agent::routingRulesProtocolSupported(candidate.protocol);
-            });
-        bridge_.setServiceFailoverCandidates(std::move(candidates));
+            }) > 0U;
+        // The profile is renewed in another process while the app is closed;
+        // the renewed plan must keep to the same routes.
+        QSettings settings;
+        if (restricted) {
+            QStringList routes;
+            for (const auto& candidate : candidates) routes.push_back(QString::fromStdString(candidate.id));
+            settings.setValue(ServiceRoutesKey, routes);
+        } else {
+            settings.remove(ServiceRoutesKey);
+        }
+        settings.sync();
+        bridge_.setServiceFailoverCandidates(std::move(candidates), restricted);
     }
     [[nodiscard]] agent::mobile::MobileVpnStandbyObservation serviceStandby(
         const std::vector<failover::Candidate>& candidates) const override
@@ -371,7 +387,12 @@ std::optional<AndroidProfileRenewalPlan> prepareAndroidProfileRenewal(
     if (!append(*candidate, prepared)) return {};
     std::uint32_t keptCount = 1U;
     std::vector<const agent::AgentProfileCandidate*> backups;
-    for (const auto& value : staged.request->candidates) if (&value != &*candidate) backups.push_back(&value);
+    const QSettings settings;
+    const bool restricted = settings.contains(ServiceRoutesKey);
+    const auto routes = settings.value(ServiceRoutesKey).toStringList();
+    for (const auto& value : staged.request->candidates)
+        if (&value != &*candidate && (!restricted || routes.contains(QString::fromStdString(value.id))))
+            backups.push_back(&value);
     std::stable_sort(backups.begin(), backups.end(), [](const auto* left, const auto* right) {
         return left->priority < right->priority;
     });

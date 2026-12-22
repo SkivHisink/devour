@@ -203,6 +203,7 @@ void pruneCompletedReleases(LinuxCompletedReleaseReceipts& receipts)
     case LocalAgentCommand::ConnectOpenVpnLan:
     case LocalAgentCommand::OpenVpnLanStatus:
     case LocalAgentCommand::TrafficJournal:
+    case LocalAgentCommand::SetDiagnosticsLogging:
         return LinuxAgentAuthorizationAction::Connect;
     case LocalAgentCommand::DisconnectSession:
     case LocalAgentCommand::ReleaseProtection:
@@ -824,7 +825,9 @@ LinuxPrivilegedAgentService::exchange(
     pruneExpired(now);
     const LinuxAgentAuthorizationAction action = ownerAction(command, caller);
     LocalAgentWireResponse response{.requestId = requestId};
-    const bool stateless = command == LocalAgentCommand::Capabilities;
+    // The log switch leaves the caller's own pending operation alone.
+    const bool stateless = command == LocalAgentCommand::Capabilities ||
+        command == LocalAgentCommand::SetDiagnosticsLogging;
     const auto existing = stateless ? pending_.end() : pending_.find(uniqueSender);
     const bool ordinaryStop = isOrdinaryDisconnect(*decoded.value);
     bool superseding = false;

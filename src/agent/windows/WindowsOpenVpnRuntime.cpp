@@ -1395,8 +1395,10 @@ VpnInstanceResult WindowsOpenVpnRuntime::startInternal(const std::string_view ca
         configuration_.lanTransport == WindowsOpenVpnLanTransport::ViaPrimary;
     primaryTransport_.reset();
     primarySource_.reset();
+    primaryProvenAt_.reset();
     if (viaPrimary) {
-        try { primaryTransport_ = primaryTransportReader_(); } catch (...) {}
+        bool busy = false;
+        try { primaryTransport_ = primaryTransportReader_(busy); } catch (...) {}
         if (primaryTransport_) primarySource_ = primaryIpv4Source(*primaryTransport_);
         if (!primarySource_) return {.error = VpnAdapterError::NetworkGuardFailure};
     }
@@ -1593,17 +1595,22 @@ bool WindowsOpenVpnRuntime::releaseBootstrapLocked() noexcept
         : leakGuard_->remove(WindowsOpenVpnBootstrapLuid);
 }
 
-bool WindowsOpenVpnRuntime::primaryTransportHealthyLocked() noexcept
+bool WindowsOpenVpnRuntime::primaryTransportHealthyLocked(const bool established) noexcept
 {
     if (!configuration_.lanOnly || configuration_.lanTransport != WindowsOpenVpnLanTransport::ViaPrimary) return true;
     try {
         if (!primaryTransport_ || !primarySource_ || !primaryTransportReader_) return false;
-        const auto current = primaryTransportReader_();
-        return current && current->generation == primaryTransport_->generation &&
+        bool busy = false;
+        const auto current = primaryTransportReader_(busy);
+        const auto now = std::chrono::steady_clock::now();
+        if (!current && busy) return established && primaryProvenAt_ && now - *primaryProvenAt_ < std::chrono::seconds(5);
+        const bool proven = current && current->generation == primaryTransport_->generation &&
             current->instanceHandle == primaryTransport_->instanceHandle &&
             current->route.selection == primaryTransport_->route.selection &&
             current->route.interfaceId == primaryTransport_->route.interfaceId &&
             primaryIpv4Source(*current) == primarySource_;
+        primaryProvenAt_ = proven ? std::optional{now} : std::nullopt;
+        return proven;
     } catch (...) { return false; }
 }
 
@@ -1750,9 +1757,9 @@ bool WindowsOpenVpnRuntime::lanRoutesCommitted(const VpnInstanceHandle handle) n
     try {
         std::scoped_lock lock(mutex_);
         return configuration_.lanOnly && active_ && active_->handle == handle &&
-            primaryTransportHealthyLocked() &&
+            primaryTransportHealthyLocked(true) &&
             networkPolicy_->observeCurrent(active_->interfaceLuid) &&
-            networkPolicy_->observeCurrent(WindowsOpenVpnLanBootstrapLuid) && primaryTransportHealthyLocked();
+            networkPolicy_->observeCurrent(WindowsOpenVpnLanBootstrapLuid) && primaryTransportHealthyLocked(true);
     } catch (...) { return false; }
 }
 
@@ -1815,10 +1822,10 @@ VpnAdapterHealth WindowsOpenVpnRuntime::health(
         const auto process = processApi_->health(
             processToken_, active_->interfaceLuid);
         const bool networkHealthy =
-            !suspensionPending_ && !processRetirementRequired_ && primaryTransportHealthyLocked() &&
+            !suspensionPending_ && !processRetirementRequired_ && primaryTransportHealthyLocked(true) &&
             networkPolicy_->observeCurrent(active_->interfaceLuid) &&
             (!configuration_.lanOnly || networkPolicy_->observeCurrent(WindowsOpenVpnLanBootstrapLuid)) &&
-            primaryTransportHealthyLocked();
+            primaryTransportHealthyLocked(true);
         const bool engineOwned = process.alive && networkHealthy && process.error == VpnAdapterError::None;
         bool restarting = false;
         if (engineOwned && process.ready) {

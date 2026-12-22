@@ -155,6 +155,8 @@ public:
                 }
             }
             response.trafficJournal = journal.snapshot(request.trafficJournalQuery->since, now);
+        } else if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
+            response.diagnosticsLogging = request.diagnosticsLogging;
         } else if (request.command == LocalAgentCommand::ConnectOpenVpnLan ||
                    request.command == LocalAgentCommand::DisconnectOpenVpnLan ||
                    request.command == LocalAgentCommand::OpenVpnLanStatus ||
@@ -662,6 +664,23 @@ void tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence()
            "readonly replay returned stale tunnel evidence or skipped current authorization");
 }
 
+void diagnosticsSwitchLeavesThePendingOperationAlone()
+{
+    Fixture fixture;
+    const std::string journalId = "29292929-2929-4929-8929-292929292929";
+    const std::string switchId = "30303030-3030-4030-8030-303030303030";
+    expect(fixture.service->exchange(":1.99", devour::agent::encodeTrafficJournalRequest(
+        context(journalId, fixture.now + 10000), {.setEnabled = true})).succeeded(), "pending operation was not admitted");
+    const auto reply = fixture.service->exchange(":1.99", devour::agent::encodeSetDiagnosticsLoggingRequest(
+        context(switchId, fixture.now + 10000), false));
+    expect(reply.succeeded(), "the log switch conflicted with the caller's pending operation");
+    const auto decoded = devour::agent::decodeLocalAgentResponse(*reply.frame);
+    expect(decoded.decoded() && decoded.value->diagnosticsLogging == false &&
+        fixture.authorizer->calls.size() == 2U, "the log switch skipped authorization or lost its choice");
+    expect(fixture.service->acknowledge(":1.99", acknowledgement(journalId)).succeeded(),
+        "the log switch retired the caller's pending operation");
+}
+
 void journalReplayCannotRestoreDisabledRows()
 {
     Fixture fixture;
@@ -960,6 +979,7 @@ int main()
         {"unsupported LAN authorization and freshness", unsupportedLanCommandsPreserveAuthorizationAndFreshness},
         {"tunnel route authorization and fresh replay", tunnelRouteReauthorizesAndDoesNotReplayStaleEvidence},
         {"journal replay after disable", journalReplayCannotRestoreDisabledRows},
+        {"log switch beside a pending operation", diagnosticsSwitchLeavesThePendingOperationAlone},
         {"traffic journal rejects non-owners", otherSenderCannotReadOrToggleOwnerJournal},
         {"foreign teardown requires administrative authorization", anotherSenderNeedsAdminToStopOrRelease},
         {"owner GUI restart adoption is sender and UID bound", sameUidCanAdoptOnlyAfterOwnerSenderDeparts},

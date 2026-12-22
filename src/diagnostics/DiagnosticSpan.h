@@ -53,6 +53,7 @@ enum class SpanPhase : std::uint64_t {
     WfpLayerFullPage, WfpFilterEmptyPage, WfpFilterShortPage,
     WfpFilterFullPage, WfpOwnedBlockCandidates,
     ServiceProtectionPoll, LanDnsDiscovery,
+    NativeDnsPoll, InverseDnsPoll,
 };
 
 using SpanClock = std::chrono::steady_clock;

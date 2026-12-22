@@ -1078,7 +1078,7 @@ void ClientOrchestrator::acceptPoolConnection(const QString& keyId,
         // transition; the LAN route barrier forbids using the retired core.
         awaitingConfiguredAgent_=true;configuredPersistentCore_=false;networkChangeTimer_.stop();
     } else retireConfiguredProfile();
-    exitEntries_.clear();
+    exitConstraint_ = {};
     exitConstraintPending_ = false;
     try {
         // Both UI and agent enforce the server boundary. The UI additionally
@@ -2603,7 +2603,9 @@ QString ClientOrchestrator::routeValidationContext() const
     parts.append(poolSourceActive_ ? QStringLiteral("source=pool") : QStringLiteral("source=operator"));
     parts.append(candidates);
     parts.append(QStringLiteral("entries=") + sortedCodes(entryPool_));
-    parts.append(QStringLiteral("exit=") + sortedCodes(exitEntries_));
+    parts.append(QStringLiteral("exit=") + sortedCodes(exitConstraint_.entries));
+    if (exitConstraint_.required)
+        parts.append(QStringLiteral("exit_protocols=") + sortedCodes(exitConstraint_.protocols));
     return parts.join(QLatin1Char('\n'));
 }
 
@@ -2653,6 +2655,104 @@ void ClientOrchestrator::selectExit(const QString& code)
         }
         clientLifecycle_->selectExit(code);
     }
+}
+
+bool ClientOrchestrator::setExitMode(const QString& mode)
+{
+    if (runtimeIntent_ && !std::exchange(runtimeSelectionMutation_, false)) {
+        routePreferenceError_ = QStringLiteral("operation_admission_required");
+        publishConnectionChange();
+        return false;
+    }
+    if (stopping() || poolSourceActive_ || poolConnectionPending() || !clientLifecycleConfigured()) return false;
+    const auto requested = mode == QStringLiteral("automatic") ? std::optional{ExitMode::Automatic}
+        : mode == QStringLiteral("preferred") ? std::optional{ExitMode::Preferred}
+        : mode == QStringLiteral("required") ? std::optional{ExitMode::Required} : std::nullopt;
+    if (!requested) return false;
+    if (*requested == ExitMode::Required) {
+        // Refused here, while the connection is still up, rather than by an
+        // empty route after the switch.
+        const auto& exits = clientLifecycle_->exits();
+        const auto* option = exits ? exits->currentOption() : nullptr;
+        if (!option || !exitMatchesRoute(*option, true)) {
+            routePreferenceError_ = QStringLiteral("no_eligible_candidate");
+            publishConnectionChange();
+            return false;
+        }
+    }
+    return clientLifecycle_->setExitMode(*requested);
+}
+
+std::vector<std::pair<QString, int>> ClientOrchestrator::exitPaths(const client::ExitOption& option) const
+{
+    // Each measured way to the exit: the entry's ping target and the
+    // operator's round trip from that entry to the exit.
+    std::vector<std::pair<QString, int>> paths;
+    const auto& labels = clientLifecycle_->connectionEntryLabels();
+    const auto protocol = managedProtocolPin_.toStdString();
+    for (const auto& sample : option.entryPings) {
+        const auto label = labels.find(sample.entry);
+        if (label == labels.end() || label->second.pingHost.empty() ||
+            std::ranges::none_of(clientLifecycle_->connectionCandidates(), [&](const auto& candidate) {
+                return candidate.entryCode == sample.entry && matchesEntryPreferences(candidate, protocol);
+            })) continue;
+        paths.emplace_back(QString::fromStdString(label->second.pingHost), sample.milliseconds);
+    }
+    return paths;
+}
+
+QStringList ClientOrchestrator::automaticExitHosts() const
+{
+    QStringList hosts;
+    if (poolSourceActive_ || !clientLifecycleConfigured()) return hosts;
+    const auto& exits = clientLifecycle_->exits();
+    if (!exits || !exits->chooseExit || clientLifecycle_->exitPreference().mode != ExitMode::Automatic) return hosts;
+    if (online()) return hosts;
+    for (const auto& option : exits->options) {
+        if (option.locked) continue;
+        for (const auto& [host, milliseconds] : exitPaths(option))
+            if (!hosts.contains(host)) hosts.append(host);
+    }
+    return hosts;
+}
+
+void ClientOrchestrator::chooseAutomaticExit(const QVariantMap& entryRoundTrips)
+{
+    if (poolSourceActive_ || stopping() || !clientLifecycleConfigured() || clientLifecycle_->exitBusy()) return;
+    const auto& exits = clientLifecycle_->exits();
+    if (!exits || !exits->chooseExit || clientLifecycle_->exitPreference().mode != ExitMode::Automatic) return;
+    // Connected, pings would travel inside the tunnel. The way to the entry in
+    // use is common to every exit, so the rest of the path decides.
+    const auto* const active = online() ? activeCandidate() : nullptr;
+    const auto roundTrip = [&](const client::ExitOption& option) {
+        auto best = (std::numeric_limits<int>::max)();
+        if (active) {
+            for (const auto& sample : option.entryPings)
+                if (sample.entry == active->entryCode) best = (std::min)(best, sample.milliseconds);
+            return best;
+        }
+        for (const auto& [host, milliseconds] : exitPaths(option)) {
+            const auto entry = entryRoundTrips.value(host, -1).toInt();
+            if (entry >= 0) best = (std::min)(best, entry + milliseconds);
+        }
+        return best;
+    };
+    const auto* const current = exits->currentOption();
+    const int now = current ? roundTrip(*current) : (std::numeric_limits<int>::max)();
+    // Nothing to compare with: the working exit stays.
+    if (current && now == (std::numeric_limits<int>::max)()) return;
+    const client::ExitOption* fastest = nullptr;
+    int shortest = now;
+    for (const auto& option : exits->options) {
+        if (option.locked || &option == current || !exitMatchesRoute(option)) continue;
+        if (const int candidate = roundTrip(option); candidate < shortest) {
+            shortest = candidate;
+            fastest = &option;
+        }
+    }
+    // A few milliseconds are noise and not worth moving the device.
+    if (!fastest || (current && now - shortest < (std::max)(10, now / 10))) return;
+    clientLifecycle_->selectExit(QString::fromStdString(fastest->code), true);
 }
 
 bool ClientOrchestrator::reconnectWithProtocol(
@@ -3226,7 +3326,10 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         publishConnectionChange(); return;
     }
     connectionFailure_.clear();
-    if (exitConstraintPending_ && !applyPendingExitConstraint()) {
+    if (explicitStart) clientLifecycle_->returnToRequiredExit(true);
+    // A required exit that cannot be used yet keeps the request: the core
+    // waits without a tunnel and connects once the exit is available.
+    if (exitConstraintPending_ && !applyPendingExitConstraint() && !exitConstraint_.required) {
         traceConnectCommand(6U, "exit_constraint_unavailable");
         homeConnectionActionPending_ = false;
         setHomeActionError(QStringLiteral("connect_failed"));
@@ -3251,6 +3354,7 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         homeConnectionActionPending_ = false;
         updateHealthPolling();
         publishConnectionChange();
+        if (forbiddenExitActive()) QTimer::singleShot(0, this, &ClientOrchestrator::handleClientLifecycleChange);
         return;
     }
     if (!configureMobileServiceFailover()) {
@@ -3259,7 +3363,8 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         publishConnectionChange();
         return;
     }
-    clientLifecycle_->setConnectionProofPending(true);
+    // While the required exit is missing only those requests can bring it back.
+    clientLifecycle_->setConnectionProofPending(!waitingForRequiredExit());
     if (explicitStart && !(ProtectionAuthorityRequiredForAdoption && sessionControlClientFactory_ && !runtimeIntent_) &&
         !captureInitialProtectionBaseline()) {
         clientLifecycle_->setConnectionProofPending(false);
@@ -3283,7 +3388,7 @@ void ClientOrchestrator::performStart(const bool explicitStart)
     // Selecting/Connecting reach QML through the core's state observer
     // before its first blocking call, so Cancel is offered while it runs.
     traceConnectCommand(0U, "start_dispatch");
-    clientLifecycle_->setConnectionProofPending(true);
+    clientLifecycle_->setConnectionProofPending(!waitingForRequiredExit());
     (void)runRuntimeConnectionWork([&] {
         if (resuming) core_->resumeAutomaticRecovery();
         else core_->connect();
@@ -5045,6 +5150,8 @@ void ClientOrchestrator::refreshServiceSession()
     initialServiceDiscoveryFinished_ = true;
     if (!serviceRecoveryPending()) clientLifecycle_->retryInitialization();
     publishConnectionChange();
+    // The adopted tunnel was started under an earlier choice.
+    if (forbiddenExitActive()) QTimer::singleShot(0, this, &ClientOrchestrator::handleClientLifecycleChange);
 }
 
 
@@ -6535,6 +6642,8 @@ void ClientOrchestrator::rebuildCore()
         managedProtocolPin_.clear();
         entryPool_.clear();
         routePreferenceError_ = QStringLiteral("no_eligible_candidate");
+        if (exitConstraint_.required && !applyManagedProtocolConstraint())
+            core_->setRecoveryCandidateConstraint(std::unordered_set<std::string>{});
     }
     (void)applyStandbyCandidateConstraint();
     refreshDisplayedTrafficSample();
@@ -6543,12 +6652,12 @@ void ClientOrchestrator::rebuildCore()
 bool ClientOrchestrator::hasRouteConstraints() const noexcept
 {
     return !poolSourceActive_ && (!managedProtocolPin_.isEmpty() || !entryPool_.empty() ||
-        !exitEntries_.empty());
+        exitConstraint_.active());
 }
 
 bool ClientOrchestrator::hasStandbyRouteConstraints() const noexcept
 {
-    return !poolSourceActive_ && (!entryPool_.empty() || !exitEntries_.empty());
+    return !poolSourceActive_ && (!entryPool_.empty() || exitConstraint_.active());
 }
 
 bool ClientOrchestrator::matchesEntryPreferences(const failover::Candidate& candidate,
@@ -6558,13 +6667,34 @@ bool ClientOrchestrator::matchesEntryPreferences(const failover::Candidate& cand
         (!respectEntryPool || entryPool_.empty() || entryPool_.contains(candidate.entryCode));
 }
 
-bool ClientOrchestrator::exitMatchesRoute(const client::ExitOption& option) const
+bool ClientOrchestrator::exitAdmits(const failover::Candidate& candidate) const
+{
+    return (exitConstraint_.entries.empty() || exitConstraint_.entries.contains(candidate.entryCode)) &&
+        (!exitConstraint_.required ||
+            exitConstraint_.protocols.contains(std::string(publicProtocolCode(candidate.protocol))));
+}
+
+bool ClientOrchestrator::forbiddenExitActive() const
+{
+    const auto* const active = exitConstraint_.required && connectionRequested_ ? activeCandidate() : nullptr;
+    return active && !exitAdmits(*active);
+}
+
+bool ClientOrchestrator::waitingForRequiredExit() const
+{
+    return exitConstraint_.required && !activeCandidate() && core_->eligibleCandidateCount() == 0U;
+}
+
+bool ClientOrchestrator::exitMatchesRoute(const client::ExitOption& option, const bool required) const
 {
     // A cached catalog can be published before the signed plan arrives.
     const auto& plan = clientLifecycle_->connectionCandidates();
     const auto protocol = managedProtocolPin_.toStdString();
+    if (required && option.exactProtocols.empty()) return false;
     return plan.empty() || std::ranges::any_of(plan, [&](const auto& candidate) {
         return matchesEntryPreferences(candidate, protocol) &&
+            (!required || std::ranges::find(option.exactProtocols, publicProtocolCode(candidate.protocol)) !=
+                option.exactProtocols.end()) &&
             (option.entries.empty() ||
                 std::ranges::find(option.entries, candidate.entryCode) != option.entries.end());
     });
@@ -6590,10 +6720,7 @@ bool ClientOrchestrator::eligibleCandidateIdsForConstraints(
     }
     for (const failover::Candidate& candidate : candidates_) {
         if (!matchesEntryPreferences(candidate, requested, respectEntryPool)) continue;
-        if (!exitEntries_.empty() &&
-            !exitEntries_.contains(candidate.entryCode)) {
-            continue;
-        }
+        if (!exitAdmits(candidate)) continue;
         candidateIds.emplace(candidate.id);
     }
     if (candidateIds.empty()) {
@@ -6626,16 +6753,13 @@ bool ClientOrchestrator::standbyCandidateIdsForConstraints(
             !entryPool_.contains(candidate.entryCode)) {
             continue;
         }
-        if (!exitEntries_.empty() &&
-            !exitEntries_.contains(candidate.entryCode)) {
-            continue;
-        }
+        if (!exitAdmits(candidate)) continue;
         candidateIds.emplace(candidate.id);
     }
     if (candidateIds.empty()) {
         if (!entryPool_.empty()) {
             emptyReason = QStringLiteral("user_pool");
-        } else if (!exitEntries_.empty()) {
+        } else if (exitConstraint_.active()) {
             emptyReason = QStringLiteral("exit_no_eligible");
         } else {
             emptyReason = QStringLiteral("no_eligible_candidate");
@@ -6682,12 +6806,15 @@ bool ClientOrchestrator::configureMobileServiceFailover()
     if (mobile == nullptr) return true;
     std::unordered_set<std::string> eligible;
     QString error;
-    if (!eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible, error)) return false;
+    // Without the required exit the service gets no path of its own and the
+    // request waits, exactly as on desktop.
+    if (!eligibleCandidateIdsForConstraints(managedProtocolPin_, eligible, error) && !exitConstraint_.required) return false;
     std::vector<failover::Candidate> plan;
     for (const auto& candidate : candidates_) {
         if (eligible.contains(candidate.id)) plan.push_back(candidate);
     }
-    mobile->setServiceFailoverCandidates(std::move(plan));
+    const bool restricted = plan.size() != candidates_.size();
+    mobile->setServiceFailoverCandidates(std::move(plan), restricted);
 #endif
     return true;
 }
@@ -6740,6 +6867,15 @@ bool ClientOrchestrator::adoptMobileServiceSession()
             return std::ranges::find(option->entries, candidate.entryCode) != option->entries.end();
         })) return {};
     return {option->entries.begin(), option->entries.end()};
+}
+
+ClientOrchestrator::ExitConstraint ClientOrchestrator::currentExitConstraint() const
+{
+    if (const auto requirement = clientLifecycle_->exitRequirement()) {
+        return {.entries = {requirement->entries.begin(), requirement->entries.end()}, .required = true,
+            .protocols = {requirement->protocols.begin(), requirement->protocols.end()}};
+    }
+    return {.entries = exitEntriesForPlan(clientLifecycle_->exits(), candidates_)};
 }
 
 void ClientOrchestrator::handleClientLifecycleChange()
@@ -6807,7 +6943,7 @@ void ClientOrchestrator::updateConfiguredProfile()
         policy_ = *clientLifecycle_->connectionPolicy();
         configuredProfile_ = profile;
         connectionValidityRenewalProfile_.reset();
-        exitEntries_ = exitEntriesForPlan(clientLifecycle_->exits(), candidates_);
+        exitConstraint_ = currentExitConstraint();
         exitConstraintPending_ = false;
         std::optional<std::unordered_set<std::string>> eligible;
         std::optional<std::unordered_set<std::string>> standbyEligible;
@@ -6818,7 +6954,7 @@ void ClientOrchestrator::updateConfiguredProfile()
             if (connectionRequested_) {
                 eligible = candidateIdsForExitRecovery();
                 exitConstraintPending_ = true;
-            } else if (exitEntries_.empty()) eligible.reset();
+            } else if (!exitConstraint_.active()) eligible.reset();
         }
         if (hasStandbyRouteConstraints())
             (void)standbyCandidateIdsForConstraints(standbyEligible.emplace(), standbyConstraintReason_);
@@ -6900,7 +7036,7 @@ void ClientOrchestrator::updateConfiguredProfile()
         retainedOperatorServers_.clear();
         configuredExitRegion_ = clientLifecycle_->connectionExitRegion();
         configuredLocalNetworkRoutesRevision_ = localNetworkRoutesRevision;
-        exitEntries_ = exitEntriesForPlan(clientLifecycle_->exits(), candidates_);
+        exitConstraint_ = currentExitConstraint();
         exitConstraintPending_ = false;
         // A replacement plan may drop entries the user had selected. Keep only
         // codes the new signed plan still offers; none left means automatic.
@@ -7008,7 +7144,7 @@ bool ClientOrchestrator::activatePersistentCore(
     // Constraints first: they can only be set while Disconnected.
     bool constrained =
         !hasRouteConstraints() || applyManagedProtocolConstraint();
-    if (!constrained && (connectionRequested_ || !exitEntries_.empty())) {
+    if (!constrained && (connectionRequested_ || exitConstraint_.active())) {
         routePreferenceError_ = QStringLiteral("no_eligible_candidate");
         core_->setRecoveryCandidateConstraint(candidateIdsForExitRecovery());
         exitConstraintPending_ = connectionRequested_;
@@ -7516,12 +7652,13 @@ void ClientOrchestrator::drainNetworkEvent()
 
 void ClientOrchestrator::updateExitConstraint()
 {
-    auto entries = !poolSourceActive_ && clientLifecycleConfigured()
-        ? exitEntriesForPlan(clientLifecycle_->exits(), candidates_) : std::unordered_set<std::string>{};
-    if (entries == exitEntries_ && !exitConstraintPending_) {
+    auto constraint = !poolSourceActive_ && clientLifecycleConfigured()
+        ? currentExitConstraint() : ExitConstraint{};
+    if (constraint == exitConstraint_ && !exitConstraintPending_ && !forbiddenExitActive()) {
         return;
     }
-    exitEntries_ = std::move(entries);
+    const bool wasBlocked = exitConstraint_.blocked();
+    exitConstraint_ = std::move(constraint);
     exitConstraintPending_ = true;
     std::unordered_set<std::string> eligible;
     QString constraintError;
@@ -7539,11 +7676,16 @@ void ClientOrchestrator::updateExitConstraint()
             core_->setRecoveryCandidateConstraint(eligible);
         }
     }
+    // Without a usable route the working path stays, except when the user
+    // accepts no other exit and that path leaves through one.
+    const bool forbidden = forbiddenExitActive();
     if (!strictScopeAvailable) {
         routePreferenceError_ = constraintError;
-        if (state() != failover::ConnectionState::Disconnected) (void)applyStandbyCandidateConstraint();
-        (void)applyPendingExitConstraint();
-        return;
+        if (!forbidden) {
+            if (state() != failover::ConnectionState::Disconnected) (void)applyStandbyCandidateConstraint();
+            (void)applyPendingExitConstraint();
+            return;
+        }
     }
     if (state() != failover::ConnectionState::Disconnected) {
         // Connected through an entry that does not reach the chosen exit:
@@ -7555,9 +7697,10 @@ void ClientOrchestrator::updateExitConstraint()
 #if defined(__ANDROID__)
         constexpr bool needsReconnect = true;
 #else
-        const bool needsReconnect = active && !exitEntries_.empty() && !exitEntries_.contains(active->entryCode);
+        const bool needsReconnect = active && !exitAdmits(*active);
 #endif
-        if (connectionRequested_ && active && core_->activeCandidateStillPublished(candidates_) && needsReconnect) {
+        if (connectionRequested_ && active &&
+            (forbidden || core_->activeCandidateStillPublished(candidates_)) && needsReconnect) {
             const auto generation = splitTunnelUpdateGeneration_;
             auto selection = clientLifecycle_->exitIntentObservation();
             if (const auto& exits = clientLifecycle_->exits(); exits && exits->available)
@@ -7576,19 +7719,22 @@ void ClientOrchestrator::updateExitConstraint()
                 publishConnectionChange();
                 return;
             }
-            if (!applyPendingExitConstraint()) {
+            if (!applyPendingExitConstraint() && !exitConstraint_.required) {
                 publishConnectionChange();
                 return;
             }
             publishConnectionChange();
             startConnection(false);
         } else {
-            (void)applyPendingExitConstraint();
+            const bool applied = applyPendingExitConstraint();
             if (exitConstraintPending_) (void)applyStandbyCandidateConstraint();
+            // A request that waited for the required exit goes on at once.
+            else if (applied && wasBlocked && connectionRequested_ && !activeCandidate()) startConnection(false);
         }
         return;
     }
-    (void)applyPendingExitConstraint();
+    if (applyPendingExitConstraint() && wasBlocked && connectionRequested_ && !activeCandidate())
+        startConnection(false);
 }
 
 bool ClientOrchestrator::applyPendingExitConstraint()
@@ -7620,7 +7766,7 @@ bool ClientOrchestrator::applyPendingExitConstraint()
     }
     routePreferenceError_ = QStringLiteral("no_eligible_candidate");
     (void)applyStandbyCandidateConstraint();
-    if (connectionRequested_ || !exitEntries_.empty()) {
+    if (connectionRequested_ || exitConstraint_.active()) {
         core_->setRecoveryCandidateConstraint(candidateIdsForExitRecovery());
         exitConstraintPending_ = connectionRequested_;
         return core_->eligibleCandidateCount() > 0U;
@@ -7715,8 +7861,13 @@ void ClientOrchestrator::publishConnectionChange()
         QTimer::singleShot(0, this, &ClientOrchestrator::refreshServiceSession);
     }
 #endif
-    if (online() || (!busy() && !core_->automaticRecoveryPending()))
+    // A required exit leaves no other route to try. Once its own have failed,
+    // only a newer list or profile can bring it back: do not hold them.
+    const bool exitUnreached = exitConstraint_.required && connectionRequested_ && !busy() && !activeCandidate() &&
+        (core_->automaticRecoveryPending() || !core_->lastErrorCode().empty());
+    if (online() || (!busy() && !core_->automaticRecoveryPending()) || waitingForRequiredExit() || exitUnreached)
         clientLifecycle_->setConnectionProofPending(false);
+    if (!busy()) clientLifecycle_->setRequiredExitUnreached(exitUnreached);
     if (!connectionRequested_ || connectionValidityRenewalGeneration_ != requestGeneration_)
         connectionValidityRenewalProfile_.reset();
     if (state() == failover::ConnectionState::Online &&

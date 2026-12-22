@@ -26,6 +26,13 @@ struct ProfileValidityClockSample {
 [[nodiscard]] bool isValidProfileValidityClockSample(
     const ProfileValidityClockSample& sample) noexcept;
 
+// True when boot time alone explains how far `current` moved past `stored`, so
+// a restart restores it without a new record. Wall seconds are whole: one more
+// may be rounding. Anything beyond is a clock correction to store at once.
+[[nodiscard]] bool isElapsedProfileValidityAdvance(
+    const ProfileValidityClockSample& stored,
+    const ProfileValidityClockSample& current) noexcept;
+
 class IProfileValidityClock {
 public:
     [[nodiscard]] virtual std::optional<ProfileValidityClockSample>

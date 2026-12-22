@@ -98,6 +98,15 @@ inline ResponsiveWorkers& responsiveWorkers()
     return workers;
 }
 
+// A call answered without a service request, such as a cached health read,
+// repeats every second. Its timings only matter when it kept the user waiting.
+[[nodiscard]] inline bool responsiveDetailWanted(const diagnostics::RequestTrace& trace,
+    const diagnostics::SpanClock::time_point ended) noexcept
+{
+    const bool requested = trace.correlation != 0U || trace.correlationHigh != 0U;
+    return trace.detail && (requested || ended - trace.started >= std::chrono::milliseconds(250));
+}
+
 // A completed service call must resume its continuation before ordinary
 // queued metadata callbacks can start another serial-pipe operation. User
 // Stop remains visible through the existing queued-command/cancel fences.
@@ -114,7 +123,7 @@ protected:
     bool event(QEvent* event) override
     {
         if (event->type() != QEvent::User) return QObject::event(event);
-        if (trace_.detail)
+        if (responsiveDetailWanted(trace_, diagnostics::SpanClock::now()))
             diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
                 diagnostics::SpanPhase::ResponsiveCompletion, trace_, posted_, diagnostics::SpanClock::now());
         loop_.quit();
@@ -200,7 +209,7 @@ auto runResponsiveCall(Call&& call, const bool serialize,
     // Also finish posting before destroying stack-owned completion/trace,
     // including when an event callback throws out of the nested event loop.
     finished.get();
-    if (trace.detail) {
+    if (detail::responsiveDetailWanted(trace, exited)) {
         diagnostics::recordSpan(diagnostics::Event::ConnectPhase,
             diagnostics::SpanPhase::ResponsiveEnqueue, trace, enqueued, scheduled);
         diagnostics::recordSpan(diagnostics::Event::ConnectPhase,

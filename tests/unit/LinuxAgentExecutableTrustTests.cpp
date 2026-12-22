@@ -69,6 +69,29 @@ int main()
             "root-owned regular file in safe parent did not produce exact SHA-256");
         std::cout << "[PASS] real safe descriptor traversal and exact digest\n";
 
+        // The digest is remembered once the file has settled; new bytes of the
+        // same size and modification time must still be noticed.
+        sleep(3U);
+        expect(trustedLinuxAgentExecutableSha256(fixture.agent()).sha256 == valid.sha256 &&
+            trustedLinuxAgentExecutableSha256(fixture.agent()).sha256 == valid.sha256,
+            "unchanged executable changed its digest");
+        struct stat original {};
+        expect(stat(fixture.agent().c_str(), &original) == 0, "cannot read fixture times");
+        const auto rewrite = [&](const std::string_view content) {
+            const int file = open(fixture.agent().c_str(), O_WRONLY | O_CLOEXEC);
+            expect(file >= 0, "cannot reopen agent fixture");
+            const auto count = write(file, content.data(), content.size());
+            const struct timespec times[2]{original.st_atim, original.st_mtim};
+            const bool kept = futimens(file, times) == 0;
+            static_cast<void>(close(file));
+            expect(count == static_cast<ssize_t>(content.size()) && kept, "cannot rewrite fixture");
+        };
+        rewrite("trusted agent FIXTURE\n");
+        const auto replaced = trustedLinuxAgentExecutableSha256(fixture.agent());
+        expect(replaced.sha256 && replaced.sha256 != valid.sha256, "changed executable kept its old digest");
+        rewrite("trusted agent fixture\n");
+        std::cout << "[PASS] remembered digest follows the file\n";
+
         for (const mode_t mode : {static_cast<mode_t>(0775), static_cast<mode_t>(0757)}) {
             expect(chmod(fixture.agent().c_str(), mode) == 0, "cannot change file mode");
             refused(fixture.agent(), LinuxAgentIdentityFailure::UnsafeFile, "writable file");

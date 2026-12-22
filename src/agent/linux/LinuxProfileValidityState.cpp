@@ -5,6 +5,23 @@
 #include <utility>
 
 namespace devour::agent {
+namespace {
+
+// Unix time this record has proved by `sample`, from boot time alone. Both the
+// first anchor and the last stored observation count; `sample` is not older.
+[[nodiscard]] std::uint64_t provedUnixSeconds(const LinuxProfileValidityRecord& record,
+    const ProfileValidityClockSample& sample) noexcept
+{
+    auto proved = record.anchor->wallUnixSeconds +
+        (sample.elapsedMilliseconds - record.anchor->elapsedMilliseconds) / 1000U;
+    if (record.lastSample && record.lastSample->bootId == sample.bootId &&
+        sample.elapsedMilliseconds >= record.lastSample->elapsedMilliseconds)
+        proved = std::max(proved, record.effectiveUnixSeconds +
+            (sample.elapsedMilliseconds - record.lastSample->elapsedMilliseconds) / 1000U);
+    return std::max(proved, record.effectiveUnixSeconds);
+}
+
+} // namespace
 
 LinuxProfileValidityState::LinuxProfileValidityState(
     std::shared_ptr<IProfileValidityClock> clock,
@@ -122,30 +139,27 @@ bool LinuxProfileValidityState::observe() noexcept
             // rolled back; a newer cached issuance must not erase this floor.
             if (sample && record.anchor && sample->bootId == record.anchor->bootId &&
                 sample->elapsedMilliseconds >= record.anchor->elapsedMilliseconds) {
-                const auto elapsed =
-                    (sample->elapsedMilliseconds - record.anchor->elapsedMilliseconds) / 1000U;
-                if (elapsed <= 4102444800ULL - record.anchor->wallUnixSeconds) {
-                    record.effectiveUnixSeconds = std::max(record.effectiveUnixSeconds,
-                        record.anchor->wallUnixSeconds + elapsed);
+                const auto proved = provedUnixSeconds(record, *sample);
+                if (proved <= 4102444800ULL) {
+                    record.effectiveUnixSeconds = proved;
                 }
             }
             record.failure = error;
             dirty = true;
             continue;
         }
-        const auto elapsed = (sample->elapsedMilliseconds - record.anchor->elapsedMilliseconds) / 1000U;
-        const auto derived = record.anchor->wallUnixSeconds + elapsed;
-        const auto effective = std::max({sample->wallUnixSeconds, derived, record.effectiveUnixSeconds});
+        const auto proved = provedUnixSeconds(record, *sample);
+        const auto effective = std::max(sample->wallUnixSeconds, proved);
         if (effective >= record.validity->offlineUsableUntilUnixSeconds &&
             record.failure == LocalAgentSessionError::None) {
             record.failure = LocalAgentSessionError::ProfileExpired;
             dirty = true;
         }
-        // The immutable elapsed anchor accounts for ordinary time and suspend.
+        // Boot time accounts for ordinary time and suspend from the stored pair.
         // Persist forward wall jumps independently, including before the signed
         // expiry, so a subsequent daemon restart cannot forget their floor.
-        const bool forwardJump = sample->wallUnixSeconds > derived &&
-            sample->wallUnixSeconds > record.effectiveUnixSeconds;
+        // Whole wall seconds tick up to one ahead of boot time: not a jump.
+        const bool forwardJump = sample->wallUnixSeconds > proved + 1U;
         if (forwardJump || (dirty && effective > record.effectiveUnixSeconds)) {
             record.lastSample = sample;
             record.effectiveUnixSeconds = effective;
@@ -229,7 +243,7 @@ LinuxProfileValidityPrepare LinuxProfileValidityState::prepare(
                 (record.lastSample->elapsedMilliseconds - record.anchor->elapsedMilliseconds) / 1000U);
         if (previous != entries_.end() && request.manifestVersion == previous->second.record.version) {
             record.effectiveUnixSeconds = std::max(record.effectiveUnixSeconds,
-                previous->second.record.effectiveUnixSeconds);
+                provedUnixSeconds(previous->second.record, *record.lastSample));
         }
     }
     entries_.insert_or_assign(request.profileId, Entry{std::move(record), lease});

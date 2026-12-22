@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
+#include "agent/windows/WindowsWfpObservationReuse.h"
 #include "agent/windows/WindowsSplitApplicationIdentity.h"
 #include "agent/LocalAgentContract.h"
 #include "agent/windows/WindowsProcessIdentity.h"
@@ -3125,8 +3126,32 @@ struct WindowsSystemWfpNativeApi::State {
     struct LeaseOwner {
         State& state;
         LeaseOwner(State& value, const unsigned tag) noexcept : state(value)
-        { state.leaseOwner.store(tag, std::memory_order_release); }
+        {
+            state.leaseOwner.store(tag, std::memory_order_release);
+            // Only the two policy observers may leave an earlier proof valid.
+            if (tag != 3U && tag != 4U) state.observationReuse.clear();
+        }
         ~LeaseOwner() { state.leaseOwner.store(0U, std::memory_order_release); }
+    };
+    // Shared by periodic status polls only; see WindowsPeriodicObservationScope.
+    WindowsWfpObservationReuse observationReuse;
+    // Keeps earlier proofs only while every newer observation agrees with them.
+    struct ObservationProof {
+        State& state;
+        const std::uint64_t epoch;
+        const WindowsWfpObservationReuse::Clock::time_point started{WindowsWfpObservationReuse::Clock::now()};
+        const bool reusable;
+        bool proved{false};
+
+        explicit ObservationProof(State& value) noexcept
+            : state(value), epoch(value.blockingInterruptionEpoch.load(std::memory_order_acquire)),
+              reusable(!value.isolatedCoexistence && !value.retainedLifetimeTransition &&
+                  !value.blockingInterrupted.load(std::memory_order_acquire)) { }
+        ~ObservationProof() { if (!proved) state.observationReuse.clear(); }
+        ObservationProof(const ObservationProof&) = delete;
+        ObservationProof& operator=(const ObservationProof&) = delete;
+        [[nodiscard]] bool mayReuse() const noexcept
+        { return reusable && WindowsPeriodicObservationScope::active(); }
     };
     std::shared_ptr<IWindowsWfpOwnedBlockProof> isolatedProof;
     std::shared_ptr<IWindowsWfpCoexistenceTestApi> isolatedCoexistence;
@@ -3268,6 +3293,7 @@ struct WindowsSystemWfpNativeApi::State {
 
     void forgetProjection() noexcept
     {
+        observationReuse.clear();
         lastDesired.reset();
         routingFiltersDirty = false;
         coexistenceProjection = CoexistenceProjection::Published;
@@ -3619,6 +3645,7 @@ struct WindowsSystemWfpNativeApi::State {
 
     void releaseBlocksAfterCoexistenceFailure() noexcept
     {
+        observationReuse.clear();
         if (coexistenceProjection == CoexistenceProjection::Open) return;
         if (lastDesired && (lastDesired->inverseMode || hasRoutingRules(lastDesired->tunnels))) return;
         // Application selectors have no R2 whole-PC escape. Retain the last
@@ -3782,6 +3809,7 @@ struct WindowsSystemWfpNativeApi::State {
         // Every refusal below is otherwise silent; the caller reports this
         // numeric reason together with the first failing native step.
         reconcileRefusal = 0U;
+        observationReuse.clear();
         const auto refuse = [this](const std::uint32_t reason) noexcept {
             reconcileRefusal = reason;
             return false;
@@ -6349,7 +6377,14 @@ WindowsWfpProtectionObservation WindowsSystemWfpNativeApi::observeProtectionPoli
     const State::LeaseOwner owner(*state_, 3U);
     waitSpan.finish();
     diagnostics::DiagnosticSpan holdSpan(diagnostics::SpanPhase::WfpLockHold);
+    State::ObservationProof proof(*state_);
     if (state_->retainedLifetimeTransition) return WindowsWfpProtectionObservation::Unknown;
+    if (proof.mayReuse()) {
+        if (const auto recent = state_->observationReuse.policy(proof.epoch, proof.started)) {
+            proof.proved = true;
+            return *recent;
+        }
+    }
     try {
         // Direct-LAN withdrawal is best effort here and does not determine
         // this method's guard result. Its errors cannot mask mandatory proof.
@@ -6363,8 +6398,13 @@ WindowsWfpProtectionObservation WindowsSystemWfpNativeApi::observeProtectionPoli
         }
     } catch (...) { return WindowsWfpProtectionObservation::Unknown; }
     WindowsWfpReconciliationTransaction transaction(nullptr, false, true);
-    return transaction.open() ? observeWindowsWfpProtectionTransaction(transaction)
-                              : WindowsWfpProtectionObservation::Unknown;
+    const auto observed = transaction.open() ? observeWindowsWfpProtectionTransaction(transaction)
+                                             : WindowsWfpProtectionObservation::Unknown;
+    if (observed == WindowsWfpProtectionObservation::Protected || observed == WindowsWfpProtectionObservation::OwnedOpen) {
+        proof.proved = true;
+        if (proof.reusable) state_->observationReuse.rememberPolicy(observed, proof.epoch, proof.started);
+    }
+    return observed;
 }
 
 bool WindowsSystemWfpNativeApi::reconcileTunnelDnsProtection(
@@ -6638,7 +6678,12 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
         const State::LeaseOwner owner(*state_, 4U);
         waitSpan.finish();
         diagnostics::DiagnosticSpan holdSpan(diagnostics::SpanPhase::WfpLockHold);
+        State::ObservationProof proof(*state_);
         if (state_->retainedLifetimeTransition) { (void)awgNativeFailure(2300U); return Observation::Unavailable; }
+        if (proof.mayReuse() && state_->observationReuse.matches(requested, proof.epoch, proof.started)) {
+            proof.proved = true;
+            return Observation::Matches;
+        }
         if (!state_->refreshAndProjectCoexistence()) {
             if (windowsWfpCoexistenceFailureRequiresOpen(state_->coexistenceError))
                 state_->releaseBlocksAfterCoexistenceFailure();
@@ -6733,6 +6778,8 @@ WindowsWfpPolicyObservation WindowsSystemWfpNativeApi::observeExactlyState(
             (void)awgNativeFailure(2019U);
             return Observation::Mismatch;
         }
+        proof.proved = true;
+        if (proof.reusable) state_->observationReuse.rememberMatch(requested, proof.epoch, proof.started);
         return Observation::Matches;
     } catch (...) {
         (void)awgNativeFailure(2307U);

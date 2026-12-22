@@ -1069,12 +1069,14 @@ bool start(const Options& options) noexcept { return logger().start(options); }
 void stop() noexcept { logger().stop(); }
 namespace {
 
-void publishPhaseBatch() noexcept
+void publishPhaseBatch(const bool timings = true) noexcept
 {
     if (!loggerDestroyed.load()) {
         for (std::size_t i = 0U; i < phaseBatch.count; ++i) {
             const auto& phase = phaseBatch.entries[i];
             const auto& entry = phase.entry;
+            if (!timings && std::ranges::any_of(std::span(entry.fields).first(entry.count),
+                    [](const Value& value) { return value.field == Field::SpanPhase; })) continue;
             logger().record(entry.event, std::span(entry.fields).first(entry.count),
                 phase.generation, entry.utc, entry.monotonic);
         }
@@ -1103,6 +1105,7 @@ DiagnosticPhaseBatch::~DiagnosticPhaseBatch()
     if (!ownsCapture_) return;
     phaseBatch.active = false;
     if (keep_ || required()) publishPhaseBatch();
+    else if (keepEvents_) publishPhaseBatch(false);
     else phaseBatch.count = 0U;
 }
 

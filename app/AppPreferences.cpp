@@ -245,7 +245,8 @@ bool AppPreferences::reset()
     settings_.remove(QString::fromLatin1(LinuxKillSwitchKey));
     settings_.remove(QString::fromLatin1(StartInTrayKey));
     (void)client_runtime::writeSharedLanguage(settings_, QString{}, true, false);
-    settings_.remove(QString::fromLatin1(DiagnosticsEnabledKey));
+    // The VPN service remembers an Off, so taking it back is a choice too.
+    if (!diagnosticsEnabled()) settings_.setValue(QString::fromLatin1(DiagnosticsEnabledKey), true);
     settings_.remove(QString::fromLatin1(TunnelProtocolKey));
     settings_.sync();
     if (nativeIntegrationEnabled_) {

@@ -2,12 +2,17 @@
 
 #include <QString>
 
+#include <optional>
+
 namespace devour::app {
 
 [[nodiscard]] QString diagnosticsDirectoryPath();
 
 // The user's switch for the local diagnostic log (on unless turned off).
 inline constexpr auto DiagnosticsEnabledKey = "app/diagnosticsEnabled";
+
+// The switch as the user set it; empty while it was never touched.
+[[nodiscard]] std::optional<bool> diagnosticsChoiceByUser();
 [[nodiscard]] bool diagnosticsEnabledByUser();
 // Starts or stops this process's diagnostic log right away.
 void setClientDiagnosticsRunning(bool running);

@@ -3760,6 +3760,14 @@
             <source>Exit points (%1)</source>
             <translation>निकास बिंदु (%1)</translation>
         </message>
+        <message>
+            <source>Measuring the exit points…</source>
+            <translation>निकास बिंदुओं को मापा जा रहा है…</translation>
+        </message>
+        <message>
+            <source>Cannot be the required exit point</source>
+            <translation>अनिवार्य नहीं हो सकता</translation>
+        </message>
     </context>
     <context>
         <name>OfflineProfileDialog</name>
@@ -4407,6 +4415,38 @@
         <message>
             <source>The service was still switching the exit point when the wait ended. Check the exit again in a minute.</source>
             <translation>प्रतीक्षा खत्म होने तक सेवा अभी भी निकास बिंदु बदल रही थी। एक मिनट बाद निकास फिर से जाँचें।</translation>
+        </message>
+        <message>
+            <source>Your provider moved this device to another exit point. The VPN waits for the required one.</source>
+            <translation>आपके प्रदाता ने इस डिवाइस को दूसरे निकास बिंदु पर भेज दिया है। VPN अनिवार्य बिंदु का इंतज़ार कर रहा है।</translation>
+        </message>
+        <message>
+            <source>The required exit point is unavailable now. The VPN waits for it.</source>
+            <translation>अनिवार्य निकास बिंदु अभी उपलब्ध नहीं है। VPN उसका इंतज़ार कर रहा है।</translation>
+        </message>
+        <message>
+            <source>The required exit point has no suitable protocol now. The VPN waits for it.</source>
+            <translation>अनिवार्य निकास बिंदु के लिए अभी कोई उपयुक्त प्रोटोकॉल नहीं है। VPN उसका इंतज़ार कर रहा है।</translation>
+        </message>
+        <message>
+            <source>Getting the addresses of the required exit point. The VPN connects by itself.</source>
+            <translation>अनिवार्य निकास बिंदु के पते मिल रहे हैं। VPN अपने आप कनेक्ट हो जाएगा।</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be checked yet. The VPN waits for the exit list.</source>
+            <translation>अनिवार्य निकास बिंदु की अभी जाँच नहीं हो सकती। VPN निकास बिंदुओं की सूची का इंतज़ार कर रहा है।</translation>
+        </message>
+        <message>
+            <source>Your preferred exit point is %1. Traffic leaves through %2 now.</source>
+            <translation>आपका पसंदीदा निकास बिंदु %1 है। अभी ट्रैफ़िक %2 से निकल रहा है।</translation>
+        </message>
+        <message>
+            <source>Waiting for the required exit</source>
+            <translation>अनिवार्य निकास का इंतज़ार</translation>
+        </message>
+        <message>
+            <source>The required exit point cannot be changed until your provider&apos;s service is reachable.</source>
+            <translation>जब तक आपके प्रदाता की सेवा उपलब्ध नहीं होती, अनिवार्य निकास बिंदु नहीं बदला जा सकता।</translation>
         </message>
     </context>
     <context>
@@ -8889,6 +8929,37 @@
         <message>
             <source>Clear search</source>
             <translation>खोज साफ़ करें</translation>
+        </message>
+    </context>
+    <context>
+        <name>ExitModeChoice</name>
+        <message>
+            <source>Automatic</source>
+            <translation>स्वचालित</translation>
+        </message>
+        <message>
+            <source>Picks the fastest exit point once, when you choose this. Your provider may replace it if it fails.</source>
+            <translation>यह विकल्प चुनते समय एक बार सबसे तेज़ निकास बिंदु चुनता है। उसके विफल होने पर आपका प्रदाता उसे बदल सकता है।</translation>
+        </message>
+        <message>
+            <source>Preferred</source>
+            <translation>पसंदीदा</translation>
+        </message>
+        <message>
+            <source>The exit point you pick. If it fails, the VPN continues through another one.</source>
+            <translation>आपका चुना हुआ निकास बिंदु। उसके विफल होने पर VPN दूसरे बिंदु से चलता रहता है।</translation>
+        </message>
+        <message>
+            <source>Required</source>
+            <translation>अनिवार्य</translation>
+        </message>
+        <message>
+            <source>Only the exit point you pick. If it is unavailable, the VPN waits for it. Protection settings decide whether the internet is blocked meanwhile.</source>
+            <translation>केवल आपका चुना हुआ निकास बिंदु। वह उपलब्ध न हो तो VPN उसका इंतज़ार करता है। इस दौरान इंटरनेट रोका जाए या नहीं, यह सुरक्षा सेटिंग तय करती है।</translation>
+        </message>
+        <message>
+            <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
+            <translation>मौजूदा प्रवेश बिंदुओं और प्रोटोकॉल के साथ यह निकास बिंदु अनिवार्य नहीं हो सकता। उन्हें स्वचालित करें या दूसरा निकास बिंदु चुनें।</translation>
         </message>
     </context>
 </TS>

@@ -13,6 +13,7 @@
 #include "agent/ProtocolConfiguration.h"
 #include "agent/windows/WindowsAgentBootstrap.h"
 #include "agent/windows/WindowsProcessIdentity.h"
+#include "agent/windows/WindowsPeriodicObservation.h"
 #include "agent/windows/WindowsPipeIoRetention.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "diagnostics/DiagnosticSpan.h"
@@ -371,6 +372,22 @@ struct RequestDiagnostics {
     case LocalAgentCommand::OpenVpnLanStatus: return 14U;
     case LocalAgentCommand::LiveApplicationPolicyCapabilities: return 15U;
     default: return std::nullopt;
+    }
+}
+
+// Read-only questions the GUI repeats every second. They may share one recent
+// native proof; see WindowsPeriodicObservationScope.
+[[nodiscard]] constexpr bool isWindowsStatusPollCommand(const LocalAgentCommand command) noexcept
+{
+    switch (command) {
+    case LocalAgentCommand::SessionStatus:
+    case LocalAgentCommand::SessionHealth:
+    case LocalAgentCommand::StandbyHealth:
+    case LocalAgentCommand::ProtectionStatus:
+    case LocalAgentCommand::CounterHealth:
+    case LocalAgentCommand::EgressHealth:
+    case LocalAgentCommand::StandbyHealthProof: return true;
+    default: return false;
     }
 }
 
@@ -1694,6 +1711,19 @@ std::optional<TrafficJournalSnapshot> WindowsNamedPipeAgentClient::trafficJourna
         if (!response || response->error != LocalAgentError::None || !response->trafficJournal) return std::nullopt;
         return response->trafficJournal;
     } catch (...) { return std::nullopt; }
+}
+
+LocalAgentError WindowsNamedPipeAgentClient::setDiagnosticsLogging(const bool enabled)
+{
+    try {
+        const auto context = requestContext({}, LocalAgentCommand::SetDiagnosticsLogging);
+        LocalAgentError cause = LocalAgentError::Unavailable;
+        const auto response = call(encodeSetDiagnosticsLoggingRequest(context, enabled), context,
+            std::nullopt, false, false, &cause);
+        if (!response) return cause;
+        if (response->error != LocalAgentError::None) return response->error;
+        return response->diagnosticsLogging == enabled ? LocalAgentError::None : LocalAgentError::InvalidRequest;
+    } catch (...) { return LocalAgentError::Unavailable; }
 }
 
 AgentEncryptionIdentityResult
@@ -3158,6 +3188,7 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
     LocalAgentWireRequest request, const AuthenticatedDiagnosticActor& actor,
     const protection::Generation& capturedGeneration, const WindowsAgentCallerCapture* callerTrust)
 {
+    const WindowsPeriodicObservationScope observation(isWindowsStatusPollCommand(request.command));
     // This check precedes every existing native/protection/update dispatch.
     // No caller role, process fact or trust receipt is taken from the wire.
     if (configuration_.runtimeTrust && (!callerTrust || !callerTrust->current() ||
@@ -3171,8 +3202,9 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
     const std::int64_t now = unixMilliseconds();
     // Native protection admission revalidates under its operation lock. The
     // legacy path and independent cancellation bypass it and refresh here.
-    if (configuration_.userScopes && requestMutatesState(request.command) &&
-        (!configuration_.protectionControl || request.command == LocalAgentCommand::CancelConnect))
+    if (configuration_.userScopes && (request.command == LocalAgentCommand::SetDiagnosticsLogging ||
+        (requestMutatesState(request.command) &&
+            (!configuration_.protectionControl || request.command == LocalAgentCommand::CancelConnect))))
         configuration_.userScopes->revalidateRequest();
     if(configuration_.userScopes && !configuration_.userScopes->current(actor)){
         response.error=LocalAgentError::AuthenticationRequired;return response;
@@ -3281,6 +3313,20 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
         response.trafficJournal = configuration_.trafficJournal->query(*request.trafficJournalQuery,
             {actor.principalKey(), actor.authorizationEpoch()});
         if (!response.trafficJournal) response.error = LocalAgentError::AuthenticationRequired;
+        return response;
+    }
+    if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
+        // The switch touches the agent's own log only: no session or tunnel
+        // ownership is involved, but the caller must be an admitted user.
+        if (!request.diagnosticsLogging || !actor.authenticated() || !actor.alive()) {
+            response.error = LocalAgentError::AuthenticationRequired;
+        } else if (!configuration_.setDiagnosticsLogging) {
+            response.error = LocalAgentError::CapabilityUnavailable;
+        } else if (!configuration_.setDiagnosticsLogging(*request.diagnosticsLogging)) {
+            response.error = LocalAgentError::Unavailable;
+        } else {
+            response.diagnosticsLogging = request.diagnosticsLogging;
+        }
         return response;
     }
     // Cleanup/read commands must reach owner admission without update-store I/O.

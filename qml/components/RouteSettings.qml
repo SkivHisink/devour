@@ -94,6 +94,33 @@ QtObject {
         && !planFixesExit
         && exitOptions.some(option => option.code !== deviceExits.current)
 
+    // Who decides the exit: "automatic", "preferred" or "required". A required
+    // exit stays editable without a list, or it could not be given up.
+    readonly property string exitMode: deviceExits.mode ? String(deviceExits.mode) : "automatic"
+    readonly property bool exitModeAvailable: !ownServersOnly && !planFixesExit
+        && deviceExits.mode !== undefined && (exitChoiceAvailable || exitMode === "required")
+    // Only a service that names the exact exits can hold the device to one.
+    readonly property bool requiredExitAvailable: {
+        if (exitMode === "required") return true
+        for (let index = 0; exitChoiceAvailable && index < deviceExits.options.length; ++index)
+            if (deviceExits.options[index].exact === true) return true
+        return false
+    }
+    // The refusal belongs to the route it was checked against.
+    property string exitModeRefusedRoute: ""
+    readonly property string exitModeRoute: [exitMode, deviceExits.current || "",
+        selectedProtocolCatalogCode, protocolRouteContext].join("\n")
+    readonly property bool exitModeRefused:
+        exitModeRefusedRoute.length > 0 && exitModeRefusedRoute === exitModeRoute
+
+    // Automatic compares the exits once, right after the user asks for it.
+    readonly property bool choosingExit: exitProbe.running
+    property ServerPing exitProbe: ServerPing {
+        onRunningChanged: {
+            if (!running && route.applicationController) route.applicationController.chooseAutomaticExit(results)
+        }
+    }
+
     property bool protocolPinned: false
     property int protocolIndex: 0
     property bool acceptedProtocolPinned: false
@@ -270,7 +297,33 @@ QtObject {
 
     readonly property bool exitRouteConflict: deviceExits.error === "exit_route_conflict"
     readonly property string exitRouteConflictText: qsTr("Choose another entry point or protocol for this exit.")
+    // Why a required exit keeps the VPN waiting.
+    readonly property bool exitBlocked: exitModeAvailable && !!deviceExits.blocked
+    readonly property string exitBlockedText: {
+        if (!exitBlocked) return ""
+        switch (deviceExits.blocked) {
+        case "exit_replaced":
+            return qsTr("Your provider moved this device to another exit point. The VPN waits for the required one.")
+        case "exit_unavailable":
+            return qsTr("The required exit point is unavailable now. The VPN waits for it.")
+        case "protocol_unavailable":
+            return qsTr("The required exit point has no suitable protocol now. The VPN waits for it.")
+        case "profile_pending":
+            return qsTr("Getting the addresses of the required exit point. The VPN connects by itself.")
+        default:
+            return qsTr("The required exit point cannot be checked yet. The VPN waits for the exit list.")
+        }
+    }
+    // The operator may use another exit while the preferred one is down.
+    readonly property string exitReplacementText: {
+        if (!exitChoiceAvailable || planFixesExit || exitMode !== "preferred" || !currentExitOption
+                || !deviceExits.chosenCode || deviceExits.chosenCode === deviceExits.current) return ""
+        const chosen = deviceExits.options.find(option => option.code === deviceExits.chosenCode)
+        return chosen ? qsTr("Your preferred exit point is %1. Traffic leaves through %2 now.")
+            .arg(chosen.label).arg(currentExitOption.label) : ""
+    }
     readonly property string exitSummary: {
+        if (exitBlocked) return qsTr("Waiting for the required exit")
         if (exitRouteConflict) return qsTr("Exit not applied")
         if (ownServersOnly) return qsTr("Entry and exit: %1").arg(applicationController.selectedPoolServerLabel)
         if (currentExitOption) {
@@ -299,6 +352,9 @@ QtObject {
     readonly property string exitSwitchFailureText: {
         const error = deviceExits.error ? String(deviceExits.error) : ""
         if (exitRouteConflict) return exitRouteConflictText
+        if (error === "required_exit_needs_service") {
+            return qsTr("The required exit point cannot be changed until your provider's service is reachable.")
+        }
         if (error === "request_in_progress") {
             return qsTr("The service was still switching the exit point when "
                         + "the wait ended. Check the exit again in a minute.")
@@ -450,6 +506,17 @@ QtObject {
             return
         }
         applicationController.selectExit(code)
+    }
+
+    function setExitMode(mode) {
+        if (!applicationController || !exitModeAvailable) return
+        const accepted = applicationController.setExitMode(mode)
+        exitModeRefusedRoute = accepted ? "" : exitModeRoute
+        if (!accepted || mode !== "automatic") return
+        // Without hosts the delays the service reports are enough.
+        const hosts = applicationController.automaticExitHosts()
+        if (hosts.length === 0) applicationController.chooseAutomaticExit({})
+        else if (exitProbe.available) exitProbe.measure(hosts)
     }
 
     function containsCatalogProtocol(code) {

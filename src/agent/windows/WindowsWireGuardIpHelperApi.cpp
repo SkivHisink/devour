@@ -2870,6 +2870,30 @@ bool WindowsWireGuardIpHelperApi::userspacePayloadRoutesPreferred(
     return true;
 }
 
+bool WindowsWireGuardIpHelperApi::routePresenceReportDue(RoutePresenceReport report, const bool present) noexcept
+{
+    try {
+        report.reportedAt = std::chrono::steady_clock::now();
+        const std::lock_guard lock(routePresenceMutex_);
+        // A lost route is always reported and makes its return news again.
+        // Health, DNS and protection polls carry different generations: each
+        // keeps its own entry, or their alternation would log every poll.
+        bool due = true;
+        std::erase_if(routePresenceReports_, [&](const auto& entry) {
+            if (report.reportedAt - entry.reportedAt >= std::chrono::seconds(60)) return true;
+            if (entry.interfaceLuid != report.interfaceLuid || entry.route != report.route) return false;
+            if (!present) return true;
+            due = due && (entry.interfaceIndex != report.interfaceIndex || entry.generation != report.generation ||
+                entry.roleGeneration != report.roleGeneration);
+            return false;
+        });
+        if (!present || !due) return due;
+        if (routePresenceReports_.size() >= 32U) routePresenceReports_.erase(routePresenceReports_.begin());
+        routePresenceReports_.push_back(report);
+    } catch (...) { /* Reporting too often is harmless. */ }
+    return true;
+}
+
 bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceLuid,
     const WindowsWireGuardNetworkPlan& expected, const bool requireRouteSafety)
 {
@@ -3037,6 +3061,9 @@ bool WindowsWireGuardIpHelperApi::observeInternal(const std::uint64_t interfaceL
         const auto routePresence = [&](const bool present, const std::uint64_t reason) {
             if (route.prefixLength > 1U || expected.endpointOnly || (probeStandby && present)) return;
             const auto context = windowsRouteDiagnosticContext;
+            if (!routePresenceReportDue({.interfaceLuid = interfaceLuid, .route = route,
+                    .interfaceIndex = row.InterfaceIndex, .generation = context.generation,
+                    .roleGeneration = context.roleGeneration}, present)) return;
             diagnostics::record(diagnostics::Event::RoutePresence, {
                 {diagnostics::Field::Operation, 1U},
                 {diagnostics::Field::RouteReason, reason},

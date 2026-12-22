@@ -52,6 +52,8 @@ constexpr std::array<std::uint8_t, 8> LegacyRecordMagic{
     'R', 'B', 'S', 'J', '0', '0', '0', '1',
 };
 constexpr std::size_t MaximumRootPathCharacters = 240U;
+// How far the stored high water may trail elapsed time within one boot.
+constexpr std::uint64_t ValidityAnchorIntervalSeconds = 30U;
 constexpr std::uintmax_t MaximumRecordBytes =
     MaximumAgentRequestBytes + 4096U;
 constexpr std::uintmax_t MaximumSourceJournalBytes =
@@ -1580,7 +1582,11 @@ StageProfileJournalError WindowsStageProfileJournal::checkpointValidity(
                 checkpoint.wallUnixSeconds < previous.wallUnixSeconds ||
                 (checkpoint.bootId == previous.bootId && checkpoint.elapsedMilliseconds < previous.elapsedMilliseconds))
                 return StageProfileJournalError::InvalidRecord;
-            if (current->bootId == previous.bootId && current->wallUnixSeconds == previous.wallUnixSeconds)
+            // Within one boot elapsed time restores the high water by itself, so
+            // the stored anchor may trail by less than one interval. A new boot
+            // or a forward clock correction of any size is stored at once.
+            if (isElapsedProfileValidityAdvance(previous, *current) &&
+                current->wallUnixSeconds - previous.wallUnixSeconds < ValidityAnchorIntervalSeconds)
                 return StageProfileJournalError::None;
             record.validityAnchor = current;
             return saveToPath(journalPath(), record);

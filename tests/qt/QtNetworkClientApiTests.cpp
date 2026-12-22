@@ -491,7 +491,7 @@ private:
 {
     return QtNetworkClientApi({
         .baseUrl = server.baseUrl(),
-        .appVersion = "0.7.0",
+        .appVersion = "0.7.1",
         .profileBootId = std::string(64U, 'a'),
         .profileBootElapsedMilliseconds = 100000U,
         .requestDeadline = deadline,
@@ -766,7 +766,7 @@ void allOperationsUseTheWireContract()
                 request.headers.at("dpop") == dpop &&
                 request.headers.at("if-none-match") ==
                     "\"profile-old\"" &&
-                request.headers.at("x-devour-client-version") == "0.7.0",
+                request.headers.at("x-devour-client-version") == "0.7.1",
             "profile request headers drifted");
 #ifdef _WIN32
         expect(request.headers.contains("x-rb-lan-capabilities") &&
@@ -3120,6 +3120,44 @@ void optionalExitPingHostUsesCurrentVersion()
         "large provider exit catalog with descriptions and ping targets was rejected");
 }
 
+void exactExitProtocolsRequireSchemaFour()
+{
+    LoopbackHttpServer server;
+    QtNetworkClientApi client({
+        .baseUrl = server.baseUrl(), .appVersion = "0.7.1", .allowInsecureLoopbackForTests = true,
+    });
+    const auto token = bytes(AccessToken);
+    const ClientRequestContext read{.requestId = std::string(RequestId)};
+    const auto fetch = [&](const Json& body) {
+        server.enqueue(jsonResponse(200, "OK", body.dump()));
+        return client.fetchExits(read, DeviceId, token, proof());
+    };
+    auto exits = Json::parse(R"({"schema":4,"current":"ams","choose_entry":true,"choose_exit":true,
+        "options":[{"code":"ams","region":"nl","label":"Amsterdam","entries":["enx1"],"locked":false,
+                    "exact_protocols":["hysteria2"]},
+                   {"code":"fra","region":"de","label":"Frankfurt","entries":["enx1"],"locked":true,
+                    "exact_protocols":[]}]})");
+    const auto accepted = fetch(exits);
+    expect(accepted.succeeded() && accepted.value->options[0].exactProtocols == std::vector<std::string>{"hysteria2"} &&
+        accepted.value->options[1].exactProtocols.empty() && accepted.value->options[1].locked,
+        "schema 4 exits were rejected or lost their exact protocols");
+    for (const auto& invalid : std::vector<Json>{nullptr, "hysteria2", Json::array({"hysteria2", "hysteria2"}),
+             Json::array({"Hysteria2"}), Json::array({1}), Json::array({"a1","a2","a3","a4","a5","a6","a7","a8","a9"})}) {
+        auto malformed = exits;
+        malformed["options"][0]["exact_protocols"] = invalid;
+        expect(fetch(malformed).error == ClientApiError::InvalidResponse, "malformed exact protocols were accepted");
+    }
+    auto missing = exits;
+    missing["options"][0].erase("exact_protocols");
+    expect(fetch(missing).error == ClientApiError::InvalidResponse, "schema 4 without exact protocols was accepted");
+    auto older = exits;
+    older["schema"] = 3;
+    expect(fetch(older).error == ClientApiError::InvalidResponse, "schema 3 accepted a schema 4 field");
+    auto newer = exits;
+    newer["schema"] = 5;
+    expect(fetch(newer).error == ClientApiError::InvalidResponse, "an unknown exits schema was accepted");
+}
+
 void exitLabelsCountUnicodeCodePoints()
 {
     LoopbackHttpServer server;
@@ -4745,6 +4783,7 @@ int main(int argc, char* argv[])
             {"legacy subscription traffic and exact parser compatibility", legacySubscriptionTrafficAndExactParserRemainCompatible},
             {"server descriptions version and locations ETag", serverDescriptionsUseCurrentVersionAndCanonicalLocationsEtag},
             {"optional exit ping target and version header", optionalExitPingHostUsesCurrentVersion},
+            {"exact exit protocols require schema 4", exactExitProtocolsRequireSchemaFour},
             {"exit labels count Unicode code points", exitLabelsCountUnicodeCodePoints},
             {"exit ping must come from an eligible entry", exitPingMustComeFromAnEligibleEntry},
             {"signed metadata resource wire and validators", signedMetadataUsesBoundedAuthenticatedResources},

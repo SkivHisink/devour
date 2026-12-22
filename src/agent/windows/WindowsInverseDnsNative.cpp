@@ -473,7 +473,9 @@ struct WindowsInverseDnsService::State {
     std::vector<std::uint8_t> answer(std::span<const std::uint8_t> query, bool tcpClient, std::uint16_t peerPort)
     {
         const std::scoped_lock lock(mutex);
-        auto response = controller.answer(query, Clock::now(), tcpClient);
+        const bool ownProbe = routingRules && query.size() >= 2U &&
+            routingProbe.load() == routingProbeKey(peerPort, query, tcpClient);
+        auto response = controller.answer(query, Clock::now(), tcpClient, ownProbe);
         const auto& diagnostic = controller.lastDiagnostic();
         if (routingRules && diagnostic.reason == WindowsInverseDnsReason::PolicyDenied) {
             // Associate the in-process diagnostic with the loopback client

@@ -1,6 +1,7 @@
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 #include "agent/windows/WindowsInverseDns.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
+#include "agent/windows/WindowsPeriodicObservation.h"
 #include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 #include "agent/windows/WindowsWireGuardNetworkJournal.h"
 #include "agent/windows/WindowsWireGuardRoutingRules.h"
@@ -614,10 +615,26 @@ WindowsWireGuardNetworkPolicy::activeProfileDnsTunnel(const bool blockingEnabled
                                                        : leg.inverseInterfaceGuid;
         if (guid && !contains(binding.adapterGuids, *guid)) binding.adapterGuids.push_back(*guid);
     }
-    const auto underlay = api_->selectPhysicalEndpointUnderlay(plan.endpoint, binding.adapterGuids);
-    if (underlay && underlay->interfaceLuid != binding.interfaceLuid)
-        binding.lanUnderlayLuid = underlay->interfaceLuid;
+    const auto underlay = profileDnsUnderlayLocked(plan.endpoint, binding.adapterGuids);
+    if (underlay && *underlay != binding.interfaceLuid) binding.lanUnderlayLuid = underlay;
     return binding;
+}
+
+std::optional<std::uint64_t> WindowsWireGuardNetworkPolicy::profileDnsUnderlayLocked(
+    const WireGuardEndpoint& endpoint, const std::vector<WindowsRouteInterfaceGuid>& adapterGuids) const
+{
+    // Reading the whole routing table on each half-second poll is needless:
+    // LAN resolver discovery itself repeats only every two seconds.
+    const auto now = std::chrono::steady_clock::now();
+    if (WindowsPeriodicObservationScope::active() && profileDnsUnderlay_ &&
+        now - profileDnsUnderlay_->selectedAt < std::chrono::seconds(2) &&
+        profileDnsUnderlay_->endpoint == endpoint && profileDnsUnderlay_->adapterGuids == adapterGuids)
+        return profileDnsUnderlay_->interfaceLuid;
+    profileDnsUnderlay_.reset();
+    const auto selected = api_->selectPhysicalEndpointUnderlay(endpoint, adapterGuids);
+    if (!selected) return std::nullopt;
+    profileDnsUnderlay_ = ProfileDnsUnderlay{endpoint, adapterGuids, selected->interfaceLuid, now};
+    return selected->interfaceLuid;
 }
 
 std::optional<WindowsWireGuardNetworkPolicy::WindowsInverseTunnelBinding>

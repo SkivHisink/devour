@@ -37,7 +37,7 @@ using DiagnosticEvent = diagnostics::Event;
 using DiagnosticField = diagnostics::Field;
 constexpr unsigned ProofDeferredMetadata = 1U, ProofDeferredSubscription = 2U,
     ProofDeferredCatalog = 4U, ProofDeferredPolicy = 8U, ProofDeferredForeground = 16U,
-    ProofDeferredExits = 32U;
+    ProofDeferredExits = 32U, ProofDeferredExitProfile = 64U;
 
 [[nodiscard]] bool deferredProvisioningFailure(const QString& code) noexcept
 {
@@ -566,7 +566,8 @@ public:
 
     [[nodiscard]] ClientLifecycleSnapshot refreshProfile(const client::ClientApiRequestControl& control,
         const client::CatalogRefreshStateStoreError guardError,
-        const std::optional<agent::LocalAgentVpnProfileBinding>& rejectedProfile = std::nullopt) noexcept
+        const std::optional<agent::LocalAgentVpnProfileBinding>& rejectedProfile = std::nullopt,
+        const std::optional<agent::LocalAgentVpnProfileBinding>& supersededProfile = std::nullopt) noexcept
     {
         diagnostics::record(DiagnosticEvent::ProfileRefreshStarted);
         ClientLifecycleSnapshot snapshot;
@@ -581,7 +582,8 @@ public:
                         .activationError = client::ProfileActivationError::AgentRejected,
                         .agentError = agent::LocalAgentError::ClockUntrusted};
                 }
-                snapshot = runtime_->refreshProfile();
+                snapshot = supersededProfile ? runtime_->refreshProfileAfterExitChange(*supersededProfile)
+                    : runtime_->refreshProfile();
                 recordLifecycleResult(DiagnosticEvent::ProfileRefreshResult, snapshot,
                     client::SignedProfileImportError::None, guardError);
                 return snapshot;
@@ -1092,6 +1094,14 @@ ClientLifecycleController::ClientLifecycleController(
     profileRetryTimer_.setObjectName(QStringLiteral("profileRetryTimer"));
     profileRetryTimer_.setTimerType(Qt::PreciseTimer);
     connect(&profileRetryTimer_, &QTimer::timeout, this, &ClientLifecycleController::requestProfileRetry);
+    requiredExitTimer_.setSingleShot(true);
+    requiredExitTimer_.setParent(this);
+    requiredExitTimer_.setObjectName(QStringLiteral("requiredExitTimer"));
+    requiredExitTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&requiredExitTimer_, &QTimer::timeout, this, [this] {
+        scheduleRequiredExitCheck();
+        requestExitsRefresh();
+    });
     cachedProfileRetryTimer_.setSingleShot(true);
     cachedProfileRetryTimer_.setParent(this);
     cachedProfileRetryTimer_.setTimerType(Qt::PreciseTimer);
@@ -2081,6 +2091,26 @@ void ClientLifecycleController::cancelExitSwitch()
     emit exitSwitchProgressChanged();
 }
 
+namespace {
+
+[[nodiscard]] QString activeAccountName(const std::shared_ptr<ClientAccounts>& accounts)
+{
+    const std::string id = accounts != nullptr ? accounts->activeId() : std::string{};
+    return id.empty() ? QStringLiteral("default") : QString::fromStdString(id);
+}
+
+[[nodiscard]] QString exitsCacheKey(const std::shared_ptr<ClientAccounts>& accounts)
+{
+    return QStringLiteral("clientExits/") + activeAccountName(accounts);
+}
+
+[[nodiscard]] QString exitPreferenceKey(const std::shared_ptr<ClientAccounts>& accounts)
+{
+    return QStringLiteral("clientExitMode/") + activeAccountName(accounts);
+}
+
+} // namespace
+
 void ClientLifecycleController::applyExits(client::DeviceExits exits)
 {
     if (state_ != QStringLiteral("enrolled_online") &&
@@ -2088,7 +2118,24 @@ void ClientLifecycleController::applyExits(client::DeviceExits exits)
         return;
     }
     if (exits.available && !exits.options.empty()) {
+        if (exits.fromEntry && exits_) {
+            // An entry's own list does not name the exact protocols. They
+            // belong to the exit, not to the service that answered.
+            for (auto& option : exits.options) {
+                const auto known = std::ranges::find(exits_->options, option.code, &client::ExitOption::code);
+                if (known != exits_->options.end()) option.exactProtocols = known->exactProtocols;
+            }
+        }
+        // The signed profile names the country of its exit, nothing finer: it
+        // cannot tell two exits of one country apart, so neither is exact.
+        for (auto& option : exits.options)
+            if (std::ranges::count(exits.options, option.region, &client::ExitOption::region) > 1)
+                option.exactProtocols.clear();
+        // Read before the list is stored: a remembered list without a mode is
+        // an earlier version's choice, no list at all is a new device.
+        const auto preference = exitPreference();
         exits_ = std::move(exits);
+        storeExitPreference(preference);
     } else {
         exits_.reset();
     }
@@ -2096,6 +2143,147 @@ void ClientLifecycleController::applyExits(client::DeviceExits exits)
     storeCachedExits(exits_);
     describeActiveAccount();
     emit changed();
+}
+
+ExitPreference ClientLifecycleController::exitPreference() const
+{
+    // Not cached: the command line shares this setting with the window.
+    const auto stored = QJsonDocument::fromJson(
+        QSettings().value(exitPreferenceKey(accounts_)).toByteArray()).object();
+    const auto mode = stored.value(QStringLiteral("mode")).toString();
+    const auto code = stored.value(QStringLiteral("code")).toString().left(16).toStdString();
+    ExitPreference preference;
+    if (mode == QStringLiteral("required") && !code.empty()) preference = {ExitMode::Required, code};
+    else if (mode == QStringLiteral("preferred")) preference = {ExitMode::Preferred, code};
+    // Versions before the modes kept the exit the user had picked.
+    else if (mode.isEmpty()) {
+        const auto cached = loadCachedExits();
+        if (!cached) return preference;
+        preference = {ExitMode::Preferred, cached->current};
+    }
+    return preference;
+}
+
+void ClientLifecycleController::storeExitPreference(const std::optional<ExitPreference>& preference) const
+{
+    const auto mutation = [&] {
+        QSettings settings;
+        const auto key = exitPreferenceKey(accounts_);
+        if (!preference) {
+            settings.remove(key);
+            return;
+        }
+        const auto value = QJsonDocument(QJsonObject{
+            {QStringLiteral("mode"), preference->mode == ExitMode::Required ? QStringLiteral("required")
+                : preference->mode == ExitMode::Preferred ? QStringLiteral("preferred") : QStringLiteral("automatic")},
+            {QStringLiteral("code"), QString::fromStdString(preference->code)},
+        }).toJson(QJsonDocument::Compact);
+        if (settings.value(key).toByteArray() != value) settings.setValue(key, value);
+    };
+    if (storageMutationAdmission_) (void)storageMutationAdmission_(mutation);
+    else mutation();
+}
+
+bool ClientLifecycleController::setExitMode(const ExitMode mode)
+{
+    if (localSourceActive_ || exitBusy_) return false;
+    ExitPreference preference{.mode = mode};
+    if (mode != ExitMode::Automatic) {
+        if (!exits_ || !exits_->chooseExit) return false;
+        const auto option = std::ranges::find(exits_->options, exits_->current, &client::ExitOption::code);
+        if (option == exits_->options.end() ||
+            (mode == ExitMode::Required && option->exactProtocols.empty())) return false;
+        preference.code = option->code;
+    }
+    storeExitPreference(preference);
+    if (exitPreference().mode != mode) return false;
+    exitError_.clear();
+    returnToRequiredExit(true);
+    emit changed();
+    return true;
+}
+
+std::optional<ExitRequirement> ClientLifecycleController::exitRequirement() const
+{
+    if (localSourceActive_ || (exits_ && !exits_->chooseExit)) return std::nullopt;
+    const auto preference = exitPreference();
+    if (preference.mode != ExitMode::Required) return std::nullopt;
+    ExitRequirement result{.code = preference.code};
+    if (!exits_) {
+        result.reason = QStringLiteral("list_unavailable");
+        return result;
+    }
+    const auto option = std::ranges::find(exits_->options, preference.code, &client::ExitOption::code);
+    if (option == exits_->options.end() || option->locked) {
+        result.reason = QStringLiteral("exit_unavailable");
+    } else if (exits_->current != preference.code) {
+        result.reason = QStringLiteral("exit_replaced");
+    } else if (option->exactProtocols.empty()) {
+        result.reason = QStringLiteral("protocol_unavailable");
+    } else if (exitProfilePending() || connectionExitRegion_ != option->region) {
+        // The signed profile, not the list, proves where the addresses lead.
+        result.reason = QStringLiteral("profile_pending");
+    } else {
+        result.entries = option->entries;
+        result.protocols = option->exactProtocols;
+    }
+    return result;
+}
+
+bool ClientLifecycleController::exitProfilePending() const noexcept
+{
+    return exitProfileFloor_ && (!connectionProfile_ ||
+        connectionProfile_->manifestVersion <= exitProfileFloor_->manifestVersion);
+}
+
+void ClientLifecycleController::requestExitProfile()
+{
+    if (!connectionProfile_) return;
+    exitProfileFloor_ = *connectionProfile_;
+    exitProfileAskedAgain_ = false;
+    if (connectionProofPending_) { connectionProofDeferredRefreshes_ |= ProofDeferredExitProfile; return; }
+    requestProfileRetry();
+}
+
+void ClientLifecycleController::returnToRequiredExit(const bool userRequested)
+{
+    // The operator moves a device off a failed or exhausted exit by itself.
+    // Nothing connects through the replacement, so ask for the exit back.
+    scheduleRequiredExitCheck();
+    const auto requirement = exitRequirement();
+    if (!requirement || !exits_ || exits_->fromEntry || observational_ || exitBusy_) return;
+    if (requirement->reason.isEmpty()) {
+        // The exit is still this device's; its paths may have been reissued.
+        if (requiredExitUnreached_ && !userRequested) requestProfileRetry();
+        return;
+    }
+    const bool replaced = requirement->reason == QStringLiteral("exit_replaced");
+    if (!replaced && (requirement->reason != QStringLiteral("profile_pending") || exitProfilePending())) return;
+    const auto now = refreshSteadyNow();
+    if (!userRequested && requiredExitRetryAt_ && now < *requiredExitRetryAt_) return;
+    requiredExitRetryAt_ = now + std::chrono::minutes(5);
+    if (replaced) selectExit(QString::fromStdString(requirement->code));
+    else requestExitProfile();
+}
+
+void ClientLifecycleController::setRequiredExitUnreached(const bool unreached)
+{
+    if (requiredExitUnreached_ == unreached) return;
+    requiredExitUnreached_ = unreached;
+    scheduleRequiredExitCheck();
+    const auto now = refreshSteadyNow();
+    if (!unreached || (requiredExitCheckedAt_ && now - *requiredExitCheckedAt_ < std::chrono::minutes(1))) return;
+    requiredExitCheckedAt_ = now;
+    requestExitsRefresh();
+}
+
+void ClientLifecycleController::scheduleRequiredExitCheck()
+{
+    const auto requirement = exitRequirement();
+    if (!requirement || (requirement->reason.isEmpty() && !requiredExitUnreached_) || observational_ || dormant())
+        requiredExitTimer_.stop();
+    // The regular refresh is too rare for a device that waits offline.
+    else if (!requiredExitTimer_.isActive()) requiredExitTimer_.start(std::chrono::minutes(5));
 }
 
 void ClientLifecycleController::requestExitsRefresh()
@@ -2125,7 +2313,9 @@ void ClientLifecycleController::requestExitsRefresh()
                     if (result.has_value() && !guard->exitBusy_ &&
                         guard->accountGeneration_ == generation) {
                         guard->applyExits(std::move(*result));
+                        if (guard) guard->returnToRequiredExit();
                     } else {
+                        guard->scheduleRequiredExitCheck();
                         emit guard->exitsRefreshChanged();
                     }
                 },
@@ -2133,17 +2323,6 @@ void ClientLifecycleController::requestExitsRefresh()
         });
     emit exitsRefreshChanged();
 }
-
-namespace {
-
-[[nodiscard]] QString exitsCacheKey(const std::shared_ptr<ClientAccounts>& accounts)
-{
-    const std::string id = accounts != nullptr ? accounts->activeId() : std::string{};
-    return QStringLiteral("clientExits/") +
-        (id.empty() ? QStringLiteral("default") : QString::fromStdString(id));
-}
-
-} // namespace
 
 std::optional<client::DeviceExits> ClientLifecycleController::loadCachedExits() const
 {
@@ -2184,6 +2363,9 @@ std::optional<client::DeviceExits> ClientLifecycleController::loadCachedExits() 
         for (const QJsonValue& entry : item.value(QStringLiteral("entries")).toArray()) {
             option.entries.push_back(entry.toString().left(64).toStdString());
         }
+        for (const QJsonValue& protocol : item.value(QStringLiteral("exactProtocols")).toArray()) {
+            option.exactProtocols.push_back(protocol.toString().left(16).toStdString());
+        }
         if (option.code.size() < 2U || option.region.size() != 2U) {
             return std::nullopt;
         }
@@ -2223,6 +2405,11 @@ void ClientLifecycleController::storeCachedExits(
         if (!option.pingHost.empty()) {
             cachedOption.insert(QStringLiteral("pingHost"), QString::fromStdString(option.pingHost));
         }
+        if (!option.exactProtocols.empty()) {
+            QJsonArray protocols;
+            for (const auto& protocol : option.exactProtocols) protocols.append(QString::fromStdString(protocol));
+            cachedOption.insert(QStringLiteral("exactProtocols"), protocols);
+        }
         options.append(cachedOption);
     }
     const QJsonObject root{
@@ -2239,10 +2426,17 @@ void ClientLifecycleController::storeCachedExits(
     else mutation();
 }
 
-void ClientLifecycleController::selectExit(const QString& code)
+void ClientLifecycleController::selectExit(const QString& code, const bool automatic)
 {
     if (localSourceActive_ || policyRestricted() || worker_ == nullptr || exitBusy_ || !exits_.has_value() ||
         code.isEmpty() || code.size() > 16) {
+        return;
+    }
+    if (!automatic && exits_->fromEntry && exitPreference().mode == ExitMode::Required) {
+        // An entry can move the device but cannot issue the profile that
+        // proves the new exit, so a required one would only cut the VPN off.
+        exitError_ = QStringLiteral("required_exit_needs_service");
+        emit changed();
         return;
     }
     if (exitIntentObservation_.sequence!=std::numeric_limits<std::uint64_t>::max())
@@ -2273,14 +2467,15 @@ void ClientLifecycleController::selectExit(const QString& code)
     // The list on screen decides the route: one the entry served goes back
     // to that entry, one the API served goes to the API.
     const bool throughEntry = exits_->fromEntry;
-    worker->enqueue([worker, guard, requested, generation, throughEntry, sequence, control] {
+    const std::string previous = exits_->current;
+    worker->enqueue([worker, guard, requested, previous, automatic, generation, throughEntry, sequence, control] {
             auto result = worker->selectExit(requested, throughEntry, control);
             if (guard.isNull()) {
                 return;
             }
             QMetaObject::invokeMethod(
                 guard,
-                [guard, generation, requested, sequence, stop = control.stopToken,
+                [guard, generation, requested, previous, automatic, throughEntry, sequence, stop = control.stopToken,
                     result = std::move(result)]() mutable {
                     // A key switch already cleared exitBusy_ and the exits
                     // of the key this request was made for.
@@ -2302,7 +2497,15 @@ void ClientLifecycleController::selectExit(const QString& code)
                     guard->exitBusy_ = false;
                     guard->exitSwitchProgressTimer_.stop();
                     guard->exitError_ = observation.reason;
+                    if (observation.succeeded && !automatic) {
+                        const auto mode = guard->exitPreference().mode;
+                        guard->storeExitPreference(ExitPreference{
+                            .mode = mode == ExitMode::Automatic ? ExitMode::Preferred : mode, .code = requested});
+                    }
                     if (hasExits) {
+                        // The profile in use belongs to the previous exit. An
+                        // entry has no newer one; the service issues it later.
+                        if (!throughEntry && result.value->current != previous) guard->requestExitProfile();
                         guard->applyExits(std::move(*result.value));
                     } else {
                         emit guard->changed();
@@ -2567,13 +2770,15 @@ void ClientLifecycleController::requestProfileRetry()
     const auto guardError = lastCatalogGuardError_;
     const auto localNetworkRosterRevision=localNetworkRosterRevision_;
     const auto rejectedProfile = connectionProfileFailure_;
-    worker->enqueue([worker, guard, generation, control, guardError, localNetworkRosterRevision, rejectedProfile] {
-        auto snapshot = worker->refreshProfile(control, guardError, rejectedProfile);
+    const auto supersededProfile = exitProfileFloor_;
+    worker->enqueue([worker, guard, generation, control, guardError, localNetworkRosterRevision, rejectedProfile, supersededProfile] {
+        auto snapshot = worker->refreshProfile(control, guardError, rejectedProfile, supersededProfile);
         if (!guard) return;
-        QMetaObject::invokeMethod(guard, [guard, generation, control, localNetworkRosterRevision, snapshot = std::move(snapshot)]() mutable {
+        QMetaObject::invokeMethod(guard, [guard, generation, control, localNetworkRosterRevision,
+            demanded = supersededProfile.has_value(), snapshot = std::move(snapshot)]() mutable {
             if (!guard || control.stopToken.stop_requested() || guard->accountGeneration_ != generation) return;
             guard->profileRetryBusy_ = false;
-            guard->applyProfileRefreshSnapshot(std::move(snapshot),localNetworkRosterRevision);
+            guard->applyProfileRefreshSnapshot(std::move(snapshot),demanded,localNetworkRosterRevision);
         }, Qt::QueuedConnection);
     });
 }
@@ -3157,6 +3362,11 @@ bool ClientLifecycleController::canSwitchAccount() const noexcept
 void ClientLifecycleController::resetForAccountSwitch()
 {
     connectionProfileFailure_.reset();
+    exitProfileFloor_.reset();
+    requiredExitRetryAt_.reset();
+    requiredExitUnreached_ = false;
+    requiredExitCheckedAt_.reset();
+    requiredExitTimer_.stop();
     cachedProfileRetryTimer_.stop();
     cachedProfileRetryPending_ = false;
     cachedProfileRetryBusy_ = false;
@@ -3893,6 +4103,7 @@ void ClientLifecycleController::requestCatalogRefresh()
                             std::move(result.snapshot),
                             result.guardError,
                             profileRefreshAttempted);
+                        if (guard) guard->returnToRequiredExit();
                     }
                 },
                 Qt::QueuedConnection);
@@ -4090,7 +4301,7 @@ void ClientLifecycleController::scheduleNextCatalogRefresh(
 void ClientLifecycleController::refreshCatalogAfterNetworkEvent()
 {
     retryInitialization();
-    if (profileRefreshFailed_ || (!profileReady_ && enrolledRefreshAuthorized_)) requestProfileRetry();
+    if (profileRefreshFailed_ || exitProfileFloor_ || (!profileReady_ && enrolledRefreshAuthorized_)) requestProfileRetry();
     if (!configured_ || !backgroundRefreshAllowed() || !catalogRefreshEnabled_) {
         return;
     }
@@ -4350,6 +4561,7 @@ void ClientLifecycleController::setConnectionProofPending(const bool pending)
         if ((deferred & ProofDeferredMetadata) != 0U) requestMetadata(!metadataCacheLoaded_);
         if ((deferred & ProofDeferredSubscription) != 0U) requestSignedSubscription(!subscriptionCacheLoaded_);
         if ((deferred & ProofDeferredExits) != 0U) requestExitsRefresh();
+        if ((deferred & ProofDeferredExitProfile) != 0U) requestProfileRetry();
         // A deferred foreground hint cannot postpone a newer explicit refresh
         // that already passed the minimum-interval/backoff admission checks.
         if (metadataRemaining >= 0 && !metadataBusy_ && metadataRefreshTimer_.isActive() &&
@@ -4391,6 +4603,7 @@ void ClientLifecycleController::updateRefreshActivity(const bool wasDormant)
         optionalMetadataResumeTimer_.stop();
         profileRenewalTimer_.stop();
         profileRetryTimer_.stop();
+        requiredExitTimer_.stop();
         enrollmentRetryTimer_.stop();
         initializationRetryTimer_.stop();
         if (!mobileApplicationActive_) diagnosticPollTimer_.stop();
@@ -4399,7 +4612,8 @@ void ClientLifecycleController::updateRefreshActivity(const bool wasDormant)
     } else if (wasDormant) {
         optionalMetadataSuspended_ = false;
         if (automaticInitializationRetry_) retryInitialization();
-        if (profileRefreshFailed_ || (!profileReady_ && enrolledRefreshAuthorized_)) requestProfileRetry();
+        if (profileRefreshFailed_ || exitProfileFloor_ || (!profileReady_ && enrolledRefreshAuthorized_)) requestProfileRetry();
+        scheduleRequiredExitCheck();
         scheduleEnrollmentRetry(true);
         refreshForegroundResources();
     }
@@ -4473,7 +4687,8 @@ void ClientLifecycleController::scheduleProfileRenewal(const bool attempted)
 }
 
 void ClientLifecycleController::applyProfileRefreshSnapshot(
-    ClientLifecycleSnapshot snapshot, const std::optional<std::uint64_t> localNetworkRosterRevision)
+    ClientLifecycleSnapshot snapshot, const bool exitProfileDemanded,
+    const std::optional<std::uint64_t> localNetworkRosterRevision)
 {
     if (localSourceActive_) return;
     if (connectionProfileFailure_ && snapshot.profileReady && snapshot.connectionProfile &&
@@ -4505,6 +4720,15 @@ void ClientLifecycleController::applyProfileRefreshSnapshot(
         *snapshot.profileRefreshAfter > std::chrono::system_clock::time_point{};
     profileRefreshFailed_ = !accepted;
     if (accepted) connectionProfileFailure_.reset();
+    if (accepted && exitProfileFloor_ && snapshot.connectionProfile) {
+        const bool newer = snapshot.connectionProfile->manifestVersion > exitProfileFloor_->manifestVersion;
+        const auto* const exit = exits_ ? exits_->currentOption() : nullptr;
+        // After two quick switches the newer profile can still be the one
+        // issued for the first of them. Its region tells; ask once more.
+        if (newer && exit && snapshot.connectionExitRegion != exit->region &&
+            !std::exchange(exitProfileAskedAgain_, true)) exitProfileFloor_ = *snapshot.connectionProfile;
+        else if (newer || exitProfileDemanded) exitProfileFloor_.reset();
+    }
     if (accepted && localNetworkProfileVersionFloor_ && snapshot.connectionProfile &&
         localNetworkRosterRevision && *localNetworkRosterRevision==localNetworkRosterRevision_ &&
         snapshot.connectionProfile->manifestVersion >= *localNetworkProfileVersionFloor_) {
@@ -4515,7 +4739,7 @@ void ClientLifecycleController::applyProfileRefreshSnapshot(
         snapshot.apiError == client::ClientApiError::Revoked) {
         applySnapshot(std::move(snapshot), true);
         scheduleProfileRenewal(true);
-        if (accepted && localNetworkProfileVersionFloor_) requestProfileRetry();
+        if (accepted && (localNetworkProfileVersionFloor_ || exitProfileFloor_)) requestProfileRetry();
         return;
     }
     // A refresh failure cannot replace the last successfully staged profile.
@@ -4822,6 +5046,7 @@ void ClientLifecycleController::applySnapshot(
             if (snapshot.state == client::EnrollmentState::Unenrolled ||
                 snapshot.state == client::EnrollmentState::Revoked) {
                 storeCachedExits(std::nullopt);
+                storeExitPreference(std::nullopt);
             }
         } else if (!exits_.has_value()) {
             // The last list the service sent for this key: the chosen

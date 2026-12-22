@@ -343,9 +343,11 @@ public:
     bool save(const std::vector<LinuxProfileValidityRecord>& value) override
     {
         records = value;
+        ++saves;
         return true;
     }
     std::vector<LinuxProfileValidityRecord> records;
+    std::size_t saves{0U};
 };
 
 [[nodiscard]] AgentProfileValidity validity()
@@ -627,6 +629,41 @@ void independentWatchdogAndReconnectDeadline()
     awaitCleanup(pending.runtime->abandonCount);
     expect(!pendingBackend->acknowledge(Sender, id) && pending.runtime->commitCount == 0U,
            "expired pending interface committed");
+}
+
+void steadyClockDoesNotRewriteTheValidityTable()
+{
+    Fixture fixture;
+    // The wall second ticks 250 ms after the anchor: the raw clock is one
+    // second ahead of boot time for three quarters of every second.
+    std::uint64_t elapsed = 750U;
+    std::uint64_t correction = 0U;
+    const auto tick = [&] { fixture.clock->set(1000U + correction + elapsed / 1000U, elapsed); };
+    tick();
+    auto state = std::make_unique<LinuxProfileValidityState>(fixture.clock, fixture.validityStore);
+    expect(state->prepare(stageRequest(fixture.identity->identity, validity())).error == LocalAgentError::None,
+        "steady clock fixture was not accepted");
+    const auto steady = [&](const std::uint64_t seconds) {
+        for (const auto until = elapsed + seconds * 1000U; elapsed < until;) {
+            elapsed += 250U;
+            tick();
+            expect(state->observe(), "steady clock was refused");
+        }
+    };
+    auto saves = fixture.validityStore->saves;
+    steady(50U);
+    expect(fixture.validityStore->saves == saves, "steady time rewrote the validity table");
+    correction = 25U;
+    tick();
+    expect(state->observe() && fixture.validityStore->saves == saves + 1U, "forward clock correction was not stored");
+    const auto corrected = fixture.validityStore->records.front().effectiveUnixSeconds;
+    steady(5U);
+    expect(fixture.validityStore->saves == saves + 1U, "one correction kept rewriting the validity table");
+    // Boot time goes on from the stored correction even if the wall clock stalls.
+    fixture.clock->set(corrected, elapsed + 30000U);
+    state = std::make_unique<LinuxProfileValidityState>(fixture.clock, fixture.validityStore);
+    expect(state->healthy() && state->failure(ProfileId, 42U) == LocalAgentSessionError::ProfileExpired,
+        "a restart forgot time proved after a clock correction");
 }
 
 void clockRollbackDestroysActiveInterface()
@@ -976,6 +1013,7 @@ int main()
         {"deadline pending stage and slow runtime", deadlineChecksPendingStageAndSlowPrepareCommit},
         {"independent watchdog and reconnect deadline", independentWatchdogAndReconnectDeadline},
         {"clock rollback cleanup", clockRollbackDestroysActiveInterface},
+        {"steady clock validity table", steadyClockDoesNotRewriteTheValidityTable},
         {"explicit clean protection release", explicitProtectionReleaseRequiresCleanDisconnectedRuntime},
         {"unsupported LAN commands preserve primary", unsupportedLanCommandsPreservePrimarySession},
         {"exact native tunnel route and continuation", tunnelRouteRequiresCommittedHealthyNativeInterface},

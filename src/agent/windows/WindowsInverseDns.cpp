@@ -313,11 +313,13 @@ void WindowsInverseDnsController::primeDomains(WindowsInverseDnsTime now)
             observations_.size() < MaximumQuestions) observations_.push_back({std::move(request), now});
     }
 }
-std::vector<std::uint8_t> WindowsInverseDnsController::answer(std::span<const std::uint8_t> query, WindowsInverseDnsTime now, bool tcp)
+std::vector<std::uint8_t> WindowsInverseDnsController::answer(std::span<const std::uint8_t> query, WindowsInverseDnsTime now,
+    bool tcp, bool ownProbe)
 {
-    return resolve(query, now, true, tcp);
+    return resolve(query, now, true, tcp, ownProbe);
 }
-std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const std::uint8_t> query, WindowsInverseDnsTime now, bool observe, bool tcp)
+std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const std::uint8_t> query, WindowsInverseDnsTime now,
+    bool observe, bool tcp, bool ownProbe)
 {
     const auto started = std::chrono::steady_clock::now();
     const auto q = question(query, false);
@@ -330,6 +332,8 @@ std::vector<std::uint8_t> WindowsInverseDnsController::resolve(std::span<const s
             reason == WindowsInverseDnsReason::PolicyDenied;
         detail.reason = reason; detail.stage = stage;
         if (!routingRules_) detail.addressCount = static_cast<std::uint32_t>(learned_.size());
+        // Two healthy probes every three seconds would be the whole idle log.
+        if (ownProbe && ok) { lastDiagnostic_ = detail; return response; }
         if (diagnosticCount_ == 0U || now < diagnosticWindow_ || now - diagnosticWindow_ >= std::chrono::seconds(10)) {
             diagnosticWindow_ = now; diagnosticCount_ = 0U;
         }

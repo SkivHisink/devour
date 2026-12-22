@@ -97,6 +97,7 @@ public:
 
     [[nodiscard]] std::optional<TrafficJournalSnapshot> trafficJournal(
         const TrafficJournalQuery& query) override;
+    [[nodiscard]] LocalAgentError setDiagnosticsLogging(bool enabled) override;
 
     // The Linux agent has no typed protection machine; its authenticated
     // CapabilityUnavailable selects the legacy owner Stop lane (F12).

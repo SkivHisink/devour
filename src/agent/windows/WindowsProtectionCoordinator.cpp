@@ -2,6 +2,7 @@
 #include "agent/windows/WindowsProtectionLifecycleGate.h"
 #include "agent/windows/WindowsBootstrapProtectionRelease.h"
 #include "agent/windows/WindowsNamedPipeBudget.h"
+#include "agent/windows/WindowsPeriodicObservation.h"
 #include "agent/windows/WindowsSplitPolicyDiagnostics.h"
 
 #include "agent/LocalAgentWire.h"
@@ -3588,6 +3589,8 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::applyLocked(
     ProtectionCommand command, const LocalAgentCommand diagnosticCommand,
     const std::optional<Generation> connectAuthority)
 {
+    // The protection timer's poll can arrive here to resume or release.
+    const WindowsPeriodicObservationScope fresh(false);
     if (!initialized_) {
         recordWindowsSplitPolicyResult(diagnosticCommand, 286U, protectionToLocal(ProtectionError::Unavailable));
         return snapshotLocked(ProtectionError::Unavailable);
@@ -4606,6 +4609,7 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retainReconne
 WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::releaseNormalInternetLocked(
     const ProtectionReleaseReason reason, const ProtectionError cause, const bool preserveJournalAuthority)
 {
+    const WindowsPeriodicObservationScope fresh(false);
     if (adoptFastOwnerReleaseLocked()) return snapshotLocked(ProtectionError::CleanupRequired, lastStorageError_);
     // Another timer can acquire the main mutex while an emergency terminal
     // publisher is waiting. Its cleanup must respect the same opening gate.

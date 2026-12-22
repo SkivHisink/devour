@@ -271,6 +271,9 @@ struct ExitOption {
     profile::ServerDescription description;
     std::string pingHost;
     std::vector<ExitEntryPing> entryPings;
+    // Public codes of this device's protocols whose traffic leaves through
+    // this exit or not at all (schema 4). Empty: the exit cannot be required.
+    std::vector<std::string> exactProtocols;
 };
 
 struct DeviceExits {
@@ -284,6 +287,12 @@ struct DeviceExits {
     // Served by the entry's own exit-switch service while the Client API was
     // unreachable; the operator reconciles the choice later.
     bool fromEntry{false};
+
+    [[nodiscard]] const ExitOption* currentOption() const noexcept
+    {
+        for (const auto& option : options) if (option.code == current) return &option;
+        return nullptr;
+    }
 };
 
 // GET /v1/entry-control, an optional operator capability: where each entry's

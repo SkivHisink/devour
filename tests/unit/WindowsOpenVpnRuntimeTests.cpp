@@ -556,6 +556,7 @@ struct Fixture {
         .route = {.selection = {"22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",
             42U, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}, .interfaceId = 42U,
             .sourceAddresses = {"10.9.0.4"}, .dnsServers = {"1.1.1.1"}}, .instanceHandle = 77U, .generation = 1U};
+    bool primaryBusy = false;
 
     std::unique_ptr<WindowsOpenVpnRuntime> runtime(const bool lan = false)
     {
@@ -564,7 +565,8 @@ struct Fixture {
             bundle.configuration.interfaceAlias = WindowsOpenVpnLanInterfaceAlias;
         }
         return std::make_unique<WindowsOpenVpnRuntime>(
-            bundle.configuration, guard, policy, resolver, process, lanEndpoint, [this] { return primary; });
+            bundle.configuration, guard, policy, resolver, process, lanEndpoint,
+            [this](bool& busy) { busy = primaryBusy; return primaryBusy ? std::nullopt : primary; });
     }
     std::unique_ptr<WindowsOpenVpnRuntime> nestedRuntime()
     {
@@ -1007,6 +1009,29 @@ void nestedTapRejectsPrimaryReplacementDuringStartAndAfterReady()
     }
 }
 
+void nestedTapSurvivesABusyPrimary()
+{
+    {
+        Fixture fixture;
+        fixture.primaryBusy = true;
+        auto runtime = fixture.nestedRuntime();
+        expect(!runtime->startLan("lan", localOpenVpnConfiguration(), lanNetworks()).created() && fixture.events.empty(),
+            "a busy primary admitted a new LAN session");
+    }
+    Fixture fixture;
+    auto runtime = fixture.nestedRuntime();
+    const auto result = runtime->startLan("lan", localOpenVpnConfiguration(), lanNetworks());
+    expect(result.created() && runtime->health(result.handle).engineHealthy, "busy primary fixture failed");
+    fixture.primaryBusy = true;
+    expect(runtime->health(result.handle).engineHealthy && runtime->lanRoutesCommitted(result.handle),
+        "a poll that met a busy primary tore down a healthy LAN session");
+    fixture.primaryBusy = false;
+    ++fixture.primary->generation;
+    expect(runtime->health(result.handle).hardFailure, "replaced primary was accepted");
+    fixture.primaryBusy = true;
+    expect(runtime->health(result.handle).hardFailure, "a busy primary revived a refused binding");
+}
+
 void nestedTapRejectsUnverifiedNet30Gateway()
 {
     for (const bool absent : {false, true}) {
@@ -1415,6 +1440,7 @@ int main(const int argc, char** argv)
     nestedTapUsesCurrentPrimaryAndNegotiatedGateway();
     nestedTapRefusesMissingPrimaryAndUnboundDns();
     nestedTapRejectsPrimaryReplacementDuringStartAndAfterReady();
+    nestedTapSurvivesABusyPrimary();
     nestedTapRejectsUnverifiedNet30Gateway();
     nestedRemoteFallbackIsOrderedBoundedAndRequiresCleanup();
     std::cout << "PASS: Windows OpenVPN runtime\n";

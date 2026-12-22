@@ -3880,13 +3880,27 @@ void defaultWithdrawalDiagnosticsRetainReasonAdapterAndGeneration()
         expect(api.setMtu(7U, WireGuardAddressFamily::Ipv4, expected.mtu) &&
             api.setMtu(7U, WireGuardAddressFamily::Ipv6, expected.mtu), "route presence MTU failed");
         expect(!api.observe(7U, expected), "missing route was accepted by native readback");
+        // An unchanged route is confirmed once; its loss and return are not merged.
+        const auto restore = [&] {
+            for (const auto& route : expected.routes) expect(api.addRoute(7U, route), "route presence restore failed");
+        };
+        restore();
+        for (unsigned poll = 0U; poll < 3U; ++poll) {
+            (void)api.observe(7U, expected);
+            // Another poller sees the same route under its own generation.
+            const WindowsRouteDiagnosticScope other(WindowsRouteReason::Unbound, 420U, 73U);
+            (void)api.observe(7U, expected);
+        }
+        expect(api.removeRoute(7U, expected.routes.front()) && !api.observe(7U, expected) &&
+            api.addRoute(7U, expected.routes.front()), "route presence loss fixture failed");
+        for (unsigned poll = 0U; poll < 3U; ++poll) (void)api.observe(7U, expected);
     }
     expect(windowsRouteDiagnosticContext.generation == 0U, "route diagnostic context leaked to the next caller");
     diagnostics::stop();
     std::ifstream stream(parent / "diagnostics" / "diagnostic-current.jsonl");
     expect(stream.is_open(), "route diagnostics missing");
     std::string line;
-    unsigned withdrawals = 0U, failedDeletes = 0U, missingRoutes = 0U;
+    unsigned withdrawals = 0U, failedDeletes = 0U, missingRoutes = 0U, presentRoutes = 0U;
     while (std::getline(stream, line)) {
         if (line.find("\"event\":\"route_withdrawal\"") != std::string::npos) {
             ++withdrawals;
@@ -3901,9 +3915,12 @@ void defaultWithdrawalDiagnosticsRetainReasonAdapterAndGeneration()
         if (line.find("\"event\":\"route_presence\"") != std::string::npos &&
             line.find("\"route_reason\":1") != std::string::npos &&
             line.find("\"success\":0") != std::string::npos) ++missingRoutes;
+        if (line.find("\"event\":\"route_presence\"") != std::string::npos &&
+            line.find("\"success\":1") != std::string::npos) ++presentRoutes;
     }
-    expect(withdrawals == 6U && failedDeletes == 1U && missingRoutes == 1U,
+    expect(withdrawals == 8U && failedDeletes == 1U && missingRoutes == 2U,
         "default deletion intent/result, failed retry or lost-route diagnostics missing");
+    expect(presentRoutes == 5U, "an unchanged default route was logged on every poll, or its return was not");
 }
 
 void suspendedLegIsNotAnActivePayloadRouteProof()

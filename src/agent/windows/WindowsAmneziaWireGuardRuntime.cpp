@@ -1044,15 +1044,12 @@ WindowsSystemAmneziaWireGuardRuntimeApi::observe(
         std::shared_ptr<const AuthenticatedDiagnosticActor> heldHelper;
         if (beforeIdentity && ConvertInterfaceLuidToGuid(&luid, &interfaceGuid) == NO_ERROR) {
             std::memcpy(observedGuid.data(), &interfaceGuid, observedGuid.size());
-            std::array<wchar_t, 32768U> image{};
-            DWORD imageLength = static_cast<DWORD>(image.size());
-            if (QueryFullProcessImageNameW(beforeIdentity->process.get(), 0U, image.data(), &imageLength)) {
-                const auto hash = fileSha256(std::filesystem::path(std::wstring(image.data(), imageLength)));
-                if (hash) {
-                    imageHash = *hash;
-                    auto actor = captureAuthenticatedDiagnosticActor(status.dwProcessId, LocalSystemSid, imageHash, 1U);
-                    if (actor) heldHelper = std::make_shared<AuthenticatedDiagnosticActor>(std::move(*actor));
-                }
+            // Same proof as for a stop: the verifier hashes the image once and
+            // holds it unchanged while the helper lives.
+            auto actor = captureAuthenticatedDiagnosticActor(status.dwProcessId, LocalSystemSid, helperSha256_, 1U);
+            if (actor) {
+                imageHash = helperSha256_;
+                heldHelper = std::make_shared<AuthenticatedDiagnosticActor>(std::move(*actor));
             }
         }
         const auto statistics = queryUapi(serviceName);

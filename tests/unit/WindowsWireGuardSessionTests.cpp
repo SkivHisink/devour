@@ -2307,7 +2307,8 @@ void primaryTransportBusyLocksNeverWaitForPrimaryOperation()
         }
     }
     std::thread reader([&] {
-        const bool unavailable = !fixture.session->primaryVpnTransport();
+        bool busy = false;
+        const bool unavailable = !fixture.session->primaryVpnTransport(&busy) && busy;
         std::scoped_lock lock(gate);
         getterUnavailable = unavailable;
         getterDone = true;
@@ -2358,9 +2359,11 @@ public:
         const devour::agent::LocalAgentSessionSelection& selected,
         const ProfileValidityClockSample& checkpoint) override
     {
+        ++checkpointCalls;
         return failCheckpoint ? StageProfileJournalError::StorageFailure
                               : inner_->checkpointValidity(selected, checkpoint);
     }
+    std::size_t checkpointCalls{0U};
     bool failInvalidation{false};
     bool failCheckpoint{false};
     std::function<void(devour::agent::StageProfileJournalRecord&)> onLoad;
@@ -3805,6 +3808,41 @@ void validityCheckpointFailureIsTransientStorageFailure()
     faulting->failCheckpoint = false;
     expect(fixture.session->connect(selection(), connectKey('2')).succeeded() && fixture.adapter->active(),
         "checkpoint I/O recovery required a replacement signed profile");
+}
+
+void steadyValidityWatchdogSparesTheProtectedJournal()
+{
+    ValiditySessionFixture fixture;
+    auto journal = std::make_shared<FaultingValidityStageJournal>(fixture.stageJournal);
+    fixture.session.reset();
+    fixture.session = std::make_unique<WindowsWireGuardSession>(
+        fixture.material, journal, fixture.sessionJournal, fixture.adapter,
+        fixture.probe, fixture.watchdog, std::shared_ptr<INetworkScopeProvider>{}, fixture.clock);
+    expect(fixture.session->recover().succeeded(), "steady watchdog fixture recovery failed");
+    fixture.connect();
+    expect(fixture.session->acknowledge(connectKey()) &&
+        fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "steady watchdog fixture did not connect");
+    expect(fixture.watchdog->evaluate(true) == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "steady watchdog stopped a healthy tunnel");
+    const auto before = journal->checkpointCalls;
+    for (unsigned second = 0U; second < 9U; ++second) {
+        fixture.clock->advance(1U);
+        expect(fixture.watchdog->evaluate(true) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "steady watchdog stopped a healthy tunnel");
+    }
+    expect(journal->checkpointCalls == before, "steady watchdog reopened the protected journal every second");
+    fixture.clock->advance(1U);
+    expect(fixture.watchdog->evaluate(true) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+        journal->checkpointCalls == before + 1U, "steady watchdog stopped checkpointing its high water");
+    fixture.clock->value.wallUnixSeconds += 5U;
+    expect(fixture.watchdog->evaluate(true) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+        journal->checkpointCalls == before + 2U, "short forward clock correction waited for the interval");
+    // A failed checkpoint is never remembered as covered.
+    journal->failCheckpoint = true;
+    fixture.clock->advance(10U);
+    expect(fixture.watchdog->evaluate(true) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+        !fixture.adapter->active(), "unpersistable high water kept the tunnel running");
 }
 
 void acceptedClockFailureRequiresFreshApiAuthority()
@@ -8179,6 +8217,7 @@ int main(int argc, char** argv)
         {"durable clock high-water", nonterminalWallHighWaterSurvivesProcessRestart},
         {"old lease cannot invalidate successor", oldTunnelExpiryCannotPoisonAlreadyStagedSuccessor},
         {"transient clock checkpoint storage", validityCheckpointFailureIsTransientStorageFailure},
+        {"steady validity watchdog spares the protected journal", steadyValidityWatchdogSparesTheProtectedJournal},
         {"accepted clock failure requires fresh API authority", acceptedClockFailureRequiresFreshApiAuthority},
         {"terminal tombstone write recovery", failedTombstoneWriteKeepsGuardAndRetriesRecovery},
         {"exact durable connect", appliedProfileConnectsExactlyOnce},

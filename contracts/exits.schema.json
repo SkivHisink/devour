@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://devour.invalid/contracts/exits.schema.json",
   "title": "Devour device exit choice",
-  "description": "Optional operator capability: the exits the authenticated device may switch to, and the one it uses now. current is empty when the operator cannot tell. Schema 2 (sent to apps from 0.3.23, told by X-Devour-Client-Version) also offers exits only some entries reach and lists, per exit, the entries that reach it; the client then connects through those entries only. Schema 3 (apps from 0.3.26) adds `locked` to every option: true for an exit a higher plan reaches through these entries, which this plan cannot select.",
+  "description": "Optional operator capability: the exits the authenticated device may switch to, and the one it uses now. current is empty when the operator cannot tell. Schema 2 (sent to apps from 0.3.23, told by X-Devour-Client-Version) also offers exits only some entries reach and lists, per exit, the entries that reach it; the client then connects through those entries only. Schema 3 (apps from 0.3.26) adds `locked` to every option: true for an exit a higher plan reaches through these entries, which this plan cannot select. Schema 4 (apps from 0.7.1) adds `exact_protocols` to every option: the protocols whose tunnels leave through this exit alone.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,7 +17,8 @@
       "enum": [
         1,
         2,
-        3
+        3,
+        4
       ]
     },
     "current": {
@@ -108,6 +109,16 @@
           "locked": {
             "type": "boolean",
             "description": "schema 3: listed but not selectable on this plan"
+          },
+          "exact_protocols": {
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_]{2,16}$"
+            },
+            "description": "schema 4: the device's protocols whose traffic leaves through this exit or not at all, never through a replacement exit. An app that requires this exit connects with these only. Empty: the exit cannot be required."
           }
         },
         "dependentSchemas": {
@@ -166,6 +177,11 @@
                     "required": [
                       "locked"
                     ]
+                  },
+                  {
+                    "required": [
+                      "exact_protocols"
+                    ]
                   }
                 ]
               }
@@ -193,8 +209,17 @@
                 "entries"
               ],
               "not": {
-                "required": [
-                  "locked"
+                "anyOf": [
+                  {
+                    "required": [
+                      "locked"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "exact_protocols"
+                    ]
+                  }
                 ]
               }
             }
@@ -220,6 +245,36 @@
                 "label",
                 "entries",
                 "locked"
+              ],
+              "not": {
+                "required": [
+                  "exact_protocols"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": 4
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "items": {
+              "required": [
+                "code",
+                "region",
+                "label",
+                "entries",
+                "locked",
+                "exact_protocols"
               ]
             }
           }

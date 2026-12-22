@@ -1846,10 +1846,18 @@ WindowsWireGuardSession::checkProfileValidityLocked(const bool newConnection) no
     if (!checkpoint.has_value()) {
         return result;
     }
+    // The signed deadlines above are checked on every call. An established
+    // tunnel revisits the protected journal only after its high water moved.
+    if (!newConnection && validityProfile_.has_value() && journalledValidity_.has_value() &&
+        journalledValidity_->covers(*validityProfile_, *checkpoint)) {
+        return result;
+    }
+    journalledValidity_.reset();
     try {
         if (validityProfile_.has_value() &&
             stageJournal_->checkpointValidity(*validityProfile_, *checkpoint) ==
                 StageProfileJournalError::None) {
+            journalledValidity_ = JournalledValidity{*validityProfile_, *checkpoint};
             return result;
         }
     } catch (...) {
@@ -5743,17 +5751,20 @@ bool WindowsWireGuardSession::standbyOperationAwaitingAcknowledgement(
 }
 
 std::optional<WindowsPrimaryVpnTransport>
-WindowsWireGuardSession::primaryVpnTransport() noexcept
+WindowsWireGuardSession::primaryVpnTransport(bool* const busy) noexcept
 {
+    if (busy) *busy = false;
     if (PrimaryOperationScope::contains(this)) return std::nullopt;
     const PrimaryOperationScope operationScope(this);
     try {
         // Never wait behind a primary operation that may be waiting for the
         // caller's LAN lock. Both locks must cover identity+health+readback.
         std::unique_lock lifecycleLock(lifecycleMutex_, std::try_to_lock);
-        if (!lifecycleLock.owns_lock()) return std::nullopt;
-        std::unique_lock stateLock(stateMutex_, std::try_to_lock);
-        if (!stateLock.owns_lock()) return std::nullopt;
+        std::unique_lock stateLock(stateMutex_, std::defer_lock);
+        if (!lifecycleLock.owns_lock() || !stateLock.try_lock()) {
+            if (busy) *busy = true;
+            return std::nullopt;
+        }
         const auto eligible = [this] {
             return recoveryCompleted_ && primaryTransportEligible_ &&
                 primaryTransportAcknowledged_ && !primaryTransportConnectKey_.empty() &&

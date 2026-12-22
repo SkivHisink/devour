@@ -37,6 +37,7 @@
 #include "agent/linux/QtLinuxResolvedDnsApi.h"
 #include "agent/linux/QtLinuxResolvedHostnameApi.h"
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticLogSwitch.h"
 
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -44,6 +45,7 @@
 #include <QDBusMessage>
 #include <QDBusReply>
 #include <QDebug>
+#include <QFile>
 #include <QSaveFile>
 #include <QSocketNotifier>
 #include <QTimer>
@@ -62,6 +64,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -85,33 +88,27 @@ class AgentDiagnosticLifetime final {
 public:
     AgentDiagnosticLifetime() noexcept
     {
+        bool started = false;
         try {
-            started_ = devour::diagnostics::start({
+            started = log_.start({
                 .directory = "/var/lib/devour-vpn/diagnostics",
                 .role = devour::diagnostics::Role::Agent,
-            });
+            }, devour::agent::LocalAgentProtocolVersion);
         } catch (...) {
         }
-        if (!started_) {
-            qWarning() << "Devour agent diagnostic logging is unavailable";
-        } else {
-            devour::diagnostics::record(devour::diagnostics::Event::ProcessStarted,
-                {{devour::diagnostics::Field::LocalAgentProtocol, devour::agent::LocalAgentProtocolVersion}});
-        }
+        if (!started) qWarning() << "Devour agent diagnostic logging is unavailable";
     }
     ~AgentDiagnosticLifetime()
     {
-        if (started_) {
-            devour::diagnostics::record(devour::diagnostics::Event::ProcessStopping);
-            devour::diagnostics::stop();
-            observeFailure();
-        }
+        log_.stop();
+        observeFailure();
     }
+    [[nodiscard]] bool setEnabled(const bool enabled) noexcept { return log_.setEnabled(enabled); }
     // Called only by the main-thread timer and main-thread teardown. The
     // logger status is atomic; no filesystem work enters the expiry thread.
     void observeFailure() noexcept
     {
-        if (started_ && !failureReported_ && devour::diagnostics::status().writeFailed) {
+        if (!failureReported_ && devour::diagnostics::status().writeFailed) {
             failureReported_ = true;
             qWarning() << "Devour agent diagnostic logging stopped after a write failure";
         }
@@ -120,7 +117,17 @@ public:
     AgentDiagnosticLifetime& operator=(const AgentDiagnosticLifetime&) = delete;
 
 private:
-    bool started_{false};
+    // Present while the user keeps the log off.
+    static constexpr auto OffMarker = "/var/lib/devour-vpn/diagnostics-off-v1";
+    [[nodiscard]] static bool storeOff(const bool off)
+    {
+        if (!off) return QFile::remove(QString::fromLatin1(OffMarker));
+        QSaveFile marker(QString::fromLatin1(OffMarker));
+        const QByteArray text("RB_DIAGNOSTICS_OFF1\n");
+        return marker.open(QIODevice::WriteOnly) && marker.write(text) == text.size() && marker.commit();
+    }
+    devour::diagnostics::DiagnosticLogSwitch log_{
+        [] { return QFile::exists(QString::fromLatin1(OffMarker)); }, storeOff};
     bool failureReported_{false};
 };
 
@@ -354,8 +361,9 @@ openVpnHostNetworkConfiguration()
 // backend calls this admission hook immediately before creating native state.
 class RestoreGatedBackend final : public devour::agent::ILinuxPrivilegedAgentBackend {
 public:
-    explicit RestoreGatedBackend(std::shared_ptr<devour::agent::LinuxVpnAgentBackend> backend)
-        : backend_(std::move(backend)) {}
+    RestoreGatedBackend(std::shared_ptr<devour::agent::LinuxVpnAgentBackend> backend,
+        std::function<bool(bool)> setDiagnosticsLogging)
+        : backend_(std::move(backend)), setDiagnosticsLogging_(std::move(setDiagnosticsLogging)) {}
 
     devour::agent::LocalAgentWireResponse handle(const std::string& sender,
         devour::agent::LocalAgentWireRequest request) override
@@ -363,6 +371,13 @@ public:
         using namespace devour::agent;
         if (request.command == LocalAgentCommand::ConnectSession)
             return connect(sender, std::move(request), {});
+        if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
+            if (!request.diagnosticsLogging)
+                return {.requestId = request.context.requestId, .error = LocalAgentError::InvalidRequest};
+            if (!setDiagnosticsLogging_(*request.diagnosticsLogging))
+                return {.requestId = request.context.requestId, .error = LocalAgentError::Unavailable};
+            return {.requestId = request.context.requestId, .diagnosticsLogging = request.diagnosticsLogging};
+        }
         const auto command = request.command;
         const auto requestDeadline = request.context.deadlineUnixMilliseconds;
         if (command == LocalAgentCommand::DisconnectSession && devour::agent::linuxNetworkRestoreAllowsAgentStart())
@@ -414,6 +429,7 @@ public:
 
 private:
     std::shared_ptr<devour::agent::LinuxVpnAgentBackend> backend_;
+    std::function<bool(bool)> setDiagnosticsLogging_;
 };
 
 } // namespace
@@ -746,7 +762,8 @@ int main(int argc, char* argv[])
         makeQtLinuxPolkitAuthorityTransport());
     auto service = std::make_shared<LinuxPrivilegedAgentService>(
         std::move(serviceConfiguration),
-        std::move(authorizer), std::make_shared<RestoreGatedBackend>(backend));
+        std::move(authorizer), std::make_shared<RestoreGatedBackend>(backend,
+            [&diagnostics](const bool enabled) { return diagnostics.setEnabled(enabled); }));
     QtLinuxPrivilegedAgentHost host(std::move(service), [backend] {
         return backend->startupRecoveryPhase();
     }, instanceLock.previousStartupRecoveryFailure());

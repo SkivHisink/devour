@@ -1344,6 +1344,68 @@ void authenticatedAcceptedJournalReopensAcrossBootsWithoutRenewal()
         "accepted replay renewed its original offline cutoff after multiple boots");
 }
 
+void steadyCheckpointsDoNotRewriteTheJournal()
+{
+    // 22.12: an idle connected PC rewrote and flushed this protected file every
+    // second. Within one boot the running clock alone restores the high water.
+    using namespace devour::agent;
+    TemporaryDirectory temporary;
+    auto material = generateAgentEncryptionIdentity();
+    expect(material.loaded(), "steady checkpoint identity fixture failed");
+    auto source = std::make_shared<FakeValidityClock>();
+    auto clock = std::make_shared<AuthenticatedProfileValidityClock>(source, *material.material);
+    const auto capabilities = sampleProfileValidityCapabilities(clock);
+    expect(capabilities.has_value(), "steady checkpoint challenge fixture failed");
+    auto bounds = validity();
+    bounds.bootSessionId = capabilities->profileBootId;
+    bounds.bootElapsedMilliseconds = capabilities->profileBootElapsedMilliseconds;
+    const auto stage = request(material.material->identity, 42U, 1U, bounds);
+    const auto value = input(stage);
+    const LocalAgentSessionSelection selected{.profileId = stage.profileId, .deviceId = stage.deviceId,
+        .manifestVersion = stage.manifestVersion};
+    WindowsStageProfileJournal journal(temporary.path(), clock);
+    expect(journal.prepare(value.key, value.digest, stage) == StageProfileJournalError::None &&
+        journal.markApplied(value.key, value.digest, LocalAgentError::None) == StageProfileJournalError::None &&
+        journal.markAcknowledged(value.key, value.digest) == StageProfileJournalError::None,
+        "steady checkpoint stage fixture failed");
+    const auto accepted = journal.load();
+    const auto start = accepted.record->validityAnchor->wallUnixSeconds;
+    ProfileValidityLease live(clock);
+    expect(live.restore(stage.validity, *accepted.record->validityAnchor,
+        accepted.record->validityAcceptancePolicy) == LocalAgentSessionError::None,
+        "steady checkpoint lease fixture failed");
+    const auto checkpoint = [&] {
+        return live.checkContinuation() == LocalAgentSessionError::None &&
+            journal.checkpointValidity(selected, *live.checkpoint()) == StageProfileJournalError::None;
+    };
+    const auto before = readAll(journal.journalPath());
+    for (unsigned second = 0U; second < 29U; ++second) {
+        source->advance(1U);
+        expect(checkpoint(), "steady checkpoint was refused");
+    }
+    expect(readAll(journal.journalPath()) == before, "steady checkpoint rewrote the journal");
+    source->advance(1U);
+    expect(checkpoint() && journal.load().record->validityAnchor->wallUnixSeconds == start + 30U,
+        "stored high water trailed the running clock by a whole interval");
+    // Whole wall seconds can tick once ahead of elapsed time: still not a jump.
+    const auto rounded = readAll(journal.journalPath());
+    source->value.wallUnixSeconds += 1U;
+    expect(checkpoint() && readAll(journal.journalPath()) == rounded, "wall rounding rewrote the journal");
+    // A short forward correction is not explained by elapsed time: a restart
+    // after the clock is set back must not forget it.
+    source->value.wallUnixSeconds += 24U;
+    expect(checkpoint() && journal.load().record->validityAnchor->wallUnixSeconds == start + 55U,
+        "short forward clock correction was not stored");
+    source->value.wallUnixSeconds -= 25U;
+    source->advance(1U);
+    ProfileValidityLease restarted(clock);
+    const auto kept = journal.load();
+    expect(restarted.restore(stage.validity, *kept.record->validityAnchor,
+            kept.record->validityAcceptancePolicy) == LocalAgentSessionError::None &&
+        restarted.checkpoint()->wallUnixSeconds == start + 56U,
+        "a restart after a clock rollback lost observed time");
+}
+
 void signedLeadReplayCheckpointIsAcceptedWithoutStoringCallerTime()
 {
     // 21.10: the server clock ran ~2 s ahead of the PC. The pipe's lease keeps
@@ -1911,6 +1973,7 @@ int main()
             },
             {"durable validity anchor replay", validityAnchorPersistsAndReplayCannotRenewIt},
             {"accepted authenticated profile reopens across boots", authenticatedAcceptedJournalReopensAcrossBootsWithoutRenewal},
+            {"steady checkpoints do not rewrite the journal", steadyCheckpointsDoNotRewriteTheJournal},
             {"signed-lead replay checkpoint is accepted without storing caller time",
                 signedLeadReplayCheckpointIsAcceptedWithoutStoringCallerTime},
             {"cross-boot acceptance rejects missing and wrong authority", crossBootAcceptanceRejectsLegacyMissingFailedAndWrongAgentEvidence},

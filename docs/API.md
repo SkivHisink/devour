@@ -934,12 +934,12 @@ The response is unsigned `application/json` protected by TLS and the session:
 
 ```json
 {
-  "schema":3,
+  "schema":4,
   "current":"de",
   "choose_entry":true,
   "choose_exit":true,
   "options":[
-    {"code":"de","region":"de","label":"Germany","entries":["entry_a","entry_b"],"locked":false}
+    {"code":"de","region":"de","label":"Germany","entries":["entry_a","entry_b"],"locked":false,"exact_protocols":["hysteria2"]}
   ]
 }
 ```
@@ -948,11 +948,13 @@ This is a standalone exits example and is not a signed manifest.
 `current` is the selected exit code or `""` if unknown. There are 1–16
 options. code matches `[a-z0-9_]{2,16}`, region is two lowercase letters, and
 label is 1–64 characters without control characters. Schema2 adds `entries`
-(1–16 unique entry codes). Schema3 adds the required `locked`. The version is
-selected by `X-Devour-Client-Version`:
+(1–16 unique entry codes). Schema3 adds the required `locked`. Schema4 adds the
+required `exact_protocols`. The version is selected by
+`X-Devour-Client-Version`:
 before 0.3.23/unknown version → schema1, from 0.3.23 → schema2, from 0.3.26 →
-schema3.
+schema3, from 0.7.1 → schema4.
 Schema 1 omits `entries`, `locked` and `entry_pings`. Schema 2 omits `locked`.
+Schemas 1–3 omit `exact_protocols`.
 Clients reporting 0.6.3 through 0.6.5 can receive a legacy direct `ping_host`.
 From 0.6.6, an unlocked option can include `entry_pings` with the operator's
 cached entry-to-exit ICMP round trips, for example
@@ -962,6 +964,16 @@ Devour ranks the measured, eligible entries by its own round-trip time to
 each entry, subject to the configured entry selection or pool. It displays
 the chosen entry's reported RTT to the exit. The `region` field provides the
 country for exit flags.
+
+`exact_protocols` lists 0–8 public protocol codes of this device. List a
+protocol only when its traffic leaves through this exit or not at all: the
+server MUST NOT send it through a replacement exit, not even during an outage.
+Devour offers a required exit only where the list is not empty, and then
+connects with these protocols alone. It also waits until the signed profile's
+`exit_policy.region` matches the option's `region`, and requests a newer profile
+right after a switch. Because the region is the only proof, options that share a
+`region` cannot be required. The app does not use this field in its automatic
+and preferred modes. An empty list means the exit cannot be required.
 
 POST contains only `{"exit":"de"}`. The server checks entitlements. A manual
 request MUST NOT bypass locked. The change applies to all of the device's
@@ -980,7 +992,7 @@ This contract defines the per-request response. The operator controls when the
 available options change.
 
 The [exits response schema](../contracts/exits.schema.json) covers versions
-1–3. The schema3 example above is validated against it, and the parser
+1–4. The schema4 example above is validated against it, and the parser
 confirms client acceptance.
 
 ### 11.2 Common envelope for additional signed resources

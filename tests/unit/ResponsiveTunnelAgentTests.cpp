@@ -557,6 +557,23 @@ void workerTracePurposeAndCaptureStayScopedAcrossExceptions()
     }
 }
 
+void callsWithoutAServiceRequestStayQuietUnlessSlow()
+{
+    using namespace devour::diagnostics;
+    using devour::app::detail::responsiveDetailWanted;
+    const auto start = SpanClock::now();
+    const RequestTrace cached{.started = start};
+    expect(!responsiveDetailWanted(cached, start + std::chrono::milliseconds(2)),
+        "a cached read still logs its timings every second");
+    expect(responsiveDetailWanted(cached, start + std::chrono::milliseconds(250)),
+        "a call that kept the window waiting left no trace");
+    auto request = requestTrace("11111111-1111-4111-8111-111111111111", 3U, start);
+    expect(responsiveDetailWanted(request, start), "a service request lost its timings");
+    request.detail = false;
+    expect(!responsiveDetailWanted(request, start + std::chrono::seconds(1)),
+        "a steady poll regained its timings");
+}
+
 void coldTeardownDeadlineStaysOnItsOwnWorker()
 {
     using namespace std::chrono_literals;
@@ -711,6 +728,7 @@ int main(int argc, char** argv)
         {"callback exception joins before propagation", callbackExceptionJoinsWorkerBeforePropagation},
         {"completed continuation precedes queued optional callbacks", completedContinuationPrecedesQueuedOptionalCallbacks},
         {"worker trace purpose and capture remain scoped on exceptions", workerTracePurposeAndCaptureStayScopedAcrossExceptions},
+        {"calls without a service request stay quiet unless slow", callsWithoutAServiceRequestStayQuietUnlessSlow},
         {"cold teardown deadline stays on its own worker", coldTeardownDeadlineStaysOnItsOwnWorker},
         {"persistent workers keep Stop and observer independent", responsiveWorkersPersistAndKeepStopIndependent},
         {"owner release deadline bounds a stalled worker in the nested loop", ownerReleaseWaitCannotPinNestedEventLoop},

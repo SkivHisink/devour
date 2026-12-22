@@ -318,6 +318,22 @@ std::optional<TrafficJournalSnapshot> LinuxSystemBusAgentClient::trafficJournal(
     }
 }
 
+LocalAgentError LinuxSystemBusAgentClient::setDiagnosticsLogging(const bool enabled)
+{
+    try {
+        const auto context = requestContext({});
+        // Quitting the window waits for this call, so it does not queue behind
+        // a long Connect; the window asks again later.
+        const auto response = call(encodeSetDiagnosticsLoggingRequest(context, enabled), context.requestId,
+            std::chrono::seconds(3));
+        if (!response) return LocalAgentError::Unavailable;
+        if (response->error != LocalAgentError::None) return response->error;
+        return response->diagnosticsLogging == enabled ? LocalAgentError::None : LocalAgentError::InvalidRequest;
+    } catch (...) {
+        return LocalAgentError::Unavailable;
+    }
+}
+
 ProtectionSnapshot LinuxSystemBusAgentClient::protectionStatusForOwnerRelease()
 {
     ownerReleaseStatusCapabilityRefused_ = false;

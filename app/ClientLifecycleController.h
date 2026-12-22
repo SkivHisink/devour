@@ -347,6 +347,10 @@ public:
             .error = client::EnrollmentLifecycleError::SessionUnavailable,
         };
     }
+    // A profile issued after the exit changed: newer than the one in use, or
+    // the current one from a service that does not renew it for an exit.
+    [[nodiscard]] virtual ClientLifecycleSnapshot refreshProfileAfterExitChange(
+        const agent::LocalAgentVpnProfileBinding&) { return refreshProfile(); }
     [[nodiscard]] virtual ClientLifecycleSnapshot importProfile(const std::string&)
     {
         return {.error = client::EnrollmentLifecycleError::SessionUnavailable};
@@ -454,6 +458,27 @@ struct ExitIntentObservation {
     std::uint64_t accountGeneration{};
     bool pending{};
     bool succeeded{};
+    QString reason;
+};
+
+// How the exit point is chosen. Automatic and Preferred leave a replacement
+// to the operator when the exit fails; Required refuses every other exit.
+enum class ExitMode { Automatic, Preferred, Required };
+
+struct ExitPreference {
+    ExitMode mode{ExitMode::Automatic};
+    // The exit the user picked; empty in Automatic.
+    std::string code;
+};
+
+// What a required exit admits right now.
+struct ExitRequirement {
+    std::string code;
+    // Entry codes that reach it; empty: every entry does.
+    std::vector<std::string> entries;
+    // Public codes of the protocols that never leave through another exit.
+    // Empty: nothing may connect, and `reason` says why.
+    std::vector<std::string> protocols;
     QString reason;
 };
 
@@ -656,7 +681,20 @@ public:
     [[nodiscard]] int exitSwitchElapsedSeconds() const noexcept;
     [[nodiscard]] QString pendingExitCode() const;
     void cancelExitSwitch();
-    void selectExit(const QString& code);
+    // `automatic`: the app's own pick, which leaves the mode as it is.
+    void selectExit(const QString& code, bool automatic = false);
+    [[nodiscard]] ExitPreference exitPreference() const;
+    // Preferred and Required keep the exit in use now. False when the list
+    // cannot support the mode; nothing changes then.
+    [[nodiscard]] bool setExitMode(ExitMode mode);
+    // Empty unless the user made the exit mandatory and the plan allows it.
+    [[nodiscard]] std::optional<ExitRequirement> exitRequirement() const;
+    // Asks the operator for the required exit back after it moved the device.
+    void returnToRequiredExit(bool userRequested = false);
+    // No route to the required exit works: the list or the profile in use may
+    // be older than the operator's, so both are read again.
+    void setRequiredExitUnreached(bool unreached);
+    void scheduleRequiredExitCheck();
     [[nodiscard]] ExitIntentObservation exitIntentObservation() const { return exitIntentObservation_; }
     LifecycleWorkflowObservation beginRuntimeWorkflowObservation(QString effect,QString target);
     [[nodiscard]] LifecycleWorkflowObservation runtimeWorkflowObservation() const
@@ -778,7 +816,8 @@ private:
         ClientLifecycleSnapshot snapshot,
         bool preserveCatalog = false,
         bool preserveAccountError = false);
-    void applyProfileRefreshSnapshot(ClientLifecycleSnapshot snapshot,
+    // `exitProfileDemanded`: the request asked for the profile of a new exit.
+    void applyProfileRefreshSnapshot(ClientLifecycleSnapshot snapshot, bool exitProfileDemanded = false,
         std::optional<std::uint64_t> localNetworkRosterRevision = {});
     void requestCachedProfileRetry();
     void applySubscription(client::SubscriptionStatus status);
@@ -789,6 +828,11 @@ private:
     void requestExitsRefresh();
     [[nodiscard]] std::optional<client::DeviceExits> loadCachedExits() const;
     void storeCachedExits(const std::optional<client::DeviceExits>& exits) const;
+    void storeExitPreference(const std::optional<ExitPreference>& preference) const;
+    // Asks once for the profile issued after an exit change: the one in use
+    // still carries the addresses of the previous exit.
+    void requestExitProfile();
+    [[nodiscard]] bool exitProfilePending() const noexcept;
     // `immediate`: after the user's own action (activation, a key change)
     // the plan, exits and catalog are fetched at once; only an app start
     // waits out the startup jitter.
@@ -988,6 +1032,14 @@ private:
     std::optional<client::SubscriptionStatus> subscription_;
     std::optional<client::DeviceExits> exits_;
     bool exitsFromCache_{false};
+    // The profile in use when the exit changed, until a newer one arrives.
+    std::optional<agent::LocalAgentVpnProfileBinding> exitProfileFloor_;
+    bool exitProfileAskedAgain_{false};
+    std::optional<std::chrono::steady_clock::time_point> requiredExitRetryAt_;
+    bool requiredExitUnreached_{false};
+    std::optional<std::chrono::steady_clock::time_point> requiredExitCheckedAt_;
+    // Reads the list again while the required exit is missing.
+    QTimer requiredExitTimer_;
     bool exitBusy_{false};
     std::stop_source exitSwitchStop_;
     QElapsedTimer exitSwitchElapsed_;

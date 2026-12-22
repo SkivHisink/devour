@@ -478,6 +478,9 @@ void printExits(const ApplicationController& controller)
         return;
     }
     const QString current = exits.value(QStringLiteral("current")).toString();
+    const QString blocked = exits.value(QStringLiteral("blocked")).toString();
+    out() << "mode: " << exits.value(QStringLiteral("mode")).toString()
+          << (blocked.isEmpty() ? QString{} : QStringLiteral(" (waiting: ") + blocked + QLatin1Char(')')) << '\n';
     for (const QVariant& value : exits.value(QStringLiteral("options")).toList()) {
         const QVariantMap option = value.toMap();
         const QString code = option.value(QStringLiteral("code")).toString();
@@ -550,6 +553,13 @@ void printExits(const ApplicationController& controller)
     }
     if (request.kind == CommandLineRequest::Kind::SelectExit) {
         return selectExit(controller, request.exitCode) ? 0 : 1;
+    }
+    if (request.kind == CommandLineRequest::Kind::ExitMode) {
+        if (request.exitMode == QStringLiteral("required")) waitForClientProfile(controller);
+        const bool accepted = controller.setExitMode(request.exitMode);
+        out() << (accepted ? "location mode:   " : "the location mode was refused: ") << request.exitMode << '\n';
+        out().flush();
+        return accepted ? 0 : 1;
     }
     if (request.kind == CommandLineRequest::Kind::Protocols) {
         waitForClientProfile(controller);
@@ -918,6 +928,7 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
             argument == QStringLiteral("--disconnect") ||
             argument == QStringLiteral("--exits") ||
             argument == QStringLiteral("--protocols") ||
+            argument == QStringLiteral("--exit-mode") ||
             argument == QStringLiteral("--select-exit");
         if (command && request.kind != CommandLineRequest::Kind::None) {
             request.kind = CommandLineRequest::Kind::Help;
@@ -955,6 +966,17 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
         }
         if (argument == QStringLiteral("--exits")) {
             request.kind = CommandLineRequest::Kind::Exits;
+            continue;
+        }
+        if (argument == QStringLiteral("--exit-mode")) {
+            request.kind = CommandLineRequest::Kind::ExitMode;
+            request.exitMode = index + 1 < arguments.size() ? arguments.at(++index) : QString{};
+            if (request.exitMode != QStringLiteral("automatic") && request.exitMode != QStringLiteral("preferred") &&
+                request.exitMode != QStringLiteral("required")) {
+                request.kind = CommandLineRequest::Kind::Help;
+                request.error = QStringLiteral("--exit-mode needs automatic, preferred or required");
+                return request;
+            }
             continue;
         }
         if (argument == QStringLiteral("--select-exit") ||
@@ -1062,7 +1084,7 @@ void printCommandLineHelp()
 {
     out()
         << "Devour [--status | --activate <access-key> | --recover | --diagnostics\n"
-        << "           | --exits | --protocols | --select-exit <code>\n"
+        << "           | --exits | --protocols | --select-exit <code> | --exit-mode <mode>\n"
         << "           | --connect [--exit <code>] [--hold <s> | --until-stopped]\n"
         << "             [--protocol <code>] [--connect-timeout <s>]\n"
         << "           | --disconnect]\n"
@@ -1076,6 +1098,9 @@ void printCommandLineHelp()
         << "  --exits                list the locations offered to this device\n"
         << "  --protocols            list catalog and issued-profile protocol codes; no credentials\n"
         << "  --select-exit <code>   switch the location\n"
+        << "  --exit-mode <mode>     automatic: the operator decides; preferred: the location\n"
+        << "                         in use, with a replacement if it fails; required: the\n"
+        << "                         location in use or no connection\n"
         << "  --connect              connect, print every state change, stay connected for\n"
         << "                         --hold seconds (default 60, 0..3600), then disconnect.\n"
         << "                         It ALWAYS disconnects and releases the leak guard\n"
@@ -1185,6 +1210,7 @@ int runCommandLine(
     if (request.kind == CommandLineRequest::Kind::Exits ||
         request.kind == CommandLineRequest::Kind::Protocols ||
         request.kind == CommandLineRequest::Kind::SelectExit ||
+        request.kind == CommandLineRequest::Kind::ExitMode ||
         request.kind == CommandLineRequest::Kind::Connect ||
         request.kind == CommandLineRequest::Kind::Disconnect) {
         return runConnectionCommand(request, controller);

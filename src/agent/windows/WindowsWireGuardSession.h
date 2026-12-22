@@ -310,11 +310,12 @@ public:
 
     // Both primary locks are try-only: LAN runtime calls this while holding its
     // own lock, whereas primary guard release may call back into LAN status.
-    // Busy is unavailable, never a wait or fallback to a physical interface.
+    // Busy is unavailable, never a wait or fallback to a physical interface;
+    // `busy` tells it apart from a primary that is missing or unhealthy.
     // Reads/checkpoints validity and bounded OS evidence, but never tears down
     // a primary instance or invokes global/LAN guard release from this getter.
     [[nodiscard]] std::optional<WindowsPrimaryVpnTransport>
-    primaryVpnTransport() noexcept;
+    primaryVpnTransport(bool* busy = nullptr) noexcept;
 
     [[nodiscard]] WindowsDiagnosticSessionCaptureResult captureConnectionDiagnosticBinding(
         const AuthenticatedDiagnosticActor&) noexcept;
@@ -490,6 +491,21 @@ private:
     std::optional<WindowsWireGuardSessionSelection> recoveredOwnLocalNetworkStage_;
     bool ownLocalNetworkRecoveryUncertain_{false};
     std::optional<WindowsWireGuardSessionSelection> validityProfile_;
+    // Last high water the protected journal accepted for this exact profile.
+    struct JournalledValidity {
+        static constexpr std::uint64_t IntervalSeconds = 10U;
+        WindowsWireGuardSessionSelection profile;
+        ProfileValidityClockSample checkpoint;
+
+        [[nodiscard]] bool covers(const WindowsWireGuardSessionSelection& selection,
+            const ProfileValidityClockSample& sample) const noexcept
+        {
+            return profile == selection && isElapsedProfileValidityAdvance(checkpoint, sample) &&
+                sample.wallUnixSeconds - checkpoint.wallUnixSeconds < IntervalSeconds &&
+                sample.elapsedMilliseconds - checkpoint.elapsedMilliseconds < IntervalSeconds * 1000U;
+        }
+    };
+    std::optional<JournalledValidity> journalledValidity_;
     std::function<bool()> releaseGlobalGuard_;
     WindowsTunnelRouteReader tunnelRouteReader_;
     WindowsInverseTunnelDnsReader inverseTunnelDnsReader_;

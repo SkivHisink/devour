@@ -1564,7 +1564,17 @@ public:
         return true;
     }
 
-    [[nodiscard]] ClientLifecycleSnapshot refreshProfile() override
+    [[nodiscard]] ClientLifecycleSnapshot refreshProfile() override { return refreshProfileNewerThan(std::nullopt); }
+
+    [[nodiscard]] ClientLifecycleSnapshot refreshProfileAfterExitChange(
+        const agent::LocalAgentVpnProfileBinding& superseded) override
+    {
+        const bool observed = superseded.manifestVersion != 0U &&
+            superseded.profileId == lastObservedProfileId_ && superseded.deviceId == lastObservedDeviceId_;
+        return refreshProfileNewerThan(observed ? std::optional(superseded.manifestVersion) : std::nullopt);
+    }
+
+    [[nodiscard]] ClientLifecycleSnapshot refreshProfileNewerThan(const std::optional<std::uint64_t> superseded)
     {
         ScopedOperationDeadline operation(api_, operationControl_, std::chrono::seconds(30));
         if (identityReactivationRequired_ || apiDiscoveryRequired_) {
@@ -1589,9 +1599,18 @@ public:
                 return describe(std::move(session));
             }
         }
-        return describe(withApiDoorFallback([this] {
-            return lifecycle_.updateProfile(renewal_.requiredVersion());
-        }, [](const auto& result) { return result.apiError; }, true));
+        const auto update = [this](const std::optional<std::uint64_t> version) {
+            return withApiDoorFallback([this, version] { return lifecycle_.updateProfile(version); },
+                [](const auto& result) { return result.apiError; }, true);
+        };
+        const auto required = renewal_.requiredVersion();
+        if (superseded && (!required || *superseded > *required)) {
+            auto result = update(superseded);
+            // The profile in use is valid. A service that keeps its version
+            // when the exit changes must not turn it into a lasting failure.
+            if (result.apiError != client::ClientApiError::InvalidResponse) return describe(std::move(result));
+        }
+        return describe(update(required));
     }
 
     [[nodiscard]] bool signedSubscriptionRefreshEnabled() const noexcept override { return true; }

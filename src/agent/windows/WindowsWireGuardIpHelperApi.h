@@ -13,6 +13,7 @@
 #include <netioapi.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -542,6 +543,16 @@ private:
         std::vector<WindowsBypassRouteReceipt>&, bool requireActiveInterface);
     [[nodiscard]] bool retireBypassRoutesLocked(std::span<const WindowsBypassRoute>, bool all = false);
     [[nodiscard]] bool observeInternal(std::uint64_t, const WindowsWireGuardNetworkPlan&, bool requireRouteSafety);
+    // An unchanged default route is confirmed in the log once a minute.
+    struct RoutePresenceReport {
+        std::uint64_t interfaceLuid{0U};
+        WireGuardIpPrefix route;
+        std::uint64_t interfaceIndex{0U};
+        std::uint64_t generation{0U};
+        std::uint64_t roleGeneration{0U};
+        std::chrono::steady_clock::time_point reportedAt{};
+    };
+    [[nodiscard]] bool routePresenceReportDue(RoutePresenceReport report, bool present) noexcept;
     [[nodiscard]] bool userspacePayloadRoutesPreferred(std::uint64_t,
         const WindowsWireGuardNetworkPlan&, bool ipv6Absent, std::uint64_t& failureDetail);
     [[nodiscard]] bool ownedUserspaceLocalRoute(const MIB_IPFORWARD_ROW2&,
@@ -570,6 +581,8 @@ private:
     };
     std::mutex familyObservationMutex_;
     std::unordered_map<std::uint64_t, PlanFamilyObservation> familyObservations_;
+    std::mutex routePresenceMutex_;
+    std::vector<RoutePresenceReport> routePresenceReports_;
     std::mutex bypassMutex_;
     std::shared_ptr<IWindowsBypassRouteJournal> bypassJournal_;
     std::atomic<bool> bypassRecoveryReady_{false};

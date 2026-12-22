@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.0
+    VERSION 0.7.1
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -4323,6 +4323,7 @@ if(DEVOUR_BUILD_GUI)
 
     if(NOT DEVOUR_TARGET_MOBILE)
         target_sources(devour_application PRIVATE
+            app/AgentLogSwitch.cpp app/AgentLogSwitch.h
             app/DesktopDiagnostics.cpp app/DesktopDiagnostics.h)
     endif()
 
@@ -4439,6 +4440,7 @@ if(DEVOUR_BUILD_GUI)
         pages/ActivationPage.qml
         pages/ApplicationSettingsPage.qml
         components/ProtectionPanel.qml
+        components/ExitModeChoice.qml
         components/ProtectionModeChoice.qml
         components/UpdatePanel.qml
         components/UpdateNotice.qml
@@ -8912,6 +8914,17 @@ if(DEVOUR_BUILD_TESTS)
         devour_enable_warnings(devour_traffic_journal_qt_tests)
         add_test(NAME traffic-journal-controller COMMAND devour_traffic_journal_qt_tests)
         set_tests_properties(traffic-journal-controller PROPERTIES TIMEOUT 20)
+
+        qt_add_executable(devour_agent_log_switch_tests
+            tests/qt/AgentLogSwitchTests.cpp
+            app/AgentLogSwitch.cpp app/AgentLogSwitch.h)
+        set_target_properties(devour_agent_log_switch_tests PROPERTIES WIN32_EXECUTABLE FALSE)
+        target_include_directories(devour_agent_log_switch_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(devour_agent_log_switch_tests PRIVATE devour_core Qt6::Core)
+        target_compile_features(devour_agent_log_switch_tests PRIVATE cxx_std_20)
+        devour_enable_warnings(devour_agent_log_switch_tests)
+        add_test(NAME agent-log-switch COMMAND devour_agent_log_switch_tests)
+        set_tests_properties(agent-log-switch PROPERTIES TIMEOUT 30)
 
         qt_add_executable(devour_inverse_split_draft_tests
             tests/qt/InverseSplitDraftTests.cpp

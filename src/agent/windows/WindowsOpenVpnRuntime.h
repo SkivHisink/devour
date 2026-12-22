@@ -53,7 +53,8 @@ inline constexpr std::uint64_t WindowsOpenVpnBootstrapLuid =
 inline constexpr std::wstring_view WindowsOpenVpnLanInterfaceAlias = L"DevourOpenVPNLAN";
 
 enum class WindowsOpenVpnLanTransport : std::uint8_t { DirectUnderlay = 1U, ViaPrimary = 2U };
-using WindowsOpenVpnPrimaryTransportReader = std::function<std::optional<WindowsPrimaryVpnTransport>()>;
+// `busy` is set when the primary could not be asked at this moment.
+using WindowsOpenVpnPrimaryTransportReader = std::function<std::optional<WindowsPrimaryVpnTransport>(bool& busy)>;
 
 struct WindowsOpenVpnRuntimeConfiguration {
     std::filesystem::path executablePath;
@@ -239,7 +240,9 @@ private:
         OpenVpnConfiguration& configuration, std::vector<WireGuardIpPrefix> routes,
         std::optional<std::chrono::steady_clock::time_point> deadline = {});
     [[nodiscard]] bool releaseBootstrapLocked() noexcept;
-    [[nodiscard]] bool primaryTransportHealthyLocked() noexcept;
+    // `established`: an admitted LAN session keeps its last proof for a short
+    // time while the primary is busy with its own poll or command.
+    [[nodiscard]] bool primaryTransportHealthyLocked(bool established = false) noexcept;
 
     WindowsOpenVpnRuntimeConfiguration configuration_;
     std::shared_ptr<IWindowsWireGuardLeakGuard> leakGuard_;
@@ -251,6 +254,7 @@ private:
     WindowsOpenVpnPrimaryTransportReader primaryTransportReader_;
     std::optional<WindowsPrimaryVpnTransport> primaryTransport_;
     std::optional<WireGuardIpAddress> primarySource_;
+    std::optional<std::chrono::steady_clock::time_point> primaryProvenAt_;
     mutable std::mutex mutex_;
     std::optional<VpnInstanceDescriptor> active_;
     // The exact normalized negotiated plan, never reconstructed on rollback.

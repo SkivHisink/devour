@@ -127,7 +127,9 @@ public:
     // Schedule both address families for configured apexes. Actual observed
     // subdomains are enrolled by answer(); no wildcard enumeration is needed.
     void primeDomains(WindowsInverseDnsTime);
-    [[nodiscard]] std::vector<std::uint8_t> answer(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool tcp = false);
+    // `ownProbe`: the resolver's own health query; only its failures are logged.
+    [[nodiscard]] std::vector<std::uint8_t> answer(std::span<const std::uint8_t>, WindowsInverseDnsTime,
+        bool tcp = false, bool ownProbe = false);
     void refresh(WindowsInverseDnsTime);
     [[nodiscard]] const std::vector<WireGuardIpPrefix>& learnedPrefixes() const noexcept { return learned_; }
     [[nodiscard]] const std::vector<std::string>& domains() const noexcept { return domains_; }
@@ -155,7 +157,8 @@ private:
     bool routingRules_{false};
     std::vector<WireGuardIpPrefix> learned_;
     std::vector<Observation> observations_;
-    [[nodiscard]] std::vector<std::uint8_t> resolve(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool, bool tcp = false);
+    [[nodiscard]] std::vector<std::uint8_t> resolve(std::span<const std::uint8_t>, WindowsInverseDnsTime, bool,
+        bool tcp = false, bool ownProbe = false);
 };
 
 [[nodiscard]] bool windowsInverseDnsMatches(std::string_view name, std::span<const std::string> domains) noexcept;
