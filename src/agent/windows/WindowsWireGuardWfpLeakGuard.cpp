@@ -7067,7 +7067,9 @@ bool WindowsSystemWfpNativeApi::observeInverseProtection(
                 return std::ranges::find(desired->inversePrefixes, prefix) == desired->inversePrefixes.end();
             })) return false;
         return std::ranges::all_of(desired->filters, [&](const auto& filter) {
-            return filterMatches(engine.get(), filter, {});
+            // The helper observes independently of the service's BFE session.
+            // Check the same owned filter, allowing exact dynamic lifetime.
+            return filterMatches(engine.get(), filter, {}, false, true);
         });
     } catch (...) { return false; }
 }
@@ -8236,16 +8238,23 @@ void WindowsWireGuardWfpLeakGuard::setBootstrapGlobalProtectionRequested(const b
 bool WindowsWireGuardWfpLeakGuard::setBootstrapGlobalProtectionRequested(
     const bool requested, const bool persistent) noexcept
 {
+    return setBootstrapGlobalProtectionRequested(requested, persistent, !requested && !persistent);
+}
+
+bool WindowsWireGuardWfpLeakGuard::setBootstrapGlobalProtectionRequested(
+    const bool requested, const bool persistent, const bool sessionOnly) noexcept
+{
     try {
         const std::lock_guard lock(mutex_);
         if (bootstrapAuthorityReconciliationDeferred_.load(std::memory_order_acquire)) return false;
         if (!selectivePolicyRestorationPending_.load(std::memory_order_acquire) ||
             selectivePolicyStopped_.load(std::memory_order_acquire) ||
             blockingInterrupted_.load(std::memory_order_acquire)) return true;
-        // A failed first bootstrap read constructed the native API without
-        // Strict lifetime intent. Set the authenticated lifetime before the
-        // single Q->global commit; a crash immediately after it must retain B.
-        if (!nativeApi_->setProtectionPersistence(persistent)) return false;
+        // Establish the authenticated lifetime before the selector commit,
+        // including after an earlier bootstrap release could not be proven.
+        // In NoBlocking the inverse projection must stay process-owned.
+        if (!nativeApi_->setSessionOnlyPolicyLifetime(sessionOnly) ||
+            !nativeApi_->setProtectionPersistence(persistent)) return false;
         globalGuardEnabled_ = requested;
         blockingEnabled_.store(requested, std::memory_order_release);
         return true;

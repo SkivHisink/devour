@@ -28,6 +28,7 @@
 #include <utility>
 #include <cstdint>
 #include "DevourMsiGuardContract.h"
+#include "DesktopUpdateHandoff.h"
 #include "InteractiveUserLaunch.h"
 #include "InstallerFailureAdvice.h"
 #include "InstallerCleanupPolicy.h"
@@ -45,6 +46,35 @@ bool same(const std::wstring&a,const std::wstring&b){return CompareStringOrdinal
 bool userSid(const std::wstring& s){if(s.size()<16||s.size()>184||!std::all_of(s.begin(),s.end(),[](wchar_t c){return c==L'S'||c==L'-'||(c>=L'0'&&c<=L'9');}))return false;PSID raw{};if(!ConvertStringSidToSidW(s.c_str(),&raw))return false;LPWSTR canonical{};bool ok=ConvertSidToStringSidW(raw,&canonical)&&s==canonical&&*GetSidSubAuthorityCount(raw)==5;auto* authority=GetSidIdentifierAuthority(raw);for(size_t i=0;i<5;i++)ok=ok&&authority->Value[i]==0;if(ok){const bool local=authority->Value[5]==5&&*GetSidSubAuthority(raw,0)==21,entra=authority->Value[5]==12&&*GetSidSubAuthority(raw,0)==1;ok=local||entra;bool nonzero=false;for(DWORD i=1;i<5&&ok;i++){DWORD value=*GetSidSubAuthority(raw,i);nonzero=nonzero||value!=0;if(local&&value==0)ok=false;}ok=ok&&nonzero;}if(canonical)LocalFree(canonical);LocalFree(raw);return ok;}
 void message(MSIHANDLE h,const std::wstring& text,INSTALLMESSAGE kind){Msi r;r.h=MsiCreateRecord(0);if(!r.h)throw 1;MsiRecordSetStringW(r,0,text.c_str());MsiProcessMessage(h,kind,r);}
 UINT refuse(MSIHANDLE h,const wchar_t* code,const wchar_t* detail){MsiSetPropertyW(h,L"DevourFailureReason",code);message(h,std::wstring(L"RB_INSTALL_FAILURE_CODE: ")+code+L"; "+detail,INSTALLMESSAGE_INFO);message(h,devour::installer::plainInstallFailure(code),static_cast<INSTALLMESSAGE>(INSTALLMESSAGE_ERROR|MB_OK|MB_ICONERROR));return ERROR_INSTALL_FAILURE;}
+
+bool waitForDesktopUpdateExit(MSIHANDLE h)
+{
+    const auto identity = property(h, L"DEVOUR_UPDATE_GUI_PROCESS");
+    if (identity.empty()) return true;
+    const auto targetSid = property(h, L"DEVOUR_TARGET_USER_SID");
+    if (!userSid(targetSid)) return false;
+    const auto separator = identity.find(L':');
+    if (separator == 0 || separator > 10 || separator + 1 == identity.size() || identity.size() > 31 ||
+        identity.find_first_not_of(L"0123456789:", 0) != std::wstring::npos ||
+        identity.find(L':', separator + 1) != std::wstring::npos) return false;
+    const auto pid = std::stoul(identity.substr(0, separator));
+    const auto expectedCreation = std::stoull(identity.substr(separator + 1));
+    if (!pid || !expectedCreation) return false;
+    const auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process) {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        const bool queried = GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+        const auto observedCreation = (static_cast<ULONGLONG>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        const bool exitedOrReused = queried && (expectedCreation != observedCreation ||
+            WaitForSingleObject(process, 30'000) == WAIT_OBJECT_0);
+        CloseHandle(process);
+        if (!exitedOrReused) return false;
+    } else if (GetLastError() != ERROR_INVALID_PARAMETER) {
+        return false;
+    }
+    // The owner GUI has to acknowledge cutover even if it already exited.
+    return devour::installer::desktopUpdateExitAcknowledged(targetSid, identity);
+}
 #ifdef DEVOUR_MSI_GUARD_TEST
 std::wstring guardTestProgramFiles;
 #endif
@@ -74,6 +104,10 @@ RelatedProduct classifyRelatedProduct(const std::array<unsigned,3>& installed,co
  if(installed<ours||(installed==ours&&policy.sameVersionUpgrade))return RelatedProduct::Upgrade;
  if(installed>ours||(installed==ours&&policy.sameVersionDowngrade))return RelatedProduct::Downgrade;
  return RelatedProduct::Unmatched;
+}
+bool needsEarlyUpgradeRelocation(const std::array<unsigned,3>& installed,const std::array<unsigned,3>& incoming) noexcept {
+ const std::array<unsigned,3> currentLayout{0,6,11};
+ return installed<currentLayout||installed>=incoming;
 }
 const wchar_t* secondSequenceLiteral(std::wstring_view value) noexcept {
  if(value.empty())return L"absent";
@@ -265,6 +299,133 @@ std::string hashHeld(HANDLE file,const std::wstring& path){
  if(BCryptFinishHash(hash,digest.data(),static_cast<ULONG>(digest.size()),0)<0)nativeFailure(L"RB_MSI_PIN_REFUSED",L"FinishSha256",path,ERROR_INVALID_DATA);
  constexpr char hex[]="0123456789abcdef";std::string result;for(const auto c:digest){result+=hex[c>>4];result+=hex[c&15];}return result;
 }
+
+struct MsiRepinFile {
+ std::wstring_view id;
+ std::wstring_view relative;
+};
+constexpr MsiRepinFile msiRepinFiles[]={
+#define DEVOUR_MSI_REPIN(id, relative, component) {id,relative},
+#include "DevourMsiRepinFiles.inc"
+#undef DEVOUR_MSI_REPIN
+};
+
+struct MsiRepinDigests {
+ std::string incoming;
+ std::string prior;
+};
+std::map<std::wstring_view,MsiRepinDigests> parseMsiRepinPins(std::wstring_view pins,bool includesPrior){
+ std::map<std::wstring_view,MsiRepinDigests> digests;
+ while(!pins.empty()){
+  const auto separator=pins.find(L',');
+  const auto entry=pins.substr(0,separator);
+  const auto colon=entry.find(L':');
+  if(colon==entry.npos)throw 1;
+  const auto id=entry.substr(0,colon);
+  const auto value=entry.substr(colon+1);
+  const auto split=value.find(L':');
+  if(includesPrior!=(split!=value.npos))throw 1;
+  MsiRepinDigests digest{utf8(std::wstring(value.substr(0,split))),
+   includesPrior?utf8(std::wstring(value.substr(split+1))):std::string{}};
+  if(!devour::installer::lowerHex(digest.incoming,64)||
+     (includesPrior&&!devour::installer::lowerHex(digest.prior,64))||
+     std::none_of(std::begin(msiRepinFiles),std::end(msiRepinFiles),[&](const auto& file){return file.id==id;})||
+     !digests.emplace(id,digest).second)throw 1;
+  if(separator==pins.npos)break;
+  if(separator+1==pins.size())throw 1;
+  pins.remove_prefix(separator+1);
+ }
+ return digests;
+}
+
+template<class InstalledDigest,class RequestRemoval>
+std::wstring selectMsiRepinFiles(std::wstring_view pins,InstalledDigest installedDigest,RequestRemoval requestRemoval){
+ const auto digests=parseMsiRepinPins(pins,false);
+ std::wstring required;
+ for(const auto& file:msiRepinFiles){
+  const auto incoming=digests.find(file.id);
+  if(incoming==digests.end())continue;
+  const auto installed=installedDigest(file);
+  if(installed&&*installed!=incoming->second.incoming){
+   requestRemoval(file);
+   if(!required.empty())required+=L',';
+   required+=std::wstring(file.id)+L":"+wide(incoming->second.incoming)+L":"+wide(*installed);
+  }
+ }
+ return required;
+}
+
+std::optional<std::string> msiRepinDigest(const std::wstring& root,const MsiRepinFile& file){
+ const auto path=(std::filesystem::path(root)/file.relative).make_preferred();
+ RetainedPaths retained;
+ if(!retainDirectoryChain(retained,path.parent_path().wstring(),true))return std::nullopt;
+ const auto handle=retainFile(retained,path.wstring(),true);
+ if(handle==INVALID_HANDLE_VALUE)return std::nullopt;
+ return hashHeld(handle,path.wstring());
+}
+
+bool pendingMsiRepinChange(std::wstring_view entries,const std::wstring& path){
+ while(!entries.empty()){
+  const auto end=entries.find(L'\0');
+  if(end==entries.npos)throw 1;
+  auto entry=entries.substr(0,end);
+  if(entry.starts_with(L'!'))entry.remove_prefix(1);
+  if(entry.starts_with(L"\\??\\"))entry.remove_prefix(4);
+  if(same(std::wstring(entry),path))return true;
+  entries.remove_prefix(end+1);
+ }
+ return false;
+}
+
+bool canKeepOptionalMsiRepinFile(const std::wstring& root,const MsiRepinFile& file){
+ const auto path=(std::filesystem::path(root)/file.relative).make_preferred().wstring();
+ std::vector<wchar_t> entries(32768);
+ for(const auto name:{L"PendingFileRenameOperations",L"PendingFileRenameOperations2"}){
+  DWORD bytes=static_cast<DWORD>(entries.size()*sizeof(wchar_t));
+  const auto status=RegGetValueW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+   name,RRF_RT_REG_MULTI_SZ,nullptr,entries.data(),&bytes);
+  if(status==ERROR_FILE_NOT_FOUND)continue;
+  if(status!=ERROR_SUCCESS||bytes%sizeof(wchar_t)||
+     pendingMsiRepinChange(std::wstring_view(entries.data(),bytes/sizeof(wchar_t)),path))return false;
+ }
+ return true;
+}
+
+template<class InstalledDigest,class CanKeepOptional>
+bool verifyMsiRepinFiles(std::wstring_view required,InstalledDigest installedDigest,CanKeepOptional canKeepOptional){
+ if(required.size()>2048)return false;
+ const auto digests=parseMsiRepinPins(required,true);
+ for(const auto& file:msiRepinFiles){
+  const auto pin=digests.find(file.id);
+  if(pin==digests.end())continue;
+  const auto installed=installedDigest(file);
+  if(installed&&*installed==pin->second.incoming)continue;
+  // An optional copy can fail harmlessly if the original survived both removals.
+  if(!installed||*installed!=pin->second.prior||file.id==L"WireGuard"||file.id==L"ClientApiUdp"||
+     !canKeepOptional(file))return false;
+ }
+ return true;
+}
+
+void prepareMsiRepinFiles(MSIHANDLE h,MSIHANDLE db,const std::wstring& root){
+ constexpr auto query=L"SELECT `Value` FROM `Property` WHERE `Property`='DevourRepinPins'";
+ Msi view,record;
+ if(MsiDatabaseOpenViewW(db,query,&view.h)!=ERROR_SUCCESS||MsiViewExecute(view,0)!=ERROR_SUCCESS)throw 1;
+ const auto status=MsiViewFetch(view,&record.h);
+ if(status==ERROR_NO_MORE_ITEMS)return; // Older and inert packages have no repin rows.
+ if(status!=ERROR_SUCCESS)throw 1;
+ const auto pins=authored(db,L"DevourRepinPins");
+ if(pins.empty()||pins.size()>1024)throw 1;
+ const auto required=selectMsiRepinFiles(pins,[&](const auto& file){
+  return msiRepinDigest(root,file);
+ },[&](const auto& file){
+  const auto key=L"DevourRepin"+std::wstring(file.id)+L"Directory";
+  const auto directory=(std::filesystem::path(root)/file.relative).parent_path().make_preferred().wstring();
+  if(MsiSetPropertyW(h,key.c_str(),directory.c_str())!=ERROR_SUCCESS)throw 1;
+ });
+ if(MsiSetPropertyW(h,L"DevourRequiredRepinPins",required.c_str())!=ERROR_SUCCESS)throw 1;
+}
+
 std::wstring windowsDirectory(){wchar_t buffer[32768]{};const auto n=GetWindowsDirectoryW(buffer,32768);if(!n||n>=32768)throw 1;return std::wstring(buffer,n);}
 std::wstring systemDirectory(){wchar_t buffer[32768]{};const auto n=GetSystemDirectoryW(buffer,32768);if(!n||n>=32768)throw 1;return std::wstring(buffer,n);}
 void requireSystem(){
@@ -1171,11 +1332,15 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourValidateCanonicalRoot(MSIH
  const wchar_t* phase=L"database";
  try {
   MsiSetPropertyW(h,L"DevourRootGuardPassed",L"");MsiSetPropertyW(h,L"DevourSetupLaunchOption",L"");Msi db;db.h=MsiGetActiveDatabase(h);if(!db.h)throw 1;
+  if(MsiSetPropertyW(h,L"DevourRequiredRepinPins",L"")!=ERROR_SUCCESS)throw 1;
   const auto setupLaunchesApp=property(h,L"DEVOUR_SETUP_LAUNCHES_APP");
   if(!setupLaunchesApp.empty()&&setupLaunchesApp!=L"0"&&setupLaunchesApp!=L"1")return refuse(h,L"RB_SETUP_LAUNCH_PROPERTY",L"DEVOUR_SETUP_LAUNCHES_APP must be exactly 0 or 1.");
   if(setupLaunchesApp==L"1")MsiSetPropertyW(h,L"DevourSetupLaunchOption",L"-SetupLaunchesApp");
   const bool removing=same(property(h,L"REMOVE"),L"ALL");
   const bool upgrading=!property(h,L"UPGRADINGPRODUCTCODE").empty();
+  phase=L"desktop update exit";
+  if(!removing&&!waitForDesktopUpdateExit(h)) return refuse(h,L"RB_DESKTOP_UPDATE_STOP_PENDING",
+      L"Devour is still closing or finishing a requested Disconnect. Wait for Devour and try the update again.");
   if(!removing){DWORD major{},build{},error{};const auto result=DevourCheckWindowsVersion(&major,&build,&error);
    message(h,L"RB_WINDOWS_BUILD_CHECK: source=RtlGetNtVersionNumbers; major="+std::to_wstring(major)+L"; build="+std::to_wstring(build)+L"; win32="+std::to_wstring(error)+L"; supported="+(result==ERROR_SUCCESS?L"1":L"0"),INSTALLMESSAGE_INFO);
    if(error)return refuse(h,L"RB_WINDOWS_VERSION_QUERY_FAILED",L"Не удалось определить версию Windows. Точная причина записана в журнале установки. Работающая служба не остановлена.");
@@ -1209,6 +1374,7 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourValidateCanonicalRoot(MSIH
   if(MsiQueryProductStateW(product.c_str())!=INSTALLSTATE_UNKNOWN)products.push_back(product);
   for(DWORD i=0;i<64;++i){wchar_t code[39]{};const auto status=MsiEnumRelatedProductsW(upgrade.c_str(),0,i,code);if(status==ERROR_NO_MORE_ITEMS)break;if(status!=ERROR_SUCCESS||i==63)throw 1;if(std::find(products.begin(),products.end(),code)==products.end())products.emplace_back(code);}
   std::wstring upgrades,downgrades;const auto oursText=authored(db,L"ProductVersion");const auto ours=version(oursText);
+  bool legacyUpgrade=false;
   const auto upgradePolicy=immutableUpgradePolicy(db,upgrade,oursText);
   phase=L"installed component paths";
   for(const auto& code:products){DWORD size=32768;std::wstring path(size,L'\0');const auto state=MsiGetComponentPathExW(code.c_str(),component.c_str(),nullptr,MSIINSTALLCONTEXT_MACHINE,path.data(),&size);
@@ -1217,9 +1383,15 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourValidateCanonicalRoot(MSIH
    RetainedPaths existing;const auto registered=retainFile(existing,path,true);const bool missing=registered==INVALID_HANDLE_VALUE;
    if(!devour::installer::missingRegisteredComponentAllowed(static_cast<int>(state),true,missing))return refuse(h,L"RB_EXISTING_ROOT_UNVERIFIED",L"The registered canonical component cannot be verified. A missing own script may be restored by repair; an unsafe existing file is refused.");
    if(!same(code,product)){
-    const auto kind=classifyRelatedProduct(version(productVersion(code)),ours,false,upgradePolicy);
+    const auto installedVersion=version(productVersion(code));
+    const auto kind=classifyRelatedProduct(installedVersion,ours,false,upgradePolicy);
     if(kind==RelatedProduct::Upgrade||kind==RelatedProduct::Downgrade){auto& list=kind==RelatedProduct::Upgrade?upgrades:downgrades;if(!list.empty())list+=L';';list+=code;}
+    if(kind==RelatedProduct::Upgrade&&needsEarlyUpgradeRelocation(installedVersion,ours))legacyUpgrade=true;
    }
+  }
+  if(!removing&&!upgrades.empty()){
+   phase=L"pinned file replacement";
+   prepareMsiRepinFiles(h,db,root);
   }
   // Recomputed on each UI/execute invocation; no SECONDSEQUENCE/AppSearch dependency.
   phase=L"session publication";
@@ -1227,6 +1399,7 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourValidateCanonicalRoot(MSIH
   // SecureCustomProperties is transport, not provenance. Recompute both lists
   // before remove/stage conditions, including when FindRelatedProducts is skipped.
   MsiSetPropertyW(h,L"WIX_UPGRADE_DETECTED",upgrades.c_str());MsiSetPropertyW(h,L"WIX_DOWNGRADE_DETECTED",downgrades.c_str());
+  MsiSetPropertyW(h,L"DevourLegacyUpgradeDetected",legacyUpgrade?L"1":L"");
   if(same(property(h,L"REMOVE"),L"ALL"))MsiSetPropertyW(h,L"WIX_DOWNGRADE_DETECTED",L"");
   GUID attempt{};if(CoCreateGuid(&attempt)!=S_OK)throw 1;wchar_t id[39]{};StringFromGUID2(attempt,id,39);MsiSetPropertyW(h,L"DevourInstallAttempt",id);
   const auto explicitSid=property(h,L"DEVOUR_TARGET_USER_SID");const auto target=explicitSid.empty()?property(h,L"UserSID"):explicitSid;
@@ -1241,7 +1414,9 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourValidateCanonicalRoot(MSIH
 
 extern "C" __declspec(dllexport) UINT __stdcall DevourVerifyScriptLeaves(MSIHANDLE h) noexcept {
  try {
-  const auto root=property(h,L"CustomActionData");
+  const auto data=property(h,L"CustomActionData");
+  const auto separator=data.find(L'|');
+  const auto root=data.substr(0,separator);
   const auto pf=known(FOLDERID_ProgramFiles)+L"\\";
   bool canonical=same(root,pf+L"Devour\\");
   std::vector<std::wstring> files{L"install-devour.ps1",L"provision-agent.ps1",L"devour-user-account.ps1",L"devour-install-diagnostics.ps1",L"devour-installer-native.ps1",L"DevourInstallerNative.dll"};
@@ -1254,6 +1429,14 @@ extern "C" __declspec(dllexport) UINT __stdcall DevourVerifyScriptLeaves(MSIHAND
   if(!canonical||!protectedInstallChain(root))return refuse(h,L"RB_PRIVILEGED_SCRIPT_REFUSED",L"The protected script root cannot be verified. No SYSTEM script is executed.");
   std::vector<HANDLE> held;struct Cleanup{std::vector<HANDLE>& h;~Cleanup(){for(auto x:h)CloseHandle(x);}} cleanup{held};
   for(const auto& file:files){const auto path=root+file;const auto handle=CreateFileW(path.c_str(),GENERIC_READ|READ_CONTROL|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(handle!=INVALID_HANDLE_VALUE)held.push_back(handle);if(!safeScriptFile(handle))return refuse(h,L"RB_PRIVILEGED_SCRIPT_REFUSED",L"A privileged script is missing, redirected or writable by an ordinary user. Trusted recovery is required.");}
+  if(separator!=data.npos){
+   bool verified=false;
+   try{verified=verifyMsiRepinFiles(std::wstring_view(data).substr(separator+1),[&](const auto& file){
+    return msiRepinDigest(root,file);
+   },[&](const auto& file){return canKeepOptionalMsiRepinFile(root,file);});}
+   catch(...){}
+   if(!verified)return refuse(h,L"RB_MSI_REPIN_REQUIRED",L"The replacement for a selected installed binary is missing or does not match the package pin. Windows Installer will roll back the upgrade.");
+  }
   message(h,L"RB_SCRIPT_LEAVES_OK: fixed script/helper leaves and canonical protected chain verified at the deferred execution boundary.",INSTALLMESSAGE_INFO);
   return ERROR_SUCCESS;
  }catch(...){try{return refuse(h,L"RB_PRIVILEGED_SCRIPT_REFUSED",L"Privileged script verification failed. No SYSTEM script is executed.");}catch(...){return ERROR_INSTALL_FAILURE;}}

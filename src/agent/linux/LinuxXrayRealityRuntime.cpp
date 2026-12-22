@@ -2,11 +2,16 @@
 
 #include "agent/RoutingRulesCodec.h"
 #include "agent/XrayRealityClientConfig.h"
+#include "agent/linux/LinuxConnectProtection.h"
 #include "agent/linux/LinuxDeviceRoutingRules.h"
 #include "agent/linux/LinuxWireGuardRuntime.h"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 namespace devour::agent {
 namespace {
@@ -47,6 +52,39 @@ namespace {
 
 } // namespace
 
+class LinuxXrayRealityRuntime::ReadinessSocket final {
+public:
+    ReadinessSocket()
+    {
+#if defined(__linux__) && !defined(__ANDROID__)
+        char path[] = "/tmp/devour-xray-XXXXXX";
+        if (mkdtemp(path)) {
+            directory_ = path;
+            path_ = directory_ + "/ready.sock";
+            lock_ = path_ + ".lock";
+        }
+#endif
+    }
+
+    ~ReadinessSocket()
+    {
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (!directory_.empty()) {
+            (void)unlink(path_.c_str());
+            (void)unlink(lock_.c_str());
+            (void)rmdir(directory_.c_str());
+        }
+#endif
+    }
+
+    [[nodiscard]] std::string_view path() const noexcept { return path_; }
+
+private:
+    std::string directory_;
+    std::string path_;
+    std::string lock_;
+};
+
 bool isValidLinuxXrayRealityRuntimeConfiguration(
     const LinuxXrayRealityRuntimeConfiguration& configuration) noexcept
 {
@@ -79,6 +117,7 @@ LinuxXrayRealityRuntime::LinuxXrayRealityRuntime(
         throw std::invalid_argument(
             "invalid Linux Xray/Reality runtime composition");
     }
+    readinessSocket_ = std::make_unique<ReadinessSocket>();
     LinuxUserspaceTunnelPlan plan{
         .guardId = "xray",
         .interfaceName = configuration_.interfaceName,
@@ -89,6 +128,8 @@ LinuxXrayRealityRuntime::LinuxXrayRealityRuntime(
         std::move(process), std::move(leakGuard), std::move(interfaceApi),
         std::move(journal), std::move(network));
 }
+
+LinuxXrayRealityRuntime::~LinuxXrayRealityRuntime() = default;
 
 std::size_t LinuxXrayRealityRuntime::capacity() const noexcept
 {
@@ -115,13 +156,15 @@ VpnInstanceResult LinuxXrayRealityRuntime::start(
     // Rules route inside Xray: devour-direct leaves with the bypass mark, and
     // the guard then permits that mark besides the entry endpoint.
     const auto routingRules = LinuxDeviceRoutingRules::current();
+    const auto readinessSocket = LinuxConnectProtection::requested()
+        ? std::string_view{} : readinessSocket_->path();
     profile::SecretBytes rendered;
     try {
         rendered = renderXrayRealityClientJsonForPlatform(
             configuration, configuration_.interfaceName,
             underlay->interfaceName, configuration_.firewallMark,
             routingRules ? &*routingRules : nullptr,
-            configuration_.entryProbeUrl);
+            configuration_.entryProbeUrl, readinessSocket);
     } catch (...) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
@@ -129,7 +172,7 @@ VpnInstanceResult LinuxXrayRealityRuntime::start(
         candidateIdValue, underlay->endpoint,
         LinuxUserspaceEndpointTransport::Tcp, configuration.mtu,
         std::move(rendered),
-        routingRules ? configuration_.firewallMark : 0U);
+        routingRules ? configuration_.firewallMark : 0U, false, readinessSocket);
 }
 
 VpnAdapterResult LinuxXrayRealityRuntime::stop(

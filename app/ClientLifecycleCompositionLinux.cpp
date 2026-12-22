@@ -14,6 +14,7 @@
 #include "client/linux/LinuxSecretServiceLifecycleStores.h"
 #include "failover/linux/LinuxPlatformRuntime.h"
 
+#include <QSettings>
 #include <QStandardPaths>
 
 #include <chrono>
@@ -59,7 +60,8 @@ public:
         : client_(client ? std::move(client)
                          : throw std::invalid_argument("Linux agent client is required")),
           bridge_(std::move(profile), *client_, operationIds_),
-          splitTunnel_(std::move(splitTunnel))
+          splitTunnel_(std::move(splitTunnel)),
+          linuxClient_(dynamic_cast<agent::LinuxSystemBusAgentClient*>(client_.get()))
     {
     }
 
@@ -67,7 +69,7 @@ public:
     void disableKillSwitch() override { bridge_.disableKillSwitch(); }
     [[nodiscard]] bool isKillSwitchEnabled() const override
     {
-        return bridge_.isKillSwitchEnabled();
+        return bridge_.isKillSwitchEnabled() && (!linuxClient_ || killSwitchRequested_);
     }
     [[nodiscard]] failover::AgentConnectResult connect(
         const failover::Candidate& candidate) override
@@ -91,6 +93,14 @@ public:
     void retryRetiredConnectCleanup() override { bridge_.retryRetiredConnectCleanup(); }
     [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
     { return bridge_.acceptedConnectSequence(); }
+    [[nodiscard]] std::uint64_t activeConnectSequence(const failover::TunnelHandle handle) const noexcept override
+    { return bridge_.activeConnectSequence(handle); }
+    [[nodiscard]] bool activeSplitPolicyCurrent(const failover::TunnelHandle handle) const override
+    {
+        if (!splitTunnel_) return bridge_.activeSplitPolicyMatches(handle, {});
+        const auto snapshot = splitTunnel_->snapshot();
+        return snapshot.validationError.empty() && bridge_.activeSplitPolicyMatches(handle, snapshot.policy);
+    }
     [[nodiscard]] bool adoptServiceSession(const agent::LocalAgentSessionResult& result,
         const std::vector<failover::Candidate>& candidates) override
     { return bridge_.adoptServiceSession(result, candidates); }
@@ -150,6 +160,10 @@ public:
 private:
     [[nodiscard]] bool bindSplitPolicy()
     {
+        if (linuxClient_) {
+            killSwitchRequested_ = QSettings{}.value(QStringLiteral("network/linuxKillSwitch"), false).toBool();
+            linuxClient_->setKillSwitchRequested(killSwitchRequested_);
+        }
         if (!splitTunnel_) return true;
         // The agent renders the rules into the engine when it starts.
         auto snapshot = splitTunnel_->snapshot();
@@ -161,6 +175,8 @@ private:
     client::OpenSslRequestIdGenerator operationIds_;
     agent::LocalAgentVpnAgent bridge_;
     std::shared_ptr<SplitTunnelSettings> splitTunnel_;
+    agent::LinuxSystemBusAgentClient* const linuxClient_;
+    bool killSwitchRequested_{false};
 };
 
 [[nodiscard]] std::filesystem::path clientRootDirectory()

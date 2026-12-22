@@ -991,6 +991,14 @@
             <translation>Le blocage Internet est désactivé.</translation>
         </message>
         <message>
+            <source>Kill switch</source>
+            <translation>Coupe-circuit</translation>
+        </message>
+        <message>
+            <source>Block internet traffic if the VPN drops. Applies on the next connection.</source>
+            <translation>Bloque le trafic Internet si la connexion VPN est interrompue. S’applique à la prochaine connexion.</translation>
+        </message>
+        <message>
             <source>Strict mode</source>
             <translation>Mode strict</translation>
         </message>
@@ -1085,6 +1093,22 @@
     <message>
             <source>Share</source>
             <translation>Partager</translation>
+        </message>
+        <message>
+            <source>Start the app every time you sign in</source>
+            <translation>Démarrer l’application à chaque ouverture de session</translation>
+        </message>
+        <message>
+            <source>Turned off in Windows Startup apps.</source>
+            <translation>Désactivé dans les applications de démarrage de Windows.</translation>
+        </message>
+        <message>
+            <source>Turned off in desktop autostart settings.</source>
+            <translation>Désactivé dans les paramètres de démarrage automatique du bureau.</translation>
+        </message>
+        <message>
+            <source>Could not change launch at sign-in.</source>
+            <translation>Impossible de modifier le lancement à l’ouverture de session.</translation>
         </message>
 </context>
     <context>
@@ -3018,6 +3042,14 @@
     </context>
     <context>
         <name>HomePage</name>
+        <message>
+            <source>Waiting to restore the saved connection.</source>
+            <translation>En attente du rétablissement de la connexion enregistrée.</translation>
+        </message>
+        <message>
+            <source>Cancel restore</source>
+            <translation>Annuler le rétablissement</translation>
+        </message>
         <message>
             <source>Starting the VPN service…</source>
             <translation>Démarrage du service VPN…</translation>
@@ -5349,6 +5381,14 @@
     <context>
         <name>devour::app::ApplicationController</name>
         <message>
+            <source>The saved connection is no longer available.</source>
+            <translation>La connexion enregistrée n’est plus disponible.</translation>
+        </message>
+        <message>
+            <source>The saved VPN profile is missing or expired. Get a current profile before connecting.</source>
+            <translation>Le profil VPN enregistré est manquant ou a expiré. Obtenez un profil à jour avant de vous connecter.</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -6228,6 +6268,54 @@
         <message>
             <source>Could not open the release page. Please try again.</source>
             <translation>Impossible d’ouvrir la page de la version. Veuillez réessayer.</translation>
+        </message>
+        <message>
+            <source>An active VPN disconnects during the update and reconnects automatically afterward.</source>
+            <translation>Si le VPN est actif, il se déconnecte pendant la mise à jour, puis se reconnecte automatiquement.</translation>
+        </message>
+        <message>
+            <source>Update</source>
+            <translation>Mettre à jour</translation>
+        </message>
+        <message>
+            <source>Download %1</source>
+            <translation>Télécharger %1</translation>
+        </message>
+        <message>
+            <source>Downloading: %1%</source>
+            <translation>Téléchargement : %1 %</translation>
+        </message>
+        <message>
+            <source>Checking the file...</source>
+            <translation>Vérification du fichier…</translation>
+        </message>
+        <message>
+            <source>Confirm the installation in the Windows window.</source>
+            <translation>Confirmez l’installation dans la fenêtre Windows.</translation>
+        </message>
+        <message>
+            <source>Could not download or verify the update.</source>
+            <translation>Impossible de télécharger ou de vérifier la mise à jour.</translation>
+        </message>
+        <message>
+            <source>The downloaded file could not be verified.</source>
+            <translation>Impossible de vérifier le fichier téléchargé.</translation>
+        </message>
+        <message>
+            <source>The update was cancelled.</source>
+            <translation>La mise à jour a été annulée.</translation>
+        </message>
+        <message>
+            <source>Could not start Windows Installer.</source>
+            <translation>Impossible de démarrer Windows Installer.</translation>
+        </message>
+        <message>
+            <source>Copy install command</source>
+            <translation>Copier la commande d’installation</translation>
+        </message>
+        <message>
+            <source>Could not open the update link. Please try again.</source>
+            <translation>Impossible d’ouvrir le lien de mise à jour. Réessayez.</translation>
         </message>
     </context>
     <context>

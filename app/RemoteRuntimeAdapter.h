@@ -60,6 +60,7 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(bool canStart READ canStart NOTIFY connectionChanged)
     Q_PROPERTY(QString startUnavailableReason READ startUnavailableReason NOTIFY presentationChanged)
     Q_PROPERTY(bool canDisconnect READ canDisconnect NOTIFY connectionChanged)
+    Q_PROPERTY(bool desktopRestorePending READ desktopRestorePending NOTIFY connectionChanged)
     Q_PROPERTY(bool canRetry READ canRetry NOTIFY connectionChanged)
     Q_PROPERTY(bool demoMode READ demoMode CONSTANT)
     Q_PROPERTY(bool clientPolicyAvailable READ clientPolicyAvailable NOTIFY clientLifecycleChanged)
@@ -81,6 +82,7 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(QObject* updateDiscoveryController READ updateDiscoveryController CONSTANT)
     Q_PROPERTY(QObject* windowsUsersController READ windowsUsersController CONSTANT)
     Q_PROPERTY(QString protectionRecoveryMessage READ protectionRecoveryMessage NOTIFY presentationChanged)
+    Q_PROPERTY(bool protectionRecoveryBusy READ protectionRecoveryBusy NOTIFY presentationChanged)
     Q_PROPERTY(QString diagnosticsState READ diagnosticsState NOTIFY diagnosticsChanged)
     Q_PROPERTY(bool openVpnLanAvailable READ openVpnLanAvailable NOTIFY openVpnLanChanged)
     Q_PROPERTY(bool openVpnLanParentReady READ openVpnLanParentReady NOTIFY connectionChanged)
@@ -159,6 +161,7 @@ public:
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void cancelConnection();
+    Q_INVOKABLE void cancelDesktopRestore() { refuse("capability_unavailable"); }
     Q_INVOKABLE void retry();
     Q_INVOKABLE void setWindowVisible(bool visible);
     QObject* keyPool() const { return keyPool_ .get(); }
@@ -210,6 +213,7 @@ public:
     bool canStart() const { return !client_.needsResnapshot() && !localBusy_ && values_.value("canStart").toBool(); }
     QString startUnavailableReason() const { return values_.value("startUnavailableReason").value<QString>(); }
     bool canDisconnect() const { return localBusy_ || values_.value("canDisconnect").toBool(); }
+    bool desktopRestorePending() const { return values_.value("desktopRestorePending").toBool(); }
     bool canRetry() const { return !client_.needsResnapshot() && !localBusy_ && values_.value("canRetry").toBool(); }
     bool demoMode() const { return values_.value("demoMode").value<bool>(); }
     bool clientPolicyAvailable() const { return values_.value("clientPolicyAvailable").value<bool>(); }
@@ -231,6 +235,7 @@ public:
     QObject* updateDiscoveryController() const { return updateDiscoveryController_ .get(); }
     QObject* windowsUsersController() const { return windowsUsersController_ .get(); }
     QString protectionRecoveryMessage() const { return values_.value("protectionRecoveryMessage").value<QString>(); }
+    bool protectionRecoveryBusy() const { return values_.value("protectionRecoveryBusy").toBool(); }
     QString diagnosticsState() const { return values_.value("diagnosticsState").value<QString>(); }
     bool openVpnLanAvailable() const { return values_.value("openVpnLanAvailable").value<bool>(); }
     bool openVpnLanParentReady() const { return values_.value("openVpnLanParentReady").value<bool>(); }

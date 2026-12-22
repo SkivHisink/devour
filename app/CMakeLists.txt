@@ -88,6 +88,8 @@ if(NOT DEVOUR_TARGET_MOBILE)
             "${CMAKE_CURRENT_LIST_DIR}/CommandLine.h"
             "${CMAKE_CURRENT_LIST_DIR}/AppPreferences.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/AppPreferences.h"
+            "${CMAKE_CURRENT_LIST_DIR}/SignInIntegration.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/SignInIntegration.h"
             "${CMAKE_CURRENT_LIST_DIR}/SplitTunnelController.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/SplitTunnelController.h"
             "${CMAKE_CURRENT_LIST_DIR}/RoutingRulesController.cpp"
@@ -134,7 +136,8 @@ if(NOT DEVOUR_TARGET_MOBILE)
                 AUTORCC OFF
         )
         if(WIN32)
-            target_link_libraries(devour-cli PRIVATE shell32)
+            devour_add_windows_version_resource(devour-cli "Devour command-line client" devour-cli.exe VFT_APP)
+            target_link_libraries(devour-cli PRIVATE shell32 advapi32 ole32)
             if(MSVC)
                 target_compile_options(devour-cli PRIVATE /utf-8)
             endif()

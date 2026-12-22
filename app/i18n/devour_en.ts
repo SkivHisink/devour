@@ -991,6 +991,14 @@
             <translation>Internet blocking is off.</translation>
         </message>
         <message>
+            <source>Kill switch</source>
+            <translation>Kill switch</translation>
+        </message>
+        <message>
+            <source>Block internet traffic if the VPN drops. Applies on the next connection.</source>
+            <translation>Block internet traffic if the VPN drops. Applies on the next connection.</translation>
+        </message>
+        <message>
             <source>Strict mode</source>
             <translation>Strict mode</translation>
         </message>
@@ -1085,6 +1093,22 @@
     <message>
             <source>Share</source>
             <translation>Share</translation>
+        </message>
+        <message>
+            <source>Start the app every time you sign in</source>
+            <translation>Start the app every time you sign in</translation>
+        </message>
+        <message>
+            <source>Turned off in Windows Startup apps.</source>
+            <translation>Turned off in Windows Startup apps.</translation>
+        </message>
+        <message>
+            <source>Turned off in desktop autostart settings.</source>
+            <translation>Turned off in desktop autostart settings.</translation>
+        </message>
+        <message>
+            <source>Could not change launch at sign-in.</source>
+            <translation>Could not change launch at sign-in.</translation>
         </message>
 </context>
     <context>
@@ -3018,6 +3042,14 @@
     </context>
     <context>
         <name>HomePage</name>
+        <message>
+            <source>Waiting to restore the saved connection.</source>
+            <translation>Waiting to restore the saved connection.</translation>
+        </message>
+        <message>
+            <source>Cancel restore</source>
+            <translation>Cancel restore</translation>
+        </message>
         <message>
             <source>Starting the VPN service…</source>
             <translation>Starting the VPN service…</translation>
@@ -5349,6 +5381,14 @@
     <context>
         <name>devour::app::ApplicationController</name>
         <message>
+            <source>The saved connection is no longer available.</source>
+            <translation>The saved connection is no longer available.</translation>
+        </message>
+        <message>
+            <source>The saved VPN profile is missing or expired. Get a current profile before connecting.</source>
+            <translation>The saved VPN profile is missing or expired. Get a current profile before connecting.</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -6228,6 +6268,54 @@
         <message>
             <source>Could not open the release page. Please try again.</source>
             <translation>Could not open the release page. Please try again.</translation>
+        </message>
+        <message>
+            <source>An active VPN disconnects during the update and reconnects automatically afterward.</source>
+            <translation>An active VPN disconnects during the update and reconnects automatically afterward.</translation>
+        </message>
+        <message>
+            <source>Update</source>
+            <translation>Update</translation>
+        </message>
+        <message>
+            <source>Download %1</source>
+            <translation>Download %1</translation>
+        </message>
+        <message>
+            <source>Downloading: %1%</source>
+            <translation>Downloading: %1%</translation>
+        </message>
+        <message>
+            <source>Checking the file...</source>
+            <translation>Checking the file...</translation>
+        </message>
+        <message>
+            <source>Confirm the installation in the Windows window.</source>
+            <translation>Confirm the installation in the Windows window.</translation>
+        </message>
+        <message>
+            <source>Could not download or verify the update.</source>
+            <translation>Could not download or verify the update.</translation>
+        </message>
+        <message>
+            <source>The downloaded file could not be verified.</source>
+            <translation>The downloaded file could not be verified.</translation>
+        </message>
+        <message>
+            <source>The update was cancelled.</source>
+            <translation>The update was cancelled.</translation>
+        </message>
+        <message>
+            <source>Could not start Windows Installer.</source>
+            <translation>Could not start Windows Installer.</translation>
+        </message>
+        <message>
+            <source>Copy install command</source>
+            <translation>Copy install command</translation>
+        </message>
+        <message>
+            <source>Could not open the update link. Please try again.</source>
+            <translation>Could not open the update link. Please try again.</translation>
         </message>
     </context>
     <context>

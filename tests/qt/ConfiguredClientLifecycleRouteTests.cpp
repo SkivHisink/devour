@@ -13,16 +13,25 @@
 #include "client/AccessKey.h"
 #include "client/EnrollmentLifecycle.h"
 #include "client/DeviceCredentialRecordCodec.h"
+#include "client/PendingEnrollmentRecordCodec.h"
 #include "profile/ManifestCache.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QFile>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <QSslKey>
+#include <QSslSocket>
+#include <QTcpServer>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
 
 #include "profile/StorageSupport.h"
 
@@ -385,10 +394,12 @@ private:
 
 class StartupCredentials final : public devour::client::IDeviceCredentialStore {
 public:
+    StartupCredentials() = default;
     explicit StartupCredentials(const devour::client::EnrolledDeviceCredentials& value)
         : record_(devour::client::credential_record::serialize(value)) {}
     devour::client::DeviceCredentialLoad load() override
-    { return {.credentials = devour::client::credential_record::parse(record_)}; }
+    { return record_.empty() ? devour::client::DeviceCredentialLoad{.error = devour::client::DeviceCredentialStoreError::NotFound}
+        : devour::client::DeviceCredentialLoad{.credentials = devour::client::credential_record::parse(record_)}; }
     devour::client::DeviceCredentialStoreError save(const devour::client::EnrolledDeviceCredentials&) override
     { throw std::runtime_error("cached bootstrap attempted credential mutation"); }
     devour::client::DeviceCredentialClearDecision clearAuthorized(const devour::client::AuthorizedDeviceCredentialClear&) override
@@ -399,14 +410,27 @@ private:
 
 class StartupPending final : public devour::client::IPendingEnrollmentStore {
 public:
+    explicit StartupPending(const bool allowSave = false) : allowSave_(allowSave) {}
     devour::client::PendingEnrollmentLoad load() override
-    { return {.error = devour::client::PendingEnrollmentStoreError::NotFound}; }
-    devour::client::PendingEnrollmentStoreError save(const devour::client::PendingEnrollmentCompletion&) override
-    { throw std::runtime_error("unexpected pending save"); }
+    { return record_.empty() ? devour::client::PendingEnrollmentLoad{.error = devour::client::PendingEnrollmentStoreError::NotFound}
+        : devour::client::PendingEnrollmentLoad{.pending = devour::client::pending_enrollment_record::parse(record_)}; }
+    devour::client::PendingEnrollmentStoreError save(const devour::client::PendingEnrollmentCompletion& pending) override
+    {
+        expect(allowSave_, "unexpected pending save");
+        record_ = devour::client::pending_enrollment_record::serialize(pending);
+        saves.emplace_back(pending.apiOrigin, pending.idempotencyKey);
+        return devour::client::PendingEnrollmentStoreError::None;
+    }
     devour::client::PendingEnrollmentClearDecision clear() override
     { throw std::runtime_error("unexpected pending clear"); }
     devour::client::PendingEnrollmentResetDecision resetAuthorized(const devour::client::AuthorizedPendingEnrollmentReset&) override
     { throw std::runtime_error("unexpected pending reset"); }
+
+    std::vector<std::pair<std::string, std::string>> saves;
+
+private:
+    bool allowSave_;
+    std::vector<std::uint8_t> record_;
 };
 
 class StartupJournal final : public devour::client::IClientControlOperationJournal {
@@ -467,6 +491,150 @@ public:
     devour::client::CatalogRefreshStateStoreError save(const devour::client::CatalogRefreshState&) override
     { throw std::runtime_error("unexpected schedule save"); }
 };
+
+struct ActivationDoorIdentity {
+    QSslCertificate certificate;
+    QSslKey privateKey;
+    std::string pin;
+
+    ActivationDoorIdentity()
+    {
+        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> context(
+            EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), EVP_PKEY_CTX_free);
+        EVP_PKEY* generated = nullptr;
+        expect(context && EVP_PKEY_keygen_init(context.get()) == 1 &&
+            EVP_PKEY_CTX_set_rsa_keygen_bits(context.get(), 2048) == 1 &&
+            EVP_PKEY_keygen(context.get(), &generated) == 1, "activation TLS fixture key generation failed");
+        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(generated, EVP_PKEY_free);
+        std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
+        expect(key && output && PEM_write_bio_PrivateKey(output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1,
+            "activation TLS fixture key setup failed");
+        char* pem = nullptr;
+        const auto size = BIO_get_mem_data(output.get(), &pem);
+        privateKey = QSslKey(QByteArray(pem, static_cast<qsizetype>(size)), QSsl::Rsa);
+        std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+        expect(cert && X509_set_version(cert.get(), 2) == 1 &&
+            ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1L) == 1 &&
+            X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600) &&
+            X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600) &&
+            X509_set_pubkey(cert.get(), key.get()) == 1, "activation TLS fixture certificate setup failed");
+        auto* name = X509_get_subject_name(cert.get());
+        expect(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+            reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0) == 1 &&
+            X509_set_issuer_name(cert.get(), name) == 1 && X509_sign(cert.get(), key.get(), EVP_sha256()) > 0,
+            "activation TLS fixture certificate signing failed");
+        QByteArray encoded(i2d_X509(cert.get(), nullptr), '\0');
+        auto* cursor = reinterpret_cast<unsigned char*>(encoded.data());
+        expect(i2d_X509(cert.get(), &cursor) == encoded.size(), "activation TLS fixture certificate encoding failed");
+        certificate = QSslCertificate(encoded, QSsl::Der);
+        QByteArray spki(i2d_PUBKEY(key.get(), nullptr), '\0');
+        cursor = reinterpret_cast<unsigned char*>(spki.data());
+        expect(i2d_PUBKEY(key.get(), &cursor) == spki.size(), "activation TLS fixture pin encoding failed");
+        pin = "sha256/" + QCryptographicHash::hash(spki, QCryptographicHash::Sha256).toBase64().toStdString();
+    }
+};
+
+class ActivationTlsDoor final : public QTcpServer {
+public:
+    ActivationTlsDoor(const ActivationDoorIdentity& good, const ActivationDoorIdentity* replacement = nullptr,
+        const bool issueChallenge = false)
+        : good_(good), replacement_(replacement), issueChallenge_(issueChallenge)
+    { expect(listen(QHostAddress::LocalHost, 0), "activation TLS fixture could not listen"); }
+
+    std::vector<QByteArray> requests;
+    unsigned wrongHandshakes{0U};
+
+protected:
+    void incomingConnection(const qintptr descriptor) override
+    {
+        const bool changed = replacement_ && requests.size() > (issueChallenge_ ? 1U : 0U);
+        wrongHandshakes += changed ? 1U : 0U;
+        const auto& identity = changed ? *replacement_ : good_;
+        auto* socket = new QSslSocket(this);
+        expect(socket->setSocketDescriptor(descriptor), "activation TLS fixture could not attach socket");
+        socket->setLocalCertificate(identity.certificate);
+        socket->setPrivateKey(identity.privateKey);
+        socket->setPeerVerifyMode(QSslSocket::VerifyNone);
+        QObject::connect(socket, &QSslSocket::readyRead, this, [this, socket] {
+            const auto buffer = socket->peek(8192);
+            const auto end = buffer.indexOf("\r\n\r\n");
+            if (end < 0) return;
+            qsizetype bodyLength = 0;
+            for (const auto& header : buffer.left(end).split('\n')) {
+                if (header.toLower().startsWith("content-length:")) bodyLength = header.mid(15).trimmed().toLongLong();
+            }
+            if (buffer.size() < end + 4 + bodyLength) return;
+            const auto request = socket->read(end + 4 + bodyLength);
+            requests.push_back(request.left(request.indexOf("\r\n")));
+            QByteArray body = "{}";
+            if (issueChallenge_ && requests.back().startsWith("POST /v1/enrollment/challenge ")) {
+                const auto now = QDateTime::currentDateTimeUtc();
+                body = QJsonDocument(QJsonObject{{"challenge_id", "33333333-3333-4333-8333-333333333333"},
+                    {"nonce", "fixture_enrollment_nonce_1234"}, {"server_time", now.toString(Qt::ISODate)},
+                    {"expires_at", now.addSecs(120).toString(Qt::ISODate)}}).toJson(QJsonDocument::Compact);
+            }
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                QByteArray::number(body.size()) + "\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        });
+        QObject::connect(socket, &QSslSocket::disconnected, socket, &QObject::deleteLater);
+        socket->startServerEncryption();
+    }
+
+private:
+    const ActivationDoorIdentity& good_;
+    const ActivationDoorIdentity* replacement_;
+    bool issueChallenge_;
+};
+
+void activationRotatesAfterItsHealthProbePinChanges(const bool completion)
+{
+    using namespace devour::client;
+#ifdef _WIN32
+    QTemporaryDir temporary(canonicalRoutingFixtureTemplate());
+    const auto root = std::filesystem::path(temporary.path().toStdWString()).make_preferred();
+#else
+    QTemporaryDir temporary;
+    const auto root = std::filesystem::path(temporary.path().toStdString());
+#endif
+    expect(temporary.isValid(), "activation TLS fixture cannot create temporary routing cache");
+    ActivationDoorIdentity trusted;
+    ActivationDoorIdentity wrong;
+    ActivationTlsDoor first(trusted, &wrong, completion);
+    ActivationTlsDoor second(trusted);
+    auto versions = std::make_shared<StartupVersions>();
+    auto pending = std::make_unique<StartupPending>(completion);
+    const auto* const journal = pending.get();
+    auto runtime = devour::app::makeConfiguredClientLifecycleRuntime({
+        .rootDirectory = root,
+        .agentClient = std::make_unique<StartupAgent>(std::make_shared<StartupIpcCounts>(), AgentEncryptionIdentity{}),
+        .credentialStore = std::make_unique<StartupCredentials>(),
+        .pendingEnrollmentStore = std::move(pending),
+        .controlOperationJournal = std::make_unique<StartupJournal>(),
+        .profileVersionStore = versions, .profileVersionReset = versions, .catalogVersionStore = versions,
+        .policyVersionStore = versions, .catalogRefreshStateStore = std::make_unique<StartupSchedule>(),
+        .bootstrapApiSpkiPin = trusted.pin});
+    std::array<std::uint8_t, AccessKeySecretBytes> accessMaterial{};
+    accessMaterial.fill(0x24);
+    const std::array endpoints{AccessKeyEndpoint{{127U, 0U, 0U, 1U}, first.serverPort()},
+        AccessKeyEndpoint{{127U, 0U, 0U, 1U}, second.serverPort()}};
+    const auto result = runtime->activate(formatAccessKey(accessMaterial, endpoints));
+    std::vector<QByteArray> firstRequests{"GET /healthz HTTP/1.1"};
+    if (completion) firstRequests.push_back("POST /v1/enrollment/challenge HTTP/1.1");
+    expect(first.requests == firstRequests && first.wrongHandshakes > 0U,
+        "activation fixture did not establish the health pin and reject the changed certificate before POST delivery");
+    const QByteArray expected = completion ? "POST /v1/enrollment/complete HTTP/1.1" : "POST /v1/enrollment/challenge HTTP/1.1";
+    expect(!second.requests.empty() && second.requests.back() == expected &&
+        result.apiError == ClientApiError::InvalidResponse,
+        "activation TLS refusal stranded the next trusted door: " + std::string(clientApiErrorCode(result.apiError)));
+    if (completion) {
+        expect(second.requests.size() == 1U && result.pendingEnrollment && journal->saves.size() == 2U &&
+            journal->saves[0].first == "https://127.0.0.1:" + std::to_string(first.serverPort()) &&
+            journal->saves[1].first == "https://127.0.0.1:" + std::to_string(second.serverPort()) &&
+            journal->saves[0].second == journal->saves[1].second,
+            "completion fallback recreated the pending operation or did not persist its new proof origin");
+    }
+}
 
 void runCachedBootstrapHarness(const unsigned clockRefusals = 0U, const bool previousBootElapsed = false,
     const bool processRestart = false)
@@ -847,9 +1015,12 @@ void readDoorFallbackKeepsMutationAndTrustBoundaries()
         expect(configuredClientApiDoorRetryAllowed(error, true), "safe read did not rotate on a dead TLS door");
         expect(!configuredClientApiDoorRetryAllowed(error, false), "ambiguous mutation was resent to another door");
     }
+    expect(configuredClientApiDoorRetryAllowed(ClientApiError::TlsIntercepted, true) &&
+        configuredClientApiDoorRetryAllowed(ClientApiError::TlsIntercepted, false),
+        "a pre-delivery TLS refusal did not allow another trusted door");
     for (const auto error : {ClientApiError::Unauthorized, ClientApiError::Revoked,
              ClientApiError::InvalidResponse, ClientApiError::ProvisioningFailed,
-             ClientApiError::RateLimited, ClientApiError::Cancelled, ClientApiError::TlsIntercepted})
+             ClientApiError::RateLimited, ClientApiError::Cancelled})
         expect(!configuredClientApiDoorRetryAllowed(error, true), "authenticated or trust refusal was treated as infrastructure");
 }
 
@@ -888,6 +1059,13 @@ void unsupportedSignedDoorDoesNotEndTheBoundedWalk()
         "unsupported signed origins hid the original key fallback");
     expect(attempted.size() == 3U && !attempted.back().signedPolicy && attempted.back().index == 0U,
         "key fallback was not reached in the same bounded walk");
+    attempted.clear();
+    expect(devour::app::advanceConfiguredClientApiDoor({true, 2U}, 3U, 2U,
+        [&](const auto door) { attempted.push_back(door); return !door.signedPolicy; }),
+        "unavailable signed doors hid the original key fallback after a later signed selection");
+    expect(attempted.size() == 3U && attempted[0].signedPolicy && attempted[0].index == 0U &&
+        attempted[1].signedPolicy && attempted[1].index == 1U && !attempted[2].signedPolicy,
+        "a later signed starting point skipped other signed pins before bootstrap fallback");
     unsigned calls = 0U;
     expect(!devour::app::advanceConfiguredClientApiDoor({true, 0U}, 3U, 2U,
         [&](const auto) { ++calls; return false; }) && calls == 4U,
@@ -1047,6 +1225,8 @@ int main(int argc, char** argv)
         {"key bootstrap hints and restart persistence", keyBootstrapHintsAreBoundedAndNeverContainASecret},
         {"bounded transport fallback keeps authenticated answers", transportFallbackIsBoundedAndNeverOverridesAnAuthenticatedAnswer},
         {"safe read door fallback retains mutation and TLS boundaries", readDoorFallbackKeepsMutationAndTrustBoundaries},
+        {"activation rotates after challenge TLS refusal", [] { activationRotatesAfterItsHealthProbePinChanges(false); }},
+        {"activation preserves pending completion after TLS refusal", [] { activationRotatesAfterItsHealthProbePinChanges(true); }},
         {"missing and rejected IPC refuse profile locally", profileBootBindingRefusesLocallyBeforeAnyRequest},
         {"unsupported signed door does not end the bounded walk", unsupportedSignedDoorDoesNotEndTheBoundedWalk},
         {"address-only discovery keeps the existing agent identity", discoveryReusesOnlyTheCurrentAgentsValidIdentity},

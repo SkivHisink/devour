@@ -44,6 +44,8 @@ public:
     // Read-only adoption, including the same selection after presentation
     // cleanup, must preserve its original unavailable-health deadline.
     [[nodiscard]] virtual std::uint64_t acceptedConnectSequence() const noexcept { return 0U; }
+    [[nodiscard]] virtual std::uint64_t activeConnectSequence(failover::TunnelHandle) const noexcept { return 0U; }
+    [[nodiscard]] virtual bool activeSplitPolicyCurrent(failover::TunnelHandle) const { return false; }
     [[nodiscard]] virtual bool adoptServiceSession(const LocalAgentSessionResult&,
         const std::vector<failover::Candidate>& candidates) = 0;
     // Optional authenticated service lifetime, independent of the GUI's
@@ -100,6 +102,8 @@ public:
     [[nodiscard]] bool advanceProfile(const LocalAgentVpnProfileBinding&) noexcept override;
     [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
     { return acceptedConnectSequence_.load(); }
+    [[nodiscard]] std::uint64_t activeConnectSequence(failover::TunnelHandle handle) const noexcept override;
+    [[nodiscard]] bool activeSplitPolicyMatches(failover::TunnelHandle handle, const SplitTunnelPolicy& policy) const noexcept;
     [[nodiscard]] bool lastAcceptedConnectUsedBoundPolicy() const noexcept
     { return lastAcceptedConnectUsedBoundPolicy_; }
     // Local snapshot only. Connect/Prepare transmit this value atomically;
@@ -163,6 +167,8 @@ private:
         failover::PathState state{failover::PathState::Preparing};
         std::optional<LocalAgentTunnelIdentity> identity;
         std::optional<LocalAgentSessionSelection> selection;
+        std::optional<SplitTunnelPolicy> appliedSplitPolicy;
+        std::uint64_t connectSequence{0U};
     };
 
     struct PendingConnect {

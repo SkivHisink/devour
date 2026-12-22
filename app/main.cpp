@@ -48,11 +48,18 @@
 #include <QSettings>
 #include <QQmlPropertyMap>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QVariant>
 #include <QWindow>
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "client/linux/InvokingUser.h"
+#ifdef DEVOUR_DESKTOP_CLI
+#include <QFileInfo>
+#include <QProcess>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #endif
 #ifdef _WIN32
 #include "app/CrashCapture.h"
@@ -68,6 +75,8 @@
 #include <shobjidl.h>
 #ifdef DEVOUR_DESKTOP_CLI
 #include "app/WindowsDesktopQuit.h"
+#include "agent/windows/WindowsOfflineOwnerStop.h"
+#include "packaging/windows/DesktopUpdateHandoff.h"
 #endif
 #endif
 
@@ -80,6 +89,21 @@
 #include <utility>
 
 namespace {
+
+#if defined(DEVOUR_DESKTOP_CLI) && defined(__linux__) && !defined(__ANDROID__)
+constexpr auto LinuxInstalledDesktop = "/usr/bin/Devour";
+constexpr auto LinuxUpgradeFence = "/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf";
+
+bool linuxDesktopExecutableWasReplaced()
+{
+    struct stat running{}, installed{};
+    if (::stat("/proc/self/exe", &running) != 0 || ::lstat(LinuxInstalledDesktop, &installed) != 0 ||
+        !S_ISREG(installed.st_mode) || installed.st_uid != 0 ||
+        (installed.st_mode & (S_IWGRP | S_IWOTH | S_ISUID | S_ISGID)) != 0 ||
+        (installed.st_mode & S_IXOTH) == 0) return false;
+    return running.st_dev != installed.st_dev || running.st_ino != installed.st_ino;
+}
+#endif
 
 // The dark theme, expressed once more in the terms the controls themselves
 // understand.
@@ -434,6 +458,11 @@ int main(int argc, char* argv[])
     const auto request = devour::app::parseCommandLine(QCoreApplication::arguments());
     const bool guiLaunch = request.kind == devour::app::CommandLineRequest::Kind::None;
     const auto instanceScope = guiLaunch ? devour::app::currentGuiInstanceScope() : devour::app::GuiInstanceScope{};
+    std::optional<devour::app::AppPreferences> desktopPreferences;
+    if (guiLaunch) {
+        desktopPreferences.emplace(request.atSignIn && !instanceScope.requiresVisibleWindow());
+        desktopPreferences->reconcileLaunchAtSignIn();
+    }
     QLocalServer instanceServer;
     if (instanceScope.enabled()) {
         // Windows includes the account SID and interactive SessionId, so a
@@ -550,14 +579,34 @@ int main(int argc, char* argv[])
     }
     metadataOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); };
     applicationController.configureClientMetadata(std::move(metadataOptions));
-#ifdef DEVOUR_DESKTOP_CLI
+#if defined(DEVOUR_DESKTOP_CLI) || defined(Q_OS_ANDROID)
     devour::app::ClientUpdateDiscoveryOptions updateOptions;
     updateOptions.installedVersion = std::string(devour::app::version::String);
 #ifdef _WIN32
     updateOptions.expectedChannel = std::string(devour::client::compiledUpdateReleaseChannel());
     updateOptions.trustedUpdateKeys = devour::client::compiledUpdateReleaseKeys();
 #endif
+#if defined(Q_OS_ANDROID)
+    updateOptions.checkGitHubReleases = true;
+    updateOptions.assetKind = devour::app::GitHubAssetKind::AndroidApk;
+#else
     updateOptions.checkGitHubReleases = guiLaunch && updateOptions.trustedUpdateKeys.empty();
+#if defined(_WIN32)
+    updateOptions.assetKind = devour::app::GitHubAssetKind::WindowsMsi;
+    if (guiLaunch && devour::app::isCanonicalMsiInstall() && !metadataDirectory.isEmpty()) {
+        if (const auto identity = devour::app::currentWindowsGuiIdentity()) {
+            updateOptions.updatesDirectory = QDir(metadataDirectory).filePath(QStringLiteral("updates"));
+            updateOptions.installMsi = [sid = identity->userSid](const auto& directory,
+                const auto& asset, std::stop_token stop, const auto& progress, const auto& handoff) {
+                return devour::app::installGitHubMsi(directory, asset, stop, progress, handoff, sid);
+            };
+        }
+    }
+#elif defined(Q_OS_LINUX)
+    if (QSysInfo::currentCpuArchitecture() == QStringLiteral("x86_64"))
+        updateOptions.assetKind = devour::app::GitHubAssetKind::LinuxDeb;
+#endif
+#endif
     if (!metadataDirectory.isEmpty() && QDir().mkpath(metadataDirectory)) {
         updateOptions.settingsPath = QDir(metadataDirectory).filePath(updateOptions.checkGitHubReleases
             ? QStringLiteral("github-release-discovery.ini") : QStringLiteral("update-discovery.ini"));
@@ -770,6 +819,11 @@ int main(int argc, char* argv[])
         const auto result = devour::app::runCommandLine(request, applicationController);
 #if defined(__linux__) && !defined(__ANDROID__)
         devour::app::setHeldCommandExitCode(result);
+#elif defined(_WIN32)
+        if (result != 0 && request.kind == devour::app::CommandLineRequest::Kind::Disconnect) {
+            if (const auto identity = devour::app::currentWindowsGuiIdentity())
+                (void)devour::agent::queueWindowsOfflineOwnerStop(identity->userSid.toStdString());
+        }
 #endif
         return result;
     }
@@ -785,23 +839,78 @@ int main(int argc, char* argv[])
 #endif
     QQmlApplicationEngine engine;
 #if defined(_WIN32) && defined(DEVOUR_DESKTOP_CLI)
+    auto* updates = qobject_cast<devour::app::ClientUpdateDiscoveryController*>(
+        applicationController.updateDiscoveryController());
     applicationController.enableDesktopConnectionIntent();
     // Qt.quit() is emitted by the explicit tray and Settings actions. Close,
-    // session shutdown and the instance handoff use the application directly.
+    // session shutdown and installer handoff preserve the service request.
     QObject::disconnect(&engine, &QQmlEngine::quit, &app, nullptr);
     devour::app::WindowsDesktopQuit explicitQuit(
-        [&applicationController] { applicationController.quitDevour(); },
-        [&applicationController] { return applicationController.stopping(); });
+        [&applicationController, updates] {
+            applicationController.quitDevour();
+            if (!applicationController.desktopInstallerExitReady()) {
+                if (const auto identity = devour::app::currentWindowsGuiIdentity())
+                    (void)devour::agent::queueWindowsOfflineOwnerStop(identity->userSid.toStdString());
+            }
+            if (updates) updates->cancelForQuit();
+        },
+        [&applicationController] { return applicationController.stopping(); },
+        [&applicationController] { return applicationController.awaitingDesktopOwnerStop(); },
+        [&applicationController] {
+            return applicationController.desktopInstallerExitReady() && devour::installer::acknowledgeDesktopUpdateExit();
+        });
     QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
         &explicitQuit, &devour::app::WindowsDesktopQuit::finishIfStopped, Qt::QueuedConnection);
     QObject::connect(&engine, &QQmlEngine::quit, &explicitQuit, &devour::app::WindowsDesktopQuit::request);
+    if (updates)
+        QObject::connect(updates, &devour::app::ClientUpdateDiscoveryController::msiLaunched,
+            &explicitQuit, &devour::app::WindowsDesktopQuit::requestInstallerExit);
+#elif defined(DEVOUR_DESKTOP_CLI) && defined(__linux__) && !defined(__ANDROID__)
+    applicationController.enableDesktopConnectionIntent();
+    const bool restoreLinuxDesktopInTray = request.atSignIn && applicationController.hasSavedDesktopConnectionIntent();
+    bool linuxQuitRequested = false;
+    const auto finishLinuxQuit = [&] {
+        if (linuxQuitRequested && !applicationController.stopping()) QCoreApplication::quit();
+    };
+    QObject::disconnect(&engine, &QQmlEngine::quit, &app, nullptr);
+    QObject::connect(&engine, &QQmlEngine::quit, &app, [&] {
+        if (std::exchange(linuxQuitRequested, true)) return;
+        applicationController.quitDevour();
+        finishLinuxQuit();
+    });
+    QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
+        &app, finishLinuxQuit, Qt::QueuedConnection);
+
+    // The old GUI pins the previous installed agent hash. A package upgrade
+    // leaves this user session running, so reopen through the replaced GUI
+    // after dpkg has lifted the activation fence.
+    if (::geteuid() != 0 && QCoreApplication::applicationFilePath() == QString::fromLatin1(LinuxInstalledDesktop)) {
+        const auto* const endpoint = &instanceScope.serverName;
+        auto* const upgradeWatch = new QTimer(&app);
+        QObject::connect(upgradeWatch, &QTimer::timeout, &engine, [&, endpoint] {
+            if (linuxQuitRequested || applicationController.stopping() || devour::app::agentCallInFlight() ||
+                QFileInfo::exists(QString::fromLatin1(LinuxUpgradeFence)) || !linuxDesktopExecutableWasReplaced()) return;
+            const auto arguments = applicationController.windowVisible() ? QStringList{}
+                : QStringList{QStringLiteral("--at-sign-in")};
+            const auto hadEndpoint = instanceServer.isListening();
+            if (hadEndpoint) instanceServer.close();
+            if (QProcess::startDetached(QString::fromLatin1(LinuxInstalledDesktop), arguments))
+                QCoreApplication::exit(EXIT_SUCCESS);
+            else if (hadEndpoint)
+                instanceServer.listen(*endpoint);
+        });
+        upgradeWatch->start(2000);
+    }
 #endif
 #if defined(__ANDROID__)
     engine.rootContext()->setContextProperty(QStringLiteral("androidDiagnostics"), &androidDiagnostics);
 #endif
 #ifdef DEVOUR_DESKTOP_CLI
-    devour::app::AppPreferences preferences(
-        request.atSignIn && !instanceScope.requiresVisibleWindow());
+    auto& preferences = *desktopPreferences;
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, &preferences,
+        [&preferences](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive) emit preferences.changed();
+        });
     // Before the window exists, so it opens in the chosen language.
     preferences.attachEngine(&engine);
     const auto synchronizeMetadataLocale = [&applicationController, &preferences] {
@@ -822,6 +931,8 @@ int main(int argc, char* argv[])
     QObject::disconnect(startingInstanceHandler);
 #ifdef _WIN32
     const auto guiInstanceClosing = [&explicitQuit] { return explicitQuit.pending(); };
+#elif defined(__linux__) && !defined(__ANDROID__)
+    const auto guiInstanceClosing = [&linuxQuitRequested] { return linuxQuitRequested; };
 #else
     const auto guiInstanceClosing = [] { return false; };
 #endif
@@ -932,6 +1043,13 @@ int main(int argc, char* argv[])
         QLocale::system().language() == QLocale::Russian ? QStringLiteral("ru") : QStringLiteral("en"));
 #endif
     engine.setInitialProperties({
+        {QStringLiteral("restoreLinuxDesktopInTray"),
+#if defined(DEVOUR_DESKTOP_CLI) && defined(__linux__) && !defined(__ANDROID__)
+            restoreLinuxDesktopInTray
+#else
+            false
+#endif
+        },
         {QStringLiteral("suppressAutoConnect"),
 #ifdef DEVOUR_DESKTOP_CLI
             request.afterInstall

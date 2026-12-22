@@ -3,6 +3,7 @@
 #include "agent/linux/LinuxTrafficJournal.h"
 
 #include "agent/VpnAdapter.h"
+#include "agent/linux/LinuxReadinessAdmission.h"
 #include "agent/TypedProtocolConfigurations.h"
 #include "agent/WireGuardConfiguration.h"
 #include "profile/SecretBytes.h"
@@ -36,6 +37,7 @@ struct LinuxUserspaceTunnelPlan {
     // output permit for it, like the WireGuard guard's mark rule; 0 = none.
     std::uint32_t directMark{0U};
     bool excludeLan{false};
+    bool killSwitchRequested{true};
 
     [[nodiscard]] bool operator==(
         const LinuxUserspaceTunnelPlan&) const noexcept = default;
@@ -70,6 +72,7 @@ struct LinuxUserspaceProcessConfiguration {
     // The native launcher exclusively creates and marks this TUN before exec.
     std::string ownedTunnelInterface{};
     std::size_t maximumConfigurationBytes{MaximumTypedProtocolConfigurationBytes};
+    std::string xrayReadinessSocket{};
 };
 
 [[nodiscard]] bool isValidLinuxUserspaceProcessConfiguration(
@@ -160,6 +163,7 @@ public:
 // must be idempotent because the same plan is used for crash recovery.
 class ILinuxUserspaceNetworkApi {
 public:
+    [[nodiscard]] virtual bool prepareLink(const LinuxUserspaceTunnelPlan&) { return true; }
     [[nodiscard]] virtual bool apply(
         const LinuxUserspaceTunnelPlan& plan) = 0;
     [[nodiscard]] virtual bool observe(
@@ -244,7 +248,8 @@ public:
         std::uint16_t mtu,
         profile::SecretBytes secretConfiguration,
         std::uint32_t directMark = 0U,
-        bool excludeLan = false);
+        bool excludeLan = false,
+        std::string_view xrayReadinessSocket = {});
     [[nodiscard]] VpnAdapterResult stop(
         VpnInstanceHandle handle) noexcept;
     [[nodiscard]] VpnAdapterResult stopAll() noexcept;
@@ -267,6 +272,8 @@ private:
         VpnInstanceDescriptor descriptor;
         LinuxUserspaceTunnelPlan plan;
         std::uint64_t processToken{0U};
+        std::shared_ptr<LinuxReadinessAdmission> readiness;
+        bool networkAdmitted{false};
         // Sticky for this binding, including cleanup failures which preserve
         // its process/token and journal. A revoked binding cannot be healthy.
         bool cleanupRequired{false};

@@ -359,6 +359,30 @@ void foreignWintunDriverVersionIsReadOnlyAndFailClosed()
         "incompatible foreign Wintun reached service/adapter creation or lost its specific error");
 }
 
+void missingPeerStatisticsDoNotRevokeExactHelperOwnership()
+{
+    auto store = std::make_shared<FakeStore>();
+    auto api = std::make_shared<FakeApi>();
+    const auto config = configuration();
+    api->observation.helperPid = 27U;
+    api->observation.helperCreationTime = 31U;
+    api->observation.helperImageSha256 = config.helperExecutableSha256;
+    api->observation.adapterGuid.front() = 1U;
+    api->observation.helperIdentityVerified = true;
+    WindowsAmneziaWireGuardRuntime runtime(config, store, api);
+    const auto started = runtime.start(CandidateId, quickConfiguration());
+    expect(started.created(), "statistics gap fixture did not establish exact helper ownership");
+    api->observation.observationUnavailable = true;
+    const auto absent = runtime.health(started.handle);
+    expect(absent.engineHealthy && !absent.hardFailure && !absent.nativeAuthenticated &&
+        !absent.peerStatisticsAvailable && absent.error == VpnAdapterError::None,
+        "missing UAPI statistics were treated as definitive failure despite the same verified helper and interface");
+    ++api->observation.helperPid;
+    const auto replaced = runtime.health(started.handle);
+    expect(replaced.hardFailure && replaced.error != VpnAdapterError::ObservationFailure,
+        "a positively changed helper identity was classified as a waitable statistics gap");
+}
+
 void recoveryAndHealthFailClosed()
 {
     auto store = std::make_shared<FakeStore>();
@@ -578,6 +602,7 @@ int main()
         {"activation cleanup", activationFailuresCleanConservatively},
         {"startup cancellation", cancellationDoesNotLoseTheStopRaceOrPublishAnInstance},
         {"foreign Wintun version preflight", foreignWintunDriverVersionIsReadOnlyAndFailClosed},
+        {"statistics gaps preserve exact helper ownership", missingPeerStatisticsDoNotRevokeExactHelperOwnership},
         {"recovery and health", recoveryAndHealthFailClosed},
         {"stopped installed helper is a staging no-op", stoppedInstalledOldHelperIsANoopForIncomingMaintenance},
         {"configuration and GUID", configurationAndGuidContractsAreExact},

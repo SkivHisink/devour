@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agent/ProtocolDescriptor.h"
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 
 #include <array>
@@ -16,6 +17,8 @@ inline constexpr std::size_t MaximumWindowsWireGuardRoutingDomains = 200000U;
 inline constexpr std::size_t MaximumWindowsWireGuardRoutingRegexps = 512U;
 
 [[nodiscard]] bool windowsWireGuardRoutingRuleNetworksSupported(const SplitTunnelPolicy&) noexcept;
+[[nodiscard]] std::optional<ProtocolEngineKind> windowsConnectionRoutingRulesEngine(
+    const ProtocolDescriptor&, bool applicationSplit, bool hysteriaCapture) noexcept;
 
 struct WindowsRoutingDomainDecision {
     std::optional<RoutingRuleAction> action;

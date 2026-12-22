@@ -43,6 +43,8 @@ Expect ($canonicalFilesPin -gt 0 -and $filesPin -eq $canonicalFilesPin -and $Pin
 $fixtureRoot='C:\TEST-ONLY\hy2-owner';$exePath=Join-Path $fixtureRoot 'hysteria.exe'
 $licensePath=Join-Path $fixtureRoot 'hysteria-license.md';$manifestPath=Join-Path $fixtureRoot 'hysteria.manifest.json'
 $smokeRoot='C:\TEST-ONLY\zip';$Hysteria2Executable=$exePath
+$agentPath=Join-Path $smokeRoot 'devour-vpn-agent.exe'
+$packagedAgents=@([pscustomobject]@{FullName=$agentPath})
 $licensePin='b279cfdac4db4b077f0660b5d8156d50a8bc7bd410036dc356499af43c4e84f5'
 function New-OwnerManifest {
     return [pscustomobject][ordered]@{
@@ -76,6 +78,10 @@ function Get-FileHash {param($LiteralPath,$Algorithm)
     Expect ($LiteralPath -ceq $licensePath) 'Verifier read an unapproved file, possibly a forbidden fixture'
     return [pscustomobject]@{Hash=$licensePin}
 }
+function Get-AsciiTokenCount {param($Path,$Token)
+    Expect ($Path -ceq $agentPath -and $Token -ceq $script:artifactHash) 'Verifier inspected the wrong fake agent or engine digest'
+    return 1
+}
 function Get-Content {param($LiteralPath,[switch]$Raw,$Encoding)
     Expect ($LiteralPath -ceq $manifestPath -and $Raw -and $Encoding -ceq 'utf8') 'Manifest read escaped fake Hy2 bundle'
     return ($script:manifest|ConvertTo-Json -Depth 8 -Compress)
@@ -89,7 +95,11 @@ function Get-Item {param($LiteralPath)
     Expect ($LiteralPath -ceq $licensePath) 'Length query escaped fake Hy2 bundle';return [pscustomobject]@{Length=$PinnedHysteria2LicenseBytes}
 }
 function Get-AuthenticodeSignature {param($LiteralPath) Expect ($LiteralPath -ceq $exePath) 'Signature query escaped fake Hy2 bundle';return [pscustomobject]@{Status='NotSigned'}}
-function Invoke-FakeVerifier([bool]$OptIn=$true){$AllowOwnerSingleEngineBuild=[switch]$OptIn;& $runVerifier}
+function Invoke-FakeVerifier([bool]$OptIn=$true){
+    $ProductionRuntime=$true
+    $AllowOwnerSingleEngineBuild=[switch]$OptIn
+    & $runVerifier
+}
 function Invoke-FakeBundle([bool]$OptIn=$true){$AllowOwnerSingleEngineBuild=[switch]$OptIn;Test-Hysteria2Bundle -LocalPath $exePath -LocalManifestPath $manifestPath|Out-Null}
 $script:artifactHash=$exePin;$script:artifactBytes=$bytesPin;$script:manifest=New-OwnerManifest
 Reject {Invoke-FakeVerifier $false}

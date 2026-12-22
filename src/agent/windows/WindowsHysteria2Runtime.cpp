@@ -1731,6 +1731,8 @@ VpnInstanceResult WindowsHysteria2Runtime::startManaged(
         auto handle = nextHandle_++;
         if (handle == InvalidVpnInstanceHandle) handle = nextHandle_++;
         active_ = VpnInstanceDescriptor{handle, std::string(candidateIdValue), started->interfaceLuid};
+        quicAuthenticated_ = false;
+        quicReconnectDeadline_.reset();
         processToken_ = started->token;
         processStopped_ = false;
         suspensionPending_ = false;
@@ -1947,9 +1949,24 @@ VpnAdapterHealth WindowsHysteria2Runtime::healthLocked() noexcept
     }
     const bool witnessAlive = processWitness_ && processWitness_->aliveInOwnedJob() &&
         processWitness_->identity().processToken == processToken_;
+    const bool engineOwned = native.alive && witnessAlive && guarded;
+    bool reconnecting = false;
+    if (native.authenticated && engineOwned) {
+        quicAuthenticated_ = true;
+        quicReconnectDeadline_.reset();
+    } else if (role_ == Role::Active && quicAuthenticated_ && engineOwned) {
+        const auto now = configuration_.monotonicNow ? configuration_.monotonicNow() : proofNow;
+        if (!quicReconnectDeadline_) {
+            // The owned client reconnects on its next request. Wake its private
+            // proxy probe even when the previous success put the worker to sleep.
+            if (probeRequest_ && reserveProbe_) reserveProbe_->refresh();
+            quicReconnectDeadline_ = now + std::chrono::seconds(10);
+        }
+        reconnecting = now < *quicReconnectDeadline_;
+    }
     // Native QUIC authentication and closure are independent of public checks.
     return {
-        .engineHealthy = native.alive && witnessAlive && guarded,
+        .engineHealthy = engineOwned,
         .nativeAuthenticated = native.authenticated,
         .rxObserved = native.rxBytes > 0U,
         .hardFailure = !native.alive || !witnessAlive || !guarded,
@@ -1957,6 +1974,7 @@ VpnAdapterHealth WindowsHysteria2Runtime::healthLocked() noexcept
         .txBytes = native.txBytes,
         .receiveRequired = false,
         .error = native.unexpectedExitCode ? VpnAdapterError::EngineExited : VpnAdapterError::None,
+        .peerStatisticsAvailable = !reconnecting,
         .dnsHealthy = healthyProof && native.alive && witnessAlive && guarded,
         .egressProbeHealthy = healthyProof && native.alive && witnessAlive && guarded,
         .probeFresh = healthyProof && probe.sequence != 0U && native.alive && witnessAlive && guarded,
@@ -1967,10 +1985,10 @@ VpnAdapterHealth WindowsHysteria2Runtime::healthLocked() noexcept
             ? EgressProofKind::Https : EgressProofKind::None,
         .actualExitRegion = healthyProof ? probe.actualExitRegion : std::string{},
         .confirmedEgressFailure = role_ == Role::Active && freshProof &&
-            probe.ready && !probe.hardFailure && consecutiveProbeFailures_ >= 2U &&
+            probe.ready && !probe.hardFailure && probe.sustainedFailure && consecutiveProbeFailures_ >= 2U &&
             native.alive && native.authenticated && witnessAlive && guarded,
-        .entryLiveness = native.authenticated ? EntryLiveness::Alive : EntryLiveness::Dead,
-        .entryProbeUnanswered = freshProof && probe.confirmedUnanswered &&
+        .entryLiveness = native.authenticated ? EntryLiveness::Alive : reconnecting ? EntryLiveness::Unknown : EntryLiveness::Dead,
+        .entryProbeUnanswered = !reconnecting && freshProof && probe.confirmedUnanswered &&
             proofNow - probe.observedAt <= std::chrono::seconds(10),
     };
 }

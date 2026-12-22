@@ -89,6 +89,12 @@ LinuxUserspaceNetworkConfigurationApi::makePlan(
     }
 }
 
+bool LinuxUserspaceNetworkConfigurationApi::prepareLink(const LinuxUserspaceTunnelPlan& plan)
+{
+    const auto value = makePlan(plan);
+    return value && network_->prepareLink(*value);
+}
+
 bool LinuxUserspaceNetworkConfigurationApi::apply(
     const LinuxUserspaceTunnelPlan& plan)
 {

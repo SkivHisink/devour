@@ -782,6 +782,8 @@ function Set-RestrictedRegistryAcl {
     param([string] $Path)
 
     $acl = Get-Acl -Path $Path
+    $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+    $before=$acl.GetSecurityDescriptorSddlForm($sections)
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) {
         [void]$acl.RemoveAccessRule($rule)
@@ -798,8 +800,8 @@ function Set-RestrictedRegistryAcl {
     # owner until final tuple publication. A partial OpenVPN key must already
     # be recognizable by the same trusted-owner predicate after interruption.
     $acl.SetOwner($Script:SidAdministrators)
-    $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
     $expectedDescriptor=$acl.GetSecurityDescriptorSddlForm($sections)
+    if($before -ceq $expectedDescriptor){return}
     Set-Acl -Path $Path -AclObject $acl
     $readback=Get-Acl -Path $Path -ErrorAction Stop
     Assert-DevourPartialRegistryAcl $readback
@@ -1422,7 +1424,8 @@ function ConvertTo-DevourOwnedServiceSnapshot {
 # Both AWG helpers are demand-started by the agent only and have no recovery
 # actions; with the agent held Disabled nothing can start either helper.
 function Disable-AgentServiceStart {
-    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($service -and [string]$service.StartType -ne 'Disabled') {
         Set-Service -Name $ServiceName -StartupType Disabled -ErrorAction Stop
     }
 }
@@ -2292,10 +2295,27 @@ function Invoke-DevourScCommand {
 
 function Set-DevourOwnedServiceRegistration {
     param([string]$AgentTarget)
-    $action=if(Get-Service -Name $ServiceName -ErrorAction SilentlyContinue){'config'}else{'create'}
-    $null=Invoke-DevourScCommand $action $ServiceName 'binPath=' ('"'+$AgentTarget+'"') 'start=' 'disabled' 'obj=' 'LocalSystem' 'depend=' 'BFE/Nsi/Tcpip'
-    if($LASTEXITCODE -ne 0){throw ('Owned service '+$action+' refused; Win32='+$LASTEXITCODE)}
-    Set-AgentServiceRecovery -Name $ServiceName
+    $service=Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $action=if($service){'config'}else{'create'}
+    $configuration=$null
+    if($service -and $ServiceName -ceq 'DevourVpnAgent'){
+        $registration=Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\'+$ServiceName) -ErrorAction Stop
+        $configuration=Get-DevourOwnedServiceConfiguration
+        if($registration.ImagePath -ieq ('"'+$AgentTarget+'"') -and $registration.ObjectName -ceq 'LocalSystem' -and
+           [string]$service.StartType -ceq 'Disabled' -and $configuration -and
+           ($configuration.Dependencies -join '/') -ieq 'BFE/Nsi/Tcpip'){
+            $action=''
+        }
+    }
+    if($action){
+        $null=Invoke-DevourScCommand $action $ServiceName 'binPath=' ('"'+$AgentTarget+'"') 'start=' 'disabled' 'obj=' 'LocalSystem' 'depend=' 'BFE/Nsi/Tcpip'
+        if($LASTEXITCODE -ne 0){throw ('Owned service '+$action+' refused; Win32='+$LASTEXITCODE)}
+    }
+    if(-not $configuration -or $configuration.ResetPeriod -ne 3600 -or $configuration.RebootMessage -or $configuration.Command -or
+       ($configuration.ActionTypes -join ',') -cne '1,1,1' -or ($configuration.ActionDelays -join ',') -cne '2000,5000,10000' -or
+       -not $configuration.FailureOnNonCrash){
+        Set-AgentServiceRecovery -Name $ServiceName
+    }
 }
 
 function Get-DevourBaselineInspectionContext {
@@ -4406,6 +4426,24 @@ function Get-InstalledAgentVersion {
     return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
 }
 
+function Test-DevourDeferredUpgradeMaintenance {
+    param([string]$InstalledAgent,[string]$IncomingAgent)
+    if(-not $IncomingAgent -or -not (Test-Path -LiteralPath $InstalledAgent -PathType Leaf)){return $false}
+    # Both files are under held protected paths. The installed leaf needs a
+    # scoped hold so this query cannot impede its later atomic replacement.
+    $installed=Hold-DevourPrivilegedFile $InstalledAgent
+    $r11Final91001=$null
+    try {
+        $oldVersion=Get-InstalledAgentVersion $InstalledAgent
+        $newVersion=Get-InstalledAgentVersion $IncomingAgent
+        return $oldVersion -ge [version]'0.6.11' -and $newVersion -ge [version]'0.6.12' -and $newVersion -gt $oldVersion
+    }catch {$r11Final91001=(Initialize-DevourPrimaryFailure -Failure $_);throw}
+    finally {
+        try {$installed.Dispose()}
+        catch {Throw-DevourPrimaryFailure -Primary $r11Final91001 -Secondary $_ -Result 'FinalizerFailed'}
+    }
+}
+
 function Invoke-InstalledLegacyStandbyCleanupCommand {
     param([Parameter(Mandatory)][string]$Executable)
     $result=Invoke-DevourBoundedCommand $Executable @('--prepare-rollback-state') 60
@@ -4801,6 +4839,7 @@ function Remove-DevourStoppedLegacyHelper {
     # in place. Open SCM observers must not turn an upgrade into error 1072.
     $newImage='"'+(Join-Path $InstallRoot 'DevourVpnAgent.exe')+'"'
     $oldImage='"'+(Join-Path $env:ProgramData 'Devour\VpnAgent\DevourVpnAgent.exe')+'"'
+    $repairs=@()
     foreach($pair in @(@($AmneziaWireGuardServiceName,' --amneziawg-tunnel-helper'),@($AmneziaWireGuardReserveServiceName,' --amneziawg-tunnel-reserve-helper'))){
         $service=Get-Service -Name $pair[0] -ErrorAction SilentlyContinue
         if(-not$service){continue}
@@ -4809,12 +4848,12 @@ function Remove-DevourStoppedLegacyHelper {
 finally {try {if($service -is [IDisposable]){$service.Dispose()}} catch {Throw-DevourPrimaryFailure -Primary $r11Final90030 -Secondary $_ -Result 'FinalizerFailed'}}
         $value=Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\'+$pair[0]) -ErrorAction Stop
         if($value.ObjectName -cne 'LocalSystem' -or $value.ImagePath -inotin @(($newImage+$pair[1]),($oldImage+$pair[1]))){throw 'Foreign AWG service registration; repair refused'}
+        $start=$value.PSObject.Properties['Start']
+        if($value.ImagePath -ine ($newImage+$pair[1]) -or -not $start -or $start.Value -ne 3){$repairs+=,$pair}
     }
-    foreach($pair in @(@($AmneziaWireGuardServiceName,' --amneziawg-tunnel-helper'),@($AmneziaWireGuardReserveServiceName,' --amneziawg-tunnel-reserve-helper'))){
-        if(Get-Service -Name $pair[0] -ErrorAction SilentlyContinue){
-            $null=Invoke-DevourScCommand config $pair[0] 'binPath=' ($newImage+$pair[1]) 'start=' 'demand' 'obj=' 'LocalSystem'
-            if($LASTEXITCODE -ne 0){throw ('Owned AWG service repair refused; Win32='+$LASTEXITCODE)}
-        }
+    foreach($pair in $repairs){
+        $null=Invoke-DevourScCommand config $pair[0] 'binPath=' ($newImage+$pair[1]) 'start=' 'demand' 'obj=' 'LocalSystem'
+        if($LASTEXITCODE -ne 0){throw ('Owned AWG service repair refused; Win32='+$LASTEXITCODE)}
     }
 }
 
@@ -6284,7 +6323,9 @@ function Set-DevourPublicAgentImageAccess {
         $held=Assert-DevourPrivilegedExecutable -Path $AgentTarget -ExpectedSha256 $AgentHash
         $r11Final53=$null
     try {Initialize-DevourPrivilegedPathNative
-            [DevourPrivilegedPathNative]::RestorePublicImageAccess($AgentTarget,$AllowedSids)
+            if(-not [DevourPrivilegedPathNative]::VerifyPublicImageAccess($AgentTarget,$AllowedSids)){
+                [DevourPrivilegedPathNative]::RestorePublicImageAccess($AgentTarget,$AllowedSids)
+            }
         
     }catch {$r11Final53=(Initialize-DevourPrimaryFailure -Failure $_ -Primary);throw}
     finally {
@@ -6318,7 +6359,7 @@ function Assert-DevourPublishedAgentAdmission {
     }
 }
 function Complete-DevourPreparedRelocation {
-    param($Prepared)
+    param($Prepared,[switch]$RuntimeAlreadyStopped,[switch]$PreserveCurrentNamespace)
     # Refusal is BEFORE any stop/publication. Durable intent is inert authority,
     # and neither a failed check nor a retry changes active membership/floors.
     $checkPath=if($Prepared.PSObject.Properties['CandidatePath'] -and $Prepared.CandidatePath){$Prepared.CandidatePath}else{Get-DevourPreparedPath}
@@ -6354,8 +6395,10 @@ function Complete-DevourPreparedRelocation {
             Write-DevourPreparedReceipt $Prepared.Document
         }
     }
-    if((Get-DevourServiceState).AgentExisted){Invoke-DevourCaptureReplacementSession}
-    Invoke-DevourCutoverStage 'RB_CUTOVER_STOP' {Stop-DevourServicesAndWait -Root $InstallRoot}
+    if(-not $RuntimeAlreadyStopped){
+        if((Get-DevourServiceState).AgentExisted){Invoke-DevourCaptureReplacementSession}
+        Invoke-DevourCutoverStage 'RB_CUTOVER_STOP' {Stop-DevourServicesAndWait -Root $InstallRoot}
+    }
     Backup-DevourProtectionSnapshot
     if($Prepared.Document.PSObject.Properties['source_agent']){
         Invoke-DevourCutoverStage 'RB_CUTOVER_AGENT_COPY' {
@@ -6364,7 +6407,9 @@ function Complete-DevourPreparedRelocation {
             $hold.Dispose()
         }
     }
-    Invoke-DevourCutoverStage 'RB_CUTOVER_OWNED_CLEANUP' {Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $Prepared.Document.agent -ExpectedSha256 $Prepared.Document.agent_sha256}
+    if(-not $PreserveCurrentNamespace){
+        Invoke-DevourCutoverStage 'RB_CUTOVER_OWNED_CLEANUP' {Invoke-OwnedWfpCleanup -LegacyNamespace -PreparedExecutable $Prepared.Document.agent -ExpectedSha256 $Prepared.Document.agent_sha256}
+    }
     Invoke-DevourCutoverStage 'RB_CUTOVER_HELPER_REMOVE' {Remove-DevourStoppedLegacyHelper}
     try {
         Publish-DevourPreparedTuple $Prepared.Values $Prepared.Policy $Prepared.Document.agent $Prepared.Document.agent_sha256
@@ -6517,6 +6562,12 @@ try {$readFailed=$true
 }
 }
 
+function Test-DevourPublishedRegistryValue {
+    param($Current,[string]$Type,$Value)
+    return $Current -and $Current.Kind -ceq $Type -and
+        (ConvertTo-Json -InputObject $Current.Value -Compress) -ceq (ConvertTo-Json -InputObject $Value -Compress)
+}
+
 function Publish-DevourPreparedTuple {
     param($values,$clientUsersPolicy,[string]$agentTarget,[string]$agentHash)
     Backup-DevourProtectionSnapshot
@@ -6524,39 +6575,35 @@ function Publish-DevourPreparedTuple {
     # already have removed RX. No second MSI action is needed for admission.
     Set-DevourPublicAgentImageAccess $agentTarget $agentHash $clientUsersPolicy.AllowedSids
     Invoke-DevourCutoverStage 'RB_CUTOVER_REGISTRY' {
-    if (-not (Test-Path $RegistryPath)) {
-        New-Item -Path $RegistryPath -Force | Out-Null
-    }
-    $usersRegistryAcl=[Security.AccessControl.RegistrySecurity]::new()
-    $usersRegistryAcl.SetAccessRuleProtection($true,$false)
-    $usersRegistryAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    foreach($sid in @('S-1-5-18','S-1-5-32-544')){
-        $usersRegistryAcl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit','None','Allow'))
-    }
-    $usersRegistryAcl.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new(
-        [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadKey','ContainerInherit','None','Allow'))
-    Set-Acl -LiteralPath $RegistryPath -AclObject $usersRegistryAcl
+    $current=Get-RegistrySnapshot
+    if(-not $current.Existed){New-DevourRestrictedRegistryKey -Path $RegistryPath}
+    Set-RestrictedRegistryAcl -Path $RegistryPath
     foreach($name in @('AmneziaWireGuardDllPath','AmneziaWireGuardDllSha256','AmneziaWireGuardWintunPath','AmneziaWireGuardWintunSha256','Hysteria2ExecutablePath','Hysteria2ExecutableSha256','XrayExecutablePath','XrayExecutableSha256','XrayWintunPath','XrayWintunSha256','OpenVpnExecutablePath','OpenVpnExecutableSha256','OpenVpnLibCryptoSha256','OpenVpnLibSslSha256','OpenVpnPkcs11HelperSha256','OpenVpnVcRuntimeSha256')){
-        if(-not $values.Contains($name)){Remove-ItemProperty -Path $RegistryPath -Name $name -ErrorAction SilentlyContinue}
+        if($current.Values.Contains($name) -and -not $values.Contains($name)){
+            Remove-ItemProperty -Path $RegistryPath -Name $name -ErrorAction Stop
+        }
     }
     foreach ($name in $values.Keys) {
         if($name -ceq 'AgentCallerTrustV1'){continue}
         $entry = $values[$name]
-        New-ItemProperty -Path $RegistryPath -Name $name -PropertyType $entry.Type `
-            -Value $entry.Value -Force | Out-Null
+        if(-not (Test-DevourPublishedRegistryValue $current.Values[$name] $entry.Type $entry.Value)){
+            New-ItemProperty -Path $RegistryPath -Name $name -PropertyType $entry.Type `
+                -Value $entry.Value -Force | Out-Null
+        }
     }
     # One optional REG_SZ publishes the entire role/path/hash/epoch tuple. A
     # failed value write leaves the prior epoch intact; protected transaction
     # rollback restores the stopped-service registry and receipts together.
-    if($values.Contains('AgentCallerTrustV1')){
+    if($values.Contains('AgentCallerTrustV1') -and
+       -not (Test-DevourPublishedRegistryValue $current.Values['AgentCallerTrustV1'] 'String' $values['AgentCallerTrustV1'].Value)){
         New-ItemProperty -LiteralPath $RegistryPath -Name 'AgentCallerTrustV1' -PropertyType String -Value $values['AgentCallerTrustV1'].Value -Force | Out-Null
     }
     # Commit the matching canonical document last. Never reset its epoch or
     # retained revoked-user catalogue during repair/upgrade.
-    New-ItemProperty -LiteralPath $RegistryPath -Name 'ClientUsersPolicyV1' -PropertyType String `
-        -Value $clientUsersPolicy.PolicyText -Force | Out-Null
-    Set-RestrictedRegistryAcl -Path $RegistryPath
+    if(-not (Test-DevourPublishedRegistryValue $current.Values['ClientUsersPolicyV1'] 'String' $clientUsersPolicy.PolicyText)){
+        New-ItemProperty -LiteralPath $RegistryPath -Name 'ClientUsersPolicyV1' -PropertyType String `
+            -Value $clientUsersPolicy.PolicyText -Force | Out-Null
+    }
     }
 
     # Fixed installed privileged binary only; no public keys, manifests, paths
@@ -6978,7 +7025,8 @@ if ($Operation -eq 'PrepareRollbackStateOnly') {
     # package executable too, so an older installed agent's unknown-command
     # response can safely fall back without publishing its external Stop.
     $cachedReplacementAgent=Join-Path $PSScriptRoot 'bin\devour-vpn-agent.exe'
-    if(Test-Path -LiteralPath $cachedReplacementAgent -PathType Leaf){
+    $hasReplacementAgent=Test-Path -LiteralPath $cachedReplacementAgent -PathType Leaf
+    if($hasReplacementAgent){
         Set-DevourFailureCleanupCandidate -Executable $cachedReplacementAgent
     }
     if($Script:NamespacePlan.LegacyPending){
@@ -6991,6 +7039,14 @@ if ($Operation -eq 'PrepareRollbackStateOnly') {
     }
     Assert-DevourProtectedNamespace -Root $InstallRoot
     Assert-DevourPrivilegedPathChain -Path $InstallRoot
+    Assert-DevourOwnedServiceRegistration -Root $InstallRoot
+    if($hasReplacementAgent -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -and
+       (Test-DevourDeferredUpgradeMaintenance (Join-Path $InstallRoot 'DevourVpnAgent.exe') $cachedReplacementAgent)){
+        # A forward, current-namespace Windows Installer upgrade owns the
+        # full preflight, rollback baseline, and will capture/stop once there.
+        Write-Host 'Cached upgrade maintenance deferred to the incoming package transaction.'
+        return
+    }
     $before = Get-DevourServiceState
     try {
         if($before.AgentExisted){Invoke-DevourCaptureReplacementSession}
@@ -7258,7 +7314,8 @@ finally {try {$held.Dispose()} catch {Throw-DevourPrimaryFailure -Primary $r11Fi
     Remove-DevourStalePrivateTemporaryFiles
 }
 }
-if($EnableOpenVpn){
+if($EnableOpenVpn -and ($Script:VerifiedPreflight.openvpn_pending -or
+    (Test-Path -LiteralPath (Get-DevourOpenVpnIntentPath)))){
     $intentPublication=Invoke-DevourOptionalOpenVpnAction -Stage 'IntentPublication' -Action {Write-DevourOpenVpnRecoveryIntent $Script:VerifiedPreflight -AllowPackageReplacement}
     if(-not $intentPublication.Succeeded){
         Invoke-DevourPreflightAttempt {
@@ -7293,6 +7350,8 @@ $script:LiveTransaction = $null
 $previousServices = if($DeferTransactionCommit){$Script:MsiTransaction.PreviousServices}else{Get-DevourServiceState}
 if($DeferTransactionCommit){$null=Start-LiveTransaction -Root $InstallRoot}
 $Script:SharedOpenVpnCutoverEntered=$false
+$currentNamespaceUpgrade=-not $Script:NamespacePlan.LegacyPending -and -not $Script:PreparedPackageUpgrade -and
+    $previousServices.AgentExisted -and (Test-DevourDeferredUpgradeMaintenance $agentTarget $agentSource)
 
 # ---------------------------------------------------------------------------
 # Replacement: every live file is backed up before it is written and the
@@ -7362,20 +7421,6 @@ $r11Final66=$null
     }
     Copy-FileIfDifferent -Source $agentSource -Destination $agentTarget
 
-    # The client proves it is talking to this agent by hashing the agent's
-    # image, from the user's own unelevated token. With UAC on, the directory
-    # ACL above denies that read, and the client reports the service as not
-    # running. Grant read+execute on this one file to the client user only:
-    # the binary is the same public bytes the package ships, while the
-    # identity material next to it stays SYSTEM/Administrators-only.
-    $agentAcl = Get-Acl -Path $agentTarget
-    foreach($sid in $clientUsersPolicy.AllowedSids){
-        $agentAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]::new($sid),
-            'ReadAndExecute', 'None', 'None', 'Allow'))
-    }
-    Set-Acl -Path $agentTarget -AclObject $agentAcl
-
     foreach ($dll in $runtimeFiles) {
         Copy-FileIfDifferent -Source $dll.FullName `
             -Destination (Join-Path $InstallRoot $dll.Name)
@@ -7401,7 +7446,7 @@ $r11Final66=$null
         # Only actual verified runtime pins enter RBPREP2. The separate RBOVINT1
         # recovery intent was already flushed BEFORE the first stop/install.
         $prepared=Read-DevourPreparedReceipt
-        Complete-DevourPreparedRelocation $prepared
+        Complete-DevourPreparedRelocation $prepared -RuntimeAlreadyStopped:(-not $Script:NamespacePlan.LegacyPending) -PreserveCurrentNamespace:$currentNamespaceUpgrade
     }else{
         Publish-DevourPreparedTuple $values $clientUsersPolicy $agentTarget $agentHash
     }

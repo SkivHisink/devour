@@ -82,6 +82,19 @@ template <typename Adopt>
 [[nodiscard]] bool advanceConfiguredClientApiDoor(ConfiguredClientApiDoorPosition current,
     const std::size_t signedDoors, const std::size_t keyDoors, Adopt&& adopt)
 {
+    if (current.signedPolicy) {
+        if (current.index >= signedDoors) return false;
+        // A prior successful selection may be in the middle of the signed
+        // list. Wrap within that list before considering bootstrap hints.
+        for (std::size_t offset = 1U; offset < signedDoors; ++offset) {
+            if (std::invoke(adopt, ConfiguredClientApiDoorPosition{true, (current.index + offset) % signedDoors}))
+                return true;
+        }
+        for (std::size_t index = 0U; index < keyDoors; ++index) {
+            if (std::invoke(adopt, ConfiguredClientApiDoorPosition{false, index})) return true;
+        }
+        return false;
+    }
     const auto count = signedDoors + keyDoors;
     for (std::size_t attempt = 1U; attempt < count; ++attempt) {
         const auto next = nextConfiguredClientApiDoor(current, signedDoors, keyDoors);
@@ -92,13 +105,14 @@ template <typename Adopt>
     return false;
 }
 
-// Read-only operations can try another independently trusted door after a
-// timeout or infrastructure outage. A mutation cannot infer nondelivery from
-// either answer, so it retains the original narrower retry contract.
+// Every door authenticates independently. The transport reports TLS refusal
+// for a mutation only when it can rule out delivery. Read-only operations can
+// also rotate after an ambiguous timeout or an authenticated infrastructure error.
 [[nodiscard]] constexpr bool configuredClientApiDoorRetryAllowed(
     const client::ClientApiError error, const bool replaySafeRead) noexcept
 {
     return error == client::ClientApiError::TransportFailure ||
+        error == client::ClientApiError::TlsIntercepted ||
         (replaySafeRead && (error == client::ClientApiError::RequestTimeout ||
             error == client::ClientApiError::ServerUnavailable));
 }
@@ -189,6 +203,8 @@ struct ConfiguredClientLifecycleDependencies {
     // Composition-owned trust dependency. Production uses the compiled trust
     // roots; isolated integration tests can supply their own signed profiles.
     std::optional<profile::TrustedSigningKeys> profileSigningKeys;
+    // Composition-owned trust pin for an isolated bootstrap transport.
+    std::optional<std::string> bootstrapApiSpkiPin;
     std::function<bool(const std::function<void()>&)> storageMutationAdmission;
     std::function<bool(const std::function<void()>&)> diagnosticStorageMutationAdmission;
 

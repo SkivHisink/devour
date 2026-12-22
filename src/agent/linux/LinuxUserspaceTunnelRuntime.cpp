@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxUserspaceTunnelRuntime.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include "agent/RoutingRulesCodec.h"
 #include "agent/linux/LinuxProfileIdentifier.h"
@@ -204,6 +205,7 @@ bool isValidLinuxUserspaceRuntimeJournalRecord(
     const LinuxUserspaceRuntimeJournalRecord& record) noexcept
 {
     return isCanonicalLinuxProfileIdentifier(record.candidateId) &&
+        (record.phase != LinuxUserspaceRuntimePhase::ProtectedIdle || record.plan.killSwitchRequested) &&
         knownPhase(record.phase) &&
         isValidLinuxUserspaceTunnelPlan(record.plan);
 }
@@ -279,7 +281,8 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     const std::uint16_t mtu,
     profile::SecretBytes secretConfiguration,
     const std::uint32_t directMark,
-    const bool excludeLan)
+    const bool excludeLan,
+    const std::string_view xrayReadinessSocket)
 {
     std::scoped_lock lock(mutex_);
     if (!journalHealthy_ || journalWritePending_ || !recovered_.empty() ||
@@ -302,6 +305,7 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
     plan.mtu = mtu;
     plan.directMark = directMark;
     plan.excludeLan = excludeLan;
+    plan.killSwitchRequested = LinuxConnectProtection::requested();
     if (!isValidLinuxUserspaceTunnelPlan(plan)) {
         return {.error = VpnAdapterError::InvalidConfiguration};
     }
@@ -321,7 +325,7 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         recovered_.push_back(record);
         return {.error = VpnAdapterError::CleanupFailure};
     }
-    if (!leakGuard_->install(plan)) {
+    if (plan.killSwitchRequested && !leakGuard_->install(plan)) {
         // The journal must survive an uncertain/failed atomic handover. It is
         // the recovery authority for protection possibly left by either plan.
         recovered_.push_back(record);
@@ -334,8 +338,9 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
 
     std::optional<LinuxUserspaceProcessStart> started;
     try {
-        started = process_->start(
-            processConfiguration_, std::move(secretConfiguration));
+        auto configuration = processConfiguration_;
+        configuration.xrayReadinessSocket = xrayReadinessSocket;
+        started = process_->start(configuration, std::move(secretConfiguration));
     } catch (...) {
     }
     if (!started || !started->started()) {
@@ -346,27 +351,32 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         return failedStart(VpnAdapterError::ConfigurationFailure, started->token);
     }
 
+    const bool networkAdmitted = !network_ || plan.killSwitchRequested;
     if (network_) {
         bool configured = false;
         try {
-            configured = network_->apply(plan) && network_->observe(plan);
+            configured = networkAdmitted
+                ? network_->apply(plan) && network_->observe(plan)
+                : network_->prepareLink(plan);
         } catch (...) {
         }
         if (!configured) {
             return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
         }
     }
-    record.phase = LinuxUserspaceRuntimePhase::NetworkConfigured;
-    if (!persist(record)) {
-        return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
+    if (networkAdmitted) {
+        record.phase = LinuxUserspaceRuntimePhase::NetworkConfigured;
+        if (!persist(record)) {
+            return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
+        }
     }
 
     const auto interface = interfaceApi_->observe(plan.interfaceName);
     const auto processHealth = process_->health(started->token);
     if (!interface || interface->interfaceIndex == 0U || !interface->up ||
         interface->mtu != plan.mtu || !processHealth.alive ||
-        !processHealth.ready || !leakGuard_->observe(plan) ||
-        (network_ && !network_->observe(plan))) {
+        !processHealth.ready || (plan.killSwitchRequested && !leakGuard_->observe(plan)) ||
+        (networkAdmitted && network_ && !network_->observe(plan))) {
         return failedStart(VpnAdapterError::ObservationFailure, started->token);
     }
     record.phase = LinuxUserspaceRuntimePhase::Verified;
@@ -374,6 +384,11 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         return failedStart(VpnAdapterError::NetworkCommitFailure, started->token);
     }
 
+    auto readiness = LinuxReadinessAdmission::current();
+    if (networkAdmitted && processHealth.authenticated &&
+        !LinuxReadinessAdmission::publish(readiness, [] { return true; })) {
+        return failedStart(VpnAdapterError::ObservationFailure, started->token);
+    }
     const VpnInstanceHandle handle = nextHandle_++;
     active_ = ActiveInstance{
         .descriptor = {
@@ -383,6 +398,8 @@ VpnInstanceResult LinuxUserspaceTunnelRuntime::start(
         },
         .plan = std::move(plan),
         .processToken = started->token,
+        .readiness = std::move(readiness),
+        .networkAdmitted = networkAdmitted,
     };
     return {.handle = handle};
 }
@@ -474,14 +491,14 @@ VpnAdapterHealth LinuxUserspaceTunnelRuntime::health(
         const auto processHealth = process_->health(snapshot.processToken);
         const auto interface =
             interfaceApi_->observe(snapshot.plan.interfaceName);
-        const bool guardExact = leakGuard_->observe(snapshot.plan);
+        const bool guardExact = !snapshot.plan.killSwitchRequested || leakGuard_->observe(snapshot.plan);
         if (!interface ||
             interface->interfaceName != snapshot.plan.interfaceName ||
             interface->interfaceIndex != snapshot.descriptor.interfaceLuid ||
             interface->mtu != snapshot.plan.mtu || !interface->up) {
             return {.hardFailure = true};
         }
-        const bool networkExact = !network_ || network_->observe(snapshot.plan);
+        const bool networkExact = !network_ || !snapshot.networkAdmitted || network_->observe(snapshot.plan);
         std::scoped_lock lock(mutex_);
         if (!active_ || active_->descriptor != snapshot.descriptor ||
             active_->plan != snapshot.plan || active_->processToken != snapshot.processToken ||
@@ -490,8 +507,14 @@ VpnAdapterHealth LinuxUserspaceTunnelRuntime::health(
         }
         const bool healthy = processHealth.alive && processHealth.ready &&
             guardExact && networkExact;
-        const bool authenticated = processHealth.authenticated ||
-            (interface->receiveBytes > 0U && interface->transmitBytes > 0U);
+        const bool authenticated = processHealth.authenticated;
+        if (healthy && authenticated && !LinuxReadinessAdmission::publish(active_->readiness, [&] {
+            if (active_->networkAdmitted) return true;
+            active_->networkAdmitted = network_->apply(snapshot.plan) && network_->observe(snapshot.plan);
+            return active_->networkAdmitted;
+        })) {
+            return {.hardFailure = true};
+        }
         return {
             .engineHealthy = healthy,
             .nativeAuthenticated = authenticated,
@@ -536,12 +559,14 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
     const std::uint64_t processToken,
     const std::string& candidateId) noexcept
 {
-    bool protectedOutput = false;
+    const bool mayRepairGuard = LinuxConnectProtection::requested();
+    bool protectedOutput = !plan.killSwitchRequested;
     try {
-        protectedOutput = leakGuard_->observe(plan) || leakGuard_->repair(plan);
+        protectedOutput = protectedOutput || leakGuard_->observe(plan) ||
+            (mayRepairGuard && leakGuard_->repair(plan));
     } catch (...) {
     }
-    if (!protectedOutput) {
+    if (!protectedOutput && mayRepairGuard) {
         // A userspace engine owns the TUN lifetime. Killing it before the
         // barrier is restored can withdraw its routes and expose underlay.
         // Confirm stopped execution instead and retain the cleanup obligation.
@@ -563,6 +588,10 @@ bool LinuxUserspaceTunnelRuntime::cleanupPlan(
         }
         succeeded = interfaceApi_->remove(plan.interfaceName) && succeeded;
         if (succeeded) {
+            if (!plan.killSwitchRequested) {
+                journalWritePending_ = journal_->clear(plan.guardId) != LinuxUserspaceRuntimeJournalError::None;
+                return !journalWritePending_;
+            }
             LinuxUserspaceRuntimeJournalRecord retained{
                 candidateId, LinuxUserspaceRuntimePhase::ProtectedIdle, plan};
             succeeded = persist(retained);
@@ -602,7 +631,7 @@ bool LinuxUserspaceTunnelRuntime::recoverLocked() noexcept
     bool succeeded = true;
     try {
         for (const auto& record : recovered_) {
-            if (!leakGuard_->observe(record.plan) &&
+            if (LinuxConnectProtection::requested() && record.plan.killSwitchRequested && !leakGuard_->observe(record.plan) &&
                 !leakGuard_->repair(record.plan)) {
                 static_cast<void>(process_->quiesceAll());
                 return false;

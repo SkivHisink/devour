@@ -1,6 +1,7 @@
 #include "app/GuiInstanceHealth.h"
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFile>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -35,11 +36,58 @@ QString name(){return QStringLiteral("Devour.Test.GuiHealth.")+QUuid::createUuid
 
 #ifdef _WIN32
 namespace {
+int installerExitChild(bool disconnect)
+{
+    class TrayQuitVeto final : public QObject {
+        bool eventFilter(QObject*, QEvent* event) override { return event->type() == QEvent::Quit; }
+    } veto;
+    QCoreApplication::instance()->installEventFilter(&veto);
+    bool stopping = disconnect;
+    bool awaitingOwnerStop = disconnect;
+    bool dispatchedStop = false;
+    WindowsDesktopQuit quit([&] { dispatchedStop = true; }, [&] { return stopping; },
+        [&] { return awaitingOwnerStop; });
+    QTimer::singleShot(0, &quit, [&] {
+        std::cout << "elevation-completed" << std::endl;
+        quit.requestInstallerExit();
+    });
+    if (disconnect) {
+        QTimer::singleShot(100, &quit, [&] {
+            stopping = false;
+            quit.finishIfStopped();
+        });
+        QTimer::singleShot(200, &quit, [&] {
+            std::cout << "owner-stop-accepted" << std::endl;
+            awaitingOwnerStop = false;
+            quit.finishIfStopped();
+        });
+    }
+    const auto result = QCoreApplication::exec();
+    return dispatchedStop ? 4 : result;
+}
+
+void installerExitWaitsForDisconnectDuringElevation()
+{
+    for (const bool disconnect : {false, true}) {
+        QProcess child;
+        child.start(QCoreApplication::applicationFilePath(),
+            {QStringLiteral("--installer-exit-child"), disconnect ? QStringLiteral("disconnect") : QStringLiteral("passive")});
+        expect(child.waitForStarted(3000) && child.waitForFinished(3000) &&
+            child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+            "installer exit must complete without dispatching a fresh Stop");
+        const auto output = child.readAllStandardOutput();
+        expect(output.contains("elevation-completed"), "installer fixture must complete elevation");
+        expect(output.contains("owner-stop-accepted") == disconnect,
+            "installer exit overtook the outstanding owner Stop");
+    }
+}
+
 int quitChild(const QString& endpoint, const QString& settingsFile, const QString& scenario)
 {
     using namespace std::chrono_literals;
     const bool idle = scenario == QStringLiteral("idle");
     const bool confirmedStop = scenario == QStringLiteral("confirmed");
+    const bool serviceUnavailable = scenario == QStringLiteral("service-unavailable");
     bool dropFirstReply = scenario == QStringLiteral("pending");
     bool confirmationScheduled = false;
     QLocalServer server;
@@ -53,7 +101,7 @@ int quitChild(const QString& endpoint, const QString& settingsFile, const QStrin
         settings.setValue(QStringLiteral("ownerStop"), true);
         settings.sync();
         stopping = !idle;
-    }, [&] { return stopping; });
+    }, [&] { return stopping; }, [=] { return serviceUnavailable; });
     QObject::connect(&server, &QLocalServer::newConnection, &server, [&] {
         while (auto* peer = server.nextPendingConnection()) {
             if (std::exchange(dropFirstReply, false)) {
@@ -104,7 +152,8 @@ void quitDuringHeldRpcAndRelaunch()
     const auto settingsFile = temporary.filePath(QStringLiteral("intent.ini"));
     const auto executable = QCoreApplication::applicationFilePath();
     for (const auto& scenario : {QStringLiteral("idle"), QStringLiteral("confirmed"),
-                                QStringLiteral("pending"), QStringLiteral("repeat")}) {
+                                QStringLiteral("pending"), QStringLiteral("repeat"),
+                                QStringLiteral("service-unavailable")}) {
         const bool repeatQuit = scenario == QStringLiteral("repeat");
         const bool idle = scenario == QStringLiteral("idle");
         QFile::remove(settingsFile);
@@ -167,6 +216,8 @@ int main(int argc,char** argv){
     QCoreApplication application(argc,argv);
 #ifdef _WIN32
     const auto arguments = application.arguments();
+    if (arguments.size() == 3 && arguments[1] == QStringLiteral("--installer-exit-child"))
+        return installerExitChild(arguments[2] == QStringLiteral("disconnect"));
     if (arguments.size() == 5 && arguments[1] == QStringLiteral("--quit-child"))
         return quitChild(arguments[2], arguments[3], arguments[4]);
     if (arguments.size() == 3 && arguments[1] == QStringLiteral("--quit-relaunch")) {
@@ -232,6 +283,7 @@ int main(int argc,char** argv){
             expect(server.isListening(),"health failure never unlinks or replaces a live endpoint");
         }
 #ifdef _WIN32
+        installerExitWaitsForDisconnectDuringElevation();
         quitDuringHeldRpcAndRelaunch();
 #endif
         std::cout<<"PASS local sockets: instance health, bounded handoff and Quit during a held RPC; no installed process\n";

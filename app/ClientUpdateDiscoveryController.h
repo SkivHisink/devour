@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/GitHubReleaseAsset.h"
 #include "app/QtUpdateFeedTransport.h"
 #include "client/UpdateReleaseTrust.h"
 
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -28,6 +30,9 @@ struct ClientUpdateDiscoveryOptions {
     profile::TrustedSigningKeys trustedUpdateKeys;
     std::function<bool(const QUrl&)> openUrl;
     UpdateFeedFetch fetch;
+    GitHubAssetKind assetKind{GitHubAssetKind::None};
+    QString updatesDirectory;
+    GitHubMsiInstall installMsi;
     bool checkGitHubReleases{false};
 };
 
@@ -36,6 +41,11 @@ class ClientUpdateDiscoveryController final : public QObject {
     Q_PROPERTY(bool available READ available NOTIFY changed)
     Q_PROPERTY(QString version READ version NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(bool canInstallMsi READ canInstallMsi NOTIFY changed)
+    Q_PROPERTY(QString directDownloadName READ directDownloadName NOTIFY changed)
+    Q_PROPERTY(QString installCommand READ installCommand NOTIFY changed)
+    Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY changed)
+    Q_PROPERTY(int updatePercent READ updatePercent NOTIFY changed)
     Q_PROPERTY(QString errorCode READ errorCode NOTIFY changed)
 public:
     explicit ClientUpdateDiscoveryController(ClientUpdateDiscoveryOptions options = {},
@@ -56,11 +66,20 @@ public:
         std::chrono::steady_clock::time_point freshnessDeadline,
         bool networkAllowed);
     void checkDue();
+    void cancelForQuit();
 
+    [[nodiscard]] bool canInstallMsi() const;
+    [[nodiscard]] QString directDownloadName() const;
+    [[nodiscard]] QString installCommand() const;
+    [[nodiscard]] QString updateStatus() const;
+    [[nodiscard]] int updatePercent() const { return updatePercent_; }
     Q_INVOKABLE bool openReleasePage();
+    Q_INVOKABLE bool openDirectDownload();
+    Q_INVOKABLE void startMsiUpdate();
 
 signals:
     void changed();
+    void msiLaunched();
 
 private:
     [[nodiscard]] std::chrono::system_clock::time_point wallNow() const;
@@ -71,7 +90,8 @@ private:
     bool reserveAttempt();
     bool rememberRelease(const client::UpdateReleaseManifest& release);
     bool loadGitHubOffer(const QSettings& settings, qlonglong attempt);
-    bool rememberGitHubOffer(const QString& version);
+    bool rememberGitHubOffer(const QString& version, const std::optional<GitHubReleaseAsset>& asset);
+    [[nodiscard]] const GitHubReleaseAsset* githubAsset() const;
     void finishGitHubCheck(const std::string& document);
     [[nodiscard]] QString releaseScope() const;
     void schedule();
@@ -95,16 +115,21 @@ private:
     std::chrono::steady_clock::time_point releaseDeadline_{};
     struct GitHubOffer {
         QString version;
+        std::optional<GitHubReleaseAsset> asset;
         std::chrono::system_clock::time_point expiresAt;
         std::chrono::steady_clock::time_point deadline;
     };
     std::optional<GitHubOffer> githubOffer_;
     QString errorCode_{QStringLiteral("none")};
+    GitHubMsiStatus msiStatus_{GitHubMsiStatus::Idle};
+    int updatePercent_{0};
     bool networkAllowed_{false};
     bool settingsHealthy_{false};
     bool busy_{false};
     quint64 generation_{0};
     QTimer timer_;
+    std::mutex handoffMutex_;
+    bool quitting_{false};
     std::jthread worker_;
 };
 

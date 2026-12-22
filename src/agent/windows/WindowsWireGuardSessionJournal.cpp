@@ -1092,12 +1092,12 @@ WindowsWireGuardSessionJournal::markConnectTerminated(
             record.state == state) {
             return WindowsWireGuardSessionJournalError::None;
         }
-        if (record.result !=
-                WindowsWireGuardSessionError::None ||
-            record.adapterError !=
-                WindowsWireGuardAdapterError::None ||
-            record.state !=
-                WindowsWireGuardConnectionState::Connected) {
+        const bool firstTerminalObservation = record.result == WindowsWireGuardSessionError::None &&
+            record.adapterError == WindowsWireGuardAdapterError::None &&
+            record.state == WindowsWireGuardConnectionState::Connected;
+        const bool retryingExactCleanup = record.result == WindowsWireGuardSessionError::CleanupFailure &&
+            record.state == WindowsWireGuardConnectionState::CleanupRequired;
+        if (!firstTerminalObservation && !retryingExactCleanup) {
             return WindowsWireGuardSessionJournalError::
                 InvalidTransition;
         }

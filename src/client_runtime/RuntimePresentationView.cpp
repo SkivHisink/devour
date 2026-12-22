@@ -263,7 +263,14 @@ QString RuntimePresentationView::protectionRecoveryMessage() const
 QString RuntimePresentationView::homeActionError() const
 {
     if (runtime_.serviceStopCleanupPending()) return tr("Stopped, finishing cleanup");
-    if (runtime_.homeActionErrorCode_.isEmpty()) return {};
+    if (runtime_.homeActionErrorCode_.isEmpty()) {
+        if (runtime_.deferredSplitPolicyNotice_ == QStringLiteral("split_policy_update_failed"))
+            return tr("Could not update the exceptions. Connect again.");
+        if (!runtime_.deferredSplitPolicyNotice_.isEmpty() ||
+            (runtime_.deferredExitNotice_ && !runtime_.poolSourceActive_))
+            return tr(protectedReconnectMessage);
+        return {};
+    }
 #if defined(__linux__) && !defined(__ANDROID__)
     if (runtime_.homeActionErrorCode_ == QStringLiteral("linux_startup_recovery_failed"))
         return ClientOrchestrator::linuxStartupRecoveryFailureMessage();
@@ -289,7 +296,8 @@ QString RuntimePresentationView::homeActionError() const
         return tr("Windows uses an incompatible or unverified VPN driver. Update that VPN or choose another protocol. Devour does not change shared drivers automatically.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("network_unavailable"))
         return tr("Internet is unavailable. Devour will reconnect automatically when it returns.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("foreign_vpn_full_tunnel"))
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("foreign_vpn_full_tunnel") ||
+        runtime_.homeActionErrorCode_ == QStringLiteral("other_vpn"))
         return runtime_.otherVpnName_.isEmpty()
             ? tr("Another VPN carries internet traffic. Turn it off and try again.")
             : tr("VPN adapter \"%1\" carries internet traffic. Devour cannot run alongside it. Turn it off and try again.").arg(runtime_.otherVpnName_);
@@ -303,8 +311,7 @@ QString RuntimePresentationView::homeActionError() const
     if (runtime_.homeActionErrorCode_ == QStringLiteral("direct_lan_choice_unavailable") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("direct_lan_snapshot_unavailable"))
         return tr("Could not verify access to the local network. Refresh the connection and try again.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_update_failed") ||
-        runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_invalid"))
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_invalid"))
         return tr("Could not update the exceptions. Connect again.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("application_split_protocol_unavailable"))
         return tr("Application routing is unavailable for the selected protocol with this VPN service. Choose a supported protocol to keep your application policy.");
@@ -312,10 +319,6 @@ QString RuntimePresentationView::homeActionError() const
         return tr("This VPN service cannot route AmneziaWG by application. Update the VPN service, choose WireGuard, or turn off application routing.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("routing_rule_network_unsupported"))
         return tr("WireGuard and AmneziaWG can limit only Block rules to TCP or UDP. In Routing rules, set Direct and Via VPN rules to TCP and UDP, or turn them off.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("split_policy_applies_on_reconnect"))
-        return tr(protectedReconnectMessage);
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("exit_applies_on_reconnect"))
-        return tr(protectedReconnectMessage);
     if (runtime_.homeActionErrorCode_ == QStringLiteral("tls_intercepted"))
         return tr("Antivirus software or a proxy is intercepting the secure connection. Add Devour to its exceptions.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("server_unavailable"))
@@ -373,6 +376,12 @@ QString RuntimePresentationView::homeActionError() const
         return tr("Could not connect. Try again.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("machine_busy"))
         return tr("The VPN service is finishing another operation. Please wait and try again.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("protection_startup_dns_cleanup_required"))
+        return tr("The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("protection_startup_guard_cleanup_required"))
+        return tr("The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("protection_startup_tunnel_cleanup_required"))
+        return tr("The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("cleanup_required") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("cleanup_failure") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("recovery_required") ||
@@ -380,16 +389,18 @@ QString RuntimePresentationView::homeActionError() const
         runtime_.homeActionErrorCode_ == QStringLiteral("journal_failure") ||
         runtime_.homeActionErrorCode_.startsWith(QStringLiteral("protection_")))
         return tr("The VPN service is restoring the connection. It will try again automatically.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("clock_untrusted"))
-        return tr("The VPN service needs fresh connection settings. Check the computer's date and time.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("profile_expired") ||
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("startup_reconnect_profile_expired"))
+        return tr("The saved VPN profile is missing or expired. Get a current profile before connecting.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("saved_connection_unavailable"))
+        return tr("The saved connection is no longer available.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("clock_untrusted") ||
+        runtime_.homeActionErrorCode_ == QStringLiteral("profile_refresh_required") ||
+        runtime_.homeActionErrorCode_ == QStringLiteral("profile_expired") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("profile_not_applied") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("profile_unavailable") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("profile_not_yet_valid") ||
         runtime_.homeActionErrorCode_ == QStringLiteral("selection_mismatch"))
         return tr("Updating connection settings. Please wait.");
-    if (runtime_.homeActionErrorCode_ == QStringLiteral("other_vpn"))
-        return tr("VPN adapter \"%1\" carries internet traffic. Devour cannot run alongside it. Turn it off and try again.").arg(runtime_.otherVpnName_);
     if (runtime_.homeActionErrorCode_ == QStringLiteral("activation_required"))
         return tr("Finish activation and try again.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("service_identity_rejected") ||

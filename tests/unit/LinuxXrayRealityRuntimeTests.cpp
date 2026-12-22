@@ -1,5 +1,7 @@
 #include "agent/linux/LinuxXrayRealityRuntime.h"
 #include "agent/XrayRealityClientConfig.h"
+#include "agent/linux/LinuxConnectProtection.h"
+#include "agent/linux/LinuxReadinessAdmission.h"
 
 #include <algorithm>
 #include <array>
@@ -100,6 +102,12 @@ public:
         rendered.assign(
             secretConfiguration.bytes().begin(),
             secretConfiguration.bytes().end());
+        alternateRoutedThroughEntry = rendered.find("\"listen\":\"/tmp/devour-xray-") != std::string::npos &&
+            rendered.find("\"protocol\":\"http\",\"settings\":{\"allowTransparent\":false}") != std::string::npos &&
+            rendered.find("\"inboundTag\":[\"devour-readiness\"],\"outboundTag\":\"devour-readiness-tls\"") != std::string::npos &&
+            rendered.find("\"redirect\":\"cp.cloudflare.com:443\"") != std::string::npos &&
+            rendered.find("\"proxySettings\":{\"tag\":\"devour-reality\"}") != std::string::npos &&
+            rendered.find("\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"cp.cloudflare.com\"") != std::string::npos;
         active = true;
         return LinuxUserspaceProcessStart{.token = 91U};
     }
@@ -124,13 +132,16 @@ public:
         return {
             .alive = active && token == 91U,
             .ready = active && token == 91U,
-            .authenticated = active && token == 91U && probeAlive,
+            .authenticated = active && token == 91U && (probeAlive ||
+                (alternateProbeAlive && alternateRoutedThroughEntry)),
         };
     }
 
     bool active{false};
     // The engine logged its own entry probe response.
     bool probeAlive{false};
+    bool alternateProbeAlive{false};
+    bool alternateRoutedThroughEntry{false};
     bool sawPolicy{false};
     std::string rendered;
     int startCalls{0};
@@ -323,7 +334,7 @@ void lifecycleUsesHostNetworkAndHonestAuthentication()
             fixture.network->applyCalls == 1 &&
             fixture.journal->saveCalls == 5 &&
             fixture.journal->saved->phase ==
-                LinuxUserspaceRuntimePhase::Verified,
+                LinuxUserspaceRuntimePhase::Verified && !fixture.process->alternateRoutedThroughEntry,
         "Linux Xray transaction omitted a protected phase");
 
     const auto startupHealth = fixture.runtime.health(started.handle);
@@ -344,10 +355,10 @@ void lifecycleUsesHostNetworkAndHonestAuthentication()
     fixture.interfaceApi->tx = 34U;
     const auto trafficHealth = fixture.runtime.health(started.handle);
     expect(
-        trafficHealth.engineHealthy && trafficHealth.nativeAuthenticated &&
+        trafficHealth.engineHealthy && !trafficHealth.nativeAuthenticated &&
             trafficHealth.rxObserved && trafficHealth.rxBytes == 12U &&
             trafficHealth.txBytes == 34U,
-        "bidirectional Xray traffic was not reflected in health");
+        "Xray TUN counters masked the missing entry authentication evidence");
 
     expect(
         fixture.runtime.stop(started.handle).succeeded() &&
@@ -406,6 +417,43 @@ void shadowsocksFailsBeforeResolutionOrNativeEffects()
            "Linux Shadowsocks rejection performed endpoint or native side effects");
 }
 
+void openXrayAcceptsIndependentResponseWhenObservatoryFails()
+{
+    Fixture fixture;
+    const LinuxConnectProtection protection(false);
+    const auto admission = std::make_shared<LinuxReadinessAdmission>();
+    const LinuxReadinessAdmission::Scope bindReadiness(admission);
+    const auto started = fixture.runtime.start(
+        "11111111-1111-4111-8111-111111111111", xrayConfiguration());
+    expect(started.created() && fixture.guard->installCalls == 0 && !admission->ready(),
+        "open Xray readiness fixture failed to establish an unproven instance");
+    const auto pending = fixture.runtime.health(started.handle);
+    expect(pending.engineHealthy && !pending.nativeAuthenticated && !pending.hardFailure,
+        "Xray startup was accepted without a working exit");
+
+    fixture.interfaceApi->tx += 1200U;
+    fixture.interfaceApi->rx += 1500U;
+    expect(!fixture.runtime.health(started.handle).nativeAuthenticated && !admission->ready() &&
+            fixture.network->applyCalls == 0,
+        "unattributed traffic was accepted as Xray readiness");
+    fixture.process->alternateProbeAlive = true;
+    const auto working = fixture.runtime.health(started.handle);
+    expect(working.engineHealthy && working.nativeAuthenticated && !working.hardFailure &&
+            admission->ready() && !admission->expire() && fixture.network->applyCalls == 1,
+        "open Xray kept waiting for its observatory URL after an independent authenticated response");
+
+    Fixture timedOut;
+    const auto expired = std::make_shared<LinuxReadinessAdmission>();
+    const LinuxReadinessAdmission::Scope bindExpired(expired);
+    const auto late = timedOut.runtime.start(
+        "11111111-1111-4111-8111-111111111111", xrayConfiguration());
+    expect(late.created() && expired->expire(), "Xray deadline did not claim the pending instance");
+    timedOut.process->alternateProbeAlive = true;
+    expect(timedOut.runtime.health(late.handle).hardFailure && !expired->ready() &&
+            timedOut.network->applyCalls == 0,
+        "an independent Xray response published routes after readiness expired");
+}
+
 } // namespace
 
 int main()
@@ -416,6 +464,7 @@ int main()
                 runtimeConfiguration()),
             "valid Linux Xray runtime configuration rejected");
         lifecycleUsesHostNetworkAndHonestAuthentication();
+        openXrayAcceptsIndependentResponseWhenObservatoryFails();
         ownedOrMissingUnderlayFailsBeforeGuard();
         shadowsocksFailsBeforeResolutionOrNativeEffects();
     } catch (const std::exception& error) {

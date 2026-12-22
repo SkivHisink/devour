@@ -1,0 +1,8 @@
+DEVOUR_MSI_REPIN(L"WireGuard", L"bin/engines/wireguard/wireguard.dll", L"CM_CP_bin.engines.wireguard.wireguard.dll")
+DEVOUR_MSI_REPIN(L"Wintun", L"bin/wintun.dll", L"CM_CP_bin.wintun.dll")
+DEVOUR_MSI_REPIN(L"AwgTunnel", L"bin/engines/amneziawg/tunnel.dll", L"CM_CP_bin.engines.amneziawg.tunnel.dll")
+DEVOUR_MSI_REPIN(L"AwgWintun", L"bin/engines/amneziawg/wintun.dll", L"CM_CP_bin.engines.amneziawg.wintun.dll")
+DEVOUR_MSI_REPIN(L"Hysteria", L"bin/engines/hysteria2/hysteria.exe", L"CM_CP_bin.engines.hysteria2.hysteria.exe")
+DEVOUR_MSI_REPIN(L"Xray", L"bin/engines/xray/xray.exe", L"CM_CP_bin.engines.xray.xray.exe")
+DEVOUR_MSI_REPIN(L"XrayWintun", L"bin/engines/xray/wintun.dll", L"CM_CP_bin.engines.xray.wintun.dll")
+DEVOUR_MSI_REPIN(L"ClientApiUdp", L"bin/engines/client-api-udp/devour-client-api-udp.exe", L"CM_CP_bin.engines.client_api_udp.devour_client_api_udp.exe")

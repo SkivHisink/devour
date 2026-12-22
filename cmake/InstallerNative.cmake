@@ -23,17 +23,23 @@ if(WIN32)
         file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/installer-native/${_unit}.cs" _native_source)
         list(APPEND _devour_installer_native_csc_sources "${_native_source}")
     endforeach()
+    # The loader pins the helper bytes. MSI must update both in the same
+    # upgrade when the current build has a different helper than 0.6.11.
+    set(_native_version_source "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}/FileVersion.cs")
+    file(GENERATE OUTPUT "${_native_version_source}" CONTENT
+        "[assembly: System.Reflection.AssemblyFileVersion(\"${PROJECT_VERSION}.0\")]\n")
+    file(TO_NATIVE_PATH "${_native_version_source}" _native_version_source_arg)
     file(TO_NATIVE_PATH "${DEVOUR_INSTALLER_NATIVE_DLL}" _native_dll)
     add_custom_command(OUTPUT "${DEVOUR_INSTALLER_NATIVE_DLL}" "${DEVOUR_INSTALLER_NATIVE_LOADER}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${DEVOUR_INSTALLER_NATIVE_DIRECTORY}"
         COMMAND "${DEVOUR_INSTALLER_CSC}" /nologo /target:library /platform:x64 /optimize+
             "/out:${_native_dll}" /reference:System.dll /reference:System.Core.dll
-            /reference:System.Security.dll ${_devour_installer_native_csc_sources}
+            /reference:System.Security.dll "${_native_version_source_arg}" ${_devour_installer_native_csc_sources}
         COMMAND "${CMAKE_COMMAND}" "-DDLL=${DEVOUR_INSTALLER_NATIVE_DLL}"
             "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/installer-native/devour-installer-native.ps1.in"
             "-DOUTPUT=${DEVOUR_INSTALLER_NATIVE_LOADER}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteInstallerNativeLoader.cmake"
-        DEPENDS ${_devour_installer_native_sources}
+        DEPENDS ${_devour_installer_native_sources} "${_native_version_source}"
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/installer-native/devour-installer-native.ps1.in"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteInstallerNativeLoader.cmake"
         VERBATIM)

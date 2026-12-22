@@ -177,6 +177,18 @@ profile::SecretBytes renderLinuxAmneziaWireGuardUapiSet(
     return profile::SecretBytes(std::move(output));
 }
 
+profile::SecretBytes renderLinuxAmneziaWireGuardUapiKeepalive(
+    const std::array<std::uint8_t, WireGuardKeyBytes>& peerKey, const std::uint16_t interval)
+{
+    std::vector<std::uint8_t> output;
+    append(output, "set=1\n");
+    appendKeyLine(output, "public_key", peerKey);
+    append(output, "update_only=true\n");
+    appendNumberLine(output, "persistent_keepalive_interval", interval);
+    output.push_back('\n');
+    return profile::SecretBytes(std::move(output));
+}
+
 profile::SecretBytes renderLinuxAmneziaWireGuardUapiClear()
 {
     std::vector<std::uint8_t> output;

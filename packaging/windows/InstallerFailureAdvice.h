@@ -10,6 +10,9 @@ inline std::wstring plainInstallFailure(std::wstring_view code) {
         return L"Не удалось определить версию Windows. Точная причина записана в журнале установки. Работающая служба не остановлена.";
     if (code == L"RB_CORE_FILE_UNAVAILABLE")
         return L"Не удалось заменить обязательный файл Devour после трёх повторных попыток. Файл может быть занят приложением или проверкой антивируса. Закройте Devour, дождитесь завершения проверки, проверьте карантин и запустите Setup снова.";
+    if (code == L"RB_DESKTOP_UPDATE_STOP_PENDING")
+        return L"Devour is still disconnecting. Wait for the app to close, then try the update again.\n\n"
+               L"Devour ещё завершает отключение. Дождитесь закрытия приложения и повторите обновление.";
     if (code == L"RB_CLIENT_REBOOT_REQUIRED" || code.find(L"CUTOVER_STOP") != code.npos ||
         code.find(L"PROCESS_TIMEOUT") != code.npos || code.find(L"SERVICE_STOP_TIMEOUT") != code.npos)
         return L"Windows ещё использует файлы Devour. Перезагрузите компьютер и запустите Setup снова.";

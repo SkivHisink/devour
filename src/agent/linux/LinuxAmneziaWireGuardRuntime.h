@@ -31,6 +31,8 @@ public:
         std::uint32_t firewallMark,
         const WireGuardEndpoint& resolvedEndpoint,
         const AmneziaWireGuardConfiguration& configuration) = 0;
+    [[nodiscard]] virtual bool setPeerKeepalive(const std::string&,
+        const std::array<std::uint8_t, WireGuardKeyBytes>&, std::uint16_t) { return false; }
     [[nodiscard]] virtual std::optional<LinuxWireGuardDeviceSnapshot>
     observe(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool clearConfiguration(
@@ -98,8 +100,11 @@ public:
 private:
     struct Leg {
         LinuxWireGuardRuntimeJournalRecord record;
+        std::shared_ptr<LinuxReadinessAdmission> readiness;
         // A recovered journal cannot reconstruct this live generation binding.
         std::uint16_t boundListenPort{0U};
+        bool networkAdmitted{false};
+        bool bootstrapKeepalive{false};
         bool recovered{false};
         bool cleanupRequired{false};
     };

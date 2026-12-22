@@ -8,6 +8,7 @@ namespace devour::agent {
 
 class ILinuxRouteConfigurationApi {
 public:
+    [[nodiscard]] virtual bool prepareLink(const LinuxWireGuardNetworkPlan&) { return false; }
     [[nodiscard]] virtual bool apply(
         const LinuxWireGuardNetworkPlan& plan) = 0;
     [[nodiscard]] virtual bool observe(
@@ -34,6 +35,8 @@ public:
     LinuxNetworkConfigurationApi(
         std::shared_ptr<ILinuxRouteConfigurationApi> routes,
         std::shared_ptr<ILinuxDnsConfigurationApi> dns);
+
+    [[nodiscard]] bool prepareLink(const LinuxWireGuardNetworkPlan& plan) override;
 
     [[nodiscard]] bool apply(
         const LinuxWireGuardNetworkPlan& plan) override;

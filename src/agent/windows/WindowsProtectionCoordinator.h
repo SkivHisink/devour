@@ -153,6 +153,15 @@ struct WindowsProtectionAutomaticRestoreFailure {
     static constexpr std::uint64_t BeginProtection = 16384U;
     static constexpr std::uint64_t Admission = 32768U;
     static constexpr std::uint64_t RecoveryWindowExpired = 65536U;
+    static constexpr std::uint64_t RetiredDnsCleanup = 131072U;
+    static constexpr std::uint64_t RetiredGuardCleanup = 262144U;
+    static constexpr std::uint64_t RetiredTunnelCleanup = 524288U;
+    static constexpr std::uint64_t UnusableSelectionProof = 1048576U;
+};
+
+enum class WindowsProtectionAutomaticRestoreDecision : std::uint64_t {
+    RetiredStale = 11U,
+    RetiredUnusable = 12U,
 };
 
 // A non-Strict service cannot advertise availability while its terminal
@@ -216,7 +225,30 @@ struct WindowsProtectionSelectionProofResult {
     std::optional<protection::SelectionReference> proof;
     bool originalValidityExpired{false};
     bool lanRestoreProofMissing{false};
+    bool originalSelectionRemoved{false};
+    bool lanConnected{false};
+    bool originalSignedProfile{false};
+    bool originalValidityRefreshRequired{false};
+    bool startupProofPermanentFailure{false};
+    bool startupSuccessor{false};
 };
+
+[[nodiscard]] inline protection::SelectionReference windowsProtectionPrimarySelection(
+    protection::SelectionReference selection) noexcept
+{
+    selection.lanRequested = false;
+    selection.lanSelectionPresent = false;
+    selection.lanSelectionDigest = {};
+    return selection;
+}
+
+[[nodiscard]] inline bool windowsProtectionMatchesPrimaryWithoutLan(
+    const protection::SelectionReference& expected, const WindowsProtectionSelectionProofResult& observed) noexcept
+{
+    return expected.lanRequested && observed.proof && !observed.originalValidityExpired &&
+        !observed.originalSelectionRemoved && !observed.lanRestoreProofMissing &&
+        windowsProtectionPrimarySelection(expected) == *observed.proof;
+}
 
 class IWindowsProtectionCoordinatorNative {
 public:
@@ -261,7 +293,12 @@ public:
     // The locator attestation never authorizes searching another candidate.
     [[nodiscard]] virtual WindowsProtectionSelectionProofResult restoreReplacementSelectionProof(
         const protection::SelectionReference&, const protection::Digest32&) { return {}; }
+    [[nodiscard]] virtual std::optional<protection::Digest32> startupSelectionContinuity(
+        const protection::SelectionReference&) { return std::nullopt; }
+    [[nodiscard]] virtual WindowsProtectionSelectionProofResult restoreSuccessorSelectionProof(
+        const protection::SelectionReference&, const std::optional<protection::Digest32>&) { return {}; }
     [[nodiscard]] virtual protection::ConnectionReadinessEvidence readinessEvidence() = 0;
+    [[nodiscard]] virtual bool connectionPayloadRetired() { return false; }
 
     [[nodiscard]] virtual protection::ProtectionError armAndObserveBlock(
         const protection::Generation& expected) = 0;
@@ -309,7 +346,7 @@ public:
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot retryStartupConnectionRestore();
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot restoreConnectionAfterUnexpectedRestart(
         const protection::Generation& expected);
-    [[nodiscard]] bool recordOrderlyServiceStop();
+    [[nodiscard]] bool recordOrderlyServiceStop(bool systemShutdown = false);
     void failConnectionRestore(const protection::Generation& expected, protection::ProtectionError error);
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot tick();
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot observeConnection();
@@ -353,6 +390,8 @@ private:
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot failConnectionRestoreLocked(protection::ProtectionError,
         WindowsProtectionStateStoreError = WindowsProtectionStateStoreError::None,
         std::uint64_t subreason = 0U);
+    [[nodiscard]] WindowsProtectionCoordinatorSnapshot retireUnusableStartupSelectionLocked(
+        protection::ProtectionError reason, std::optional<protection::ClockSample> cleanIdleClock = std::nullopt);
     [[nodiscard]] protection::JournalRecord initialRecordLocked(
         const WindowsProtectionObservation& observation,
         const protection::ClockSample& clock) const;
@@ -562,6 +601,15 @@ private:
     std::uint8_t startupRecoveryAttempts_{0U};
     bool startupRecoveryComplete_{false};
     std::optional<protection::Generation> startupRestoreGeneration_;
+    protection::ClockSample startupRestoreBoot_{};
+    std::optional<protection::Generation> onlineOutageGeneration_;
+    struct RetiredOutage {
+        protection::PrincipalIdentity owner;
+        std::optional<protection::SelectionReference> selection;
+        std::chrono::steady_clock::time_point observedAt;
+    };
+    std::optional<RetiredOutage> retiredOutage_;
+    std::optional<protection::Generation> failedRestoreCleanupGeneration_;
     std::chrono::steady_clock::time_point nextStartupRestore_{};
     std::optional<std::chrono::steady_clock::time_point> startupRestoreReadinessDeadline_;
     std::chrono::seconds startupRestoreBackoff_{3};

@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <CPackWiXPatch>
+    <!-- A cached product can run these protected script leaves immediately
+         after InstallFiles. A versioned MSI row supersedes an unversioned
+         installed script even when it has a newer modification timestamp.
+         Preserve the existing component identities and the script bytes. -->
+    <CPackWiXFragment Id="CM_FP_install_devour.ps1" DefaultVersion="$(var.DevourPackageFileVersion)" DefaultLanguage="0"/>
+    <CPackWiXFragment Id="CM_FP_provision_agent.ps1" DefaultVersion="$(var.DevourPackageFileVersion)" DefaultLanguage="0"/>
+    <CPackWiXFragment Id="CM_FP_devour_user_account.ps1" DefaultVersion="$(var.DevourPackageFileVersion)" DefaultLanguage="0"/>
+    <CPackWiXFragment Id="CM_FP_devour_install_diagnostics.ps1" DefaultVersion="$(var.DevourPackageFileVersion)" DefaultLanguage="0"/>
+    <CPackWiXFragment Id="CM_FP_devour_installer_native.ps1" DefaultVersion="$(var.DevourPackageFileVersion)" DefaultLanguage="0"/>
     <CPackWiXFragment Id="#PRODUCTFEATURE">
         <Feature
             Id="DevourDesktopShortcutFeature"

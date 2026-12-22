@@ -440,6 +440,19 @@ TestCase {
         shell.hide()
     }
 
+    function test_signInRestoreKeepsWindowVisibleWithoutTray() {
+        trayStartPreferences.startInTray = false
+        const shell = createTemporaryObject(trayStartShellComponent, testCase,
+            {restoreLinuxDesktopInTray: true, suppressAutoConnect: true})
+        trayStartPreferences.startInTray = true
+        verify(shell !== null)
+        verify(!shell.trayResident, "The offscreen fixture requires no platform tray")
+        tryCompare(shell, "visible", true)
+        compare(testDriver.controller.windowVisible, true)
+        shell.quitting = true
+        shell.hide()
+    }
+
     function visibleTextContains(item, needle) {
         if (!item || item.visible === false) {
             return false
@@ -659,6 +672,41 @@ TestCase {
             startingProfileFixture.clientProfileReady = false
             startingProfileFixture.canStart = false
             startingProfileFixture.startUnavailableReason = "Waiting for profile staging"
+        }
+    }
+
+    function test_homeCoexistenceErrorFollowsControllerThroughRecovery() {
+        const conflict = 'VPN adapter "WorkAlt" carries internet traffic. Devour cannot run alongside it. Turn it off and try again.'
+        startingProfileFixture.clientProfileReady = true
+        startingProfileFixture.clientServiceStarting = false
+        startingProfileFixture.connectionState = "ForeignVpn"
+        startingProfileFixture.homeActionError = conflict
+        try {
+            const page = createTemporaryObject(startingProfileHomeComponent, testCase)
+            verify(page !== null)
+            const label = findChild(page, "lifecycleFailure")
+            compare(label.text, conflict)
+            verify(label.visible)
+
+            startingProfileFixture.connectionState = "Online"
+            startingProfileFixture.online = true
+            startingProfileFixture.trafficProtected = true
+            startingProfileFixture.protectionState = "Protected"
+            compare(label.text, conflict)
+            verify(label.visible)
+
+            startingProfileFixture.homeActionError = ""
+            tryCompare(label, "text", "")
+            tryCompare(label, "visible", false)
+            verify(findChild(page, "connectionButton").protectedConnection)
+        } finally {
+            startingProfileFixture.clientProfileReady = false
+            startingProfileFixture.clientServiceStarting = true
+            startingProfileFixture.connectionState = "Disconnected"
+            startingProfileFixture.homeActionError = ""
+            startingProfileFixture.online = false
+            startingProfileFixture.trafficProtected = false
+            startingProfileFixture.protectionState = "Unprotected"
         }
     }
 
@@ -1982,13 +2030,26 @@ TestCase {
         testDriver.controller.start()
         tryCompare(testDriver.controller, "connectionState", "Online")
         compare(testDriver.controller.activeCandidateId, "qml-primary")
+        const route = testDriver.controller.routeValidationContext
 
+        const backupExit = signedCatalogDrawer.deviceExits.options.find(option => option.code === "backup-only")
+        verify(backupExit !== undefined)
+        compare(backupExit.compatible, false)
+        compare(signedCatalogDrawer.exitSwitchEnabled, false)
+        verify(!signedCatalogDrawer.exitOptions.some(option => option.code === "backup-only"))
         signedCatalogDrawer.selectExit("backup-only")
-        waitForExitCurrent("backup-only")
-        tryCompare(testDriver.controller, "connectionState", "Online")
+        compare(testDriver.controller.routePreferenceError, "")
+
+        // A request from a stale picker must also be refused by the controller.
+        testDriver.controller.selectExit("backup-only")
+        compare(testDriver.controller.routePreferenceError, "no_eligible_candidate")
+        compare(signedCatalogDrawer.deviceExits.current, "all")
+        compare(signedCatalogDrawer.deviceExits.busy, false)
+        compare(testDriver.controller.connectionState, "Online")
         compare(testDriver.controller.activeCandidateId, "qml-primary")
         compare(testDriver.controller.managedProtocolPin, "wireguard")
-        compare(testDriver.controller.routePreferenceError, "no_eligible_candidate")
+        compare(testDriver.controller.routeValidationContext, route)
+        verify(!testDriver.hasAgentEvent("destroy:qml-primary"))
         verify(!testDriver.hasAgentEvent("prepare:qml-backup"))
         verify(!testDriver.hasAgentEvent("activate:qml-backup"))
         verify(!testDriver.hasAgentEvent("prepare-standby:qml-backup"))

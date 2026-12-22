@@ -93,6 +93,7 @@ public:
     [[nodiscard]] LocalAgentSessionResult connectSession(
         LocalAgentSessionSelection selection, std::string idempotencyKey,
         SplitTunnelPolicy policy) override;
+    void setKillSwitchRequested(bool requested) noexcept { killSwitchRequested_ = requested; }
 
     [[nodiscard]] std::optional<TrafficJournalSnapshot> trafficJournal(
         const TrafficJournalQuery& query) override;
@@ -158,6 +159,9 @@ private:
     LinuxSystemBusAgentClientError lastError_{
         LinuxSystemBusAgentClientError::None};
     bool ownerReleaseStatusCapabilityRefused_{false};
+    bool killSwitchRequested_{false};
+    bool connectKillSwitch_{false};
+    std::string connectOperation_;
     std::string ownerReleaseOperation_;
     std::string ownerReleaseConnectRequest_;
     std::string ownerReleaseAdmission_;

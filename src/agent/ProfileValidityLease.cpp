@@ -341,23 +341,26 @@ LocalAgentSessionError ProfileValidityLease::restore(
         const auto sample = clock_->sample();
         if (!sample) return LocalAgentSessionError::JournalFailure;
         if (!isValidProfileValidityClockSample(*sample) ||
-            (sample->bootId != anchor.bootId && sample->wallUnixSeconds < lastEffectiveUnixSeconds_) ||
             (sample->bootId == anchor.bootId && sample->elapsedMilliseconds < anchor.elapsedMilliseconds)) {
             clockUntrusted_ = true;
             return LocalAgentSessionError::ClockUntrusted;
         }
         if (sample->bootId != anchor.bootId) {
             // The accepted document retains its original signed proof/bounds.
-            // Only this local elapsed anchor changes; wall time must consume
-            // the inter-boot interval and must not precede durable high water.
+            // Count time proved by the new boot clock even if the RTC lags
+            // the protected effective time. A forward RTC can only age it more.
+            const auto bootSeconds = sample->elapsedMilliseconds / 1000U;
+            if (bootSeconds > MaximumUnixSeconds - lastEffectiveUnixSeconds_) {
+                clockUntrusted_ = true;
+                return LocalAgentSessionError::ClockUntrusted;
+            }
             anchor_ = sample;
-            anchor_->wallUnixSeconds = std::max(lastEffectiveUnixSeconds_, sample->wallUnixSeconds);
+            anchor_->wallUnixSeconds = std::max(lastEffectiveUnixSeconds_ + bootSeconds, sample->wallUnixSeconds);
             lastSample_ = sample;
             lastEffectiveUnixSeconds_ = anchor_->wallUnixSeconds;
         } else {
-            // A same-boot elapsed anchor still proves aging if signed server
-            // time was ahead of wall time. Track the actual raw sample for
-            // later rollback detection, retaining the protected time floor.
+            // Elapsed time continues to age the lease against the protected
+            // floor even when the local wall clock was corrected backwards.
             lastSample_ = sample;
         }
     }
@@ -378,7 +381,6 @@ LocalAgentSessionError ProfileValidityLease::observe(
     if (!sample) return LocalAgentSessionError::JournalFailure;
     if (!isValidProfileValidityClockSample(*sample) ||
         sample->bootId != anchor_->bootId ||
-        (acceptancePolicy_ && sample->wallUnixSeconds < lastSample_->wallUnixSeconds) ||
         (validity_ && !acceptancePolicy_ && sample->elapsedMilliseconds < validity_->bootElapsedMilliseconds) ||
         sample->elapsedMilliseconds < lastSample_->elapsedMilliseconds) {
         clockUntrusted_ = true;
@@ -393,8 +395,14 @@ LocalAgentSessionError ProfileValidityLease::observe(
         clockUntrusted_ = true;
         return LocalAgentSessionError::ClockUntrusted;
     }
-    effectiveUnixSeconds = std::max({sample->wallUnixSeconds,
-        anchor_->wallUnixSeconds + elapsedSeconds, lastEffectiveUnixSeconds_});
+    const auto elapsedEffective = anchor_->wallUnixSeconds + elapsedSeconds;
+    effectiveUnixSeconds = std::max({sample->wallUnixSeconds, elapsedEffective, lastEffectiveUnixSeconds_});
+    if (acceptancePolicy_ && sample->wallUnixSeconds > elapsedEffective &&
+        sample->wallUnixSeconds >= lastEffectiveUnixSeconds_) {
+        // A later correction must still consume monotonic time from this
+        // newer floor. The durable checkpoint preserves this same bound.
+        anchor_ = sample;
+    }
     if (validity_ && !acceptancePolicy_) {
         const auto signedAge =
             (sample->elapsedMilliseconds - validity_->bootElapsedMilliseconds) / 1000U;

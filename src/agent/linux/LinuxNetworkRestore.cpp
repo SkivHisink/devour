@@ -1017,6 +1017,15 @@ template <typename Check, typename Finish>
 
 } // namespace
 
+bool retireLinuxStartupGuards()
+{
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    // Startup has already retired all adapter and route state. A current
+    // idle guard can survive package removal without its runtime record.
+    return linuxNftRetirementComplete(
+        retireLinuxNftWithKernel({}, [&] { return nftInventory(deadline - 500ms); }, deadline));
+}
+
 bool recordLinuxAgentInvocation()
 {
     const auto invocation = qgetenv("INVOCATION_ID");
@@ -1033,6 +1042,12 @@ bool linuxNetworkRestoreAllowsAgentStart() noexcept
 {
     RestoreGate gate(false);
     return gate.permitsStartup();
+}
+
+bool linuxPackageHandoffAllowsConnect() noexcept
+{
+    struct stat status {};
+    return lstat(UpgradeFence, &status) != 0 && errno == ENOENT;
 }
 
 bool rememberLinuxBaselineNetwork(const std::chrono::steady_clock::time_point deadline) try

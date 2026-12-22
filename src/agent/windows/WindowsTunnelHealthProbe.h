@@ -195,7 +195,15 @@ struct WindowsTunnelProbeLocalPrefix {
 inline constexpr std::chrono::seconds WindowsTunnelProbeEstablishmentRetry{2};
 inline constexpr std::chrono::seconds WindowsTunnelProbeOnlineInterval{5};
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveInterval{1800};
-inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveBudget{1800};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveBudget{5000};
+inline constexpr std::chrono::seconds WindowsTunnelProbeSustainedFailure{16};
+inline constexpr std::chrono::seconds WindowsOperatorProbeRefreshInterval{120};
+inline constexpr std::chrono::seconds WindowsOperatorProbeFreshness{150};
+
+[[nodiscard]] constexpr std::chrono::seconds windowsTunnelProbeHealthyInterval(std::chrono::seconds staleAfter) noexcept
+{
+    return (std::min)(std::chrono::seconds(15), staleAfter / 2);
+}
 inline constexpr std::chrono::milliseconds WindowsStandbyProbeBudget{2300};
 inline constexpr std::chrono::seconds WindowsStandbyProbeInterval{35};
 inline constexpr std::chrono::seconds WindowsStandbyProofMaxAge{45};
@@ -460,6 +468,7 @@ struct WindowsTunnelHealthProbeSnapshot {
     bool inconclusive{false};
     std::string actualExitRegion;
     EgressProofKind proofKind{EgressProofKind::None};
+    bool sustainedFailure{false};
 };
 
 class IWindowsTunnelHealthProbe {

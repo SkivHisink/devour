@@ -42,6 +42,16 @@ agent_ready() {
     return 1
 }
 
+if [ "${1:-}" = 'abort-remove' ] && [ -d /run/systemd/system ]; then
+    fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+    condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+    if [ -f "$fence" ] && [ ! -L "$fence" ] &&
+        printf '[Unit]\n%s\n# Devour preinst dpkg pid=%s\n' "$condition" "$PPID" | cmp -s - "$fence"; then
+        rm -- "$fence"
+        timeout 5s systemctl --system daemon-reload >/dev/null
+    fi
+fi
+
 if [ "${1:-}" = 'configure' ]; then
     # polkit 0.105 (e.g. Ubuntu 22.04) has no JavaScript rules: give it the same
     # administrator grant as /usr/share/polkit-1/rules.d through its vendor .pkla.

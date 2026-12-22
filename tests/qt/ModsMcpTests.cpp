@@ -5,7 +5,6 @@
 #include <QCryptographicHash>
 #include <QDirIterator>
 #include <QFile>
-#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
@@ -17,8 +16,6 @@
 #include <QUuid>
 
 #include <cstring>
-#include <iostream>
-#include <string>
 
 namespace {
 
@@ -374,8 +371,8 @@ void ModsMcpTests::exchangesPanelEventsWithVerifiedWorker()
 {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
-    QFile executable(QCoreApplication::applicationFilePath());
-    QVERIFY(executable.open(QIODevice::ReadOnly));
+    QFile executable(QCoreApplication::applicationDirPath() + QStringLiteral("/" DEVOUR_MOD_PANEL_WORKER_NAME));
+    QVERIFY2(executable.open(QIODevice::ReadOnly), qPrintable(executable.errorString()));
     const auto payload = executable.readAll();
     FixtureGitHub github;
     github.payload = payload;
@@ -617,46 +614,6 @@ void ModsMcpTests::installsPublicCompanion()
     QVERIFY(!cached.hasNext());
 }
 
-int runPanelFixture()
-{
-    const auto writeFrame = [](const QByteArray& frame) {
-        std::cout << frame.constData() << '\n' << std::flush;
-    };
-    const auto writeValue = [&writeFrame](const QString& id, const QString& value) {
-        writeFrame(QJsonDocument(QJsonObject{{"type", "state"}, {"rows",
-            QJsonObject{{id, QJsonObject{{"value", value}}}}}}).toJson(QJsonDocument::Compact));
-    };
-    writeFrame(R"({"type":"panel","title":"Fixture panel","rows":[{"id":"status","kind":"text","label":""},)"
-        R"({"id":"start","kind":"action","label":"Start"},{"id":"action_hidden","kind":"action","label":"Invisible"},)"
-        R"({"id":"profile","kind":"select","label":"Profile"},{"id":"single","kind":"input","label":"Input"},)"
-        R"({"id":"arguments","kind":"multiline","label":"Arguments"}]})");
-    const auto fileName = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
-    if (fileName == QStringLiteral("malformed-worker.exe")) {
-        writeValue(QStringLiteral("single"), QString(4097, u'x'));
-    } else {
-        writeFrame(R"({"type":"state","rows":{"status":{"value":"idle"},"action_hidden":{"visible":false},"profile":{"value":"standard","options":[{"value":"standard","label":"Standard"},{"value":"alternate","label":"Alternate"}]}}})");
-    }
-    for (std::string line; std::getline(std::cin, line);) {
-        const auto event = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
-        const auto id = event.value("id").toString();
-        if (id == QStringLiteral("arguments") || id == QStringLiteral("single")) {
-            writeValue(id, event.value("value").toString());
-            continue;
-        }
-        QString value;
-        if (id == QStringLiteral("start") && event.value("value").isNull()) value = QStringLiteral("started");
-        else if (id == QStringLiteral("profile") && event.value("value") == QStringLiteral("alternate"))
-            value = QStringLiteral("alternate");
-        else return 1;
-        writeValue(QStringLiteral("status"), value);
-    }
-    if (fileName != QStringLiteral("malformed-worker.exe")) {
-        QFile marker(QStringLiteral("panel-closed"));
-        if (!marker.open(QIODevice::WriteOnly) || marker.write("closed") != 6) return 1;
-    }
-    return 0;
-}
-
 } // namespace
 
 int main(int argc, char** argv)
@@ -664,7 +621,6 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     if (args.size() == 3 && args[1] == "--fixture-mcp") return devour::app::runAgentMcp(args[2], "test");
-    if (args.size() == 2 && args[1] == "--devour-panel-v1") return runPanelFixture();
     ModsMcpTests tests;
     return QTest::qExec(&tests, argc, argv);
 }

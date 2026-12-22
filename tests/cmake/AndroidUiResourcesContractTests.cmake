@@ -16,8 +16,12 @@ function(qt_add_qml_module)
 endfunction()
 function(set_source_files_properties)
 endfunction()
-# Android adds its routing-rules controller to the executable; source lists
-# are not part of this resource contract.
+# Script mode has no executable target. Ignore compilation settings while
+# still recording and checking its resource registrations.
+function(target_include_directories)
+endfunction()
+function(target_link_libraries)
+endfunction()
 function(target_sources)
 endfunction()
 function(qt_add_resources target name)

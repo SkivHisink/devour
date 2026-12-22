@@ -22,10 +22,19 @@ foreach($sequence in @('InstallUISequence','InstallExecuteSequence')){
     $cost=$wxs.SelectSingleNode("//w:$sequence/w:CostInitialize",$ns)
     Expect ($cost.Sequence -ceq '800' -and -not $cost.HasAttribute('After')) 'Standard CostInitialize must use a valid fixed sequence; table guard proves refusal/pin precede it'
 }
-$force=$wxs.SelectSingleNode('//w:SetProperty[@Action="DevourForceCurrentPayload"]',$ns)
-Expect ($force.Value -ceq 'amus' -and $force.Before -ceq 'CostFinalize' -and $force.Sequence -ceq 'execute') 'Modified old scripts may survive normal installation/CLI override'
+$mode=$wxs.SelectSingleNode('//w:SetProperty[@Id="REINSTALLMODE"]',$ns)
+Expect ($null -ne $mode -and $mode.Value -ceq 'omus' -and $mode.Before -ceq 'DevourValidateCanonicalRoot' -and $mode.Sequence -ceq 'both') 'Upgrade must use file version/hash costing instead of rewriting the full payload'
+[xml]$patch=[IO.File]::ReadAllText((Join-Path $SourceDirectory 'packaging/windows/devour-desktop-shortcut-patch.xml'))
+$expected=@('CM_FP_install_devour.ps1','CM_FP_provision_agent.ps1','CM_FP_devour_user_account.ps1','CM_FP_devour_install_diagnostics.ps1','CM_FP_devour_installer_native.ps1')
+$versioned=@($patch.SelectNodes('/CPackWiXPatch/CPackWiXFragment[@DefaultVersion]'))
+Expect ($versioned.Count -eq $expected.Count) 'Only the checked privileged script leaves should use explicit version metadata'
+foreach($id in $expected){
+    $scriptFile=$patch.SelectSingleNode("/CPackWiXPatch/CPackWiXFragment[@Id='$id']")
+    Expect ($null -ne $scriptFile -and $scriptFile.DefaultVersion -ceq '$(var.DevourPackageFileVersion)') "Current privileged script is not guaranteed at InstallFiles: $id"
+}
 $stage=$wxs.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="DevourStageRelocation"]',$ns)
-Expect ($stage.After -ceq 'DevourStageScriptGuard' -and $stage.Condition -ceq 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL"' -and $wxs.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="DevourStageScriptGuard"]',$ns).After -ceq 'InstallFiles') 'Protected script guard/staging must follow files and precede cached old removal'
+$stageGuard=$wxs.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="DevourStageScriptGuard"]',$ns)
+Expect ($stage.After -ceq 'DevourStageScriptGuard' -and $stage.Condition -ceq 'DevourLegacyUpgradeDetected AND NOT REMOVE~="ALL"' -and $stageGuard.After -ceq 'InstallFiles' -and $stageGuard.Condition -ceq 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL"') 'Every cached upgrade needs the current-script guard, but only legacy upgrades may run early provisioning'
 $final=$wxs.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="DevourProvisionService"]',$ns)
 Expect ($final.Before -ceq 'DevourCommitInstallSuccess' -and $wxs.SelectSingleNode('//w:InstallExecuteSequence/w:Custom[@Action="DevourCommitInstallSuccess"]',$ns).Before -ceq 'InstallFinalize') 'New service is not republished before native transaction commit'
 $stageCommand=$wxs.SelectSingleNode('//w:SetProperty[@Id="DevourStageRelocation"]',$ns)
@@ -113,12 +122,21 @@ function Get-MsiSingleField {param($Database,[string]$Query,[int]$Field,[switch]
   if($Query.Contains('CustomAction')){
    if($Field -eq 1){return $(if($setter){51}else{3073})}
    if($Field -eq 2){return $(if($setter){$guard}else{'DevourMsiGuardBinary'})}
-   return $(if($setter){if($script:mutation -eq 'leaf-data'){'[INSTALL_ROOT]'}else{'[DevourCanonicalGuiRoot]'}}else{'DevourVerifyScriptLeaves'})
+   if(-not $setter){return 'DevourVerifyScriptLeaves'}
+   if($script:mutation -eq 'leaf-data'){return '[INSTALL_ROOT]'}
+   if($guard -ceq 'DevourFinalScriptGuard' -and $script:mutation -eq 'repin-data'){return '[DevourCanonicalGuiRoot]'}
+   return $wxs.SelectSingleNode("//w:SetProperty[@Id='$guard']",$ns).Value
   }
-  if($Query.Contains('Condition')){return $(if($script:mutation -eq 'leaf-condition'){'bypass'}else{'same-condition'})}
+  if($Query.Contains('Condition')){
+   if($script:mutation -eq 'leaf-condition'){return 'bypass'}
+   return $wxs.SelectSingleNode("//w:InstallExecuteSequence/w:Custom[@Action='$guard']",$ns).Condition
+  }
   return $(if($setter){if($script:mutation -eq 'leaf-prefiles'){800}else{1000}}else{if($script:mutation -eq 'leaf-order'){1003}elseif($script:mutation -eq 'leaf-prefiles'){900}else{1001}})
  }
- if($action -in @('DevourStageRelocation','DevourProvisionService','DevourPrepareRollbackState','DevourRemoveService')){return $(if($Query.Contains('Condition')){'same-condition'}else{1002})}
+ if($action -in @('DevourStageRelocation','DevourProvisionService','DevourPrepareRollbackState','DevourRemoveService')){
+  if($Query.Contains('Condition')){return $wxs.SelectSingleNode("//w:InstallExecuteSequence/w:Custom[@Action='$action']",$ns).Condition}
+  return 1002
+ }
  if($Query.Contains('CompLocator')){if($Integer){return 1};return $(if($script:mutation -eq 'continuity'){'{00000000-0000-0000-0000-000000000000}'}else{'{BF36405B-D4EA-5D98-B199-AA1397335B27}'})}
  if($Query.Contains('CustomAction')){if($Field -eq 1){return 1};if($Field -eq 2){return 'DevourMsiGuardBinary'};return [regex]::Match($Query,"Action``='([^']+)'").Groups[1].Value}
  if($Query.Contains('Property')){
@@ -132,11 +150,12 @@ function Get-MsiSingleField {param($Database,[string]$Query,[int]$Field,[switch]
  if($Query.Contains("'LaunchConditions'")){return 500}
  if($Query.Contains("'CostInitialize'")){return 800}
  if($Query.Contains("'InstallFiles'")){return 950}
+ if($Query.Contains("'RemoveExistingProducts'")){return $(if($script:mutation -eq 'repin-prefinal'){1002}else{980})}
  if($Query.Contains("'InstallInitialize'")){return 920}
  throw 'Unreviewed fake table query'
 }
 Assert-DevourMsiCanonicalRootTables $null
-foreach($mutation in @('condition','override','continuity','target','ordering','leaf-data','leaf-condition','leaf-order','leaf-prefiles','transaction-data','rollback-order','remove-phase')){
+foreach($mutation in @('condition','override','continuity','target','ordering','leaf-data','repin-data','repin-prefinal','leaf-condition','leaf-order','leaf-prefiles','transaction-data','rollback-order','remove-phase')){
  $script:mutation=$mutation;$rejected=$false;try{Assert-DevourMsiCanonicalRootTables $null}catch{$rejected=$true};Expect $rejected ('Actual table guard admitted '+$mutation)
 }
 Write-Output 'Production MSI verifier mutations PASS; real inert MSI sessions are separate evidence, no real Devour MSI built/run'

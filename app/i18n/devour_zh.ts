@@ -991,6 +991,14 @@
             <translation>互联网阻断已关闭。</translation>
         </message>
         <message>
+            <source>Kill switch</source>
+            <translation>断网保护</translation>
+        </message>
+        <message>
+            <source>Block internet traffic if the VPN drops. Applies on the next connection.</source>
+            <translation>VPN 意外断开时阻止互联网流量。下次连接时生效。</translation>
+        </message>
+        <message>
             <source>Strict mode</source>
             <translation>严格模式</translation>
         </message>
@@ -1085,6 +1093,22 @@
     <message>
             <source>Share</source>
             <translation>分享</translation>
+        </message>
+        <message>
+            <source>Start the app every time you sign in</source>
+            <translation>每次登录时启动应用</translation>
+        </message>
+        <message>
+            <source>Turned off in Windows Startup apps.</source>
+            <translation>已在 Windows 启动应用中关闭。</translation>
+        </message>
+        <message>
+            <source>Turned off in desktop autostart settings.</source>
+            <translation>已在桌面自动启动设置中关闭。</translation>
+        </message>
+        <message>
+            <source>Could not change launch at sign-in.</source>
+            <translation>无法更改登录时启动的设置。</translation>
         </message>
 </context>
     <context>
@@ -3018,6 +3042,14 @@
     </context>
     <context>
         <name>HomePage</name>
+        <message>
+            <source>Waiting to restore the saved connection.</source>
+            <translation>正在等待恢复已保存的连接。</translation>
+        </message>
+        <message>
+            <source>Cancel restore</source>
+            <translation>取消恢复</translation>
+        </message>
         <message>
             <source>Starting the VPN service…</source>
             <translation>正在启动 VPN 服务…</translation>
@@ -5349,6 +5381,14 @@
     <context>
         <name>devour::app::ApplicationController</name>
         <message>
+            <source>The saved connection is no longer available.</source>
+            <translation>已保存的连接不再可用。</translation>
+        </message>
+        <message>
+            <source>The saved VPN profile is missing or expired. Get a current profile before connecting.</source>
+            <translation>已保存的 VPN 配置文件缺失或已过期。请先获取最新的配置文件，再连接。</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -6228,6 +6268,54 @@
         <message>
             <source>Could not open the release page. Please try again.</source>
             <translation>无法打开发布页面。请重试。</translation>
+        </message>
+        <message>
+            <source>An active VPN disconnects during the update and reconnects automatically afterward.</source>
+            <translation>正在使用的 VPN 会在更新期间断开，更新完成后自动重新连接。</translation>
+        </message>
+        <message>
+            <source>Update</source>
+            <translation>更新</translation>
+        </message>
+        <message>
+            <source>Download %1</source>
+            <translation>下载 %1</translation>
+        </message>
+        <message>
+            <source>Downloading: %1%</source>
+            <translation>正在下载：%1%</translation>
+        </message>
+        <message>
+            <source>Checking the file...</source>
+            <translation>正在检查文件…</translation>
+        </message>
+        <message>
+            <source>Confirm the installation in the Windows window.</source>
+            <translation>请在 Windows 对话框中确认安装。</translation>
+        </message>
+        <message>
+            <source>Could not download or verify the update.</source>
+            <translation>无法下载或验证更新。</translation>
+        </message>
+        <message>
+            <source>The downloaded file could not be verified.</source>
+            <translation>无法验证已下载的文件。</translation>
+        </message>
+        <message>
+            <source>The update was cancelled.</source>
+            <translation>更新已取消。</translation>
+        </message>
+        <message>
+            <source>Could not start Windows Installer.</source>
+            <translation>无法启动 Windows Installer。</translation>
+        </message>
+        <message>
+            <source>Copy install command</source>
+            <translation>复制安装命令</translation>
+        </message>
+        <message>
+            <source>Could not open the update link. Please try again.</source>
+            <translation>无法打开更新链接。请重试。</translation>
         </message>
     </context>
     <context>

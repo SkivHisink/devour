@@ -2637,6 +2637,24 @@ void noBlockingSelectiveRulesRetainEnforcementButExpireOnRundown()
     }
 }
 
+void bootstrapSelectorsOnlySurviveRundownWithPersistentProtection()
+{
+    using namespace devour::agent;
+    const std::vector<WireGuardIpPrefix> prefixes{{ipv4(203U, 0U, 113U, 90U), 32U}};
+    for (const bool persistent : {false, true}) {
+        auto native = std::make_shared<FakeWfpNativeApi>();
+        WindowsWireGuardWfpLeakGuard guard(native);
+        beginWindowsBootstrapProtectionRestore(guard, false);
+        expect(restoreWindowsBootstrapSelectivePolicy(guard, persistent, persistent, [&] {
+            return guard.setInversePolicy(true, prefixes);
+        }) && guard.observeInverseProtection() && !native->observeOwnedBlocksAbsent(),
+            "bootstrap lost exact selective enforcement");
+        native->endSessionWithoutGuardDestructor();
+        expect(native->observeOwnedBlocksAbsent() == !persistent,
+            "bootstrap inverse protection outlived its authorized crash lifetime");
+    }
+}
+
 void partialTunnelIpv6ProtectionMatchesOnlyPublicUnderlayEgress()
 {
     using namespace devour::agent;
@@ -7448,6 +7466,7 @@ int main()
         {"WG active and reserve routing rules respect NoBlocking and Strict", liveRoutingRulesKeepExplicitBlocksAndRespectKillSwitch},
         {"NoBlocking routing rules die with their owner", noBlockingRoutingRulesLeaveNoBlocksAfterOwnerLifetime},
         {"NoBlocking split selectors enforce in session and expire on rundown", noBlockingSelectiveRulesRetainEnforcementButExpireOnRundown},
+        {"bootstrap split selectors only survive rundown with persistent protection", bootstrapSelectorsOnlySurviveRundownWithPersistentProtection},
         {"partial tunnel IPv6 protection is confined to public underlay egress", partialTunnelIpv6ProtectionMatchesOnlyPublicUnderlayEgress},
         {"session IPv6 protection follows owner and payload", sessionIpv6ProtectionFollowsOwnerAndPayload},
         {"owner Stop retires exact routing rules after verified native opening", stoppedRoutingRulesRequireFreshNativeOpeningBeforeExactRetirement},

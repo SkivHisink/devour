@@ -90,6 +90,7 @@ struct LocalAgentWireRequest {
         sessionSelection;
     std::optional<OpenVpnLanConnectRequest> openVpnLanConnect;
     std::optional<SplitTunnelPolicy> splitTunnelPolicy;
+    bool linuxKillSwitchRequested{false};
     // Explicit modern application-policy mutation, including owner Off.
     bool applicationPolicyUpdate{false};
     bool includeApplicationSplitTunnelProtocols{false};
@@ -198,6 +199,8 @@ encodeEncryptionIdentityRequest(
 [[nodiscard]] LocalAgentWireBytes encodeConnectSessionRequest(
     const LocalAgentRequestContext&, const LocalAgentSessionSelection&, const SplitTunnelPolicy&,
     std::optional<protection::Generation> connectAuthority = std::nullopt);
+[[nodiscard]] LocalAgentWireBytes encodeLinuxProtectedConnectSessionRequest(
+    const LocalAgentRequestContext&, const LocalAgentSessionSelection&, const SplitTunnelPolicy&);
 
 // The idempotency key identifies the exact in-flight ConnectSession to stop.
 [[nodiscard]] LocalAgentWireBytes encodeCancelConnectRequest(
@@ -294,7 +297,7 @@ encodeDisconnectSessionRequest(
 decodeStageProfilePayload(const LocalAgentWireBytes& frame);
 
 [[nodiscard]] LocalAgentDecodeResult<LocalAgentWireRequest>
-decodeLocalAgentRequest(const LocalAgentWireBytes& frame);
+decodeLocalAgentRequest(const LocalAgentWireBytes& frame, bool allowLinuxProtectedConnect = false);
 
 [[nodiscard]] LocalAgentWireBytes encodeLocalAgentResponse(
     const LocalAgentWireResponse& response);

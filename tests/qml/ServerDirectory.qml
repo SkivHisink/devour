@@ -382,6 +382,26 @@ TestCase {
         compare(catalog.pingResults["192.0.2.10"], -1)
     }
 
+    function test_selectedDirectoryPausesProbesWhileItsWindowIsHidden() {
+        const probe = findChild(catalog, "serverDirectoryProbe")
+        if (!probe.available) skip("Server ping is unavailable on this build.")
+        const window = catalog.Window.window
+        const host = "192.0.2.234"
+        window.hide()
+        try {
+            // The selected page stays visible within the window. The test
+            // address is discarded by ServerPing before any ICMP or DNS work.
+            verify(catalog.visible)
+            controller.entryServers = [{ code: "hidden", pingHost: host, protocols: ["wireguard"] }]
+            compare(catalog.pingHosts.join(","), host)
+            wait(350)
+            compare(catalog.pingResults[host], undefined)
+        } finally {
+            window.show()
+        }
+        tryVerify(() => catalog.pingResults[host] === -1)
+    }
+
     function test_conflictingExitIsNotMarkedAsApplied() {
         const locations = createTemporaryObject(locationsComponent, catalog, { width: 400, height: 620 })
         verify(locations !== null)

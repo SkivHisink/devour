@@ -991,6 +991,14 @@
             <translation>Блокировка интернета выключена.</translation>
         </message>
         <message>
+            <source>Kill switch</source>
+            <translation>Блокировка интернета при обрыве</translation>
+        </message>
+        <message>
+            <source>Block internet traffic if the VPN drops. Applies on the next connection.</source>
+            <translation>Блокирует интернет-трафик при обрыве VPN. Вступает в силу при следующем подключении.</translation>
+        </message>
+        <message>
             <source>Strict mode</source>
             <translation>Строгий режим</translation>
         </message>
@@ -1085,6 +1093,22 @@
     <message>
             <source>Share</source>
             <translation>Поделиться</translation>
+        </message>
+        <message>
+            <source>Start the app every time you sign in</source>
+            <translation>Запускать приложение при каждом входе в систему</translation>
+        </message>
+        <message>
+            <source>Turned off in Windows Startup apps.</source>
+            <translation>Отключено в списке автозагрузки Windows.</translation>
+        </message>
+        <message>
+            <source>Turned off in desktop autostart settings.</source>
+            <translation>Отключено в настройках автозапуска рабочего стола.</translation>
+        </message>
+        <message>
+            <source>Could not change launch at sign-in.</source>
+            <translation>Не удалось изменить запуск при входе.</translation>
         </message>
 </context>
     <context>
@@ -3018,6 +3042,14 @@
     </context>
     <context>
         <name>HomePage</name>
+        <message>
+            <source>Waiting to restore the saved connection.</source>
+            <translation>Ожидаем восстановления сохранённого подключения.</translation>
+        </message>
+        <message>
+            <source>Cancel restore</source>
+            <translation>Отменить восстановление</translation>
+        </message>
         <message>
             <source>Starting the VPN service…</source>
             <translation>Запускается служба VPN…</translation>
@@ -5349,6 +5381,14 @@
     <context>
         <name>devour::app::ApplicationController</name>
         <message>
+            <source>The saved connection is no longer available.</source>
+            <translation>Сохранённое подключение больше недоступно.</translation>
+        </message>
+        <message>
+            <source>The saved VPN profile is missing or expired. Get a current profile before connecting.</source>
+            <translation>Сохранённый профиль VPN отсутствует или истёк. Получите актуальный профиль перед подключением.</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -6228,6 +6268,54 @@
         <message>
             <source>Could not open the release page. Please try again.</source>
             <translation>Не удалось открыть страницу выпуска. Попробуйте ещё раз.</translation>
+        </message>
+        <message>
+            <source>An active VPN disconnects during the update and reconnects automatically afterward.</source>
+            <translation>Активное VPN-соединение прервётся на время обновления и восстановится автоматически.</translation>
+        </message>
+        <message>
+            <source>Update</source>
+            <translation>Обновить</translation>
+        </message>
+        <message>
+            <source>Download %1</source>
+            <translation>Скачать %1</translation>
+        </message>
+        <message>
+            <source>Downloading: %1%</source>
+            <translation>Скачивание: %1%</translation>
+        </message>
+        <message>
+            <source>Checking the file...</source>
+            <translation>Проверка файла…</translation>
+        </message>
+        <message>
+            <source>Confirm the installation in the Windows window.</source>
+            <translation>Подтвердите установку в окне Windows.</translation>
+        </message>
+        <message>
+            <source>Could not download or verify the update.</source>
+            <translation>Не удалось скачать или проверить обновление.</translation>
+        </message>
+        <message>
+            <source>The downloaded file could not be verified.</source>
+            <translation>Не удалось проверить скачанный файл.</translation>
+        </message>
+        <message>
+            <source>The update was cancelled.</source>
+            <translation>Обновление отменено.</translation>
+        </message>
+        <message>
+            <source>Could not start Windows Installer.</source>
+            <translation>Не удалось запустить установщик Windows.</translation>
+        </message>
+        <message>
+            <source>Copy install command</source>
+            <translation>Скопировать команду установки</translation>
+        </message>
+        <message>
+            <source>Could not open the update link. Please try again.</source>
+            <translation>Не удалось открыть ссылку на обновление. Попробуйте ещё раз.</translation>
         </message>
     </context>
     <context>

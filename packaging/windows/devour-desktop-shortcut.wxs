@@ -3,6 +3,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
     <Fragment>
         <Property Id="DEVOUR_SETUP_LAUNCHES_APP" Value="0" Secure="yes"/>
+        <Property Id="DEVOUR_UPDATE_GUI_PROCESS" Secure="yes"/>
         <CustomActionRef Id="DevourValidateCanonicalRoot"/>
         <CustomActionRef Id="DevourReportInstallFailure"/>
         <!-- The shared query-only native guard recomputes directory authority
@@ -149,13 +150,12 @@
         <!-- WixQuietExec runs the command without a console window and copies
              its output into the Windows Installer log. The command reaches the
              deferred action as CustomActionData (property of the same Id). -->
-        <!-- Overwrite modified/unversioned scripts before cached old actions.
-             Force in execute sequence too, so a CLI override cannot retain old
-             script bytes. This also binds repair to the current package. -->
-        <Property Id="REINSTALLMODE" Value="amus"/>
-        <SetProperty Id="REINSTALLMODE" Action="DevourForceCurrentPayload"
-            Value="amus" Before="CostFinalize" Sequence="execute"
-            Condition="NOT REMOVE~=&quot;ALL&quot;"/>
+        <!-- Major upgrades use normal per-file version and hash costing, even
+             if the caller supplied a forcing mode. The CPack patch versions
+             only the unversioned scripts that a cached action can execute. -->
+        <SetProperty Id="REINSTALLMODE" Action="DevourSelectUpgradeFileMode"
+            Value="omus" Before="DevourValidateCanonicalRoot" Sequence="both"
+            Condition="NOT Installed AND NOT REMOVE~=&quot;ALL&quot;"/>
         <!-- Register compensation before MSI file operations so it executes
              after Windows Installer restores the previous GUI/scripts. The
              first deferred stage durably retains the complete pinned bridge
@@ -167,10 +167,9 @@
         <CustomAction Id="DevourRollbackInstallerTransaction" BinaryRef="DevourMsiGuardBinary"
             DllEntry="DevourRollbackInstallerTransaction" Execute="rollback"
             Impersonate="no" Return="check"/>
-        <!-- Stage/cut over on upgrades before cached .46 removal. On failure
-             no old-tree rollback is executed. The protected bridge survives.
-             Cached .46 cleanup may then stop the new service; the final action
-             below reprovisions/restarts it after RemoveExistingProducts. -->
+        <!-- Older cached packages need the relocation bridge before removal.
+             Current packages keep the service running until final provisioning
+             after RemoveExistingProducts. -->
         <!-- A protected directory alone does not prove an existing script leaf.
              These query-only deferred guards run after InstallFiles actually
              executes, before any SYSTEM script (also maintenance/uninstall).
@@ -180,7 +179,7 @@
             Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;"/>
         <CustomAction Id="DevourStageScriptGuard" BinaryRef="DevourMsiGuardBinary"
             DllEntry="DevourVerifyScriptLeaves" Execute="deferred" Impersonate="no" Return="check"/>
-        <SetProperty Id="DevourFinalScriptGuard" Value="[DevourCanonicalGuiRoot]"
+        <SetProperty Id="DevourFinalScriptGuard" Value="[DevourCanonicalGuiRoot]|[DevourRequiredRepinPins]"
             Before="DevourFinalScriptGuard" Sequence="execute" Condition="NOT REMOVE~=&quot;ALL&quot;"/>
         <CustomAction Id="DevourFinalScriptGuard" BinaryRef="DevourMsiGuardBinary"
             DllEntry="DevourVerifyScriptLeaves" Execute="deferred" Impersonate="no" Return="check"/>
@@ -192,11 +191,11 @@
         <SetProperty Id="DevourStageRelocation"
             Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
             Before="DevourStageRelocation" Sequence="execute"
-            Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;0&quot;"/>
+            Condition="DevourLegacyUpgradeDetected AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;0&quot;"/>
         <SetProperty Id="DevourStageRelocation" Action="DevourStageRelocationOpenVpn"
             Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]install-devour.ps1&quot; -AcknowledgeUnsignedCanary -DeferInstallSuccess [DevourSetupLaunchOption] -WireGuardOnly -EnableExistingOpenVpn -TargetUserSid [DevourTargetUserSid] -InstallAttemptId [DevourInstallAttempt] -OpenVpnSetupFailureHex &quot;[DEVOUR_OPENVPN_FAILURE_HEX]&quot;"
             Before="DevourStageRelocation" Sequence="execute"
-            Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;1&quot;"/>
+            Condition="DevourLegacyUpgradeDetected AND NOT REMOVE~=&quot;ALL&quot; AND DEVOUR_ENABLE_OPENVPN = &quot;1&quot;"/>
         <CustomAction Id="DevourStageRelocation" BinaryRef="Wix4UtilCA_X64"
             DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check"/>
         <SetProperty
@@ -283,7 +282,8 @@
             Id="WixQuietExecCmdLine"
             Value="&quot;[System64Folder]taskkill.exe&quot; /F /T /IM Devour.exe"
             Before="DevourCloseApplication"
-            Sequence="execute"/>
+            Sequence="execute"
+            Condition="NOT UPGRADINGPRODUCTCODE"/>
         <CustomAction
             Id="DevourCloseApplication"
             BinaryRef="Wix4UtilCA_X64"
@@ -302,10 +302,11 @@
             <Custom Action="DevourPrepareScriptGuard" Before="DevourPrepareRollbackState"
                 Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE"/>
             <Custom Action="DevourStageRelocation" After="DevourStageScriptGuard"
-                Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;"/>
+                Condition="DevourLegacyUpgradeDetected AND NOT REMOVE~=&quot;ALL&quot;"/>
             <Custom
                 Action="DevourCloseApplication"
-                Before="InstallValidate"/>
+                Before="InstallValidate"
+                Condition="NOT UPGRADINGPRODUCTCODE"/>
             <Custom
                 Action="DevourProvisionService"
                 Before="DevourCommitInstallSuccess"

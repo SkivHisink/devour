@@ -32,7 +32,7 @@ namespace devour::client {
     const std::vector<std::string>& tunnelSourceAddresses);
 
 inline constexpr std::chrono::milliseconds ClientApiOriginProbeBudget{5000};
-inline constexpr std::chrono::milliseconds ClientApiOriginProbeUdpShare{1500};
+inline constexpr std::chrono::milliseconds ClientApiOriginProbeUdpShare{3750};
 
 struct QtNetworkClientApiConfiguration {
     // Empty means discovery has not happened yet. No request can leave until

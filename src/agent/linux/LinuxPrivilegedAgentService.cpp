@@ -759,7 +759,7 @@ LinuxPrivilegedAgentService::exchange(
         return {.error = LinuxPrivilegedAgentServiceError::InvalidSender};
     }
     const SenderIdentity caller{uniqueSender, *uid, departed};
-    auto decoded = decodeLocalAgentRequest(frame);
+    auto decoded = decodeLocalAgentRequest(frame, true);
     if (!decoded.decoded()) {
         clearWireBytes(frame);
         return {

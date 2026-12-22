@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxSealedRuntimeJournal.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include <algorithm>
 #include <array>
@@ -101,7 +102,8 @@ template <typename Value, typename Append>
             !appendString(output, record.plan.interfaceName)) {
             return std::nullopt;
         }
-        output.push_back(static_cast<std::uint8_t>(record.phase));
+        output.push_back(static_cast<std::uint8_t>(record.phase) |
+            (record.plan.killSwitchRequested ? 0U : LinuxRuntimeJournalNoKillSwitch));
         appendU32(output, record.plan.firewallMark);
         appendU32(output, record.plan.routingTable);
         appendU16(output, record.plan.listenPort);
@@ -270,8 +272,10 @@ decodeRecords(const profile::SecretBytes& plaintext)
         std::uint8_t phase = 0U;
         if (!reader.readString(record.sessionId) ||
             !reader.readString(record.plan.interfaceName) ||
-            !reader.readU8(phase) ||
-            phase < static_cast<std::uint8_t>(LinuxWireGuardRuntimePhase::Prepared) ||
+            !reader.readU8(phase)) return std::nullopt;
+        record.plan.killSwitchRequested = (phase & LinuxRuntimeJournalNoKillSwitch) == 0U;
+        phase = static_cast<std::uint8_t>(phase & ~LinuxRuntimeJournalNoKillSwitch);
+        if (phase < static_cast<std::uint8_t>(LinuxWireGuardRuntimePhase::Prepared) ||
             phase > static_cast<std::uint8_t>(LinuxWireGuardRuntimePhase::ProtectedIdle) ||
             !reader.readU32(record.plan.firewallMark) ||
             !reader.readU32(record.plan.routingTable) ||

@@ -58,7 +58,7 @@ struct WindowsInversePolicyOperations {
     // mutation. Optional only for legacy site-only fake compositions.
     std::function<bool(const SplitTunnelPolicy&)> configureApplications;
     // Both operate on the shared policy store. The native implementation arms
-    // the persistent selected-address guard before changing payload routes.
+    // the selected-address guard before changing payload routes.
     std::function<bool(const std::vector<WireGuardIpPrefix>&)> protect;
     // Site domains install owned DNS suffix steering in either direction;
     // Off or a range-only policy explicitly disarms it.

@@ -1471,22 +1471,24 @@ struct ValiditySessionFixture {
     std::size_t foreignRouteChecks{0U};
     bool nonWireGuard{false};
     bool amneziaWireGuard{false};
+    bool xray{false};
     std::unique_ptr<WindowsWireGuardSession> session;
     std::shared_ptr<devour::agent::IWindowsWireGuardStandbyJournal> standbyJournal;
 
     explicit ValiditySessionFixture(const bool useNonWireGuard = false, const bool useAwg = false,
-        const bool withValidity = true, const bool withStandbyJournal = false)
-        : nonWireGuard(useNonWireGuard), amneziaWireGuard(useAwg)
+        const bool withValidity = true, const bool withStandbyJournal = false, const bool useXray = false)
+        : nonWireGuard(useNonWireGuard), amneziaWireGuard(useAwg), xray(useXray)
     {
         auto request = stageRequest(
             material->identity, false, nonWireGuard, 30U,
             withValidity ? std::optional<AgentProfileValidity>{profileValidity()} : std::nullopt);
-        if (amneziaWireGuard) {
+        if (amneziaWireGuard || xray) {
             auto& entry = request.candidates.front();
-            entry.protocol = "amneziawg";
+            entry.protocol = xray ? "xray_client" : "amneziawg";
+            if (xray) entry.transport = CandidateTransport::TcpTls;
             auto sealed = devour::agent::sealCredentialEnvelope(material->identity,
                 devour::agent::credentialEnvelopeContext(request, entry), wireGuardPlaintext(1U));
-            expect(sealed.sealed(), "unable to seal AWG continuation fixture");
+            expect(sealed.sealed(), "unable to seal the continuation fixture");
             entry.encryptedConfiguration = std::move(*sealed.ciphertext);
         }
         persist(*stageJournal, request, true);
@@ -1501,7 +1503,7 @@ struct ValiditySessionFixture {
         session = std::make_unique<WindowsWireGuardSession>(
             material, stageJournal, sessionJournal,
             std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{{
-                nonWireGuard ? ProtocolEngineKind::Hysteria2 : amneziaWireGuard
+                xray ? ProtocolEngineKind::XrayReality : nonWireGuard ? ProtocolEngineKind::Hysteria2 : amneziaWireGuard
                     ? ProtocolEngineKind::AmneziaWireGuard : ProtocolEngineKind::WireGuard, adapter}}),
             probe, watchdog,
             networkScope, clock,
@@ -2431,7 +2433,8 @@ void onlineDefaultRouteLossBecomesVisibleFailureOnTheNextNativePoll()
         // end the visible session instead of waiting for the 30 s grace or a
         // UI health command while cached native readiness still looks good.
         expect(fixture.adapter->healthResult.nativeAuthenticated && fixture.adapter->healthResult.rxObserved &&
-            fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.watchdog->evaluate(false) == (cleanupFails ? WindowsWireGuardConnectWatchdogDecision::Continue
+                : WindowsWireGuardConnectWatchdogDecision::Stop) &&
             fixture.adapter->healthCalls > healthyPolls,
             "established session hid missing default-route hardFailure behind cached peer authentication");
         const auto status = fixture.session->status();
@@ -2444,6 +2447,551 @@ void onlineDefaultRouteLossBecomesVisibleFailureOnTheNextNativePoll()
             durable.record->result == error && durable.record->state == state &&
             !fixture.session->protectionReadiness().engineAccepted && fixture.adapter->active() == cleanupFails,
             "route-loss watchdog left Online readiness or lost the durable visible failure/cleanup debt");
+    }
+}
+
+void onlineTunnelSurvivesBriefUnavailableUnderlay()
+{
+    using namespace devour::agent;
+    for (const bool awg : {false, true}) {
+        ValiditySessionFixture fixture(false, awg, false);
+        auto scope = std::make_shared<FakeNetworkScopeProvider>();
+        fixture.networkScope = scope;
+        fixture.restart();
+        fixture.connect();
+        expect(fixture.session->acknowledge(connectKey()) &&
+            fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "unavailable-underlay fixture did not establish the tunnel");
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true, .resumed = true}).succeeded() &&
+            fixture.adapter->active(), "Wi-Fi unavailable after resume retired an established entry immediately");
+        fixture.diagnosticClock->ticks += 3'000'000'000LL;
+        scope->result = {.status = NetworkScopeStatus::Available, .scopeId = std::string(64U, 'a')};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded() && fixture.adapter->active(),
+            "return to the exact original Wi-Fi scope discarded the owned tunnel");
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "a new outage inherited a previous underlay deadline");
+        fixture.diagnosticClock->ticks += 19'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            fixture.adapter->active(), "an underlay timeout retired the tunnel before its grace elapsed");
+        fixture.diagnosticClock->ticks += 1'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.session->protectionPayloadRetired(), "sustained underlay loss needed another OS event to retire its route");
+    }
+}
+
+void onlineTunnelSurvivesRecoveredUnderlayWithNewScope()
+{
+    using namespace devour::agent;
+    for (const bool awg : {false, true}) {
+        ValiditySessionFixture fixture(false, awg, false);
+        auto scope = std::make_shared<FakeNetworkScopeProvider>();
+        fixture.networkScope = scope;
+        fixture.restart();
+        fixture.connect();
+        auto& health = fixture.adapter->healthResult;
+        health.counterIdentity.provenance = awg ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+            : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+        health.counterIdentity.epoch.front() = 1U;
+        health.peerHandshakeTimestamp = 42U;
+        health.rxBytes = 512U;
+        expect(fixture.session->acknowledge(connectKey()) &&
+            fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "roaming-underlay fixture did not establish the tunnel");
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "roam did not enter the unavailable-underlay window");
+        fixture.diagnosticClock->ticks += 3'000'000'000LL;
+        scope->result = {.status = NetworkScopeStatus::Available, .scopeId = std::string(64U, 'b')};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded() && fixture.adapter->active(),
+            "a new Wi-Fi scope retired the tunnel before the existing grace deadline");
+        fixture.diagnosticClock->ticks += 16'750'000'000LL;
+        ++health.rxBytes;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "the exact peer could not record receive progress on the recovered underlay");
+        fixture.diagnosticClock->ticks += 250'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue && fixture.adapter->active(),
+            "the deadline discarded peer receive recorded by the preceding watchdog sample");
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded() && fixture.adapter->active(),
+            "the recovered tunnel did not keep its new network scope");
+
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "a later underlay loss did not enter its own window");
+        fixture.diagnosticClock->ticks += 3'000'000'000LL;
+        scope->result = {.status = NetworkScopeStatus::Available, .scopeId = std::string(64U, 'c')};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "the next network scope cut its original window short");
+        fixture.diagnosticClock->ticks += 17'000'000'000LL;
+        health.engineHealthy = false;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.session->protectionPayloadRetired(), "a new scope concealed native loss at the original deadline");
+    }
+}
+
+void onlineTunnelConfirmsUncertainNativeReadback()
+{
+    using namespace devour::agent;
+    ValiditySessionFixture fixture(false, true, false);
+    fixture.connect();
+    expect(fixture.session->acknowledge(connectKey()) &&
+        fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "native readback fixture did not establish AWG");
+    const auto healthy = fixture.adapter->healthResult;
+    const auto poll = [&] {
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        return fixture.watchdog->evaluate(false);
+    };
+    const WindowsWireGuardAdapterHealth unavailable{.hardFailure = true,
+        .error = WindowsWireGuardAdapterError::ObservationFailure, .peerStatisticsAvailable = false};
+    fixture.adapter->healthResult = unavailable;
+    const auto first = poll();
+    const auto transient = fixture.session->health();
+    expect(first == WindowsWireGuardConnectWatchdogDecision::Continue && fixture.adapter->active() &&
+        transient.snapshot && !transient.snapshot->hardFailure,
+        "a single uncertain AWG native observation retired the engine or published a hard GUI failure");
+    fixture.adapter->healthResult = healthy;
+    expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue && fixture.adapter->active(),
+        "AWG did not recover from an isolated readback delay");
+    fixture.adapter->healthResult = unavailable;
+    expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue &&
+        poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "the recovered native observation did not clear the prior failure");
+    expect(poll() == WindowsWireGuardConnectWatchdogDecision::Stop && fixture.session->protectionPayloadRetired(),
+        "a confirmed, persistent native observation failure outlived its bounded grace");
+}
+
+void idleTunnelSurvivesRecoveredUnderlay()
+{
+    using namespace devour::agent;
+    for (const auto engine : {ProtocolEngineKind::WireGuard, ProtocolEngineKind::AmneziaWireGuard,
+             ProtocolEngineKind::Hysteria2, ProtocolEngineKind::XrayReality}) {
+        const bool hy2 = engine == ProtocolEngineKind::Hysteria2;
+        const bool awg = engine == ProtocolEngineKind::AmneziaWireGuard;
+        const bool xray = engine == ProtocolEngineKind::XrayReality;
+        ValiditySessionFixture fixture(hy2, awg, false, false, xray);
+        const auto scope = std::make_shared<FakeNetworkScopeProvider>();
+        fixture.networkScope = scope;
+        fixture.restart();
+        fixture.connect();
+        auto& health = fixture.adapter->healthResult;
+        if (hy2 || xray) {
+            health.entryLiveness = EntryLiveness::Alive;
+            health.receiveRequired = false;
+            health.tracksVpnOutboundLiveness = xray;
+        } else {
+            health.counterIdentity.provenance = awg ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+                : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+            health.counterIdentity.epoch.front() = 1U;
+            health.peerHandshakeTimestamp = 42U;
+            health.rxBytes = 512U;
+        }
+        expect(fixture.session->acknowledge(connectKey()) &&
+            fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "idle roaming fixture did not establish the tunnel");
+        fixture.diagnosticClock->ticks += 181'000'000'000LL;
+        if (!hy2 && !xray) health.nativeAuthenticated = false;
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "idle roam did not enter the unavailable-underlay window");
+        fixture.diagnosticClock->ticks += 11'000'000'000LL;
+        if (hy2) {
+            health.entryLiveness = EntryLiveness::Dead;
+            health.nativeAuthenticated = false;
+            expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "the QUIC loss preempted the original underlay recovery window");
+            health.entryLiveness = EntryLiveness::Alive;
+            health.nativeAuthenticated = true;
+        }
+        scope->result = {.status = NetworkScopeStatus::Available, .scopeId = std::string(64U, 'b')};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "idle roam discarded its grace when the new network appeared");
+        fixture.diagnosticClock->ticks += 9'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            fixture.adapter->active(), "the recovered underlay required traffic from an idle tunnel");
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded() &&
+            fixture.adapter->active(), "the idle tunnel did not adopt its recovered scope");
+        scope->result = {.status = NetworkScopeStatus::Unavailable};
+        expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).succeeded(),
+            "a later underlay loss did not start a fresh grace period");
+        fixture.diagnosticClock->ticks += 20'000'000'000LL;
+        if (hy2 || xray) {
+            expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "unavailable scope overrode positive native userspace liveness");
+            fixture.diagnosticClock->ticks += 2'000'000'000LL;
+            health.entryLiveness = EntryLiveness::Unknown;
+        }
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.session->protectionPayloadRetired(), "sustained underlay loss retained a silent entry");
+    }
+}
+
+void slowPeerWithIntermittentEgressSurvivesTimeouts()
+{
+    using namespace devour::agent;
+    ValiditySessionFixture fixture(false, false, false);
+    fixture.connect();
+    auto& native = fixture.adapter->healthResult;
+    native.counterIdentity.provenance = devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+    native.counterIdentity.epoch.front() = 1U;
+    native.peerHandshakeTimestamp = 42U;
+    native.rxBytes = 512U;
+    expect(fixture.session->health().succeeded(), "egress timeout fixture did not establish native health");
+    for (std::uint64_t cycle = 2U; cycle < 26U; ++cycle) {
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        ++native.rxBytes;
+        const bool succeeded = cycle % 8U == 1U;
+        fixture.probe->snapshot = {.ready = true, .dnsHealthy = succeeded, .egressHealthy = succeeded,
+            .sequence = cycle, .consecutiveFailures = succeeded ? 0U : 2U};
+        const auto sample = fixture.session->health();
+        expect(sample.snapshot && sample.snapshot->engineHealthy && !sample.snapshot->hardFailure &&
+            sample.adapterErrorCode.empty(), "probe timeouts between successful checks triggered recovery");
+    }
+}
+
+void sustainedBoundEgressLossRemainsActionableWithPeerRx()
+{
+    using namespace devour::agent;
+    ValiditySessionFixture fixture(false, false, false);
+    fixture.connect();
+    auto& native = fixture.adapter->healthResult;
+    native.counterIdentity.provenance = devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+    native.counterIdentity.epoch.front() = 1U;
+    native.peerHandshakeTimestamp = 42U;
+    native.rxBytes = 512U;
+    expect(fixture.session->health().succeeded(), "directional loss fixture did not establish native health");
+    for (std::uint64_t cycle = 2U; cycle < 12U; ++cycle) {
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        native.rxBytes += 92U;
+        native.txBytes += 148U;
+        const bool sustained = cycle >= 10U;
+        fixture.probe->snapshot = {.ready = true, .dnsHealthy = true, .sequence = cycle,
+            .consecutiveFailures = 2U, .sustainedFailure = sustained};
+        const auto sample = fixture.session->health();
+        expect(sample.snapshot && sample.snapshot->engineHealthy && !sample.snapshot->hardFailure &&
+            (sample.adapterErrorCode == "egress_probe_failed") == sustained,
+            "native peer traffic overrode a sustained bound HTTPS loss or a brief timeout triggered recovery");
+    }
+}
+
+void liveEntryWithBrokenExit(const devour::agent::ProtocolEngineKind engine, const bool tracksOutbound = false)
+{
+    using namespace devour::agent;
+    const bool hy2 = engine == ProtocolEngineKind::Hysteria2;
+    const bool awg = engine == ProtocolEngineKind::AmneziaWireGuard;
+    const bool xray = engine == ProtocolEngineKind::XrayReality;
+    ValiditySessionFixture fixture(hy2, awg, false, false, xray);
+    fixture.connect();
+    auto& native = fixture.adapter->healthResult;
+    if (hy2 || xray) {
+        native.entryLiveness = hy2 || tracksOutbound ? EntryLiveness::Alive : EntryLiveness::Unknown;
+        native.receiveRequired = false;
+        native.peerStatisticsAvailable = false;
+        native.tracksVpnOutboundLiveness = tracksOutbound;
+    } else {
+        native.counterIdentity.provenance = awg ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+            : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+        native.counterIdentity.epoch.front() = 1U;
+        native.peerHandshakeTimestamp = 42U;
+    }
+    native.rxBytes = 512U;
+    std::uint64_t sequence = 0U;
+    const auto sample = [&](const bool succeeds, const bool sustained, const bool failoverExpected) {
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        if (!hy2 && !tracksOutbound) native.rxBytes += 92U;
+        fixture.probe->snapshot = {.ready = true, .dnsHealthy = succeeds, .egressHealthy = succeeds,
+            .sequence = ++sequence, .consecutiveFailures = succeeds ? 0U : 2U,
+            .sustainedFailure = sustained};
+        const auto result = fixture.session->health();
+        expect(result.snapshot && result.snapshot->engineHealthy && !result.snapshot->hardFailure &&
+            (!succeeds || result.snapshot->probeFresh), "the live entry or successful HTTPS check was lost");
+        expect((result.adapterErrorCode == "egress_probe_failed") == failoverExpected,
+            failoverExpected ? "the live entry masked the sustained exit outage with bound DNS down"
+                : "a slow, intermittently successful link started failover");
+    };
+    sample(true, false, false);
+    for (int window = 0; window < 3; ++window) {
+        for (int cycle = 0; cycle < 7; ++cycle) sample(false, false, false);
+        sample(true, false, false);
+    }
+    // Eight two-second gaps between the first and ninth consecutive failures.
+    for (int cycle = 0; cycle < 8; ++cycle) sample(false, false, false);
+    sample(false, true, true);
+    sample(true, false, false);
+}
+
+void headlessWatchdogRetiresAnExactPeerWithSustainedDemandAndNoRx()
+{
+    using namespace devour::agent;
+    for (const bool awg : {false, true}) {
+        ValiditySessionFixture fixture(false, awg, false);
+        fixture.connect();
+        expect(fixture.session->acknowledge(connectKey()), "peer watchdog Connect ACK");
+        auto& health = fixture.adapter->healthResult;
+        health.counterIdentity.provenance = awg
+            ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+            : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+        health.counterIdentity.epoch.front() = 1U;
+        health.rxBytes = 512U;
+        health.handshakeAgeBucket = 2U;
+        health.peerHandshakeTimestamp = 42U;
+        const auto poll = [&] {
+            fixture.diagnosticClock->ticks += 2'000'000'000LL;
+            return fixture.watchdog->evaluate(false);
+        };
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "peer watchdog did not establish the tunnel");
+        health.nativeAuthenticated = false;
+        health.handshakeAgeBucket = 3U;
+        for (int sample = 0; sample < 31; ++sample) {
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "an idle stale peer was treated as dead");
+        }
+        for (int sample = 0; sample < 29; ++sample) {
+            health.txBytes += 1024U;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "short-lived peer demand was treated as a stall");
+        }
+        health.peerStatisticsAvailable = false;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "an unknown statistics sample was treated as a stall");
+        health.peerStatisticsAvailable = true;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "the first real sample after a gap inherited old demand");
+        for (int sample = 0; sample < 29; ++sample) {
+            health.txBytes += 1024U;
+            ++health.rxBytes;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "an aging handshake masked continuing authenticated receive progress");
+        }
+        for (int sample = 0; sample < 29; ++sample) {
+            health.txBytes += 1024U;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "the stall window inherited the preceding receive progress");
+        }
+        health.nativeAuthenticated = true;
+        health.handshakeAgeBucket = 2U;
+        ++health.peerHandshakeTimestamp;
+        health.txBytes += 1024U;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "a newly completed handshake did not clear the stall window");
+        for (int sample = 0; sample < 29; ++sample) {
+            health.txBytes += 1024U;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "demand before the new handshake carried over");
+        }
+        health.txBytes += 1024U;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Stop && !fixture.adapter->active(),
+            "the headless watchdog retained a stale peer despite sustained demand and no RX");
+        const auto durable = fixture.sessionJournal->load();
+        expect(durable.loaded() && durable.record->result == WindowsWireGuardSessionError::HealthUnavailable &&
+            fixture.session->protectionPayloadRetired() && !fixture.session->protectionReadiness().engineAccepted,
+            "peer loss did not publish the same retirement as a native failure");
+    }
+}
+
+void headlessWatchdogRetiresAnExactPeerWithSparseDemand()
+{
+    using namespace devour::agent;
+    for (const bool awg : {false, true}) {
+        ValiditySessionFixture fixture(false, awg, false);
+        fixture.connect();
+        expect(fixture.session->acknowledge(connectKey()), "sparse peer watchdog Connect ACK");
+        auto& health = fixture.adapter->healthResult;
+        health.counterIdentity.provenance = awg
+            ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+            : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+        health.counterIdentity.epoch.front() = 1U;
+        health.rxBytes = 512U;
+        health.handshakeAgeBucket = 2U;
+        health.peerHandshakeTimestamp = 42U;
+        const auto poll = [&] {
+            fixture.diagnosticClock->ticks += 2'000'000'000LL;
+            return fixture.watchdog->evaluate(false);
+        };
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "sparse peer watchdog did not establish the tunnel");
+        health.nativeAuthenticated = false;
+        health.handshakeAgeBucket = 3U;
+        for (int sample = 1; sample <= 184; ++sample) {
+            if (sample % 8 == 0) {
+                health.txBytes += 48U;
+                ++health.rxBytes;
+            }
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "the handshake age rule retired an entry still returning traffic");
+        }
+        for (int sample = 1; sample < 30; ++sample) {
+            if (sample == 3) health.txBytes += 48U;
+            health.peerStatisticsAvailable = sample != 4;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "sparse demand inherited evidence from before proven receive progress");
+        }
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.session->protectionPayloadRetired(),
+            "a dead peer with sparse small sends survived a 180-second handshake age plus 60 seconds without RX");
+    }
+}
+
+void headlessWatchdogRetriesDeadPeerRetirementCleanup()
+{
+    using namespace devour::agent;
+    ValiditySessionFixture fixture(false, false, false);
+    fixture.connect();
+    expect(fixture.session->acknowledge(connectKey()), "retirement cleanup watchdog Connect ACK");
+    expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+        "retirement cleanup watchdog did not establish the tunnel");
+    fixture.diagnosticClock->ticks += 2'000'000'000LL;
+    fixture.adapter->healthResult.entryLiveness = EntryLiveness::Dead;
+    fixture.adapter->disconnectError = WindowsWireGuardAdapterError::CleanupFailure;
+    expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+        !fixture.session->protectionPayloadRetired() && fixture.adapter->active() &&
+        fixture.session->status().state == WindowsWireGuardConnectionState::CleanupRequired &&
+        fixture.releaseCalls == fixture.releaseBaseline,
+        "transient destroy failure discarded the cleanup watchdog or released protection prematurely");
+    fixture.adapter->disconnectError = WindowsWireGuardAdapterError::None;
+    fixture.adapter->healthResult.entryLiveness = EntryLiveness::Alive;
+    expect(fixture.session->handleEnvironmentEvents({.networkChanged = true}).error ==
+            WindowsWireGuardSessionError::CleanupFailure && fixture.adapter->active(),
+        "an unrelated network event stole the retry for the exact retiring role");
+    fixture.diagnosticClock->ticks += 2'000'000'000LL;
+    expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+        fixture.session->protectionPayloadRetired() && !fixture.adapter->active() &&
+        fixture.session->status().result.error == WindowsWireGuardSessionError::HealthUnavailable &&
+        fixture.releaseCalls == fixture.releaseBaseline + 1U,
+        "the watchdog did not finish exact retirement or publish the terminal result after cleanup recovered");
+}
+
+void firstSendAfterIdleAllowsPeerRekey()
+{
+    using namespace devour::agent;
+    for (const bool awg : {false, true}) {
+        ValiditySessionFixture fixture(false, awg, false);
+        fixture.connect();
+        auto& health = fixture.adapter->healthResult;
+        health.counterIdentity.provenance = awg ? devour::traffic::TrafficCounterProvenance::AmneziaWireGuardPeer
+            : devour::traffic::TrafficCounterProvenance::WireGuardPeer;
+        health.counterIdentity.epoch.front() = 1U;
+        health.peerHandshakeTimestamp = 42U;
+        health.rxBytes = 512U;
+        expect(fixture.session->acknowledge(connectKey()) &&
+            fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "idle rekey fixture did not establish the tunnel");
+        fixture.diagnosticClock->ticks += 182'000'000'000LL;
+        health.nativeAuthenticated = false;
+        health.handshakeAgeBucket = 3U;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "an established idle tunnel was treated as dead");
+        ++health.txBytes;
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            fixture.adapter->active(), "the first send after idle retired the peer before its handshake reply");
+        ++health.peerHandshakeTimestamp;
+        ++health.rxBytes;
+        health.nativeAuthenticated = true;
+        health.handshakeAgeBucket = 2U;
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            fixture.adapter->active(), "the first post-idle rekey could not finish");
+        fixture.diagnosticClock->ticks += 182'000'000'000LL;
+        health.nativeAuthenticated = false;
+        health.handshakeAgeBucket = 3U;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "the successful rekey left outstanding demand armed across the next idle period");
+        ++health.txBytes;
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "a later first send inherited the preceding handshake's demand");
+        ++health.rxBytes;
+        fixture.diagnosticClock->ticks += 20'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "authenticated receive could not cancel outstanding demand without a new handshake");
+        fixture.diagnosticClock->ticks += 182'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "resolved demand remained armed while the tunnel idled");
+        ++health.txBytes;
+        fixture.diagnosticClock->ticks += 2'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "the next new send did not receive its own response window");
+        fixture.diagnosticClock->ticks += 60'000'000'000LL;
+        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+            fixture.session->protectionPayloadRetired(), "an unanswered rekey held the dead path indefinitely");
+    }
+}
+
+void headlessWatchdogRetiresUserspaceAfterConfirmedUnansweredEntry()
+{
+    using namespace devour::agent;
+    for (const auto mode : {0, 1, 2}) {
+        const bool xray = mode != 0;
+        const bool trackedOutbound = mode == 1;
+        TemporaryDirectory temporary;
+        const auto material = identity();
+        auto staged = stageRequest(material->identity, false, false, 12U);
+        auto& candidate = staged.candidates.front();
+        candidate.protocol = xray ? "xray_client" : "hysteria2";
+        candidate.transport = xray ? CandidateTransport::TcpTls : CandidateTransport::UdpQuic;
+        auto sealed = sealCredentialEnvelope(material->identity,
+            credentialEnvelopeContext(staged, candidate), wireGuardPlaintext(1U));
+        expect(sealed.sealed(), "unable to seal the fake userspace entry");
+        candidate.encryptedConfiguration = std::move(*sealed.ciphertext);
+        auto stage = std::make_shared<WindowsStageProfileJournal>(temporary.path());
+        persist(*stage, staged, true);
+        const auto adapter = std::make_shared<FakeAdapter>();
+        const auto adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{{
+            xray ? ProtocolEngineKind::XrayReality : ProtocolEngineKind::Hysteria2, adapter}});
+        const auto probe = healthyProbe();
+        const auto watchdog = passiveWatchdog();
+        const auto clock = std::make_shared<DiagnosticClock>();
+        std::size_t releasedOpenGuard = 0U;
+        WindowsWireGuardSession session(material, stage,
+            std::make_shared<WindowsWireGuardSessionJournal>(temporary.path()), adapters, probe,
+            watchdog, {}, {}, [&] { ++releasedOpenGuard; return true; }, {}, {}, {}, clock);
+        expect(session.recover().succeeded() && session.connect(selection(), connectKey()).succeeded() &&
+            session.acknowledge(connectKey()), "userspace watchdog fixture failed to connect");
+        auto& health = adapter->healthResult;
+        health = {.engineHealthy = true, .nativeAuthenticated = true, .receiveRequired = false,
+            .entryLiveness = EntryLiveness::Alive, .tracksVpnOutboundLiveness = trackedOutbound};
+        const auto poll = [&] {
+            clock->ticks += 2'000'000'000LL;
+            return watchdog->evaluate(false);
+        };
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "userspace watchdog did not establish the tunnel");
+        const auto initialGuardReleases = releasedOpenGuard;
+        probe->snapshot = {.ready = true, .sequence = 2U, .consecutiveFailures = 2U};
+        health.confirmedEgressFailure = true;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "a generic diagnostic failure retired the userspace entry");
+        health.entryProbeUnanswered = true;
+        ++health.rxBytes;
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue && adapter->active(),
+            "an unanswered entry probe overrode current receive progress");
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue && adapter->active(),
+            "an unanswered entry probe overrode recent receive progress");
+        for (int sample = 0; sample < 16; ++sample) {
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue && adapter->active(),
+                "failed private probes alone tore down a userspace entry with positive native liveness");
+        }
+        health.entryLiveness = EntryLiveness::Unknown;
+        if (trackedOutbound) {
+            // Direct traffic returns through the same Xray TUN. Only the
+            // authenticated VPN stream signal can attribute this RX.
+            ++health.rxBytes;
+        } else if (xray) {
+            ++health.rxBytes;
+            expect(poll() == WindowsWireGuardConnectWatchdogDecision::Continue && adapter->active(),
+                "private silence alone retired a capture engine while its TUN received traffic");
+            expect(session.health().adapterErrorCode.empty(),
+                "private silence displaced a capture engine with current TUN traffic");
+            clock->ticks += 30'000'000'000LL;
+        }
+        expect(poll() == WindowsWireGuardConnectWatchdogDecision::Stop && !adapter->active() &&
+            session.protectionPayloadRetired() &&
+            releasedOpenGuard == initialGuardReleases + 1U &&
+            session.status().result.error == WindowsWireGuardSessionError::HealthUnavailable,
+            "the headless watchdog retained an entry after confirmed unanswered native demand");
     }
 }
 
@@ -2515,7 +3063,7 @@ void skippedSplitVpnProbeCannotEstablishHy2OrTriggerOnlineFailover()
         .consecutiveFailures = 1U};
     expect(fixture.session->health().succeeded(), "inconclusive history was joined to a real failure");
     fixture.probe->snapshot = {.ready = true, .dnsHealthy = true, .sequence = 7U,
-        .consecutiveFailures = 2U};
+        .consecutiveFailures = 2U, .sustainedFailure = true};
     const auto failed = fixture.session->health();
     expect(failed.succeeded() && failed.snapshot->nativeAuthenticated && !failed.snapshot->hardFailure &&
         failed.adapterErrorCode == "egress_probe_failed",
@@ -2611,7 +3159,7 @@ void exactReplayCannotExtendProfileLease()
         "exact replay reset the signed continuation cutoff");
 }
 
-void wallOrElapsedRollbackTerminatesEstablishedTunnel()
+void wallCorrectionRetainsTunnelButElapsedRollbackRetiresIt()
 {
     for (const bool elapsedRollback : {false, true}) {
         ValiditySessionFixture fixture;
@@ -2625,9 +3173,17 @@ void wallOrElapsedRollbackTerminatesEstablishedTunnel()
         } else {
             --fixture.clock->value.wallUnixSeconds;
         }
-        expect(fixture.watchdog->evaluate(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
-            !fixture.adapter->active() && fixture.session->status().result.error == WindowsWireGuardSessionError::ClockUntrusted,
-            "observed accepted-policy rollback left the established tunnel usable");
+        const auto decision = fixture.watchdog->evaluate(false);
+        if (elapsedRollback) {
+            expect(decision == WindowsWireGuardConnectWatchdogDecision::Stop && !fixture.adapter->active() &&
+                fixture.session->status().result.error == WindowsWireGuardSessionError::ClockUntrusted,
+                "observed elapsed rollback left the established tunnel usable");
+        } else {
+            const auto stage = fixture.stageJournal->load();
+            expect(decision == WindowsWireGuardConnectWatchdogDecision::Continue && fixture.adapter->active() &&
+                stage.loaded() && stage.record->validityFailure == WindowsWireGuardSessionError::None,
+                "a wall clock correction retired the tunnel or poisoned the stage");
+        }
     }
 }
 
@@ -2685,17 +3241,18 @@ void statusAndHealthCannotReportAnExpiredTunnel()
 void freshAppliedSuccessorCanReplaceAnUntrustedBootLease()
 {
     ValiditySessionFixture fixture;
-    fixture.clock->value.bootId = std::string(64U, 'b');
-    fixture.clock->value.elapsedMilliseconds = 1000U;
-    fixture.clock->value.wallUnixSeconds = 999U;
+    --fixture.clock->value.elapsedMilliseconds;
     expect(fixture.session->connect(selection(), connectKey()).error ==
             WindowsWireGuardSessionError::ClockUntrusted,
-        "accepted previous-boot stage ignored a wall rollback");
+        "accepted stage ignored a same-boot elapsed rollback");
     const auto oldStage = fixture.stageJournal->load();
     expect(oldStage.loaded() &&
         fixture.stageJournal->markAcknowledged(oldStage.record->idempotencyKey,
             oldStage.record->payloadDigest) == StageProfileJournalError::None,
         "old stage retirement failed");
+    fixture.clock->value.bootId = std::string(64U, 'b');
+    fixture.clock->value.elapsedMilliseconds = 1000U;
+    fixture.clock->value.wallUnixSeconds = 999U;
     auto freshBounds = profileValidity();
     freshBounds.bootSessionId = fixture.clock->value.bootId;
     freshBounds.issuedAtUnixSeconds = fixture.clock->value.wallUnixSeconds;
@@ -3002,7 +3559,7 @@ void twoFreshPostOnlineProbeFailuresInvalidateHealth()
     for (std::uint64_t cycle = 2U; cycle <= 8U; ++cycle) {
         fixture.diagnosticClock->ticks += 10000000000LL;
         fixture.probe->snapshot = {.ready = true, .hardFailure = cycle == 8U,
-            .sequence = cycle, .consecutiveFailures = 2U};
+            .sequence = cycle, .consecutiveFailures = 2U, .sustainedFailure = true};
         const auto failed = fixture.session->health();
         expect(failed.succeeded() && failed.snapshot->engineHealthy && failed.snapshot->nativeAuthenticated &&
             !failed.snapshot->hardFailure && !failed.snapshot->dnsHealthy && !failed.snapshot->egressProbeHealthy &&
@@ -4865,7 +5422,7 @@ void replacementSignedSuccessorCaptureAndRestoreFailClosed()
     // Each input starts from REAL accepted stage + successful ACK Connect WAL.
     // Only native adapter/WFP/clock boundaries are inert. Invalid/corrupt read
     // views cannot be written by the real codec and are injected after load.
-    for (unsigned fault = 0U; fault < 18U; ++fault) {
+    for (unsigned fault = 0U; fault < 19U; ++fault) {
         OwnerStopReconnectFixture fixture;
         fixture.selectNormalMode();
         expect(fixture.connect(0U).session->succeeded(), "successor capture Connect failed");
@@ -4914,9 +5471,25 @@ void replacementSignedSuccessorCaptureAndRestoreFailClosed()
         if (fault == 15U) fixture.clock->available = false;
         if (fault == 16U) staged.record->request.manifestVersion = locator.selection.manifestVersion;
         if (fault == 17U) staged.record->payloadDigest[0] ^= 1U;
+        if (fault == 18U) {
+            authority.resumeSelection->lanRequested = true;
+            authority.resumeSelection->lanSelectionPresent = true;
+            authority.resumeSelection->lanSelectionDigest.fill(71U);
+        }
         const auto projection = captureWindowsProtectionReplacementSelection(authority, locator, *staged.record, fixture.clock);
-        expect(projection.has_value() == (fault == 0U),
+        expect(projection.has_value() == (fault == 0U || fault == 18U),
             "pre-stop successor accepted revoked/unproved input fault=" + std::to_string(fault));
+        if (fault == 18U) {
+            expect(projection->refreshedSelection.lanRequested && projection->refreshedSelection.lanSelectionPresent &&
+                projection->refreshedSelection.lanSelectionDigest == authority.resumeSelection->lanSelectionDigest &&
+                fixture.store.saveReplacementSession(authority, projection) == WindowsProtectionStateStoreError::None &&
+                fixture.store.loadReplacementSession().replacementSelection == projection,
+                "signed refresh lost the previously authenticated LAN request during installer capture");
+            auto substituted = projection;
+            substituted->refreshedSelection.lanSelectionDigest[0] ^= 1U;
+            expect(fixture.store.saveReplacementSession(authority, substituted) == WindowsProtectionStateStoreError::CodecInvalid,
+                "successor projection substituted a different LAN proof");
+        }
         if (fault == 0U) {
             expect(projection->originalLocatorDigest == windowsProtectionSessionLocatorDigest(locator.selection) &&
                 fixture.store.saveReplacementSession(authority, projection) == WindowsProtectionStateStoreError::None,
@@ -4960,7 +5533,7 @@ void replacementSignedSuccessorCaptureAndRestoreFailClosed()
                 "mode3 consumed capture replayed or changed live authority");
         }
     }
-    for (unsigned fault = 0U; fault < 6U; ++fault) {
+    for (unsigned fault = 0U; fault < 7U; ++fault) {
         OwnerStopReconnectFixture fixture;
         fixture.selectNormalMode();
         expect(fixture.connect(0U).session->succeeded(), "successor post-capture Connect failed"); fixture.hold(0U);
@@ -4997,13 +5570,140 @@ void replacementSignedSuccessorCaptureAndRestoreFailClosed()
                 fixture.durable->markAcknowledged(connectKey('7')) == WindowsWireGuardSessionJournalError::None,
                 "newer unrelated Connect WAL failed");
         }
+        if (fault == 6U) {
+            expected.lanRequested = true;
+            expected.lanSelectionPresent = true;
+            expected.lanSelectionDigest.fill(71U);
+        }
         WindowsProtectionRuntime restarted({.session = fixture.session, .stageJournal = fixture.stage,
             .sessionJournal = fixture.journal, .adapters = fixture.adapters, .guard = fixture.guard, .clock = fixture.clock,
             .allNetworkDebtsClean = [] { return true; }, .releaseReason = fixture.releaseReason});
         const auto restored = restarted.restoreReplacementSelectionProof(expected, locatorDigest);
-        expect((restored.proof && *restored.proof == expected) == (fault == 0U),
-            "successor restoration bypassed post-capture proof fault=" + std::to_string(fault));
-        if (fault != 0U) expect(!fixture.adapters->hasInstances(), "failed successor proof started an engine");
+        if (fault == 6U) {
+            expect(windowsProtectionMatchesPrimaryWithoutLan(expected, restored),
+                "the refreshed successor could not recover the exact primary without its LAN lease");
+        } else {
+            expect((restored.proof && *restored.proof == expected) == (fault == 0U),
+                "successor restoration bypassed post-capture proof fault=" + std::to_string(fault));
+            if (fault != 0U) expect(!fixture.adapters->hasInstances(), "failed successor proof started an engine");
+        }
+    }
+}
+
+void resumePreparesExactStagedProtocolRoutingBeforeConnect()
+{
+    using namespace devour::agent;
+    using namespace devour::agent::protection;
+    TemporaryDirectory temporary;
+    const auto material = identity();
+    const auto clock = std::make_shared<FakeValidityClock>();
+    const auto stage = std::make_shared<WindowsStageProfileJournal>(temporary.path(), clock);
+    const auto request = stageRequest(material->identity, false, false, 30U, profileValidity());
+    persist(*stage, request, true);
+    const auto journal = std::make_shared<WindowsWireGuardSessionJournal>(temporary.path());
+    const auto adapter = std::make_shared<FakeAdapter>();
+    adapter->managedProtection = true;
+    adapter->healthResult = {.engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true};
+    const auto adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+        {ProtocolEngineKind::WireGuard, adapter}});
+    const auto guard = std::make_shared<WindowsWireGuardWfpLeakGuard>(std::make_shared<ServiceWfpApi>());
+    const auto session = std::make_shared<WindowsWireGuardSession>(material, stage, journal, adapters,
+        healthyProbe(), passiveWatchdog(), std::shared_ptr<INetworkScopeProvider>{}, clock, [] { return true; });
+    bool prepareSucceeded = false;
+    unsigned preparations = 0;
+    WindowsProtectionRuntime runtime({.session = session, .stageJournal = stage, .sessionJournal = journal,
+        .adapters = adapters, .guard = guard, .clock = clock, .allNetworkDebtsClean = [] { return true; },
+        .releaseReason = std::make_shared<std::atomic<ProtectionReleaseReason>>(ProtectionReleaseReason::StartupRecovery),
+        .prepareResumeRoutingRules = [&](std::string_view protocol) {
+            ++preparations;
+            return protocol == request.candidates.back().protocol && !adapter->active() && prepareSucceeded;
+        }});
+    expect(session->recover().succeeded(), "Resume routing fixture recovery failed");
+    auto selected = selection();
+    selected.candidateId = request.candidates.back().id;
+    const auto proof = runtime.originalSelectionProof(selected).proof;
+    expect(proof.has_value(), "Resume routing fixture lost the exact staged selection");
+    Generation generation{.machineSessionId = SessionId{1U}, .value = 1U};
+    expect(runtime.resumeOriginalSelection(*proof, generation) == ProtectionError::RecoveryRequired &&
+        preparations == 1U && !adapter->active(), "Resume bypassed refused routing rules preparation");
+    prepareSucceeded = true;
+    ++generation.value;
+    expect(runtime.resumeOriginalSelection(*proof, generation) == ProtectionError::None &&
+        preparations == 2U && adapter->active(), "Resume did not apply exact routing rules before dispatch");
+}
+
+void ordinaryBootSuccessorRequiresTheSavedCandidateTuple()
+{
+    using namespace devour::agent;
+    using namespace devour::agent::protection;
+    enum class StageChange { SameCandidate, Removed, DifferentEntry, DifferentProtocol, LegacyBindingMissing };
+    for (const auto change : {StageChange::SameCandidate, StageChange::Removed,
+             StageChange::DifferentEntry, StageChange::DifferentProtocol, StageChange::LegacyBindingMissing}) {
+        TemporaryDirectory temporary;
+        const auto material = identity();
+        const auto clock = std::make_shared<FakeValidityClock>();
+        const auto stage = std::make_shared<WindowsStageProfileJournal>(temporary.path(), clock);
+        const auto journal = std::make_shared<WindowsWireGuardSessionJournal>(temporary.path());
+        const auto adapter = std::make_shared<FakeAdapter>();
+        adapter->managedProtection = true;
+        const auto adapters = std::make_shared<VpnAdapterRegistry>(std::vector<VpnAdapterRegistration>{
+            {ProtocolEngineKind::WireGuard, adapter}});
+        const auto guard = std::make_shared<WindowsWireGuardWfpLeakGuard>(std::make_shared<ServiceWfpApi>());
+        const auto session = std::make_shared<WindowsWireGuardSession>(material, stage, journal, adapters,
+            healthyProbe(), passiveWatchdog(), std::shared_ptr<INetworkScopeProvider>{}, clock, [] { return true; });
+        const auto runtimeConfig = [&] { return WindowsProtectionRuntimeConfig{
+            .session = session, .stageJournal = stage, .sessionJournal = journal, .adapters = adapters,
+            .guard = guard, .clock = clock, .allNetworkDebtsClean = [] { return true; },
+            .releaseReason = std::make_shared<std::atomic<ProtectionReleaseReason>>(ProtectionReleaseReason::StartupRecovery)}; };
+        const auto persistAcknowledged = [&](const StageProfileRequest& request) {
+            persist(*stage, request, true);
+            const auto saved = stage->load();
+            expect(saved.loaded() && stage->markAcknowledged(saved.record->idempotencyKey, saved.record->payloadDigest) ==
+                StageProfileJournalError::None, "ordinary successor stage was not acknowledged");
+        };
+        const auto originalRequest = stageRequest(material->identity, false, false, 30U, profileValidity());
+        persistAcknowledged(originalRequest);
+        auto selected = selection();
+        selected.candidateId = originalRequest.candidates.back().id;
+        WindowsProtectionRuntime original(runtimeConfig());
+        const auto prior = original.originalSelectionProof(selected).proof;
+        expect(prior.has_value(), "ordinary successor fixture could not prove the old selection");
+        const auto continuity = change == StageChange::LegacyBindingMissing ? std::nullopt :
+            original.startupSelectionContinuity(*prior);
+
+        // A planned service shutdown can leave only an acknowledged Release
+        // in the native WAL. The managed journal still owns the desired choice.
+        const auto key = releaseKey();
+        expect(journal->prepare(WindowsWireGuardSessionOperation::ReleaseProtection, key, {}) == WindowsWireGuardSessionJournalError::None &&
+            journal->markApplied(key, LocalAgentSessionError::None, WindowsWireGuardAdapterError::None,
+                LocalAgentConnectionState::Disconnected) == WindowsWireGuardSessionJournalError::None &&
+            journal->markAcknowledged(key) == WindowsWireGuardSessionJournalError::None,
+            "ordinary successor fixture could not publish the orderly release");
+        auto newer = stageRequest(material->identity, false, false, 30U, profileValidity(), 45U);
+        if (change == StageChange::Removed || change == StageChange::DifferentEntry || change == StageChange::DifferentProtocol) {
+            auto& target = newer.candidates.back();
+            if (change == StageChange::Removed) target.id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+            else if (change == StageChange::DifferentEntry) target.entryCode = "alternate-entry";
+            else target.protocol = "hysteria2";
+            auto sealed = sealCredentialEnvelope(material->identity, credentialEnvelopeContext(newer, target), wireGuardPlaintext(2U));
+            expect(sealed.sealed(), "ordinary successor changed candidate fixture could not be sealed");
+            target.encryptedConfiguration = std::move(*sealed.ciphertext);
+        }
+        persistAcknowledged(newer);
+        expect(session->recover().succeeded(), "ordinary successor session recovery failed");
+        WindowsProtectionRuntime restarted(runtimeConfig());
+        const auto successor = restarted.restoreSuccessorSelectionProof(*prior, continuity);
+        if (change == StageChange::SameCandidate) {
+            expect(successor.startupSuccessor && successor.proof && *successor.proof != *prior,
+                "newer authenticated stage for the same tuple did not prove a successor");
+            expect(restarted.resumeOriginalSelection(*successor.proof, Generation{.machineSessionId = SessionId{1U}, .value = 1U}) ==
+                ProtectionError::None, "proved successor did not resume");
+            selected.manifestVersion = newer.manifestVersion;
+            expect(session->activeSelection() == std::optional{selected}, "startup resumed a different candidate");
+        } else {
+            expect(successor.startupProofPermanentFailure && !successor.proof && !adapter->active(),
+                "startup accepted or kept retrying a candidate without continuity");
+        }
     }
 }
 
@@ -5011,8 +5711,8 @@ void realReleaseSelectionProofRecoveryIsExactAndFailsClosed()
 {
     using namespace devour::agent;
     using namespace devour::agent::protection;
-    // The positive case deliberately selects the SECOND staged candidate.
-    // Every negative case uses actual stage/session journal writers, with an
+    // Both positive cases deliberately select the SECOND staged candidate.
+    // The controls use actual stage/session journal writers, with an
     // injected read view only where a corrupt record cannot be persisted.
     for (unsigned fault = 0U; fault < 13U; ++fault) {
         TemporaryDirectory temporary;
@@ -5079,10 +5779,16 @@ void realReleaseSelectionProofRecoveryIsExactAndFailsClosed()
         if (fault == 12U) { expected.lanRequested = true; expected.lanSelectionPresent = true; expected.lanSelectionDigest.fill(91U); }
         WindowsProtectionRuntime restarted(config());
         const auto recovered = restarted.restoreOriginalSelectionProof(expected);
-        if (fault == 0U) {
-            expect(recovered.proof == std::optional{expected} && restarted.originalSelectionProof(std::nullopt).proof == recovered.proof &&
+        if (fault == 0U || fault == 12U) {
+            const auto& primary = *accepted.proof;
+            expect(recovered.proof == std::optional{primary} && restarted.originalSelectionProof(std::nullopt).proof == recovered.proof &&
                 restarted.guardedEngineAvailable(std::nullopt), "unique nondefault candidate did not recover exact REAL proof");
-            expect(restarted.resumeOriginalSelection(expected, Generation{.machineSessionId = SessionId{1U}, .value = 1U}) == ProtectionError::None &&
+            if (fault == 12U) {
+                expect(restarted.resumeOriginalSelection(expected, Generation{.machineSessionId = SessionId{1U}, .value = 1U}) ==
+                        ProtectionError::RecoveryRequired && !adapter->active(),
+                    "native Resume admitted an unproven LAN lease");
+            }
+            expect(restarted.resumeOriginalSelection(primary, Generation{.machineSessionId = SessionId{1U}, .value = 1U}) == ProtectionError::None &&
                 session->activeSelection() == std::optional{selected} && adapter->active(),
                 "recovered proof did not drive the actual Resume to its exact nondefault candidate");
         } else {
@@ -5763,6 +6469,7 @@ void public204ShapePreservesAllEngineOnlineAndPostOnlineGates()
                     "repeated reads of one failed cycle removed authenticated Online");
             probe->snapshot.sequence = ++cycle;
             probe->snapshot.consecutiveFailures = 2U;
+            probe->snapshot.sustainedFailure = true;
             const auto secondFailure = session.health();
             expect(secondFailure.succeeded() && secondFailure.snapshot->nativeAuthenticated &&
                 !secondFailure.snapshot->hardFailure && secondFailure.adapterErrorCode == "egress_probe_failed",
@@ -7296,8 +8003,16 @@ void realWatchdogUsesMonotonicDeadlineAndSynchronousStop()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    std::string_view filter;
+    if (argc != 1) {
+        if (argc != 3 || std::string_view(argv[1]) != "--case-filter" || std::string_view(argv[2]).empty()) {
+            std::cerr << "Usage: devour_windows_wireguard_session_tests [--case-filter substring]\n";
+            return 2;
+        }
+        filter = argv[2];
+    }
     const std::vector<std::pair<
         std::string,
         std::function<void()>>> tests{
@@ -7341,11 +8056,35 @@ int main()
         {"own roster authenticated pipe protection renewal", ownLeaseRenewalUsesAuthenticatedPipeAndProtectedAdmission},
         {"Online native interval preserves fast connect and signed expiry", onlineNativePollingIsSlowerWithoutDelayingSignedExpiry},
         {"Online default-route loss becomes visible on next native poll", onlineDefaultRouteLossBecomesVisibleFailureOnTheNextNativePoll},
+        {"online tunnel survives brief unavailable underlay", onlineTunnelSurvivesBriefUnavailableUnderlay},
+        {"online tunnel survives recovered underlay with a new scope", onlineTunnelSurvivesRecoveredUnderlayWithNewScope},
+        {"idle tunnel survives recovered underlay", idleTunnelSurvivesRecoveredUnderlay},
+        {"online tunnel confirms uncertain native readback", onlineTunnelConfirmsUncertainNativeReadback},
+        {"intermittent HTTPS success keeps a slow peer online", slowPeerWithIntermittentEgressSurvivesTimeouts},
+        {"sustained bound egress loss remains actionable with peer RX", sustainedBoundEgressLossRemainsActionableWithPeerRx},
+        {"live entry with broken exit: WG and AWG peer RX", [] {
+            liveEntryWithBrokenExit(devour::agent::ProtocolEngineKind::WireGuard);
+            liveEntryWithBrokenExit(devour::agent::ProtocolEngineKind::AmneziaWireGuard);
+        }},
+        {"live entry with broken exit: Hysteria2 QUIC", [] {
+            liveEntryWithBrokenExit(devour::agent::ProtocolEngineKind::Hysteria2);
+        }},
+        {"live entry with broken exit: Xray REALITY stream", [] {
+            liveEntryWithBrokenExit(devour::agent::ProtocolEngineKind::XrayReality, true);
+        }},
+        {"live entry with broken exit: Xray TUN SYN-ACK RX", [] {
+            liveEntryWithBrokenExit(devour::agent::ProtocolEngineKind::XrayReality);
+        }},
+        {"headless watchdog peer receive stall", headlessWatchdogRetiresAnExactPeerWithSustainedDemandAndNoRx},
+        {"headless watchdog sparse peer demand", headlessWatchdogRetiresAnExactPeerWithSparseDemand},
+        {"first send after idle allows peer rekey", firstSendAfterIdleAllowsPeerRekey},
+        {"headless watchdog retries retirement cleanup", headlessWatchdogRetriesDeadPeerRetirementCleanup},
+        {"headless watchdog userspace unanswered entry", headlessWatchdogRetiresUserspaceAfterConfirmedUnansweredEntry},
         {"split probe is inconclusive without inventing Hy2 initial readiness", skippedSplitVpnProbeCannotEstablishHy2OrTriggerOnlineFailover},
         {"private background expiry diagnostics", diagnosticsPersistBackgroundExpiryWithoutSensitiveState},
         {"diagnostic failure preserves hard expiry", diagnosticStorageFailureDoesNotDisableExpiry},
         {"profile lease replay", exactReplayCannotExtendProfileLease},
-        {"profile wall correction and elapsed rollback", wallOrElapsedRollbackTerminatesEstablishedTunnel},
+        {"profile wall correction and elapsed rollback", wallCorrectionRetainsTunnelButElapsedRollbackRetiresIt},
         {"profile expiry during adapter creation", adapterCreationCannotCrossNewConnectionCutoff},
         {"persisted profile lease restart", restartCannotRenewPersistedProfileLease},
         {"expired status and health", statusAndHealthCannotReportAnExpiredTunnel},
@@ -7390,8 +8129,10 @@ int main()
         {"upgrade REAL selection owner Stop NoBlocking", [] { replacementRestoresRealSelectionProofAfterOldServiceRelease(devour::agent::protection::ProtectionMode::NoBlocking, true); }},
         {"upgrade REAL selection owner Stop Normal", [] { replacementRestoresRealSelectionProofAfterOldServiceRelease(devour::agent::protection::ProtectionMode::Normal, true); }},
         {"upgrade REAL selection owner Stop Strict", [] { replacementRestoresRealSelectionProofAfterOldServiceRelease(devour::agent::protection::ProtectionMode::Strict, true); }},
-        {"signed successor 18 capture and 6 post-capture REAL journal controls", replacementSignedSuccessorCaptureAndRestoreFailClosed},
-        {"REAL release proof unique candidate and 12 fail-closed controls", realReleaseSelectionProofRecoveryIsExactAndFailsClosed},
+        {"signed successor capture, restore and LAN fallback with real journals", replacementSignedSuccessorCaptureAndRestoreFailClosed},
+        {"ordinary boot successor requires the saved candidate tuple", ordinaryBootSuccessorRequiresTheSavedCandidateTuple},
+        {"REAL release proof exact primary with or without a LAN lease", realReleaseSelectionProofRecoveryIsExactAndFailsClosed},
+        {"Resume prepares the exact staged protocol routing before Connect", resumePreparesExactStagedProtocolRoutingBeforeConnect},
         {"accepted protection resume proof is immutable across checkpoints and boots", acceptedProtectionResumeProofSurvivesCheckpointsAndBoots},
         {"local source Normal and Strict exact resume authority", localSourceProtectionResumePreservesExactServerAndPayload},
         {"local same-server candidates and cross-server refusal", localCandidatesReconnectOnlyWithinTheirStagedServer},
@@ -7563,8 +8304,11 @@ int main()
         },
     };
 
+    std::size_t selected = 0U;
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {
+        if (name.find(filter) == std::string::npos) continue;
+        ++selected;
         try {
             test();
             ++passed;
@@ -7574,7 +8318,6 @@ int main()
                       << error.what() << '\n';
         }
     }
-    std::cout << passed << '/' << tests.size()
-              << " tests passed\n";
-    return passed == tests.size() ? 0 : 1;
+    std::cout << passed << '/' << selected << " tests passed\n";
+    return selected != 0U && passed == selected ? 0 : 1;
 }

@@ -38,6 +38,8 @@ inline constexpr std::uint64_t ExplicitOwnerStopDeadline = UINT64_MAX - 4U;
 // Monotonic anti-replay floor for authenticated installer session handoffs.
 // The latest captured generation must survive ordinary receipt pressure.
 inline constexpr std::uint64_t ReplacementSessionConsumedDeadline = UINT64_MAX - 5U;
+inline constexpr std::uint64_t StartupRestoreRetiredDeadline = UINT64_MAX - 6U;
+inline constexpr std::uint64_t StartupSelectionContinuityDeadline = UINT64_MAX - 7U;
 
 enum class ProtectionMode : std::uint8_t {
     LegacyProtected = 1,

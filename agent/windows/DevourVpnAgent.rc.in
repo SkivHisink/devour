@@ -18,7 +18,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Devour privileged VPN agent service\0"
-            VALUE "FileVersion", "@PROJECT_VERSION@\0"
+            VALUE "FileVersion", "@PROJECT_VERSION@.0\0"
             VALUE "InternalName", "DevourVpnAgent\0"
             VALUE "OriginalFilename", "devour-vpn-agent.exe\0"
             VALUE "ProductName", "Devour Agent\0"

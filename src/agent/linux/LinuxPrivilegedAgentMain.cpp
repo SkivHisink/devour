@@ -387,10 +387,12 @@ public:
         devour::agent::LocalAgentWireRequest request, const AdmitConnect& admit) override
     {
         using namespace devour::agent;
+        if (!linuxPackageHandoffAllowsConnect())
+            return {.requestId = request.context.requestId, .error = LocalAgentError::Unavailable};
         return backend_->connect(sender, std::move(request), [&]() -> std::optional<std::uint32_t> {
-            if (linuxNetworkRestoreAllowsAgentStart() &&
+            if (linuxPackageHandoffAllowsConnect() && linuxNetworkRestoreAllowsAgentStart() &&
                 recordLinuxPreConnectBaseline(LinuxAgentClock::now() + std::chrono::seconds(1)) &&
-                linuxNetworkRestoreAllowsAgentStart() && admit) return admit();
+                linuxNetworkRestoreAllowsAgentStart() && linuxPackageHandoffAllowsConnect() && admit) return admit();
             return std::nullopt;
         });
     }
@@ -762,7 +764,7 @@ int main(int argc, char* argv[])
     backend->startRecovery([&instanceLock] {
         if (!instanceLock.clearStartupRecoveryRestart())
             qWarning("Devour Linux startup recovery: could not reset automatic restart budget");
-    });
+    }, true, retireLinuxStartupGuards);
     QTimer recoveryTimer;
     bool reportedFailure = false;
     QObject::connect(&recoveryTimer, &QTimer::timeout, &recoveryTimer, [&] {

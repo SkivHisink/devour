@@ -36,7 +36,9 @@ using LinuxNetworkRestoreWork = std::function<std::vector<std::string>(LinuxNetw
 
 #if defined(__linux__)
 [[nodiscard]] bool linuxNetworkRestoreAllowsAgentStart() noexcept;
+[[nodiscard]] bool linuxPackageHandoffAllowsConnect() noexcept;
 [[nodiscard]] std::vector<std::string> restoreLinuxNetwork();
+[[nodiscard]] bool retireLinuxStartupGuards();
 [[nodiscard]] std::vector<std::string> retireLinuxLegacyUpgradeAgent();
 [[nodiscard]] int migrateLinuxLegacyNetwork(bool firstStartOnly, std::vector<std::string> retirementDebt = {});
 #endif

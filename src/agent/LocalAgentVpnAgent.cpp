@@ -49,7 +49,7 @@ namespace {
 {
     // The IPC adapter supplies only these fixed enum-derived names. Never
     // promote arbitrary driver/process text over a typed error into the UI.
-    static constexpr std::array<std::string_view, 16> Known{
+    static constexpr std::array<std::string_view, 19> Known{
         "protection_unavailable", "protection_unauthorized", "protection_machine_busy",
         "protection_stale_generation", "protection_idempotency_conflict",
         "protection_invalid_duration", "protection_strict_pause_unavailable",
@@ -57,6 +57,8 @@ namespace {
         "protection_cleanup_required", "protection_durable_write_required",
         "protection_native_stage_mismatch", "protection_recovery_required",
         "protection_safe_mode_active", "protection_codec_invalid", "protection_overflow",
+        "protection_startup_dns_cleanup_required", "protection_startup_guard_cleanup_required",
+        "protection_startup_tunnel_cleanup_required",
     };
     if (std::ranges::find(Known, code) == Known.end()) return {};
     if (code == "protection_machine_busy") return "machine_busy";
@@ -1027,6 +1029,7 @@ failover::TunnelPrepareResult LocalAgentVpnAgent::prepareStandby(
     } else if (reserve_->handle == failover::InvalidTunnelHandle) {
         reserve_->handle = operation.handle;
     }
+    reserve_->appliedSplitPolicy = operation.splitPolicy;
     return failover::TunnelPrepareResult::success(
         reserve_->handle, reserve_->candidateId);
 }
@@ -1447,6 +1450,17 @@ LocalAgentVpnAgent::activeTunnel() const
         : std::nullopt;
 }
 
+std::uint64_t LocalAgentVpnAgent::activeConnectSequence(const failover::TunnelHandle handle) const noexcept
+{
+    return active_ && active_->handle == handle ? active_->connectSequence : 0U;
+}
+
+bool LocalAgentVpnAgent::activeSplitPolicyMatches(
+    const failover::TunnelHandle handle, const SplitTunnelPolicy& policy) const noexcept
+{
+    return active_ && active_->handle == handle && active_->appliedSplitPolicy == policy;
+}
+
 const LocalAgentSessionResult&
 LocalAgentVpnAgent::lastSessionResult() const noexcept
 {
@@ -1659,6 +1673,8 @@ bool LocalAgentVpnAgent::resolvePendingStandbyPrepare(const bool dropFailedPrepa
             return false;
         }
         applyStandbyStatus(replay.status);
+        if (reserve_ && reserve_->handle == operation.handle && reserve_->selection == operation.selection)
+            reserve_->appliedSplitPolicy = operation.splitPolicy;
         pendingStandbyPrepare_.reset();
         lastStandbyError_.clear();
         return true;
@@ -1683,6 +1699,8 @@ bool LocalAgentVpnAgent::resolvePendingStandbyPrepare(const bool dropFailedPrepa
         lastStandbyError_ = standbyErrorCode(result);
         return false;
     }
+    if (reserve_ && reserve_->handle == operation.handle && reserve_->selection == operation.selection)
+        reserve_->appliedSplitPolicy = operation.splitPolicy;
     pendingStandbyPrepare_.reset();
     lastStandbyError_.clear();
     return true;
@@ -1848,6 +1866,10 @@ void LocalAgentVpnAgent::applyObservedState(
                     .selection = result.selection,
                 };
             } else {
+                if (active_->selection != result.selection) {
+                    active_->connectSequence = 0U;
+                    active_->appliedSplitPolicy.reset();
+                }
                 active_->candidateId = result.selection->candidateId;
                 if (protocol != candidateProtocols_.end()) {
                     active_->protocol = protocol->second;
@@ -1886,6 +1908,11 @@ void LocalAgentVpnAgent::applyStandbyStatus(
             activeCandidateId_ = active_->candidateId;
             reserve_.reset();
         } else if (active_.has_value()) {
+            if ((active_->identity && active_->identity->generation != activeIdentity.generation) ||
+                active_->selection != activeIdentity.selection) {
+                active_->connectSequence = 0U;
+                active_->appliedSplitPolicy.reset();
+            }
             active_->identity = activeIdentity;
             active_->selection = activeIdentity.selection;
             active_->candidateId = activeIdentity.selection.candidateId;
@@ -1908,6 +1935,9 @@ void LocalAgentVpnAgent::applyStandbyStatus(
                 .selection = reserveIdentity.selection,
             };
         } else {
+            if ((reserve_->identity && reserve_->identity->generation != reserveIdentity.generation) ||
+                reserve_->selection != reserveIdentity.selection)
+                reserve_->appliedSplitPolicy.reset();
             reserve_->identity = reserveIdentity;
             reserve_->selection = reserveIdentity.selection;
             reserve_->candidateId =
@@ -1945,7 +1975,11 @@ LocalAgentVpnAgent::connectResult(
         // An idempotent replay can accept the earlier request after the GUI
         // has already bound the saved policy for a new connection attempt.
         lastAcceptedConnectUsedBoundPolicy_ = sentPolicy == connectionSplitPolicy_;
-        ++acceptedConnectSequence_;
+        const auto sequence = ++acceptedConnectSequence_;
+        if (active_ && active_->selection == expected) {
+            active_->connectSequence = sequence;
+            active_->appliedSplitPolicy = sentPolicy;
+        }
         return failover::AgentConnectResult::success();
     }
     return failover::AgentConnectResult::failure(

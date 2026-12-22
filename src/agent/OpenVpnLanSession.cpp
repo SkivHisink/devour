@@ -290,18 +290,19 @@ struct OpenVpnLanSession::State {
         const bool protection = runtime->lanProtectionRetained();
         const bool routes = names && !names->empty() &&
             sameRoutes(*names, current.routes) && runtime->lanRoutesCommitted(handle);
+        const bool retainedReadiness = current.connected && !health.peerStatisticsAvailable;
         const bool native = instances.size() == 1U && instances.front().handle == handle &&
             instances.front().candidateId == CandidateId && luid && *luid != 0U &&
             instances.front().interfaceLuid == *luid && *luid == current.interfaceLuid &&
             candidate && *candidate == CandidateId && health.engineHealthy &&
-            health.nativeAuthenticated && !health.hardFailure;
+            (health.nativeAuthenticated || retainedReadiness) && !health.hardFailure;
         if (!native || !routes || !protection) {
             (void)cleanup(!protection ? "lan_protection_failed" :
                 !routes ? "lan_routes_unavailable" : "lan_native_unhealthy", false);
             return;
         }
         current.connected = true;
-        current.nativeAuthenticated = true;
+        current.nativeAuthenticated = health.nativeAuthenticated;
         current.protectionRetained = true;
         logState();
     }

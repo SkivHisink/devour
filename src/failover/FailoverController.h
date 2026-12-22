@@ -97,6 +97,7 @@ public:
     // still owns the same connection request.
     void inheritRecoveryHistory(const FailoverController& previous);
     void resumeAutomaticRecovery();
+    void restoreLastGoodCandidate(std::string_view candidateId) noexcept;
 
     // A UI queues optional reserve maintenance after publishing primary
     // readiness. The queued work must retain its request/profile fences and
@@ -214,6 +215,7 @@ public:
     [[nodiscard]] bool confirmedEgressRecoveryPending() const noexcept
     { return egressFailureConfirmed_ || promotedProofDeadline_.has_value(); }
     void onForeignVpnDetected();
+    void clearForeignFullTunnelError();
     [[nodiscard]] bool egressOptimizationInProgress() const noexcept
     { return egressOptimizationInProgress_; }
     [[nodiscard]] StandbyUnavailableReason
@@ -222,6 +224,7 @@ public:
     [[nodiscard]] const Candidate* standbyCandidate() const noexcept;
     [[nodiscard]] std::optional<TunnelHandle>
     standbyTunnelHandle() const noexcept;
+    [[nodiscard]] std::optional<TunnelHandle> activeTunnelHandle() const noexcept { return activeTunnelHandle_; }
     [[nodiscard]] std::uint64_t activeGeneration() const noexcept;
     [[nodiscard]] std::size_t consecutiveFailures() const noexcept;
     [[nodiscard]] std::size_t automaticSwitchesInWindow() const noexcept;
@@ -306,6 +309,7 @@ private:
         bool statisticsUnknown{false};
         bool confirmedEgressOutage{false};
         bool ownershipLost{false};
+        bool peerTrafficProgress{false};
     };
     [[nodiscard]] ActiveHealthEvaluation evaluateActiveHealth(
         const HealthSnapshot& snapshot, MonotonicTimePoint now);

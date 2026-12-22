@@ -1433,7 +1433,7 @@ void crossBootAcceptanceRejectsLegacyMissingFailedAndWrongAgentEvidence()
             devour::tests::refreshLegacyFixtureChecksum(bytes);
             writeAll(journal.journalPath(), bytes);
         }
-        source->value = {.wallUnixSeconds = scenario == 3U ? 999U : 1060U,
+        source->value = {.wallUnixSeconds = scenario == 3U ? bounds.offlineUsableUntilUnixSeconds : 1060U,
             .elapsedMilliseconds = 500U, .bootId = std::string(64U, 'b')};
         std::shared_ptr<IProfileValidityClock> restoredClock = clock;
         if (scenario == 6U) {
@@ -1444,17 +1444,17 @@ void crossBootAcceptanceRejectsLegacyMissingFailedAndWrongAgentEvidence()
         if (scenario == 7U) restoredClock = source; // a raw clock cannot verify accepted authority
         WindowsStageProfileJournal reopened(temporary.path(), restoredClock);
         expect(reopened.prepare(value.key, value.digest, stage) != StageProfileJournalError::None,
-            "legacy, prepared, failed, rolled-back, corrupt or wrong-agent record authorized cross-boot replay");
+            "legacy, prepared, failed, expired, corrupt or wrong-agent record authorized cross-boot replay");
         if (scenario == 3U) {
             const auto failed = reopened.load();
-            expect(failed.loaded() && failed.record->validityFailure == LocalAgentSessionError::ClockUntrusted,
-                "cross-boot rollback did not persist terminal local evidence");
-            source->value.wallUnixSeconds = 1060U;
+            expect(failed.loaded() && failed.record->validityFailure == LocalAgentSessionError::ProfileExpired,
+                "signed cutoff did not persist terminal local evidence");
+            source->value.wallUnixSeconds = 999U;
             const LocalAgentSessionSelection selected{.profileId = stage.profileId, .deviceId = stage.deviceId,
                 .manifestVersion = stage.manifestVersion};
             expect(reopened.revalidateClockFailure(selected, source->value) == StageProfileJournalError::InvalidRecord &&
                 reopened.prepare(value.key, value.digest, stage) == StageProfileJournalError::InvalidRecord,
-                "local wall correction erased rollback without a newly accepted API profile");
+                "local wall rollback erased observed expiry without a newly accepted API profile");
         }
     }
 }

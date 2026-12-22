@@ -62,6 +62,7 @@ constexpr Field Fields[]{
     {"","canStart","bool"},
     {"","startUnavailableReason","QString"},
     {"","canDisconnect","bool"},
+    {"","desktopRestorePending","bool"},
     {"","canRetry","bool"},
     {"","demoMode","bool"},
     {"","clientPolicyAvailable","bool"},
@@ -74,6 +75,7 @@ constexpr Field Fields[]{
     {"","clientPolicyError","QString"},
     {"","devicePairing","QVariantMap"},
     {"","protectionRecoveryMessage","QString"},
+    {"","protectionRecoveryBusy","bool"},
     {"","diagnosticsState","QString"},
     {"","openVpnLanAvailable","bool"},
     {"","openVpnLanParentReady","bool"},
@@ -224,6 +226,7 @@ constexpr Field Fields[]{
     {"protectionController","releaseAllowed","bool"},
     {"protectionController","reattachAllowed","bool"},
     {"protectionController","safeMode","bool"},
+    {"protectionController","recoveryRequired","bool"},
     {"protectionController","lanRestoreRequired","bool"},
     {"protectionController","profileExpired","bool"},
     {"protectionController","errorMessage","QString"},
@@ -604,6 +607,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("canStart",encode(runtime.canStart()));
     properties.insert("startUnavailableReason",encode(view.startUnavailableReason()));
     properties.insert("canDisconnect",encode(runtime.canDisconnect()));
+    properties.insert("desktopRestorePending",encode(runtime.desktopRestorePending()));
     properties.insert("canRetry",encode(runtime.canRetry()));
     properties.insert("demoMode",encode(runtime.demoMode()));
     properties.insert("clientPolicyAvailable",encode(runtime.clientPolicyAvailable()));
@@ -616,6 +620,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("clientPolicyError",encode(runtime.clientPolicyError()));
     properties.insert("devicePairing",encode(runtime.devicePairing()));
     properties.insert("protectionRecoveryMessage",encode(view.protectionRecoveryMessage()));
+    properties.insert("protectionRecoveryBusy",encode(runtime.protectionRecoveryBusy()));
     properties.insert("diagnosticsState",encode(runtime.diagnosticsState()));
     properties.insert("openVpnLanAvailable",encode(runtime.openVpnLanAvailable()));
     properties.insert("openVpnLanParentReady",encode(runtime.openVpnLanParentReady()));
@@ -792,6 +797,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
         if(const auto index=object->metaObject()->indexOfProperty("releaseAllowed");index>=0) model.insert("releaseAllowed",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("reattachAllowed");index>=0) model.insert("reattachAllowed",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("safeMode");index>=0) model.insert("safeMode",encode(object->metaObject()->property(index).read(object)));
+        if(const auto index=object->metaObject()->indexOfProperty("recoveryRequired");index>=0) model.insert("recoveryRequired",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("lanRestoreRequired");index>=0) model.insert("lanRestoreRequired",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("profileExpired");index>=0) model.insert("profileExpired",encode(object->metaObject()->property(index).read(object)));
         if(const auto index=object->metaObject()->indexOfProperty("errorMessage");index>=0) model.insert("errorMessage",encode(object->metaObject()->property(index).read(object)));

@@ -163,7 +163,7 @@ function Test-ActualTrustReceipt([string]$Provision){
 function Test-ActualTrustPublication([string]$Provision,[string]$OldTrust,[string]$NewTrust){
     & {
         param($Provision,$OldTrust,$NewTrust)
-        foreach($name in @('Publish-DevourPreparedTuple','Restore-RegistrySnapshot','Undo-LiveTransaction')){. ([scriptblock]::Create((Get-FunctionSource $Provision $name)))}
+        foreach($name in @('Publish-DevourPreparedTuple','Test-DevourPublishedRegistryValue','Restore-RegistrySnapshot','Undo-LiveTransaction')){. ([scriptblock]::Create((Get-FunctionSource $Provision $name)))}
         $coordinator=Get-FunctionSource $Provision 'Invoke-DevourProvisioningCoordinator'
         $tokens=$null;$errors=$null;$tree=[Management.Automation.Language.Parser]::ParseInput($coordinator,[ref]$tokens,[ref]$errors)
         $catch=$tree.Find({param($n)$n -is [Management.Automation.Language.CatchClauseAst] -and $n.Extent.Text.Contains('$r11Caught66=(Initialize-DevourPrimaryFailure -Failure $_)')},$true)
@@ -196,6 +196,11 @@ function Test-ActualTrustPublication([string]$Provision,[string]$OldTrust,[strin
             $script:FakeRegistry[$Name]=$Value
         }
         function Set-RestrictedRegistryAcl {param($Path)}
+        function Get-RegistrySnapshot {
+            $values=[ordered]@{}
+            foreach($name in $script:FakeRegistry.Keys){$values[$name]=@{Kind='String';Value=$script:FakeRegistry[$name]}}
+            return [pscustomobject]@{Existed=$true;Values=$values}
+        }
         function Assert-DevourPrivilegedExecutable {param($Path,$ExpectedSha256)
             if($script:FakeFiles.ContainsKey($Path)){Expect ((Text-Sha256 $script:FakeFiles[$Path]) -ceq $ExpectedSha256) 'Synthetic final service bytes mismatch.'}
             return ,[IO.MemoryStream]::new()

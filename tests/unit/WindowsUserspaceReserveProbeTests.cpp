@@ -365,6 +365,56 @@ void bothPrivateOriginsMustGoUnanswered() {
         "a received origin error was classified as entry silence");
 }
 
+void activePrivateSilenceRequiresFiveCyclesAcrossThirtySeconds() {
+    class Native final : public IWindowsUserspaceReserveProbeNativeApi {
+    public:
+        Clock::time_point monotonicNow() const noexcept override { return Clock::now() + std::chrono::seconds(offset.load()); }
+        WindowsUserspaceProxyHttpsObservation requestHttps204(
+            const WindowsUserspaceReserveProbeRequest&, const WindowsTunnelProbeEndpoint&,
+            Clock::time_point, std::stop_token) noexcept override {
+            return silent ? WindowsUserspaceProxyHttpsObservation{.unanswered = true} : success();
+        }
+        std::atomic<int> offset{-62};
+        std::atomic<bool> silent{false};
+    };
+    const auto value = request(std::make_shared<FakeWitness>());
+    const auto native = std::make_shared<Native>();
+    auto config = configuration();
+    config.staleAfter = 90s;
+    WindowsUserspaceReserveProbe probe(config, native);
+    expect(probe.arm(value), "private silence fixture did not arm");
+    const auto next = [&](const std::uint64_t prior) {
+        probe.refresh();
+        const auto limit = Clock::now() + 2s;
+        auto current = probe.sample(value);
+        while (current.sequence == prior && Clock::now() < limit) {
+            std::this_thread::sleep_for(1ms);
+            current = probe.sample(value);
+        }
+        expect(current.sequence > prior, "private probe worker did not publish its next cycle");
+        return current;
+    };
+    auto latest = next(0U);
+    expect(latest.healthy(), "private silence fixture did not establish its initial proof");
+    native->silent = true;
+    for (int cycle = 0; cycle <= 4; ++cycle) {
+        native->offset = cycle - 62;
+        latest = next(latest.sequence);
+        expect(latest.unanswered && !latest.confirmedUnanswered,
+            "private silence matured before thirty seconds of distinct failed cycles");
+    }
+    native->offset = -31;
+    latest = next(latest.sequence);
+    expect(latest.confirmedUnanswered, "six consecutive silent cycles spanning thirty seconds were not confirmed");
+    native->silent = false;
+    latest = next(latest.sequence);
+    expect(latest.healthy() && !latest.confirmedUnanswered, "a healthy cycle retained the failed private path verdict");
+    native->silent = true;
+    native->offset = 0;
+    latest = next(latest.sequence);
+    expect(latest.unanswered && !latest.confirmedUnanswered, "a new failure inherited silence across a healthy cycle");
+}
+
 class RacingNative final : public IWindowsUserspaceReserveProbeNativeApi {
 public:
     WindowsUserspaceProxyHttpsObservation requestHttps204(
@@ -564,6 +614,7 @@ void missingListenerPublishesTwoDistinctPostOnlineFailures() {
     expect(initial.healthy() && initial.sequence != 0U, "reserve worker did not publish attributable readiness");
     witness->listener = WindowsUserspaceListenerState::Missing;
     const auto diedAt = Clock::now();
+    probe.refresh();
     WindowsUserspaceReserveProbeSnapshot first;
     WindowsUserspaceReserveProbeSnapshot second;
     while (Clock::now() < diedAt + 6s) {
@@ -607,11 +658,47 @@ void standbyRefreshUsesTheOwnedProxyBeforeThePeriodicTick() {
         refreshed.slotEpoch == initial.slotEpoch, "standby refresh lost the owned proxy identity");
 }
 
+void activeRefreshSurvivesAProbeAlreadyInFlight() {
+    struct Gate {
+        std::atomic<bool> entered{false};
+        std::atomic<bool> released{false};
+    };
+    const auto value = request(std::make_shared<FakeWitness>());
+    const auto native = std::make_shared<FakeNative>();
+    const auto gate = std::make_shared<Gate>();
+    native->afterCall = [gate] {
+        gate->entered = true;
+        const auto limit = Clock::now() + 3s;
+        while (!gate->released && Clock::now() < limit)
+            std::this_thread::sleep_for(1ms);
+    };
+    auto config = configuration();
+    config.staleAfter = 45s;
+    WindowsUserspaceReserveProbe probe(config, native);
+    expect(probe.arm(value), "active private probe did not arm");
+    const auto startedDeadline = Clock::now() + 2s;
+    while (!gate->entered && Clock::now() < startedDeadline)
+        std::this_thread::sleep_for(1ms);
+    expect(gate->entered, "fixture did not observe the in-flight private probe");
+    probe.refresh();
+    gate->released = true;
+
+    const auto refreshDeadline = Clock::now() + 3s;
+    auto refreshed = probe.sample(value);
+    while (refreshed.sequence < 2U && Clock::now() < refreshDeadline) {
+        std::this_thread::sleep_for(10ms);
+        refreshed = probe.sample(value);
+    }
+    expect(refreshed.healthy() && refreshed.sequence >= 2U && refreshed.slotEpoch == value.slotEpoch,
+        "the active reconnect wake was lost while the old probe was in flight");
+}
+
 } // namespace
 
 int main() {
     standbyRefreshUsesTheOwnedProxyBeforeThePeriodicTick();
     const std::pair<const char*, void(*)()> tests[]{
+        {"active refresh survives a probe already in flight", activeRefreshSurvivesAProbeAlreadyInFlight},
         {"optional operator country stays request bound", userspaceOperatorCountryIsOptionalAndExactRequestBound},
         {"private names and credentials", privateNamesAndCredentialsAreStrict},
         {"credentials require exact ownership", noCredentialsBeforeExactOwnership},
@@ -621,6 +708,7 @@ int main() {
         {"fixed engine slot epoch attribution", probeDiagnosticsAttributeEngineSlotAndEpochWithoutNetworkIo},
         {"cold proxy deadline budget", coldProxyHandshakeHasBoundedThreeSecondPhasesAndFiveSecondPoints},
         {"both private origins must go unanswered", bothPrivateOriginsMustGoUnanswered},
+        {"active private silence requires spaced failed cycles", activePrivateSilenceRequiresFiveCyclesAcrossThirtySeconds},
         {"first valid origin cancels loser", firstValidOriginCancelsTheOtherWithoutJoiningIt},
         {"late 204 rejected", late204CannotAcquireReadinessAfterTheSharedDeadline},
         {"freshness and cancellation", evidenceExpiresAndCancellationDoesNoIo},

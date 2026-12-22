@@ -5590,6 +5590,64 @@ void optionalEgressProofNegotiatesAndFallsBackWithoutChangingLegacyPayloads()
             static_cast<unsigned>(diagnostics::StandbyPhase::Health)}, "standby client diagnostic emitted wrong phases");
 }
 
+void optionalEgressProofRetriesAfterTransportFailure()
+{
+    using namespace devour::agent;
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    std::vector<LocalAgentCommand> commands;
+    std::exception_ptr serverError;
+    const LocalAgentHealthSnapshot sample{.selection = {
+        .profileId = "22222222-2222-4222-8222-222222222222",
+        .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 42U,
+        .candidateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+        .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true,
+        .dnsHealthy = true, .egressProbeHealthy = true, .rxBytes = 12U, .txBytes = 14U,
+        .probeFresh = true, .probeAgeMilliseconds = 175U, .proofKind = EgressProofKind::BoundUdpDns,
+        .actualExitRegion = "dk"};
+    const auto reply = [&](const LocalAgentWireRequest& request) {
+        commands.push_back(request.command);
+        LocalAgentWireResponse response{.requestId = request.context.requestId};
+        if (request.command == LocalAgentCommand::Capabilities) {
+            response.capabilities = LocalAgentCapabilities{.available = true,
+                .protocolVersion = LocalAgentProtocolVersion, .maximumRequestBytes = MaximumAgentRequestBytes,
+                .supportedProtocols = {"wg_adaptive"}, .sessionCommandsAvailable = true,
+                .healthCommandAvailable = true};
+        } else if (request.command == LocalAgentCommand::EgressProofCapabilities) {
+            response.egressProofCapabilities = true;
+        } else {
+            response.counterHealth = LocalAgentHealthResult{.snapshot = sample};
+            response.includeEgressProof = request.command == LocalAgentCommand::EgressHealth;
+        }
+        return response;
+    };
+    std::jthread serving([&] {
+        try {
+            serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U, reply);
+            serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U, reply, true);
+            serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U, reply);
+            serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U, reply);
+            if (commands.back() == LocalAgentCommand::EgressProofCapabilities)
+                serveMalformedPayloadResponse(pipeName, LocalAgentError::None, false, 0U, reply);
+        } catch (...) { serverError = std::current_exception(); }
+    });
+    WindowsNamedPipeAgentClient agent({.pipeName = pipeName, .expectedServerSid = identity.sid,
+        .expectedServerImageSha256 = identity.clientHash, .enableEgressProof = true});
+    const auto first = agent.capabilities();
+    const auto retried = agent.capabilities();
+    const auto health = agent.counterHealth();
+    serving.join();
+    if (serverError) std::rethrow_exception(serverError);
+    expect(first.available && !first.egressProofAvailable, "a lost receipt changed base capabilities");
+    expect(retried.available && retried.egressProofAvailable,
+        "transient transport failure permanently disabled egress proof negotiation");
+    expect(commands == std::vector{LocalAgentCommand::Capabilities, LocalAgentCommand::EgressProofCapabilities,
+        LocalAgentCommand::Capabilities, LocalAgentCommand::EgressProofCapabilities, LocalAgentCommand::EgressHealth},
+        "the recovered capability did not select and cache EgressHealth");
+    expect(health.snapshot && health.snapshot->probeFresh && health.snapshot->actualExitRegion == "dk",
+        "the recovered egress proof was absent from health");
+}
+
 void capabilitiesPreserveTypedAdmissionCauseAndRecover()
 {
     using namespace devour::agent;
@@ -6476,6 +6534,16 @@ void configurationRejectsRemoteOrUnpinnedPipe()
 
 int main(const int argc, char* argv[])
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--egress-capability-only") {
+        try {
+            optionalEgressProofRetriesAfterTransportFailure();
+            std::cout << "[PASS] optional egress proof retries after transport failure\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "[FAIL] optional egress proof: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--managed-xray-ack") {
         try {
             inverseCapabilityAndPolicyAdmissionUseAuthenticatedPipe(true);
@@ -6561,6 +6629,7 @@ int main(const int argc, char* argv[])
             {"local keys have explicit authenticated source and preserve subscription", localKeysUseAuthenticatedScopeAndNeverManagedFallback},
             {"retired managed source admits local keys and preserves rollback floor", retiredLegacyManagedStageAdmitsLocalKeysWithoutRenewingRollbackFloor},
             {"optional active/standby egress proof negotiates and legacy fallback", optionalEgressProofNegotiatesAndFallsBackWithoutChangingLegacyPayloads},
+            {"optional egress proof retries after transport failure", optionalEgressProofRetriesAfterTransportFailure},
             {"inverse legacy release and modern unready application repair", inverseOnlyLegacyReleaseAndModernUnreadyRepairUseNegotiatedShapes},
             {"startup policy baseline and numeric IPC timing", startupPolicyBaselineUsesRealPipeAndNumericDiagnostics},
             {"startup policy snapshot and next-request revocation", startupPolicySnapshotIsCountedAndRevocationDeniesTheNextPipeRequest},

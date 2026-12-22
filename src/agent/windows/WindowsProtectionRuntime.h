@@ -16,7 +16,7 @@ namespace devour::agent {
 // service recovery. They do not start engines, open sockets or mutate journals.
 [[nodiscard]] WindowsProtectionSelectionProofResult windowsProtectionStagedSelectionProof(
     const StageProfileJournalRecord&, const LocalAgentSessionSelection&,
-    const std::shared_ptr<IProfileValidityClock>&);
+    const std::shared_ptr<IProfileValidityClock>&, std::string* verifiedProtocol = nullptr);
 [[nodiscard]] bool windowsProtectionStagedProofMatchesReference(
     const protection::SelectionReference&, const protection::SelectionReference&) noexcept;
 [[nodiscard]] protection::Digest32 windowsProtectionSessionLocatorDigest(const LocalAgentSessionSelection&);
@@ -50,6 +50,9 @@ struct WindowsProtectionRuntimeConfig {
     // remain, their payload routes/DNS are detached, and every independent
     // engine/journal is clean. This is not a cross-user ownership handoff.
     std::function<bool()> independentNetworkDebtsClean;
+    // Rebuild engine-specific routing rules from the verified owner policy
+    // before an internal Resume can dispatch the exact staged protocol.
+    std::function<bool(std::string_view)> prepareResumeRoutingRules;
 };
 class WindowsProtectionRuntime final : public IWindowsProtectionCoordinatorNative {
 public:
@@ -76,7 +79,12 @@ public:
     [[nodiscard]] WindowsProtectionSelectionProofResult restoreOriginalSelectionProof(const protection::SelectionReference&) override;
     [[nodiscard]] WindowsProtectionSelectionProofResult restoreReplacementSelectionProof(
         const protection::SelectionReference&, const protection::Digest32&) override;
+    [[nodiscard]] std::optional<protection::Digest32> startupSelectionContinuity(
+        const protection::SelectionReference&) override;
+    [[nodiscard]] WindowsProtectionSelectionProofResult restoreSuccessorSelectionProof(
+        const protection::SelectionReference&, const std::optional<protection::Digest32>&) override;
     [[nodiscard]] protection::ConnectionReadinessEvidence readinessEvidence() override;
+    [[nodiscard]] bool connectionPayloadRetired() override;
     [[nodiscard]] protection::ProtectionError armAndObserveBlock(const protection::Generation&) override;
     [[nodiscard]] protection::ProtectionError configureProtectionMode(protection::ProtectionMode) override;
     [[nodiscard]] protection::ProtectionError beginConnectionProtection() override;
@@ -91,7 +99,8 @@ private:
         const protection::JournalRecord&, bool allowCompletionWrite);
     [[nodiscard]] std::optional<LocalAgentSessionSelection> selection(const std::optional<LocalAgentSessionSelection>&);
     [[nodiscard]] WindowsProtectionSelectionProofResult selectionProof(
-        const std::optional<LocalAgentSessionSelection>&, bool rememberSelection);
+        const std::optional<LocalAgentSessionSelection>&, bool rememberSelection,
+        std::string* verifiedProtocol = nullptr);
     [[nodiscard]] bool networkDebtsClean() const;
     [[nodiscard]] bool strictNetworkDebtsClean() const;
     [[nodiscard]] bool waitForOwnedRetirementAndProveClean(const protection::Generation&);

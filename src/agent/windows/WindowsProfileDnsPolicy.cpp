@@ -242,12 +242,12 @@ DWORD writeNumber(const HKEY key, const wchar_t* name, const DWORD value)
     return RegSetValueExW(key, name, 0U, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
 }
 
-Result writeRule(const Transaction& transaction, const std::wstring& keyName, const WindowsProfileDnsRule& row)
+Result writeRule(const Transaction& transaction, const HKEY root, const std::wstring& keyName,
+    const WindowsProfileDnsRule& row)
 {
     Key key;
     DWORD disposition{};
-    const auto path = std::wstring(LocalNrpt) + L'\\' + keyName;
-    const auto opened = RegCreateKeyTransactedW(HKEY_LOCAL_MACHINE, path.c_str(), 0U, nullptr, REG_OPTION_NON_VOLATILE,
+    const auto opened = RegCreateKeyTransactedW(root, keyName.c_str(), 0U, nullptr, REG_OPTION_VOLATILE,
         KEY_SET_VALUE | KEY_QUERY_VALUE | RegistryView, nullptr, &key.value, &disposition, transaction.value, nullptr);
     if (opened != ERROR_SUCCESS) return {Stage::CreateRule, static_cast<DWORD>(opened)};
     if (disposition != REG_CREATED_NEW_KEY) {
@@ -311,8 +311,16 @@ Result update(const std::span<const WindowsProfileDnsRule> rules, const bool for
             const auto status = RegDeleteKeyTransactedW(HKEY_LOCAL_MACHINE, path.c_str(), RegistryView, 0U, transaction.value, nullptr);
             if (status != ERROR_SUCCESS) return {Stage::DeleteRule, static_cast<DWORD>(status)};
         }
+        // Only the owned child rules have connection lifetime. Create a
+        // missing shared parent separately so it remains nonvolatile.
+        Key nrptRoot;
+        if (!desired.empty()) {
+            const auto opened = RegCreateKeyTransactedW(HKEY_LOCAL_MACHINE, LocalNrpt, 0U, nullptr, REG_OPTION_NON_VOLATILE,
+                KEY_CREATE_SUB_KEY | RegistryView, nullptr, &nrptRoot.value, nullptr, transaction.value, nullptr);
+            if (opened != ERROR_SUCCESS) return {Stage::CreateRule, static_cast<DWORD>(opened)};
+        }
         for (const auto& [key, row] : desired) {
-            if (const auto status = writeRule(transaction, key, row); !status) return status;
+            if (const auto status = writeRule(transaction, nrptRoot.value, key, row); !status) return status;
         }
         if (!transaction.commit(transaction.value)) return {Stage::Commit, GetLastError()};
         reloadPending = true;

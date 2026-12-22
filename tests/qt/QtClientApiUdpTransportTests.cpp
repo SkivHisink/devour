@@ -249,6 +249,9 @@ void unavailableUdpPreservesHelperCauseAndReplaySafety()
     intercepted = std::move(moved);
     expect(intercepted.helperError == QtClientApiUdpHelperError::TlsVerification,
         "helper error_code was lost during response handoff");
+    intercepted.diagnostics.failureStage = 3U;
+    expect(qtClientApiUdpRequestKnownNotDelivered(intercepted),
+        "a proved TLS Dial refusal was mistaken for a possibly delivered request");
     constexpr std::array<std::pair<const char*, QtClientApiUdpHelperError>, 13> cases{{
         {"invalid_request", QtClientApiUdpHelperError::InvalidRequest}, {"invalid_url", QtClientApiUdpHelperError::InvalidUrl},
         {"invalid_headers", QtClientApiUdpHelperError::InvalidHeaders}, {"invalid_ca", QtClientApiUdpHelperError::InvalidCa},

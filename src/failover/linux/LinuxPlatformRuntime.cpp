@@ -42,6 +42,22 @@ constexpr std::string_view SessionDomain =
     "Devour.LinuxBootSession.v1";
 constexpr std::size_t MaximumProcRouteBytes = 256U * 1024U;
 
+std::optional<std::chrono::milliseconds> elapsedSuspendTime() noexcept
+{
+    using namespace std::chrono;
+    timespec before{}, boot{}, after{};
+    if (clock_gettime(CLOCK_MONOTONIC, &before) != 0 ||
+        clock_gettime(CLOCK_BOOTTIME, &boot) != 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &after) != 0) return std::nullopt;
+    const auto asDuration = [](const timespec& value) {
+        return seconds(value.tv_sec) + nanoseconds(value.tv_nsec);
+    };
+    // Reject scheduling delays between reads. Monotonic time excludes
+    // suspend, so an actual sleep still produces a valid observation.
+    if (asDuration(after) - asDuration(before) > milliseconds(50)) return std::nullopt;
+    return duration_cast<milliseconds>(asDuration(boot) - asDuration(after));
+}
+
 struct DefaultRoute {
     std::uint8_t family{0U};
     std::string interfaceName;
@@ -404,13 +420,14 @@ LinuxFailoverControllerLease::status() const noexcept
 
 class LinuxNetworkRuntime::Impl final {
 public:
-    Impl()
+    explicit Impl(SuspendTimeSource suspendTime) : suspendTime_(std::move(suspendTime))
     {
         const RouteObservation initial = observeRoutes();
         healthy_ = initial.status != NetworkScopeStatus::Failure;
         observed_ = healthy_;
         available_ = initial.status == NetworkScopeStatus::Available;
         scopeId_ = initial.scopeId;
+        observeSuspendTime();
     }
 
     [[nodiscard]] bool healthy() const noexcept
@@ -450,8 +467,20 @@ public:
     }
 
 private:
+    void observeSuspendTime() noexcept
+    {
+        try {
+            const auto sample = suspendTime_();
+            if (!sample) return;
+            if (lastSuspendTime_ && *sample - *lastSuspendTime_ >= std::chrono::milliseconds(100))
+                pending_.resumed = true;
+            if (!lastSuspendTime_ || *sample > *lastSuspendTime_) lastSuspendTime_ = sample;
+        } catch (...) { }
+    }
+
     void observeLocked() noexcept
     {
+        observeSuspendTime();
         const RouteObservation next = observeRoutes();
         if (next.status == NetworkScopeStatus::Failure) {
             pending_.networkChanged = observed_;
@@ -484,10 +513,12 @@ private:
     bool available_{false};
     std::string scopeId_;
     NetworkChangeEvents pending_;
+    const SuspendTimeSource suspendTime_;
+    std::optional<std::chrono::milliseconds> lastSuspendTime_;
 };
 
-LinuxNetworkRuntime::LinuxNetworkRuntime()
-    : impl_(std::make_shared<Impl>())
+LinuxNetworkRuntime::LinuxNetworkRuntime(SuspendTimeSource suspendTime)
+    : impl_(std::make_shared<Impl>(suspendTime ? std::move(suspendTime) : elapsedSuspendTime))
 {
 }
 

@@ -980,6 +980,7 @@ public:
     // fallback before the selector restore chooses Q or a global policy.
     void setBootstrapGlobalProtectionRequested(bool requested) noexcept;
     [[nodiscard]] bool setBootstrapGlobalProtectionRequested(bool requested, bool persistent) noexcept;
+    [[nodiscard]] bool setBootstrapGlobalProtectionRequested(bool requested, bool persistent, bool sessionOnly) noexcept;
     void completeSelectivePolicyRestoration() noexcept;
     // After bounded startup retries, optional BFE unavailability grants no
     // blocking authority and must not prevent NoBlocking engines from running.

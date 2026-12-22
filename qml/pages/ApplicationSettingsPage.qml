@@ -29,14 +29,23 @@ Page {
         Qt.platform.os !== "android" && Qt.platform.os !== "ios"
     property var androidLog: typeof androidDiagnostics !== "undefined" ? androidDiagnostics : null
     readonly property var protection: applicationController.protectionController
-    readonly property bool protectionNeedsAttention: protection !== null
-        && (protection.safeMode || protection.phase === "recovery_protected"
-            || protection.phase === "safe_mode_protected"
-            || (protection.phase === "disconnected_protected" && protection.protectedObserved))
+    readonly property bool linuxProtectionPreferenceAvailable: Qt.platform.os === "linux"
+        && page.hasPreferences && typeof page.preferences.linuxKillSwitch === "boolean"
+    readonly property bool protectionNeedsAttention: !!protection && protection.recoveryRequired === true
+    readonly property bool protectionRecoveryBusy: applicationController.protectionRecoveryBusy === true
+    readonly property string protectionRecoveryStatus: applicationController.protectionRecoveryMessage || ""
+    readonly property bool showProtectionRecoveryResult: protectionRecoveryStatus.length > 0
+        && (!protectionActionAttempted || protectionRecoveryAttempted)
     property bool protectionReleaseConsent: false
     property string protectionConsentRevision: ""
     property bool protectionActionAttempted: false
     property bool protectionActionRejected: false
+    property bool protectionRecoveryAttempted: false
+
+    function showProtectionSection() {
+        const flickable = scroll.contentItem
+        flickable.contentY = Math.min(protectionPanel.y, Math.max(0, flickable.contentHeight - flickable.height))
+    }
 
     Connections {
         target: page.protection
@@ -113,12 +122,35 @@ Page {
                     && page.desktopPlatform
                     && page.preferences.launchAtSignInAvailable
                 text: qsTr("Launch at sign-in")
-                description: qsTr("Start the app every time you sign in to "
-                                  + "Windows")
+                description: qsTr("Start the app every time you sign in")
                 checked: page.hasPreferences && page.preferences.launchAtSignIn
                 onToggledByUser: function(checked) {
                     page.preferences.launchAtSignIn = checked
                 }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: Theme.spacingLarge
+                Layout.rightMargin: Theme.spacingLarge
+                visible: page.hasPreferences && page.preferences.launchAtSignInBlocked === true
+                text: Qt.platform.os === "windows"
+                    ? qsTr("Turned off in Windows Startup apps.")
+                    : qsTr("Turned off in desktop autostart settings.")
+                wrapMode: Text.Wrap
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontCaption
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: Theme.spacingLarge
+                Layout.rightMargin: Theme.spacingLarge
+                visible: page.hasPreferences && page.preferences.launchAtSignInError === true
+                text: qsTr("Could not change launch at sign-in.")
+                wrapMode: Text.Wrap
+                color: Theme.danger
+                font.pixelSize: Theme.fontCaption
             }
 
             ToggleRow {
@@ -280,6 +312,7 @@ Page {
             }
 
             SettingCard {
+                id: protectionPanel
                 objectName: "protectionPanel"
                 visible: page.desktopPlatform
                 Layout.leftMargin: Theme.spacingLarge
@@ -291,6 +324,7 @@ Page {
                 Label {
                     objectName: "protectionStatusLabel"
                     Layout.fillWidth: true
+                    visible: !page.linuxProtectionPreferenceAvailable || page.protectionNeedsAttention
                     text: page.protectionNeedsAttention ? qsTr("The connection needs attention.")
                         : page.protection && page.protection.phase === "paused_open"
                           ? qsTr("VPN is paused.")
@@ -307,7 +341,20 @@ Page {
                 ProtectionModeChoice {
                     objectName: "protectionModeChoice"
                     Layout.fillWidth: true
+                    visible: !page.linuxProtectionPreferenceAvailable
                     controller: page.protection
+                }
+
+                ToggleRow {
+                    objectName: "linuxKillSwitch"
+                    Layout.fillWidth: true
+                    visible: page.linuxProtectionPreferenceAvailable
+                    text: qsTr("Kill switch")
+                    description: qsTr("Block internet traffic if the VPN drops. Applies on the next connection.")
+                    checked: page.hasPreferences && page.preferences.linuxKillSwitch === true
+                    onToggledByUser: function(checked) {
+                        page.preferences.linuxKillSwitch = checked
+                    }
                 }
 
                 AppButton {
@@ -327,10 +374,11 @@ Page {
                     AppButton {
                         objectName: "reattachProtectionButton"
                         visible: page.protection && page.protection.reattachAllowed
-                        enabled: visible && !page.protection.busy
+                        enabled: visible && !page.protection.busy && !page.protectionRecoveryBusy
                         text: qsTr("Restore VPN control")
                         onClicked: {
                             page.protectionActionAttempted = true
+                            page.protectionRecoveryAttempted = false
                             page.protectionActionRejected = !page.protection.requestReattach()
                         }
                     }
@@ -338,29 +386,54 @@ Page {
                         objectName: "releaseProtectionConsent"
                         text: qsTr("Allow internet without the VPN")
                         checked: page.protectionReleaseConsent
-                        enabled: page.protection && !page.protection.busy
+                        enabled: page.protection && !page.protection.busy && !page.protectionRecoveryBusy
                         onClicked: page.protectionReleaseConsent = checked
                     }
                     AppButton {
                         objectName: "protectionRecoveryButton"
                         text: qsTr("Restore internet access")
                         enabled: page.protectionReleaseConsent && page.protection
-                            && !page.protection.busy
+                            && !page.protection.busy && !page.protectionRecoveryBusy
                             && (page.protection.releaseAllowed || !page.protection.available)
                         onClicked: {
-                            page.protectionActionAttempted = true
-                            page.protectionActionRejected = !page.applicationController.recoverOwnedProtection()
                             page.protectionReleaseConsent = false
+                            page.protectionActionAttempted = true
+                            page.protectionRecoveryAttempted = true
+                            page.protectionActionRejected = !page.applicationController.recoverOwnedProtection()
                         }
                     }
                     Label {
                         objectName: "protectionActionError"
                         Layout.fillWidth: true
                         visible: page.protectionActionAttempted && page.protection
-                            && !page.protection.busy
+                            && !page.protection.busy && !page.protectionRecoveryBusy
+                            && (!page.protectionRecoveryAttempted || page.protectionRecoveryStatus.length === 0)
                             && (page.protectionActionRejected || page.protection.errorMessage.length > 0)
                         text: qsTr("Could not restore the connection. Try again.")
                         color: Theme.warning
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: page.protectionRecoveryBusy || page.showProtectionRecoveryResult
+
+                    BusyIndicator {
+                        objectName: "protectionRecoveryProgress"
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
+                        visible: running
+                        running: page.protectionRecoveryBusy
+                    }
+                    Label {
+                        objectName: "protectionRecoveryResult"
+                        Layout.fillWidth: true
+                        visible: page.showProtectionRecoveryResult
+                        text: page.protectionRecoveryStatus
+                        textFormat: Text.PlainText
+                        color: Theme.textSecondary
                         font.pixelSize: Theme.fontCaption
                         wrapMode: Text.WordWrap
                     }
@@ -371,7 +444,6 @@ Page {
                 Layout.fillWidth: true
                 Layout.margins: Theme.spacingLarge
                 controller: page.applicationController.updateDiscoveryController ?? null
-                visible: page.desktopPlatform && controller !== null && controller.available
             }
 
             UpdatePanel {

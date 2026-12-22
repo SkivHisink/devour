@@ -570,6 +570,9 @@ void ambiguousConnectReusesExactOperation()
         "reconnect did not reuse the lost connect operation");
     expect(bridge.acceptedConnectSequence() == 1U, "resolved Connect replay did not advance accepted native lifetime exactly once");
     expect(!bridge.lastAcceptedConnectUsedBoundPolicy(), "replay of the previous policy confirmed the new binding");
+    const auto active = bridge.activeTunnel();
+    expect(active && bridge.activeSplitPolicyMatches(*active, initialPolicy) &&
+        !bridge.activeSplitPolicyMatches(*active, {}), "replayed Connect lost its original policy identity");
 
     RecordingClient resolvingClient;
     DeterministicIds resolvingIds;
@@ -1050,6 +1053,9 @@ void standbyHealthAndPromotionPreserveRelativeTraffic()
             reserveHealth.txBytes == 88U,
         "reserve health was not mapped without byte rebasing");
 
+    const devour::agent::SplitTunnelPolicy updatedPolicy{.mode = devour::agent::SplitTunnelMode::Exclude,
+        .prefixes = {{0x08080800U, 24U}}};
+    expect(bridge.setConnectionSplitTunnelPolicy(updatedPolicy), "deferred policy was refused by the fixture");
     const auto promoted =
         bridge.promoteStandby(active.handle, reserve.handle);
     expect(promoted.promoted &&
@@ -1061,6 +1067,8 @@ void standbyHealthAndPromotionPreserveRelativeTraffic()
                 "promote-standby:"
                 "33333333-3333-4333-8333-333333333333",
         "promotion did not move the reserve into the active role");
+    expect(bridge.activeConnectSequence(reserve.handle) == 0U && bridge.activeSplitPolicyMatches(reserve.handle, {}) &&
+        !bridge.activeSplitPolicyMatches(reserve.handle, updatedPolicy), "promotion claimed the deferred policy or a new Connect");
 
     client.healthScript.push_back({
         .snapshot = LocalAgentHealthSnapshot{
@@ -1075,6 +1083,11 @@ void standbyHealthAndPromotionPreserveRelativeTraffic()
     const auto activeHealth = bridge.health(reserve.handle);
     expect(activeHealth.rxBytes == 7U && activeHealth.txBytes == 8U,
         "promoted active traffic was double-subtracted");
+
+    bridge.disconnect();
+    const auto replacement = bridge.prepare(candidate());
+    expect(replacement.prepared() && bridge.activeConnectSequence(replacement.handle) == 2U &&
+        bridge.activeSplitPolicyMatches(replacement.handle, updatedPolicy), "fresh Connect did not prove the updated policy");
 }
 
 void preparingReserveHealthWaitsWithoutClaimingReady()

@@ -30,7 +30,12 @@ private:
     HANDLE handle_{nullptr};
 };
 
-[[nodiscard]] std::optional<GuiInstanceIdentity> currentWindowsIdentity()
+#endif
+
+} // namespace
+
+#ifdef _WIN32
+std::optional<GuiInstanceIdentity> currentWindowsGuiIdentity()
 {
     const ProcessToken token;
     if (token.get() == nullptr) return std::nullopt;
@@ -67,8 +72,6 @@ private:
 }
 #endif
 
-} // namespace
-
 QString guiInstanceServerName(const GuiInstanceIdentity& identity)
 {
     if (identity.userSid.isEmpty()) return {};
@@ -93,7 +96,7 @@ GuiInstanceScope guiInstanceScope(const GuiInstanceIdentityProbe& probe)
 GuiInstanceScope currentGuiInstanceScope()
 {
 #ifdef _WIN32
-    return guiInstanceScope(currentWindowsIdentity);
+    return guiInstanceScope(currentWindowsGuiIdentity);
 #else
     QString user = qEnvironmentVariable("USERNAME");
     if (user.isEmpty()) user = qEnvironmentVariable("USER");

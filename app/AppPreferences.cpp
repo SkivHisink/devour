@@ -13,8 +13,10 @@ namespace devour::app {
 
 namespace {
 
+constexpr auto SignInChoiceKey = "app/launchAtSignInChoice";
 constexpr auto ConnectOnStartKey = "app/connectOnStart";
 constexpr auto StartInTrayKey = "app/startInTray";
+constexpr auto LinuxKillSwitchKey = "network/linuxKillSwitch";
 constexpr auto TunnelProtocolKey = "route/tunnelProtocol";
 
 // A catalog code such as "hysteria2" or "vless_tls"; nothing else is kept.
@@ -28,33 +30,28 @@ constexpr auto TunnelProtocolKey = "route/tunnelProtocol";
     return true;
 }
 
-#ifdef _WIN32
-constexpr auto RunKey =
-    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr auto RunValue = "Devour";
-
-[[nodiscard]] QString signInCommand()
-{
-    return QStringLiteral("\"") +
-        QDir::toNativeSeparators(QCoreApplication::applicationFilePath()) +
-        QStringLiteral("\" --at-sign-in");
-}
-#endif
-
 } // namespace
 
 AppPreferences::AppPreferences(const bool startedAtSignIn, QObject* parent)
     : QObject(parent)
     , ownedSettings_(std::make_unique<QSettings>())
     , settings_(*ownedSettings_)
+    , signIn_(nativeSignInIntegration())
     , startedAtSignIn_(startedAtSignIn)
 {
 }
 
 AppPreferences::AppPreferences(
     const bool startedAtSignIn, QSettings& settings, QObject* parent)
+    : AppPreferences(startedAtSignIn, settings, SignInIntegration{}, parent)
+{
+}
+
+AppPreferences::AppPreferences(
+    const bool startedAtSignIn, QSettings& settings, SignInIntegration signIn, QObject* parent)
     : QObject(parent)
     , settings_(settings)
+    , signIn_(std::move(signIn))
     , startedAtSignIn_(startedAtSignIn)
     , nativeIntegrationEnabled_(false)
 {
@@ -68,45 +65,44 @@ void AppPreferences::attachEngine(QQmlEngine* engine)
 
 bool AppPreferences::launchAtSignInAvailable() const noexcept
 {
-#ifdef _WIN32
-    return nativeIntegrationEnabled_;
-#else
-    return false;
-#endif
+    return static_cast<bool>(signIn_.read);
 }
 
 bool AppPreferences::launchAtSignIn() const
 {
-#ifdef _WIN32
-    if (!nativeIntegrationEnabled_) {
-        return false;
-    }
-    const QSettings run(QString::fromLatin1(RunKey), QSettings::NativeFormat);
-    return run.value(QString::fromLatin1(RunValue))
-               .toString()
-               .compare(signInCommand(), Qt::CaseInsensitive) == 0;
-#else
-    return false;
-#endif
+    if (!launchAtSignInAvailable()) return false;
+    const auto state = signIn_.read();
+    return state.registered && !state.blocked;
+}
+
+bool AppPreferences::launchAtSignInBlocked() const
+{
+    return launchAtSignInAvailable() && signIn_.read().blocked;
+}
+
+void AppPreferences::reconcileLaunchAtSignIn()
+{
+    if (!signIn_.defaultOn || settings_.value(QLatin1String(SignInChoiceKey)) == QStringLiteral("off")) return;
+    signInError_ = !signIn_.write(true, false);
+    emit changed();
 }
 
 void AppPreferences::setLaunchAtSignIn(const bool enabled)
 {
-#ifdef _WIN32
-    if (!nativeIntegrationEnabled_ || enabled == launchAtSignIn()) {
-        return;
+    if (!launchAtSignInAvailable()) return;
+    signInError_ = !signIn_.write(enabled, true);
+    if (!signInError_) {
+        const QLatin1String key(SignInChoiceKey);
+        const auto previous = settings_.value(key);
+        settings_.setValue(key, enabled ? QStringLiteral("on") : QStringLiteral("off"));
+        settings_.sync();
+        signInError_ = settings_.status() != QSettings::NoError;
+        if (signInError_) {
+            if (previous.isValid()) settings_.setValue(key, previous);
+            else settings_.remove(key);
+        }
     }
-    QSettings run(QString::fromLatin1(RunKey), QSettings::NativeFormat);
-    if (enabled) {
-        run.setValue(QString::fromLatin1(RunValue), signInCommand());
-    } else {
-        run.remove(QString::fromLatin1(RunValue));
-    }
-    run.sync();
     emit changed();
-#else
-    Q_UNUSED(enabled);
-#endif
 }
 
 bool AppPreferences::connectOnStart() const
@@ -134,6 +130,19 @@ void AppPreferences::setStartInTray(const bool enabled)
         return;
     }
     settings_.setValue(QString::fromLatin1(StartInTrayKey), enabled);
+    emit changed();
+}
+
+bool AppPreferences::linuxKillSwitch() const
+{
+    return settings_.value(QString::fromLatin1(LinuxKillSwitchKey), false).toBool();
+}
+
+void AppPreferences::setLinuxKillSwitch(const bool enabled)
+{
+    if (enabled == linuxKillSwitch()) return;
+    settings_.setValue(QString::fromLatin1(LinuxKillSwitchKey), enabled);
+    settings_.sync();
     emit changed();
 }
 
@@ -229,16 +238,11 @@ void AppPreferences::setDiagnosticsEnabled(const bool enabled)
 
 bool AppPreferences::reset()
 {
-    bool signInRemoved = true;
-#ifdef _WIN32
-    if (nativeIntegrationEnabled_) {
-        QSettings run(QString::fromLatin1(RunKey), QSettings::NativeFormat);
-        run.remove(QString::fromLatin1(RunValue));
-        run.sync();
-        signInRemoved = run.status() == QSettings::NoError;
-    }
-#endif
+    const bool signInRestored = !launchAtSignInAvailable() || signIn_.write(signIn_.defaultOn, false);
+    signInError_ = !signInRestored;
+    settings_.remove(QLatin1String(SignInChoiceKey));
     settings_.remove(QString::fromLatin1(ConnectOnStartKey));
+    settings_.remove(QString::fromLatin1(LinuxKillSwitchKey));
     settings_.remove(QString::fromLatin1(StartInTrayKey));
     (void)client_runtime::writeSharedLanguage(settings_, QString{}, true, false);
     settings_.remove(QString::fromLatin1(DiagnosticsEnabledKey));
@@ -249,7 +253,7 @@ bool AppPreferences::reset()
     }
     applyLanguage();
     emit changed();
-    return signInRemoved && settings_.status() == QSettings::NoError;
+    return signInRestored && settings_.status() == QSettings::NoError;
 }
 
 void AppPreferences::applyLanguage()

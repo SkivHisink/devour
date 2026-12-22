@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <sddl.h>
 #include <atomic>
 #include <thread>
 #else
@@ -88,6 +91,69 @@ std::optional<std::wstring> applicationPath()
     const auto slash = path.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return std::nullopt;
     return path.substr(0, slash + 1) + L"Devour.exe";
+}
+
+// Private GUI handoff. This short-lived child returns after ShellExecuteExW
+// starts Windows Installer. Exiting promptly breaks the live process chain
+// from the GUI before the MSI's taskkill /T cleanup.
+int launchGithubMsi(const std::wstring& msi, const std::wstring& expectedSid, const std::wstring& desktop,
+    const std::wstring& pinText)
+{
+    if (msi.size() < 7 || msi[1] != L':' || msi[2] != L'\\' || msi.back() == L'\\' ||
+        !msi.ends_with(L".msi") || msi.find(L'"') != std::wstring::npos) return ERROR_INVALID_PARAMETER;
+    if (desktop.empty() || desktop.size() > 31 ||
+        desktop.find_first_not_of(L"0123456789:") != std::wstring::npos) return ERROR_INVALID_PARAMETER;
+    if (pinText.empty() || pinText.size() > 20 ||
+        pinText.find_first_not_of(L"0123456789") != std::wstring::npos) return ERROR_INVALID_HANDLE;
+    UINT_PTR pinValue = 0;
+    try { pinValue = static_cast<UINT_PTR>(std::stoull(pinText)); }
+    catch (...) { return ERROR_INVALID_HANDLE; }
+    const auto pin = reinterpret_cast<HANDLE>(pinValue);
+    if (!pin || pin == INVALID_HANDLE_VALUE || !SetHandleInformation(pin, HANDLE_FLAG_INHERIT, 0))
+        return ERROR_INVALID_HANDLE;
+    const std::unique_ptr<void, decltype(&CloseHandle)> pinOwner(pin, CloseHandle);
+    const auto package = CreateFileW(msi.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (package == INVALID_HANDLE_VALUE) return ERROR_FILE_NOT_FOUND;
+    const std::unique_ptr<void, decltype(&CloseHandle)> packageOwner(package, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION inherited{}, actual{};
+    if (!GetFileInformationByHandle(pin, &inherited) || !GetFileInformationByHandle(package, &actual) ||
+        (actual.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        actual.dwVolumeSerialNumber != inherited.dwVolumeSerialNumber ||
+        actual.nFileIndexHigh != inherited.nFileIndexHigh || actual.nFileIndexLow != inherited.nFileIndexLow)
+        return ERROR_INVALID_HANDLE;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return ERROR_ACCESS_DENIED;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<unsigned char> buffer(size);
+    const bool read = size && GetTokenInformation(token, TokenUser, buffer.data(), size, &size);
+    CloseHandle(token);
+    if (!read) return ERROR_ACCESS_DENIED;
+    LPWSTR text = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &text))
+        return ERROR_ACCESS_DENIED;
+    const std::wstring sid(text);
+    LocalFree(text);
+    if (sid != expectedSid) return ERROR_ACCESS_DENIED;
+
+    wchar_t system[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) return ERROR_PATH_NOT_FOUND;
+    const auto installer = std::wstring(system) + L"\\msiexec.exe";
+    const auto args = L"/i \"" + msi + L"\" /passive /norestart DEVOUR_TARGET_USER_SID=" + sid +
+        L" DEVOUR_UPDATE_GUI_PROCESS=" + desktop;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L"runas";
+    launch.lpFile = installer.c_str();
+    launch.lpParameters = args.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    const DWORD result = ShellExecuteExW(&launch) ? ERROR_SUCCESS : GetLastError();
+    if (SUCCEEDED(com)) CoUninitialize();
+    return result == ERROR_SUCCESS || result == ERROR_CANCELLED ? static_cast<int>(result) : ERROR_INSTALL_FAILURE;
 }
 
 // CommandLineToArgvW / CRT quoting rules.
@@ -482,6 +548,10 @@ int main(int argc, char** argv)
     (void)argv;
 #else
     for (int index = 1; index < argc; ++index) arguments.emplace_back(argv[index]);
+#endif
+#ifdef _WIN32
+    if (arguments.size() == 5 && arguments.front() == "--launch-github-msi")
+        return launchGithubMsi(widen(arguments[1]), widen(arguments[2]), widen(arguments[3]), widen(arguments[4]));
 #endif
     const auto plan = devour::cli_launcher::planCommand(arguments);
     switch (plan.kind) {

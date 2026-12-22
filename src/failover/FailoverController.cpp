@@ -595,6 +595,13 @@ void FailoverController::resumeAutomaticRecovery()
     beginRequest(false);
 }
 
+void FailoverController::restoreLastGoodCandidate(const std::string_view candidateId) noexcept
+{
+    if (state_ != ConnectionState::Disconnected || activeCandidateIndex_) return;
+    if (const auto index = candidateIndexById(candidateId); index && !candidates_[*index].retired)
+        lastGoodCandidateIndex_ = index;
+}
+
 void FailoverController::resetAttemptPass()
 {
     requestAttempts_ = 0U;
@@ -904,7 +911,7 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         (snapshot.peerStatisticsAvailable && !snapshot.nativeAuthenticated));
     const auto& activeEntry = candidates_[*activeCandidateIndex_].candidate.entryCode;
     const bool freshEgress = snapshot.probeFresh && snapshot.egressVerified();
-    if (nativeFailure || nativeLivenessLost || (freshEgress && repeatedEgressFailure_ &&
+    if (nativeFailure || nativeLivenessLost || liveness.peerTrafficProgress || (freshEgress && repeatedEgressFailure_ &&
         (repeatedEgressFailure_->holdUntil || repeatedEgressFailure_->entryCode == activeEntry ||
             now - repeatedEgressFailure_->observedAt >= RepeatedEgressComparisonWindow))) {
         repeatedEgressFailure_.reset();
@@ -948,6 +955,8 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
             promotedProofDeadline_.reset();
             pendingSwitchReason_ = SwitchReason::ConfirmedProbeFailure;
             recordSwitchDecision(SwitchDecision::PromotedEgressVerified);
+        } else if (!nativeFailure && liveness.peerTrafficProgress) {
+            promotedProofDeadline_.reset();
         } else if (!nativeFailure && !snapshot.egressCheckFailed && now < *promotedProofDeadline_) {
             return;
         } else {
@@ -966,14 +975,15 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
         }
         egressFailureConfirmed_ = egressFailureConfirmed_ || snapshot.telemetryAvailable;
     } else if (snapshot.telemetryAvailable && !nativeFailure &&
-        (!egressFailureConfirmed_ || (snapshot.probeFresh && snapshot.egressVerified()))) {
+        (!egressFailureConfirmed_ || freshEgress)) {
         egressFailureSince_.reset();
         egressRefreshRequestedFor_.reset();
         egressFailureConfirmed_ = false;
     }
-    // An inconclusive sample does not reset an outage already confirmed by
-    // the active worker. A fresh success or an ownership change can end it.
-    const bool egressOutage = !nativeFailure && (liveness.confirmedEgressOutage || egressFailureConfirmed_);
+    // Keep a confirmed outage through inconclusive samples. Peer receive
+    // proves that the entry responds. Only fresh egress proof clears the latch.
+    const bool egressOutage = !nativeFailure && (liveness.confirmedEgressOutage ||
+        (!liveness.statisticsUnknown && egressFailureConfirmed_));
     if (!snapshot.telemetryAvailable && !nativeFailure && !egressOutage) {
         peerRxStall_.reset();
         pendingSwitchReason_ = SwitchReason::None;
@@ -1871,8 +1881,10 @@ FailoverController::ActiveHealthEvaluation FailoverController::evaluateActiveHea
         const bool growing = !reset && snapshot.rxBytes > previous.rxBytes;
         currentSwitchHealthInputs_.peerRxDelta = reset ? 3U : growing ? 2U : 1U;
         if (reset) previous.rxProgressAt.reset();
-        else if (growing && now - previous.sampledAt <= policy_.postOnlineRxStallMaxSampleGap)
+        else if (growing && now - previous.sampledAt <= policy_.postOnlineRxStallMaxSampleGap) {
             previous.rxProgressAt = now;
+            result.peerTrafficProgress = true;
+        }
         previous.rxBytes = snapshot.rxBytes;
         previous.txBytes = snapshot.txBytes;
         previous.sampledAt = now;
@@ -1910,6 +1922,8 @@ FailoverController::ActiveHealthEvaluation FailoverController::evaluateActiveHea
         activeGenerationEstablished_ = true;
         promotedPeerAuthenticated_ = false;
     }
+    // Authenticated peer receive proves the entry answers. The current bound
+    // diagnostic can still confirm a downstream outage.
     result.confirmedEgressOutage = diagnosticFailure && result.online && requestReachedOnline_;
     return result;
 }
@@ -3261,6 +3275,11 @@ void FailoverController::finishTerminalFailure(const AutomaticStopReason reason)
 void FailoverController::onForeignVpnDetected()
 {
     if (reconnectOnNetworkAvailable_) finishForeignVpnConflict("foreign_vpn_full_tunnel");
+}
+
+void FailoverController::clearForeignFullTunnelError()
+{
+    if (lastErrorCode_ == "foreign_vpn_full_tunnel") lastErrorCode_.clear();
 }
 
 void FailoverController::finishForeignVpnConflict(std::string errorCode)

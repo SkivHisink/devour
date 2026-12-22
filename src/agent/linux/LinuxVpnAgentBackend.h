@@ -5,6 +5,7 @@
 #include "agent/VpnAdapter.h"
 #include "agent/linux/LinuxPrivilegedAgentService.h"
 #include "agent/linux/LinuxProfileValidityState.h"
+#include "agent/linux/LinuxReadinessAdmission.h"
 #include "agent/linux/LinuxTrafficJournal.h"
 #include "agent/linux/LinuxTunnelRouteApi.h"
 
@@ -56,7 +57,8 @@ public:
     ~LinuxVpnAgentBackend() override;
 
     // Production starts the recovery worker only after acquiring the bus name.
-    void startRecovery(std::function<void()> startupRecovered = {}, bool startupPrerequisitesMet = true);
+    void startRecovery(std::function<void()> startupRecovered = {}, bool startupPrerequisitesMet = true,
+        std::function<bool()> retireStartupGuards = {});
     [[nodiscard]] LinuxStartupRecoveryPhase startupRecoveryPhase() const noexcept;
     [[nodiscard]] bool startupRecoveryPending() const noexcept
     { return startupRecoveryPhase() == LinuxStartupRecoveryPhase::Pending; }
@@ -94,6 +96,10 @@ private:
         VpnInstanceHandle handle{InvalidVpnInstanceHandle};
         std::string sender;
         std::optional<std::uint32_t> ownerUid;
+        std::shared_ptr<LinuxReadinessAdmission> readiness;
+        LinuxAgentClock::time_point readinessFallbackDeadline{};
+        std::optional<std::uint64_t> readinessDeadlineMs;
+        bool readinessExpired{false};
     };
 
     struct PendingOperation {
@@ -130,6 +136,9 @@ private:
     [[nodiscard]] bool recoveryRequired() const noexcept { return recovering_ || recoveryFailed_; }
     void enforceValidityUnlocked() noexcept;
     void watchValidity() noexcept;
+    void watchReadiness(std::stop_token stop) noexcept;
+    void acceptReadinessUnlocked(const VpnAdapterHealth& health) noexcept;
+    void expireReadinessUnlocked() noexcept;
 
     std::shared_ptr<const AgentEncryptionIdentityMaterial> identity_;
     std::shared_ptr<VpnAdapterRegistry> adapters_;
@@ -147,6 +156,7 @@ private:
     LocalAgentSessionError validityError_{LocalAgentSessionError::None};
     bool recoveryFailed_{false};
     bool validityCleanupScheduled_{false};
+    bool guardsRetained_{false};
     bool recovering_{false};
     LinuxRecoveryResult recovery_;
     LinuxAgentClock::time_point nextRecovery_{};
@@ -162,9 +172,12 @@ private:
     mutable std::atomic<LinuxStartupRecoveryPhase> startupRecoveryPhase_{LinuxStartupRecoveryPhase::Pending};
     std::function<void()> connectRetired_;
     std::function<void()> startupRecovered_;
+    std::function<bool()> retireStartupGuards_;
     bool startupPrerequisitesMet_{true};
     bool startupRecoveryStarted_{false};
     std::thread watchdog_;
+    std::condition_variable_any readinessWake_;
+    std::jthread readinessWorker_;
 };
 
 } // namespace devour::agent

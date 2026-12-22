@@ -8,78 +8,98 @@
 
 namespace {
 using namespace devour::agent;
-using Observation = WindowsWfpProtectionObservation;
+using Observation = WindowsWfpOwnedBlockObservation;
+using Failure = WindowsProtectionRecoveryReleaseFailure;
 void expect(const bool value, const char* text) { if (!value) throw std::runtime_error(text); }
 void bootstrapNoOp()
 {
-    for (const auto policy : {Observation::Absent, Observation::OwnedOpen, Observation::Protected, Observation::Unknown}) {
-        unsigned observations = 0U, mutations = 0U;
-        const bool result = completeWindowsProtectionRecoveryRelease(false, false,
-            [&] { ++observations; return policy; }, [&] { ++mutations; return true; });
+    for (const auto policy : {Observation::Absent, Observation::Present, Observation::Unknown}) {
+        unsigned observations = 0U;
+        const auto result = completeWindowsBootstrapProtectionCleanup([&] { ++observations; return policy; });
         expect(observations == 1U, "bootstrap did not positively observe policy exactly once");
-        expect(mutations == 0U, "bootstrap invoked WFP release without a coordinator");
-        expect(result == (policy == Observation::Absent || policy == Observation::OwnedOpen || policy == Observation::Protected),
+        expect(result == (policy == Observation::Unknown ? Failure::UnknownObservation : Failure::None),
             "bootstrap failed to defer an owned held guard or admitted an unknown policy");
     }
-    unsigned mutations = 0U;
-    expect(!completeWindowsProtectionRecoveryRelease(false, true,
-        []() -> Observation { throw std::runtime_error("observation unavailable"); }, [&] { ++mutations; return true; }),
+    expect(completeWindowsBootstrapProtectionCleanup(
+        []() -> Observation { throw std::runtime_error("observation unavailable"); }) == Failure::UnknownObservation,
         "failed bootstrap observation was treated as open");
-    expect(mutations == 0U, "failed observation triggered WFP mutation");
-    expect(!completeWindowsProtectionRecoveryRelease(false, true,
-        [] { return static_cast<Observation>(255U); }, [&] { ++mutations; return true; }),
+    expect(completeWindowsBootstrapProtectionCleanup(
+        [] { return static_cast<Observation>(255U); }) == Failure::UnknownObservation,
         "unrecognized native observation was admitted");
-    expect(mutations == 0U, "invalid observation triggered WFP mutation");
 }
 void coordinatorPermit()
 {
-    unsigned observations = 0U, mutations = 0U;
-    const auto observe = [&] { ++observations; return Observation::Absent; };
+    unsigned mutations = 0U;
     const auto release = [&] { ++mutations; return true; };
-    expect(!completeWindowsProtectionRecoveryRelease(true, false, observe, release), "published coordinator permit was bypassed");
-    expect(observations == 0U && mutations == 0U, "denied coordinator permit performed native work");
-    expect(completeWindowsProtectionRecoveryRelease(true, true, observe, release), "valid permitted release failed");
-    expect(observations == 0U && mutations == 1U, "permitted release did not use exactly the release path");
-    expect(!completeWindowsProtectionRecoveryRelease(true, true, observe, [&] { ++mutations; return false; }),
+    expect(completeWindowsProtectionRecoveryRelease(false, release) == Failure::PermitUnavailable && mutations == 0U,
+        "missing coordinator permit performed native work");
+    expect(completeWindowsProtectionRecoveryRelease(true, release) == Failure::None && mutations == 1U,
+        "valid coordinator permit did not perform exactly one release");
+    expect(completeWindowsProtectionRecoveryRelease(true, [&] { ++mutations; return false; }) == Failure::NativeReleaseFailed,
         "native release refusal was hidden");
-    expect(!completeWindowsProtectionRecoveryRelease(true, true, observe, [&]() -> bool {
-        ++mutations; throw std::runtime_error("release unavailable"); }), "native release exception was hidden");
-    expect(observations == 0U && mutations == 3U, "published coordinator fell back to bootstrap observation");
+    expect(completeWindowsProtectionRecoveryRelease(true, [&]() -> bool {
+        ++mutations; throw std::runtime_error("release unavailable"); }) == Failure::NativeReleaseFailed && mutations == 3U,
+        "native release exception was hidden or repeated");
+}
+
+void pendingStartupSessionRecoveryReobservesAfterCoordinatorPublication()
+{
+    struct Result { bool success; bool succeeded() const { return success; } };
+    bool coordinatorPublished = false;
+    unsigned recoveries = 0U, observations = 0U, releases = 0U;
+    const auto recover = [&]() -> Result {
+        ++recoveries;
+        return {completeWindowsBootstrapProtectionCleanup([&] {
+            ++observations;
+            return coordinatorPublished ? Observation::Absent : Observation::Unknown;
+        }) == Failure::None};
+    };
+    std::atomic<bool> complete{false};
+    expect(!recoverWindowsBootstrapSession(recover, complete) && !complete.load() &&
+        recoveries == 1U && observations == 1U,
+        "unknown startup observation granted cleanup completion");
+    coordinatorPublished = true;
+    expect(completeWindowsProtectionRecoveryRelease(false, [&] { ++releases; return true; }) ==
+        Failure::PermitUnavailable && releases == 0U, "published coordinator permitted an unscoped release");
+    expect(recoverWindowsBootstrapSession(recover, complete) && complete.load() &&
+        recoveries == 2U && observations == 2U && releases == 0U,
+        "published coordinator prevented an observed startup no-op from completing");
+    expect(recoverWindowsBootstrapSession(recover, complete) && recoveries == 2U &&
+        observations == 2U && releases == 0U,
+        "startup recovery repeated after proving cleanup");
 }
 
 void successfulStartupSessionRecoveryDoesNotRepeatAfterCoordinatorPublication()
 {
     struct Session {
         struct Result { bool success; bool succeeded() const { return success; } };
-        bool coordinatorPublished{false}, nativeCleanupSucceeds{true}, throws{false};
-        unsigned recoveries{0U}, observations{0U}, releases{0U};
+        bool nativeCleanupSucceeds{true}, throws{false};
+        unsigned recoveries{0U}, observations{0U};
         Result recover()
         {
             ++recoveries;
             if (throws) throw std::runtime_error("temporary native recovery failure");
             if (!nativeCleanupSucceeds) return {false};
-            return {completeWindowsProtectionRecoveryRelease(coordinatorPublished, false,
-                [&] { ++observations; return Observation::Protected; },
-                [&] { ++releases; return true; })};
+            return {completeWindowsBootstrapProtectionCleanup([&] { ++observations; return Observation::Present; }) ==
+                Failure::None};
         }
     } session;
+    const auto recover = [&] { return session.recover(); };
     std::atomic<bool> complete{false};
     session.nativeCleanupSucceeds = false;
-    expect(!recoverWindowsBootstrapSession(session, complete) && !complete.load() && session.recoveries == 1U,
+    expect(!recoverWindowsBootstrapSession(recover, complete) && !complete.load() && session.recoveries == 1U,
         "failed native cleanup became a completed startup proof");
     session.nativeCleanupSucceeds = true; session.throws = true;
-    expect(!recoverWindowsBootstrapSession(session, complete) && !complete.load() && session.recoveries == 2U,
+    expect(!recoverWindowsBootstrapSession(recover, complete) && !complete.load() && session.recoveries == 2U,
         "throwing native recovery became a completed startup proof");
     session.throws = false;
-    expect(recoverWindowsBootstrapSession(session, complete) && complete.load() && session.recoveries == 3U &&
-        session.observations == 1U && session.releases == 0U, "successful bootstrap recovery was not retained");
-    session.coordinatorPublished = true;
-    expect(recoverWindowsBootstrapSession(session, complete) && session.recoveries == 3U && session.releases == 0U,
-        "Sites selector retry repeated destructive recovery after coordinator publication");
+    expect(recoverWindowsBootstrapSession(recover, complete) && complete.load() && session.recoveries == 3U &&
+        session.observations == 1U, "successful bootstrap recovery was not retained");
+    expect(recoverWindowsBootstrapSession(recover, complete) && session.recoveries == 3U && session.observations == 1U,
+        "Sites selector retry repeated successful startup recovery");
     std::atomic<bool> anotherStartup{false};
-    expect(!recoverWindowsBootstrapSession(session, anotherStartup) && !anotherStartup.load() &&
-        session.recoveries == 4U && session.observations == 1U && session.releases == 0U,
-        "a different startup inherited success or bypassed the current coordinator release permit");
+    expect(recoverWindowsBootstrapSession(recover, anotherStartup) && anotherStartup.load() &&
+        session.recoveries == 4U && session.observations == 2U, "a different startup inherited success");
 }
 
 void bootstrapSelectorAuthority()
@@ -204,6 +224,7 @@ public:
     }
     WindowsProtectionStateFileIoError writeOwnerStopProtected(const std::span<const std::uint8_t> bytes) override
     {
+        if (failStopWrite) return WindowsProtectionStateFileIoError::StorageFailure;
         stop = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
         return WindowsProtectionStateFileIoError::None;
     }
@@ -217,7 +238,7 @@ public:
     std::array<std::optional<std::vector<std::uint8_t>>, 2U> files;
     std::optional<std::vector<std::uint8_t>> stop;
     unsigned floorReads{0U}, failingFloorRead{0U}, recordReads{0U}, failingRecordRead{0U};
-    bool locked{false}, failStopRead{false};
+    bool locked{false}, failStopRead{false}, failStopWrite{false};
 };
 
 protection::JournalRecord activeAuthority(const protection::ProtectionMode mode)
@@ -310,6 +331,41 @@ void bootstrapAuthenticatedMissingStopRemainsDistinctFromReadError()
         "independent Stop IO failure was treated as NotFound");
 }
 
+void bootstrapReplaysAnOfflineStopBeforeRestoringAConnection()
+{
+    using namespace protection;
+    AuthorityIo io;
+    WindowsProtectionStateStore store(io);
+    auto active = activeAuthority(ProtectionMode::Strict);
+    expect(store.saveRecord(active, std::nullopt).saved(), "offline Stop fixture could not save Strict authority");
+    auto stale = active.generation;
+    --stale.value;
+    const auto obsolete = readWindowsBootstrapProtectionAuthority(store, false, [&](const auto&) { return stale; });
+    expect(obsolete.authenticated() && !obsolete.ownerStopRequested(), "an older offline Stop revoked a newer connection");
+    auto wrongMachine = active.generation;
+    wrongMachine.machineSessionId.front() ^= 1U;
+    const auto unrelated = readWindowsBootstrapProtectionAuthority(store, false, [&](const auto&) { return wrongMachine; });
+    expect(unrelated.authenticated() && !unrelated.ownerStopRequested(), "a Stop from a different machine session revoked Strict");
+
+    const auto mailbox = [&](const auto& owner) -> std::optional<Generation> {
+        return owner.owner == active.owner ? std::optional{active.generation} : std::nullopt;
+    };
+    const auto readOnly = readWindowsBootstrapProtectionAuthority(store, true, mailbox);
+    expect(readOnly.authenticated() && !readOnly.ownerStopRequested() && !io.stop,
+        "read-only authority observation published an offline Stop");
+    io.failStopWrite = true;
+    const auto retryRequired = readWindowsBootstrapProtectionAuthority(store, false, mailbox);
+    expect(!retryRequired.authenticated() && !io.stop,
+        "failed offline Stop publication left old Strict recovery eligible");
+    io.failStopWrite = false;
+    const auto consumed = readWindowsBootstrapProtectionAuthority(store, false, mailbox);
+    expect(consumed.ownerStopRequested() && io.stop, "boot did not durably import the owner Stop before Strict recovery");
+    WindowsProtectionStateStore restarted(io);
+    const auto next = readWindowsBootstrapProtectionAuthority(restarted);
+    expect(next.ownerStopRequested() && next.ownerStop.tombstone->releasedRecord.owner == active.owner,
+        "the Stop needed the original desktop or mailbox reader after restart");
+}
+
 void bootstrapMaintenancePrepareCancelsRequestWithoutAStart()
 {
     using namespace protection;
@@ -371,14 +427,16 @@ void bootstrapFreshNormalRecoveryUsesTheFirstReadBudget()
 }
 }
 int main() { try { bootstrapNoOp(); coordinatorPermit(); bootstrapSelectorAuthority();
+    pendingStartupSessionRecoveryReobservesAfterCoordinatorPublication();
     successfulStartupSessionRecoveryDoesNotRepeatAfterCoordinatorPublication();
     bootstrapAdmissionCanRecoverWithoutWeakeningAuthentication();
     bootstrapEveryAuthorityReadErrorPreservesNativeStateUntilRetry();
     bootstrapAuthenticatedMissingStopRemainsDistinctFromReadError();
+    bootstrapReplaysAnOfflineStopBeforeRestoringAConnection();
     bootstrapMaintenancePrepareCancelsRequestWithoutAStart();
     bootstrapFreshNormalRecoveryUsesTheFirstReadBudget();
-    std::cout << "9/9 tests passed: startup no-op, coordinator permit, selector authority, completed session recovery, recoverable admission, "
-        "all authority read faults, authenticated Stop absence, durable maintenance prepare, first-read Normal budget\n"; return 0; }
+    std::cout << "11/11 tests passed: startup no-op and retry, coordinator permit, selector authority, completed session recovery, recoverable admission, "
+        "all authority read faults, authenticated Stop absence, offline owner Stop, durable maintenance prepare, first-read Normal budget\n"; return 0; }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }
 #else
 int main() { return 0; }

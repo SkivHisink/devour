@@ -53,6 +53,35 @@ int exchange()
         if (input.size() > 1024U * 1024U) return 4;
     }
     const auto request = Json::parse(input);
+    const auto probeId = header(request, "X-Request-ID");
+    if (request.at("method") == "GET" && request.at("url").get<std::string>().ends_with("/healthz") &&
+        probeId == "11111111-2222-4333-8444-555555555559") {
+        Sleep(request.at("timeout_ms").get<DWORD>());
+        std::cout << Json{{"schema", 1}, {"status", 0}, {"headers", Json::array()},
+            {"body_base64", ""}, {"error_code", "deadline"}}.dump();
+        return 0;
+    }
+    const bool activationProbe = request.at("url") == "https://198.51.100.123:8443/healthz" &&
+        (probeId == "11111111-2222-4333-8444-555555555555" || probeId == "11111111-2222-4333-8444-555555555556" ||
+         probeId == "11111111-2222-4333-8444-555555555557");
+    const bool activationCatalog = request.at("url") == "https://198.51.100.123:8443/v1/catalog" &&
+        probeId == "11111111-2222-4333-8444-555555555558";
+    if (request.at("method") == "GET" && (activationProbe || activationCatalog)) {
+        const bool missed = probeId == "11111111-2222-4333-8444-555555555555" ||
+            (probeId == "11111111-2222-4333-8444-555555555557" && request.at("timeout_ms").get<int>() < 2800);
+        if (missed) {
+            std::cout << Json{{"schema", 2}, {"status", 0}, {"headers", Json::array()}, {"body_base64", ""},
+                {"error_code", "deadline"}, {"udp_sent_datagrams", 2}, {"udp_write_attempts", 2},
+                {"udp_write_errors", 0}, {"udp_raw_received_datagrams", 0}, {"udp_accepted_datagrams", 0},
+                {"udp_rejected_peer_datagrams", 0}, {"udp_first_sent_ms", 1}, {"udp_first_raw_received_ms", 0},
+                {"udp_first_accepted_ms", 0}, {"udp_socket_mode", 1}, {"udp_failure_stage", 4}}.dump();
+        } else {
+            std::cout << Json{{"schema", 1}, {"status", 200},
+                {"headers", Json::array({{{"name", "Content-Type"}, {"value", "application/json"}}})},
+                {"body_base64", base64("{}")}, {"error_code", "none"}}.dump();
+        }
+        return 0;
+    }
     if (request.at("method") == "POST" && request.at("url").get<std::string>().ends_with("/v1/exits")) {
         const auto proof = header(request, "DPoP");
         const bool pending = proof.starts_with(std::string(24U, 'P') + ".");

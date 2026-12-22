@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agent/linux/LinuxTrafficJournal.h"
+#include "agent/linux/LinuxReadinessAdmission.h"
 
 #include "agent/WireGuardConfiguration.h"
 
@@ -28,6 +29,7 @@ struct LinuxWireGuardNetworkPlan {
     std::vector<WireGuardIpPrefix> interfaceAddresses;
     std::vector<WireGuardIpAddress> dnsServers;
     std::vector<WireGuardIpPrefix> routes;
+    bool killSwitchRequested{true};
 
     [[nodiscard]] bool operator==(
         const LinuxWireGuardNetworkPlan&) const noexcept = default;
@@ -134,6 +136,8 @@ public:
         const std::string& interfaceName,
         std::uint32_t firewallMark,
         const WireGuardConfiguration& configuration) = 0;
+    [[nodiscard]] virtual bool setPeerKeepalive(const std::string&,
+        const std::array<std::uint8_t, WireGuardKeyBytes>&, std::uint16_t) { return false; }
     [[nodiscard]] virtual std::optional<LinuxWireGuardDeviceSnapshot>
     observe(const std::string& interfaceName) = 0;
     [[nodiscard]] virtual bool clearConfiguration(
@@ -164,6 +168,8 @@ public:
 // foreign state.
 class ILinuxNetworkConfigurationApi {
 public:
+    // Enables the owned link without addresses, routing rules or resolver changes.
+    [[nodiscard]] virtual bool prepareLink(const LinuxWireGuardNetworkPlan&) { return false; }
     [[nodiscard]] virtual bool apply(
         const LinuxWireGuardNetworkPlan& plan) = 0;
     [[nodiscard]] virtual bool observe(
@@ -250,9 +256,12 @@ public:
 private:
     struct Leg {
         LinuxWireGuardRuntimeJournalRecord record;
+        std::shared_ptr<LinuxReadinessAdmission> readiness;
         // Kernel-selected port belongs only to this live generation. Recovered
         // journal records must be cleaned, never rebound into an active leg.
         std::uint16_t boundListenPort{0U};
+        bool networkAdmitted{false};
+        bool bootstrapKeepalive{false};
         bool recovered{false};
         bool cleanupRequired{false};
     };

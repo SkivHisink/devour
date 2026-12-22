@@ -1,0 +1,10 @@
+function(devour_add_windows_version_resource target description filename file_type)
+    set(DEVOUR_PE_DESCRIPTION "${description}")
+    set(DEVOUR_PE_INTERNAL_NAME "${target}")
+    set(DEVOUR_PE_FILENAME "${filename}")
+    set(DEVOUR_PE_FILE_TYPE "${file_type}")
+    set(resource "${CMAKE_CURRENT_BINARY_DIR}/generated/${target}.rc")
+    configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/WindowsVersionResource.rc.in"
+        "${resource}" @ONLY)
+    target_sources(${target} PRIVATE "${resource}")
+endfunction()

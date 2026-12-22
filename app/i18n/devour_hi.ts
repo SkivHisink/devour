@@ -991,6 +991,14 @@
             <translation>इंटरनेट की रोक बंद है।</translation>
         </message>
         <message>
+            <source>Kill switch</source>
+            <translation>किल स्विच</translation>
+        </message>
+        <message>
+            <source>Block internet traffic if the VPN drops. Applies on the next connection.</source>
+            <translation>VPN कनेक्शन टूटने पर इंटरनेट ट्रैफ़िक रोकें। यह अगले कनेक्शन से लागू होगा।</translation>
+        </message>
+        <message>
             <source>Strict mode</source>
             <translation>सख्त मोड</translation>
         </message>
@@ -1085,6 +1093,22 @@
     <message>
             <source>Share</source>
             <translation>साझा करें</translation>
+        </message>
+        <message>
+            <source>Start the app every time you sign in</source>
+            <translation>हर बार साइन इन करने पर ऐप शुरू करें</translation>
+        </message>
+        <message>
+            <source>Turned off in Windows Startup apps.</source>
+            <translation>Windows के स्टार्टअप ऐप्स में बंद है।</translation>
+        </message>
+        <message>
+            <source>Turned off in desktop autostart settings.</source>
+            <translation>डेस्कटॉप की स्वतः शुरू होने वाली ऐप्स की सेटिंग में बंद है।</translation>
+        </message>
+        <message>
+            <source>Could not change launch at sign-in.</source>
+            <translation>साइन इन पर ऐप शुरू करने की सेटिंग नहीं बदली जा सकी।</translation>
         </message>
 </context>
     <context>
@@ -3018,6 +3042,14 @@
     </context>
     <context>
         <name>HomePage</name>
+        <message>
+            <source>Waiting to restore the saved connection.</source>
+            <translation>सहेजे गए कनेक्शन को बहाल करने की प्रतीक्षा है।</translation>
+        </message>
+        <message>
+            <source>Cancel restore</source>
+            <translation>बहाली रद्द करें</translation>
+        </message>
         <message>
             <source>Starting the VPN service…</source>
             <translation>VPN सेवा शुरू हो रही है…</translation>
@@ -5349,6 +5381,14 @@
     <context>
         <name>devour::app::ApplicationController</name>
         <message>
+            <source>The saved connection is no longer available.</source>
+            <translation>सहेजा गया कनेक्शन अब उपलब्ध नहीं है।</translation>
+        </message>
+        <message>
+            <source>The saved VPN profile is missing or expired. Get a current profile before connecting.</source>
+            <translation>सहेजी गई VPN प्रोफ़ाइल उपलब्ध नहीं है या उसकी समय-सीमा समाप्त हो गई है। कनेक्ट करने से पहले नई प्रोफ़ाइल प्राप्त करें।</translation>
+        </message>
+        <message>
             <source>Shadowsocks</source>
             <translation>Shadowsocks</translation>
         </message>
@@ -6228,6 +6268,54 @@
         <message>
             <source>Could not open the release page. Please try again.</source>
             <translation>रिलीज़ पेज नहीं खुल सका। कृपया फिर से कोशिश करें।</translation>
+        </message>
+        <message>
+            <source>An active VPN disconnects during the update and reconnects automatically afterward.</source>
+            <translation>सक्रिय VPN अपडेट के दौरान डिस्कनेक्ट होगा और उसके बाद अपने आप फिर से कनेक्ट होगा।</translation>
+        </message>
+        <message>
+            <source>Update</source>
+            <translation>अपडेट करें</translation>
+        </message>
+        <message>
+            <source>Download %1</source>
+            <translation>%1 डाउनलोड करें</translation>
+        </message>
+        <message>
+            <source>Downloading: %1%</source>
+            <translation>डाउनलोड हो रहा है: %1%</translation>
+        </message>
+        <message>
+            <source>Checking the file...</source>
+            <translation>फ़ाइल की जाँच हो रही है…</translation>
+        </message>
+        <message>
+            <source>Confirm the installation in the Windows window.</source>
+            <translation>Windows के संवाद में इंस्टॉलेशन की पुष्टि करें।</translation>
+        </message>
+        <message>
+            <source>Could not download or verify the update.</source>
+            <translation>अपडेट डाउनलोड या सत्यापित नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>The downloaded file could not be verified.</source>
+            <translation>डाउनलोड की गई फ़ाइल सत्यापित नहीं हो सकी।</translation>
+        </message>
+        <message>
+            <source>The update was cancelled.</source>
+            <translation>अपडेट रद्द कर दिया गया।</translation>
+        </message>
+        <message>
+            <source>Could not start Windows Installer.</source>
+            <translation>Windows Installer शुरू नहीं हो सका।</translation>
+        </message>
+        <message>
+            <source>Copy install command</source>
+            <translation>इंस्टॉलेशन कमांड कॉपी करें</translation>
+        </message>
+        <message>
+            <source>Could not open the update link. Please try again.</source>
+            <translation>अपडेट लिंक नहीं खुल सका। फिर से कोशिश करें।</translation>
         </message>
     </context>
     <context>

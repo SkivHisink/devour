@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxWireGuardRuntime.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include "agent/linux/LinuxProfileIdentifier.h"
 
@@ -207,6 +208,7 @@ bool isValidLinuxWireGuardRuntimeJournalRecord(
 {
     return isCanonicalLinuxProfileIdentifier(record.sessionId) &&
         validPhase(record.phase) &&
+        (record.phase != LinuxWireGuardRuntimePhase::ProtectedIdle || record.plan.killSwitchRequested) &&
         isValidLinuxWireGuardNetworkPlan(record.plan);
 }
 
@@ -348,6 +350,7 @@ bool LinuxWireGuardRuntime::prepare(
         return false;
     }
 
+    plan->killSwitchRequested = LinuxConnectProtection::requested();
     LinuxWireGuardRuntimeJournalRecord prepared{
         .sessionId = std::move(sessionId),
         .phase = LinuxWireGuardRuntimePhase::Prepared,
@@ -378,6 +381,11 @@ bool LinuxWireGuardRuntime::prepare(
     }
     const std::string name = legs_.back().record.plan.interfaceName;
     Leg& leg = legs_.back();
+    leg.readiness = LinuxReadinessAdmission::current();
+    const bool guarded = leg.record.plan.killSwitchRequested;
+    // Kick a handshake through the owned link without routing host traffic
+    // through it. Restore the profile's disabled keepalive after the proof.
+    leg.bootstrapKeepalive = !guarded && configuration.peer.persistentKeepaliveSeconds == 0U;
     const auto fail = [&](const char* step) {
         std::fprintf(
             stderr,
@@ -395,7 +403,7 @@ bool LinuxWireGuardRuntime::prepare(
         return false;
     };
     try {
-        if (!leakGuard_->install(leg.record.plan)) {
+        if (leg.record.plan.killSwitchRequested && !leakGuard_->install(leg.record.plan)) {
             return fail("guard_install");
         }
         if (!persistPhase(
@@ -417,12 +425,16 @@ bool LinuxWireGuardRuntime::prepare(
                 leg, LinuxWireGuardRuntimePhase::DeviceConfigured)) {
             return fail("device_journal");
         }
-        if (!network_->apply(leg.record.plan)) {
-            return fail("network_apply");
-        }
-        if (!persistPhase(
-                leg, LinuxWireGuardRuntimePhase::NetworkConfigured)) {
-            return fail("network_journal");
+        if (guarded) {
+            if (!network_->apply(leg.record.plan)) return fail("network_apply");
+            leg.networkAdmitted = true;
+            if (!persistPhase(leg, LinuxWireGuardRuntimePhase::NetworkConfigured)) {
+                return fail("network_journal");
+            }
+        } else if ((leg.bootstrapKeepalive &&
+                    !netlink_->setPeerKeepalive(name, leg.record.plan.peerPublicKey, 5U)) ||
+                   !network_->prepareLink(leg.record.plan)) {
+            return fail("link_bootstrap");
         }
         if (!topologyExact(leg, true)) {
             return fail("topology_verify");
@@ -502,7 +514,7 @@ LinuxWireGuardNativeHealth LinuxWireGuardRuntime::health(
 {
     try {
         std::unique_lock lock(mutex_);
-        const Leg* leg = findLeg(interfaceName);
+        Leg* leg = findLeg(interfaceName);
         if (!journalHealthy_ || leg == nullptr || leg->recovered || leg->cleanupRequired ||
             leg->record.phase != LinuxWireGuardRuntimePhase::Committed) {
             return {.hardFailure = true};
@@ -510,12 +522,13 @@ LinuxWireGuardNativeHealth LinuxWireGuardRuntime::health(
         const auto record = leg->record;
         const auto boundListenPort = leg->boundListenPort;
         const auto generation = mutationGeneration_;
+        const bool networkAdmitted = leg->networkAdmitted;
         // DNS and other native observations must not prevent deadline cleanup.
         // The copied journal record contains no credentials and outlives the leg.
         lock.unlock();
         const auto device = netlink_->observe(interfaceName);
-        const bool networkExact = network_->observe(record.plan);
-        const bool guardExact = leakGuard_->observe(record.plan);
+        const bool networkExact = !networkAdmitted || network_->observe(record.plan);
+        const bool guardExact = !record.plan.killSwitchRequested || leakGuard_->observe(record.plan);
         auto expectedDevice = record.plan;
         if (expectedDevice.listenPort == 0U) {
             expectedDevice.listenPort = boundListenPort;
@@ -533,6 +546,16 @@ LinuxWireGuardNativeHealth LinuxWireGuardRuntime::health(
         if (generation != mutationGeneration_ || !journalHealthy_ || leg == nullptr ||
             leg->recovered || leg->cleanupRequired || leg->record != record ||
             leg->boundListenPort != boundListenPort) {
+            return {.hardFailure = true};
+        }
+        if (result.ready && !LinuxReadinessAdmission::publish(leg->readiness, [&] {
+            if (leg->networkAdmitted) return true;
+            if (leg->bootstrapKeepalive &&
+                !netlink_->setPeerKeepalive(interfaceName, record.plan.peerPublicKey, 0U)) return false;
+            leg->bootstrapKeepalive = false;
+            leg->networkAdmitted = network_->apply(record.plan);
+            return leg->networkAdmitted;
+        })) {
             return {.hardFailure = true};
         }
         return result;
@@ -616,7 +639,8 @@ bool LinuxWireGuardRuntime::topologyExact(
         const bool binding = bindListenPort && dynamicPort &&
             leg.boundListenPort == 0U && !leg.recovered &&
             !leg.cleanupRequired &&
-            leg.record.phase == LinuxWireGuardRuntimePhase::NetworkConfigured;
+            (leg.record.phase == LinuxWireGuardRuntimePhase::NetworkConfigured ||
+             leg.record.phase == LinuxWireGuardRuntimePhase::DeviceConfigured);
         auto expectedDevice = requested;
         if (dynamicPort) {
             expectedDevice.listenPort = binding && device
@@ -639,8 +663,8 @@ bool LinuxWireGuardRuntime::topologyExact(
                 device && device->allowedNetworks == requested.routes ? 1 : 0);
             return false;
         }
-        const bool networkExact = network_->observe(requested);
-        const bool guardExact = networkExact && leakGuard_->observe(requested);
+        const bool networkExact = !leg.networkAdmitted || network_->observe(requested);
+        const bool guardExact = !requested.killSwitchRequested || (networkExact && leakGuard_->observe(requested));
         if (!networkExact || !guardExact) {
             std::fprintf(stderr,
                 "Devour Linux WireGuard topology network refused: "
@@ -667,13 +691,14 @@ bool LinuxWireGuardRuntime::cleanup(Leg& leg) noexcept
     leg.cleanupRequired = true;
     // Establish/verify the output barrier before restoring physical routes.
     // It survives normal disconnect, expiry and process recovery.
-    bool protectedOutput = false;
+    const bool mayRepairGuard = LinuxConnectProtection::requested();
+    bool protectedOutput = !leg.record.plan.killSwitchRequested;
     try {
-        protectedOutput = leakGuard_->observe(leg.record.plan) ||
-            leakGuard_->repair(leg.record.plan);
+        protectedOutput = protectedOutput || leakGuard_->observe(leg.record.plan) ||
+            (mayRepairGuard && leakGuard_->repair(leg.record.plan));
     } catch (...) {
     }
-    if (!protectedOutput && !leg.recovered) {
+    if (!protectedOutput && !leg.recovered && mayRepairGuard) {
         // Revoke transport credentials even if the native barrier cannot be
         // repaired. Keep the interface and policy routes to avoid opening the
         // physical underlay while the watchdog retries fail-closed cleanup.
@@ -686,7 +711,7 @@ bool LinuxWireGuardRuntime::cleanup(Leg& leg) noexcept
             configurationCleared ? 1 : 0);
         return false;
     }
-    if (!protectedOutput)
+    if (!protectedOutput && mayRepairGuard)
         std::fprintf(stderr, "Devour Linux WireGuard guard repair failed: retiring recovered native state\n");
     bool networkRemoved = false;
     bool configurationCleared = false;
@@ -717,6 +742,9 @@ bool LinuxWireGuardRuntime::cleanup(Leg& leg) noexcept
         return false;
     }
     try {
+        if (!leg.record.plan.killSwitchRequested) {
+            return journal_->clear(leg.record.plan.interfaceName) == LinuxWireGuardRuntimeJournalError::None;
+        }
         auto retained = leg.record;
         retained.phase = LinuxWireGuardRuntimePhase::ProtectedIdle;
         if (journal_->save(retained) != LinuxWireGuardRuntimeJournalError::None) {

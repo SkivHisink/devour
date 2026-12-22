@@ -49,7 +49,8 @@ inline constexpr std::string_view XrayEntryProbeInterval = "30s";
     std::string_view outboundInterface,
     std::optional<std::uint32_t> outboundSocketMark,
     const SplitTunnelPolicy* routingRules = nullptr,
-    std::string_view entryProbeUrl = {});
+    std::string_view entryProbeUrl = {},
+    std::string_view readinessProbeSocket = {});
 
 #ifdef _WIN32
 struct WindowsXrayLanRouting {

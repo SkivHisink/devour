@@ -2307,8 +2307,9 @@ VpnAdapterHealth WindowsXrayRealityRuntime::healthLocked()
             .proofKind = proof.lastProofAt != decltype(proof.lastProofAt){}
                 ? EgressProofKind::Https : EgressProofKind::None,
             .actualExitRegion = healthyProof ? proof.actualExitRegion : std::string{},
-            .confirmedEgressFailure = freshProof && consecutiveProbeFailures_ >= 2U && engineHealthy,
+            .confirmedEgressFailure = freshProof && proof.sustainedFailure && consecutiveProbeFailures_ >= 2U && engineHealthy,
             .entryLiveness = entry,
+            .tracksVpnOutboundLiveness = nativeRealityAuthenticationAllowed_ && process.nativeEntryAuthenticated,
             .entryProbeUnanswered = freshProof && proof.confirmedUnanswered &&
                 proofNow - proof.observedAt <= std::chrono::seconds(10)};
 }

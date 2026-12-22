@@ -22,6 +22,27 @@ WireGuardIpAddress v4(const std::uint8_t a, const std::uint8_t b, const std::uin
     return {Family::Ipv4, {a, b, c, d}};
 }
 
+void connectionRoutingEngineMatchesCapture()
+{
+    const auto* wg = findProtocolDescriptor("wg_adaptive");
+    const auto* awg = findProtocolDescriptor("amneziawg");
+    const auto* hysteria = findProtocolDescriptor("hysteria2");
+    const auto* openVpn = findProtocolDescriptor("openvpn");
+    expect(wg && awg && hysteria && openVpn, "required protocol fixtures are missing");
+    expect(windowsConnectionRoutingRulesEngine(*wg, false, false) == ProtocolEngineKind::WireGuard &&
+        windowsConnectionRoutingRulesEngine(*awg, false, false) == ProtocolEngineKind::AmneziaWireGuard,
+        "native protocols lost their native rules when application split is off");
+    expect(windowsConnectionRoutingRulesEngine(*wg, true, false) == ProtocolEngineKind::XrayReality &&
+        windowsConnectionRoutingRulesEngine(*awg, true, false) == ProtocolEngineKind::XrayReality,
+        "application-split connection chose native routes instead of Xray capture");
+    expect(!windowsConnectionRoutingRulesEngine(*hysteria, false, false) &&
+        !windowsConnectionRoutingRulesEngine(*hysteria, true, false) &&
+        windowsConnectionRoutingRulesEngine(*hysteria, true, true) == ProtocolEngineKind::XrayReality,
+        "Hysteria2 rules did not require their capture capability");
+    expect(!windowsConnectionRoutingRulesEngine(*openVpn, false, true),
+        "OpenVPN bypassed routing-rule protocol admission");
+}
+
 bool contains(const std::vector<WireGuardIpPrefix>& prefixes, const WireGuardIpAddress& address)
 {
     return std::ranges::any_of(prefixes, [&](const auto& prefix) {
@@ -270,6 +291,7 @@ int main(int argc, char** argv)
 {
     expect(argc == 2, "bundled geo assets path required");
     const std::filesystem::path assets(argv[1]);
+    connectionRoutingEngineMatchesCapture();
     orderedNumericRules();
     orderedNetworkBlocks();
     finalActionAndIpv6();

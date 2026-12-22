@@ -10,17 +10,63 @@ $script=Join-Path $SourceDirectory 'scripts/build-windows-msi.ps1'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Builder parse failed'}
-foreach($name in @('Get-DevourOfflineMsiFileMap','Resolve-RequiredLeaf','Get-Sha256','Expand-SafeZip','Resolve-SingleArchiveRoot','Get-RelativeFileMap')){
+foreach($name in @('Get-MsiRowCount','Get-MsiSingleField','Get-DevourOfflineMsiFileMap','Resolve-RequiredLeaf','Get-Sha256','Expand-SafeZip','Resolve-SingleArchiveRoot','Get-RelativeFileMap')){
     $fn=$ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object Name -CEQ $name
     if(@($fn).Count -ne 1){throw "Missing actual function $name"};Invoke-Expression $fn.Extent.Text
 }
 if($ast.Extent.Text -match 'msiexec[.]exe|Start-Process'){throw 'Builder must never execute MSI actions'}
-$wixInputs=Join-Path $SourceDirectory 'out/inputs'
-if(-not(Test-Path -LiteralPath (Join-Path $wixInputs 'wix-4.0.4/wix.exe') -PathType Leaf)){
-    $wixInputs=Join-Path $SourceDirectory 'out/.codex-tmp'
+
+# Use the released 0.6.11 database as a metadata fixture on machines where
+# reading package payloads or invoking the WiX toolchain is prohibited.
+if($env:DEVOUR_TEST_MSI_METADATA_ONLY -ceq '1'){
+    $msi=Resolve-RequiredLeaf $env:DEVOUR_TEST_MSI_METADATA_PATH 'Released Windows 0.6.11 MSI metadata fixture'
+    if((Get-Sha256 $msi) -cne '9f3bf44d6879f840967db662f87977014be9baeecbfc3932b49d2670959cf3c6'){
+        throw 'Released Windows 0.6.11 MSI fixture SHA-256 changed'
+    }
+    $installer=New-Object -ComObject WindowsInstaller.Installer
+    $database=$null
+    try {
+        $database=$installer.OpenDatabase($msi,0)
+        $expectedRows=[ordered]@{File=68;MsiFileHash=62;Component=71;CustomAction=37}
+        foreach($table in $expectedRows.Keys){
+            if((Get-MsiRowCount $database ('SELECT * FROM `{0}`' -f $table)) -ne $expectedRows[$table]){
+                throw "Released Windows 0.6.11 MSI table census changed at $table"
+            }
+        }
+        $driverComponent=Get-MsiSingleField $database 'SELECT `Component_` FROM `File` WHERE `File`=''CM_FP_bin.engines.wireguard.wireguard.dll''' 1
+        $driverKey=Get-MsiSingleField $database ("SELECT ``KeyPath`` FROM ``Component`` WHERE ``Component``='$driverComponent'") 1
+        $prepareCondition=Get-MsiSingleField $database 'SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action`=''DevourPrepareRollbackState''' 1
+        $prepareArgv=Get-MsiSingleField $database 'SELECT `Target` FROM `CustomAction` WHERE `Action`=''SetDevourPrepareRollbackState''' 1
+        if($driverKey -cne 'CM_FP_bin.engines.wireguard.wireguard.dll' -or
+            $prepareCondition -cne 'REMOVE~="ALL" AND UPGRADINGPRODUCTCODE' -or
+            -not $prepareArgv.Contains('[INSTALL_ROOT]provision-agent.ps1" -PrepareRollbackStateOnly')){
+            throw 'Released MSI component key or cached upgrade argv changed'
+        }
+    } finally {
+        if($database){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)}
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    }
+    Write-Output 'Released 0.6.11 MSI read-only SQL fixture PASS (68 files, 62 hashes, 71 components, 37 custom actions)'
+    return
 }
-$wix=Join-Path $wixInputs 'wix-4.0.4/wix.exe'
+# Worktrees can use the same pinned offline inputs as a normal checkout.
+# An explicit directory is authoritative, so a bad override fails closed.
+$wixInputs=$env:DEVOUR_TEST_WIX_INPUTS
+if(-not $wixInputs){
+    $wixInputs=Join-Path $SourceDirectory 'out/inputs'
+    if(-not(Test-Path -LiteralPath (Join-Path $wixInputs 'wix-4.0.4/wix.exe') -PathType Leaf)){
+        $wixInputs=Join-Path $SourceDirectory 'out/.codex-tmp'
+    }
+}
+$wix=Resolve-RequiredLeaf (Join-Path $wixInputs 'wix-4.0.4/wix.exe') `
+    'Pinned WiX executable (set DEVOUR_TEST_WIX_INPUTS to the offline inputs directory)'
 if((Get-Sha256 $wix) -cne '1d8188b48ef69c5e5c2fd6c67ad42ae663bf8f71cc75509fd5d88f2fdc875523'){throw 'Unpinned WiX'}
+$extensions=Join-Path $wixInputs 'wix-4.0.4-extensions/.wix/extensions'
+$ui=Resolve-RequiredLeaf (Join-Path $extensions 'WixToolset.UI.wixext/4.0.4/wixext4/WixToolset.UI.wixext.dll') 'Pinned WixUI library'
+$util=Resolve-RequiredLeaf (Join-Path $extensions 'WixToolset.Util.wixext/4.0.4/wixext4/WixToolset.Util.wixext.dll') 'Pinned WixUtil library'
+if((Get-Sha256 $ui) -cne '8a6491809b698edd9644945e5c739e1bf9d3315192e3885981c7be754afcb2ff' -or (Get-Sha256 $util) -cne 'de8aaf38656fac0642cb33d2a0534c34b43ab4eedaf695071cd02878e91199ac'){throw 'Unpinned actual WixUI/Util libraries'}
+$fixtureReleases=$env:DEVOUR_TEST_MSI_RELEASES
+if(-not $fixtureReleases){$fixtureReleases=Join-Path $SourceDirectory 'out/releases'}
 $temp=Join-Path $env:TEMP ('msi-offline-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp|Out-Null
 $fragment=Join-Path $SourceDirectory 'packaging/windows/devour-desktop-shortcut.wxs'
@@ -40,10 +86,6 @@ $badAnchor=Join-Path $temp 'invalid-ui-search-anchor.wxs'
 $badLibrary=Join-Path $temp 'invalid-ui-search-anchor.wixlib'
 & $wix build $badAnchor -o $badLibrary *> (Join-Path $temp 'anchor-negative.log')
 if($LASTEXITCODE -ne 0){throw 'UI anchor regression fixture failed compilation'}
-$extensions=Join-Path $wixInputs 'wix-4.0.4-extensions/.wix/extensions'
-$ui=Join-Path $extensions 'WixToolset.UI.wixext/4.0.4/wixext4/WixToolset.UI.wixext.dll'
-$util=Join-Path $extensions 'WixToolset.Util.wixext/4.0.4/wixext4/WixToolset.Util.wixext.dll'
-if((Get-Sha256 $ui) -cne '8a6491809b698edd9644945e5c739e1bf9d3315192e3885981c7be754afcb2ff' -or (Get-Sha256 $util) -cne 'de8aaf38656fac0642cb33d2a0534c34b43ab4eedaf695071cd02878e91199ac'){throw 'Unpinned actual WixUI/Util libraries'}
 $bootstrap=Join-Path $temp 'link-bootstrap.wxs'
 [IO.File]::WriteAllText($bootstrap,@'
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -123,7 +165,7 @@ $fixtures=@(
 )
 foreach($fixture in $fixtures){
     $version=$fixture.Version
-    $release=Join-Path $SourceDirectory "out/releases/devour-$version-20261124"
+    $release=Join-Path $fixtureReleases "devour-$version-20261124"
     $stem="Devour-$version-Windows-AMD64"
     $msi=Join-Path $release "$stem.msi"
     $zip=Join-Path $release "$stem.zip"
@@ -133,8 +175,8 @@ foreach($fixture in $fixtures){
         Write-Output "HOLD $version offline MSI/ZIP parity: supply both authentic TestStation artifacts under $release and rerun. Native upgrade and cached uninstall also remain TestStation gates."
         continue
     }
-    $msi=Resolve-RequiredLeaf $msi "Shipped $version MSI fixture"
-    $zip=Resolve-RequiredLeaf $zip "Shipped $version ZIP fixture"
+    $msi=Resolve-RequiredLeaf $msi "Shipped $version MSI fixture at $msi (set DEVOUR_TEST_MSI_RELEASES to the retained releases directory)"
+    $zip=Resolve-RequiredLeaf $zip "Shipped $version ZIP fixture at $zip (set DEVOUR_TEST_MSI_RELEASES to the retained releases directory)"
     if((Get-Sha256 $msi) -cne $fixture.MsiSha256){throw "Shipped $version MSI fixture SHA-256 changed"}
     if((Get-Sha256 $zip) -cne $fixture.ZipSha256){throw "Shipped $version ZIP fixture SHA-256 changed"}
     $map=Get-DevourOfflineMsiFileMap $msi (Join-Path $temp "$version-msi") $wix

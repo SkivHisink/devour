@@ -27,6 +27,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QSettings>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -44,6 +45,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#endif
 
 #if defined(_WIN32) || defined(WIN32)
 namespace devour::agent {
@@ -2460,6 +2469,7 @@ private slots:
         (void)controller.reconnectWithProtocol(QStringLiteral("vmess"));
         QTRY_COMPARE_WITH_TIMEOUT(controller.connectionState(), QStringLiteral("ForeignVpn"), 4000);
         QVERIFY(controller.connectionRequestedForTesting());
+        QVERIFY(controller.homeActionError().contains(QStringLiteral("Synthetic foreign VPN")));
         control->expireNormalWindow();
         controller.refreshProtectionStatus();
         QTRY_VERIFY_WITH_TIMEOUT(!control->native.global && !control->native.selective &&
@@ -2483,6 +2493,7 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(controller.online() && controller.activeCandidateId() == ServerB,
             qPrintable(fixture.diagnosticState()), 4000);
         QCOMPARE(control->connects.load(), 2U);
+        QVERIFY(controller.homeActionError().isEmpty());
         controller.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect() && !controller.stopping(), 4000);
         QVERIFY(!control->native.global && !control->native.selective && !control->native.requested);
@@ -2903,7 +2914,10 @@ private slots:
                     if (!stopped && (controller.connectionRequestedForTesting() || wasOnline)) {
                         auto* protection = qobject_cast<app::ProtectionController*>(controller.protectionController());
                         controller.refreshProtectionStatus();
-                        if (!check(protection && waitFor([&] { return !protection->refreshing() && protection->modeChangeAllowed(); }), "mode_command_available")) return false;
+                        if (!check(protection && waitFor([&] {
+                                return !protection->refreshing() && protection->modeChangeAllowed() &&
+                                    (event != Strict || protection->strictModeAllowed());
+                            }), "mode_command_available")) return false;
                         const auto code = event == Normal ? QStringLiteral("normal") : event == Strict
                             ? QStringLiteral("strict") : QStringLiteral("no_blocking");
                         const auto receiptIndex = state->modelService->modeReceipts.size();
@@ -3591,6 +3605,61 @@ private slots:
         }
         controller.stop();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.canDisconnect(), 3000);
+    }
+
+    void deferredExitWaitsForProofFromTheReplacementPath()
+    {
+        using namespace agent::protection;
+        auto state = std::make_shared<State>();
+        state->operatorCandidates = {{"entry-a", "entry-a", "trojan", 0, "domain-a"},
+            {"entry-b", "entry-b", "vmess", 1, "domain-b"}};
+        state->currentExitEntries = {"entry-a", "entry-b"};
+        state->otherExitEntries = {"entry-b"};
+        Fixture fixture(false, state);
+        auto& controller = fixture.controller;
+        QTRY_VERIFY_WITH_TIMEOUT(controller.canStart() && !controller.clientLifecycleBusy() &&
+            controller.exits().value(QStringLiteral("available")).toBool(), 3000);
+        controller.start();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online(), 3000);
+        QCOMPARE(controller.activeCandidateId(), QStringLiteral("entry-a"));
+        QVERIFY(applyProtectionMode(controller, ProtectionMode::Normal));
+
+        auto* protection = qobject_cast<app::ProtectionController*>(controller.protectionController());
+        QVERIFY(protection);
+        QVERIFY(QObject::disconnect(protection, &app::ProtectionController::mutationRequested, &controller, nullptr));
+        agent::ProtectionMutation mutation;
+        quint64 context = 0U;
+        quint64 sequence = 0U;
+        connect(protection, &app::ProtectionController::mutationRequested, &controller,
+            [&](agent::ProtectionOperation, agent::ProtectionMutation request, QString, quint64 generation, quint64 receipt) {
+                mutation = request;
+                context = generation;
+                sequence = receipt;
+            });
+        QVERIFY(protection->requestProtectionMode(QStringLiteral("no_blocking")));
+        QVERIFY(protection->busy());
+        controller.selectExit(QStringLiteral("fr"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.homeActionError().isEmpty(), 3000);
+        const auto deferred = controller.homeActionError();
+        QCOMPARE(controller.activeCandidateId(), QStringLiteral("entry-a"));
+        QVERIFY(protection->applyStatus({.available = true, .mode = ProtectionMode::Normal,
+            .phase = ProtectionPhase::OnlineProtected, .generation = mutation.expected,
+            .capabilities = {.status = true, .mode = true}, .observed = agent::ProtectionObservation::Protected,
+            .error = ProtectionError::None},
+            context, sequence));
+
+        controller.submitHealthSampleForTesting(failover::HealthSnapshot::hardFailureSample());
+        QTRY_VERIFY_WITH_TIMEOUT(controller.online() && controller.activeCandidateId() == QStringLiteral("entry-b"), 3000);
+        QCOMPARE(controller.homeActionError(), deferred);
+
+        auto observation = failover::HealthSnapshot::online();
+        observation.probeFresh = true;
+        observation.actualExitRegion = "de";
+        controller.submitHealthSampleForTesting(observation);
+        QCOMPARE(controller.homeActionError(), deferred);
+        observation.actualExitRegion = "fr";
+        controller.submitHealthSampleForTesting(observation);
+        QVERIFY(controller.homeActionError().isEmpty());
     }
 
     void reconnectAllPathsKeepProtectionOnSuccessAndFailure_data()
@@ -4591,6 +4660,312 @@ private slots:
         QVERIFY(deniedPreferences.connectOnStart());
         QVERIFY(!deniedPreferences.reset());
     }
+
+    void signInReconcilesAndHonorsUserAndWindowsChoices()
+    {
+        using Entry = app::WindowsSignInRegistry::Entry;
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const auto choice = QStringLiteral("app/launchAtSignInChoice");
+        const QString root = QStringLiteral("C:/Fixture Program Files");
+        const auto executable = root + QStringLiteral("/Devour/bin/Devour.exe");
+        QVERIFY(app::isCanonicalMsiExecutable(
+            root.toLower() + QStringLiteral("/devour/bin/../bin/DEVOUR.exe"), root));
+        QVERIFY(!app::isCanonicalMsiExecutable(QStringLiteral("C:/Temp/Devour.exe"), root));
+        QVERIFY(!app::isCanonicalMsiExecutable(QStringLiteral("Devour/bin/Devour.exe"), root));
+        QVariant run;
+        QVariant approved;
+        int writes = 0;
+        bool fail = false;
+        bool loseWrite = false;
+        const app::WindowsSignInRegistry registry{
+            [&](Entry entry) -> std::optional<QVariant> { return entry == Entry::Run ? run : approved; },
+            [&](Entry entry, const QVariant& value) {
+                ++writes;
+                if (fail) return false;
+                if (!loseWrite) (entry == Entry::Run ? run : approved) = value;
+                return true;
+            },
+        };
+        app::AppPreferences portable(false, settings,
+            app::windowsSignInIntegration(registry, QStringLiteral("C:/Downloads/Devour.exe"), false));
+        portable.reconcileLaunchAtSignIn();
+        QCOMPARE(writes, 0);
+        QVERIFY(portable.launchAtSignInAvailable());
+
+        app::AppPreferences msi(false, settings, app::windowsSignInIntegration(registry, executable, true));
+        msi.reconcileLaunchAtSignIn();
+        QCOMPARE(writes, 1);
+        QVERIFY(msi.launchAtSignIn());
+        QVERIFY(!settings.contains(choice));
+        const auto command = run;
+        run = QStringLiteral("\"C:/Old/Devour.exe\" --other");
+        approved = QByteArray::fromHex("03");
+        msi.reconcileLaunchAtSignIn();
+        QCOMPARE(run, command);
+        QCOMPARE(approved.toByteArray(), QByteArray::fromHex("03"));
+        QVERIFY(msi.launchAtSignInBlocked());
+        QVERIFY(!msi.launchAtSignIn());
+        approved = QByteArray::fromHex("02");
+        QVERIFY(msi.launchAtSignIn());
+        approved = QByteArray::fromHex("06");
+        QVERIFY(msi.launchAtSignIn());
+        approved = QStringLiteral("03");
+        QVERIFY(msi.launchAtSignIn());
+        approved = QByteArray::fromHex("03");
+        msi.setLaunchAtSignIn(true);
+        QVERIFY(!approved.isValid());
+        QCOMPARE(settings.value(choice).toString(), QStringLiteral("on"));
+        msi.setLaunchAtSignIn(false);
+        QCOMPARE(settings.value(choice).toString(), QStringLiteral("off"));
+        msi.reconcileLaunchAtSignIn();
+        QVERIFY(!run.isValid());
+        QVERIFY(msi.reset());
+        QVERIFY(!settings.contains(choice));
+        msi.setLaunchAtSignIn(false);
+        settings.remove(choice);
+        fail = true;
+        msi.setLaunchAtSignIn(true);
+        QVERIFY(msi.launchAtSignInError());
+        QVERIFY(!settings.contains(choice));
+        fail = false;
+        loseWrite = true;
+        msi.setLaunchAtSignIn(true);
+        QVERIFY(msi.launchAtSignInError());
+        QVERIFY(!settings.contains(choice));
+        loseWrite = false;
+        msi.reconcileLaunchAtSignIn();
+        QVERIFY(msi.launchAtSignIn());
+        QVERIFY(portable.reset());
+        QVERIFY(!run.isValid());
+        QVERIFY(!settings.contains(choice));
+    }
+
+#if defined(Q_OS_WIN)
+    void canonicalMsiAcceptsShortProgramFilesPath()
+    {
+        // Use the system directory's actual alias without writing to Program Files
+        // or requiring the test volume to generate aliases for new directories.
+        wchar_t programFiles[MAX_PATH]{};
+        QVERIFY(SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILESX86,
+            nullptr, SHGFP_TYPE_CURRENT, programFiles)));
+        wchar_t shortPath[MAX_PATH]{};
+        const auto size = GetShortPathNameW(programFiles, shortPath, MAX_PATH);
+        QVERIFY(size > 0 && size < MAX_PATH);
+        const auto executable = QString::fromWCharArray(programFiles) + QStringLiteral("/Devour/bin/Devour.exe");
+        QVERIFY(app::isCanonicalMsiExecutable(executable, QString::fromWCharArray(shortPath)));
+    }
+
+    void msiReconcilePreservesPortableAndUnknownRunValues()
+    {
+        using Entry = app::WindowsSignInRegistry::Entry;
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const auto portablePath = directory.filePath(QStringLiteral("Devour.exe"));
+        QFile portableExecutable(portablePath);
+        QVERIFY(portableExecutable.open(QIODevice::WriteOnly));
+        portableExecutable.close();
+        QVariant run;
+        const app::WindowsSignInRegistry registry{
+            [&](Entry entry) -> std::optional<QVariant> { return entry == Entry::Run ? run : QVariant{}; },
+            [&](Entry entry, const QVariant& value) {
+                if (entry == Entry::Run) run = value;
+                return true;
+            },
+        };
+        app::AppPreferences portable(false, settings, app::windowsSignInIntegration(registry, portablePath, false));
+        app::AppPreferences msi(false, settings, app::windowsSignInIntegration(registry,
+            QStringLiteral("C:/Program Files/Devour/bin/Devour.exe"), true));
+        portable.setLaunchAtSignIn(true);
+        const QVariant portableCommand = run;
+        QVERIFY(portableCommand.isValid());
+        msi.reconcileLaunchAtSignIn();
+        QCOMPARE(run, portableCommand);
+        QVERIFY(msi.launchAtSignIn());
+        QVERIFY(portableExecutable.remove());
+        msi.reconcileLaunchAtSignIn();
+        QVERIFY(run != portableCommand);
+        QVERIFY(msi.launchAtSignIn());
+
+        run = QStringLiteral("\"C:/Old/Another.exe\" --at-sign-in");
+        const auto unknown = run;
+        msi.reconcileLaunchAtSignIn();
+        QCOMPARE(run, unknown);
+        msi.setLaunchAtSignIn(true);
+        QVERIFY(run != unknown);
+        QVERIFY(msi.launchAtSignIn());
+    }
+#endif
+
+    void resetRestoresDefaultOnAndPreservesWindowsVeto()
+    {
+        using Entry = app::WindowsSignInRegistry::Entry;
+        QTemporaryDir directory;
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const auto choice = QStringLiteral("app/launchAtSignInChoice");
+        QVariant run;
+        QVariant approved;
+        const app::WindowsSignInRegistry registry{
+            [&](Entry entry) -> std::optional<QVariant> { return entry == Entry::Run ? run : approved; },
+            [&](Entry entry, const QVariant& value) {
+                (entry == Entry::Run ? run : approved) = value;
+                return true;
+            },
+        };
+        app::AppPreferences msi(false, settings, app::windowsSignInIntegration(registry,
+            QStringLiteral("C:/Program Files/Devour/bin/Devour.exe"), true));
+        msi.setLaunchAtSignIn(false);
+        QCOMPARE(settings.value(choice).toString(), QStringLiteral("off"));
+        QVERIFY(msi.reset());
+        QVERIFY(msi.launchAtSignIn());
+        QVERIFY(!settings.contains(choice));
+
+        const auto registered = run;
+        approved = QByteArray::fromHex("03000000");
+        QVERIFY(msi.reset());
+        QCOMPARE(run, registered);
+        QCOMPARE(approved.toByteArray(), QByteArray::fromHex("03000000"));
+        QVERIFY(msi.launchAtSignInBlocked());
+        QVERIFY(!msi.launchAtSignIn());
+    }
+
+#if defined(Q_OS_LINUX)
+    void xdgSignInUsesLauncherPreservesDesktopVetoAndRejectsSymlink()
+    {
+        QTemporaryDir directory;
+        const auto oldConfig = qgetenv("XDG_CONFIG_HOME");
+        const auto restoreConfig = qScopeGuard([&] {
+            if (oldConfig.isNull()) qunsetenv("XDG_CONFIG_HOME");
+            else qputenv("XDG_CONFIG_HOME", oldConfig);
+        });
+        qputenv("XDG_CONFIG_HOME", directory.path().toUtf8());
+        const auto launcher = directory.filePath(QStringLiteral("launcher.desktop"));
+        const auto target = directory.filePath(QStringLiteral("autostart/app.devour.client.desktop"));
+        const QByteArray shipped("[Desktop Entry]\nExec=Devour\nTryExec=Devour\nName=Devour\nIcon=network-vpn\n");
+        const auto write = [](const QString& path, const QByteArray& data) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+        };
+        QVERIFY(write(launcher, shipped));
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        app::AppPreferences preferences(false, settings, app::xdgSignInIntegration(launcher));
+        preferences.reconcileLaunchAtSignIn();
+        QVERIFY(preferences.launchAtSignIn());
+        QFile entry(target);
+        QVERIFY(entry.open(QIODevice::ReadOnly));
+        const auto original = entry.readAll();
+        entry.close();
+        QVERIFY(original.contains("\nExec=/usr/bin/Devour --at-sign-in\n"));
+        QVERIFY(original.contains("\nX-GNOME-Autostart-enabled=true\n"));
+        QVERIFY(original.contains("\nIcon=network-vpn\n"));
+        const auto modeBits = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
+            QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup |
+            QFile::ReadOther | QFile::WriteOther | QFile::ExeOther;
+        QCOMPARE(QFile::permissions(target) & modeBits,
+            QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::ReadOther);
+        for (const auto& veto : {QByteArray("Hidden=true\n"), QByteArray("X-GNOME-Autostart-enabled=false\n")}) {
+            auto vetoed = original;
+            vetoed.replace("X-GNOME-Autostart-enabled=true\n", veto);
+            QVERIFY(write(target, vetoed));
+            preferences.reconcileLaunchAtSignIn();
+            QVERIFY(preferences.launchAtSignInBlocked());
+            QVERIFY(!preferences.launchAtSignIn());
+            QVERIFY(entry.open(QIODevice::ReadOnly));
+            QCOMPARE(entry.readAll(), vetoed);
+            entry.close();
+            preferences.setLaunchAtSignIn(true);
+            QVERIFY(preferences.launchAtSignIn());
+        }
+        preferences.setLaunchAtSignIn(false);
+        preferences.reconcileLaunchAtSignIn();
+        QVERIFY(!QFileInfo::exists(target));
+        QVERIFY(preferences.reset());
+        if (QFileInfo::exists(target)) QVERIFY(QFile::remove(target));
+        QVERIFY(QFile::link(launcher, target));
+        preferences.setLaunchAtSignIn(true);
+        QVERIFY(QFileInfo(target).isSymLink());
+        QVERIFY(preferences.launchAtSignInError());
+        QFile untouched(launcher);
+        QVERIFY(untouched.open(QIODevice::ReadOnly));
+        QCOMPARE(untouched.readAll(), shipped);
+    }
+
+    void xdgReconcileAndResetPreserveUserEntries_data()
+    {
+        QTest::addColumn<QByteArray>("execLine");
+        QTest::addColumn<QByteArray>("extraKeys");
+        QTest::addColumn<bool>("symlink");
+        QTest::addColumn<bool>("blocked");
+        QTest::addColumn<bool>("replaced");
+        QTest::newRow("quoted exec") << QByteArray("Exec=\"/usr/bin/Devour\" --at-sign-in\n")
+            << QByteArray{} << false << false << false;
+        QTest::newRow("custom keys on stale path") << QByteArray("Exec=/missing/Devour --at-sign-in\n")
+            << QByteArray("OnlyShowIn=KDE;\n") << false << false << false;
+        QTest::newRow("generated entry on stale path") << QByteArray("Exec=/missing/Devour --at-sign-in\n")
+            << QByteArray{} << false << false << true;
+        QTest::newRow("symlink enabled") << QByteArray("Exec=/usr/bin/Devour --at-sign-in\n")
+            << QByteArray{} << true << false << false;
+        QTest::newRow("symlink veto") << QByteArray("Exec=/usr/bin/Devour --at-sign-in\n")
+            << QByteArray("Hidden=true\n") << true << true << false;
+        QTest::newRow("regular veto") << QByteArray("Exec=/usr/bin/Devour --at-sign-in\n")
+            << QByteArray("Hidden=true\n") << false << true << false;
+    }
+
+    void xdgReconcileAndResetPreserveUserEntries()
+    {
+        QFETCH(QByteArray, execLine);
+        QFETCH(QByteArray, extraKeys);
+        QFETCH(bool, symlink);
+        QFETCH(bool, blocked);
+        QFETCH(bool, replaced);
+        QTemporaryDir directory;
+        const auto oldConfig = qgetenv("XDG_CONFIG_HOME");
+        const auto restoreConfig = qScopeGuard([&] {
+            if (oldConfig.isNull()) qunsetenv("XDG_CONFIG_HOME");
+            else qputenv("XDG_CONFIG_HOME", oldConfig);
+        });
+        qputenv("XDG_CONFIG_HOME", directory.path().toUtf8());
+        const auto launcher = directory.filePath(QStringLiteral("launcher.desktop"));
+        const auto target = directory.filePath(QStringLiteral("autostart/app.devour.client.desktop"));
+        const auto stored = symlink ? directory.filePath(QStringLiteral("dotfiles.desktop")) : target;
+        const QByteArray shipped("[Desktop Entry]\nExec=Devour\nTryExec=Devour\nName=Devour\n");
+        const auto original = "[Desktop Entry]\n" + execLine +
+            "X-GNOME-Autostart-enabled=true\nTryExec=Devour\nName=Devour\n" + extraKeys;
+        const auto write = [](const QString& path, const QByteArray& data) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+        };
+        const auto read = [](const QString& path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        QVERIFY(QDir().mkpath(QFileInfo(target).absolutePath()));
+        QVERIFY(write(launcher, shipped));
+        QVERIFY(write(stored, original));
+        if (symlink) QVERIFY(QFile::link(stored, target));
+        QSettings settings(directory.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+        const auto choice = QStringLiteral("app/launchAtSignInChoice");
+        settings.setValue(choice, QStringLiteral("on"));
+        app::AppPreferences preferences(false, settings, app::xdgSignInIntegration(launcher));
+        preferences.reconcileLaunchAtSignIn();
+        if (replaced) QVERIFY(read(target).contains("\nExec=/usr/bin/Devour --at-sign-in\n"));
+        else QCOMPARE(read(stored), original);
+        QCOMPARE(preferences.launchAtSignInBlocked(), blocked);
+        QCOMPARE(preferences.launchAtSignIn(), !blocked);
+        QVERIFY(!preferences.launchAtSignInError());
+        QVERIFY(preferences.reset());
+        QVERIFY(!settings.contains(choice));
+        if (!replaced) QCOMPARE(read(stored), original);
+        QCOMPARE(preferences.launchAtSignInBlocked(), blocked);
+        QCOMPARE(preferences.launchAtSignIn(), !blocked);
+        QCOMPARE(QFileInfo(target).isSymLink(), symlink);
+        if (symlink) {
+            preferences.setLaunchAtSignIn(false);
+            QVERIFY(preferences.launchAtSignInError());
+            QCOMPARE(read(stored), original);
+        }
+    }
+#endif
 
     void tunnelProtocolPersistsImmediatelyAndClearsOnReset()
     {

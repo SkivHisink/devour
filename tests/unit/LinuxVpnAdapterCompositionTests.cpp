@@ -240,9 +240,11 @@ public:
     std::size_t recoverCount{0U};
     bool plaintextObserved{false};
     std::optional<VpnInstanceDescriptor> active;
+    std::shared_ptr<LinuxReadinessAdmission> readiness;
     std::function<void()> afterCreate;
     bool destroyFails{false};
     bool healthy{true};
+    std::atomic_bool authenticated{true};
     std::atomic_size_t releaseCount{0U};
     unsigned recoveryFailuresRemaining{0U};
     unsigned guardFailuresRemaining{0U};
@@ -273,6 +275,7 @@ public:
             return {.error = VpnAdapterError::AlreadyActive};
         }
         active = VpnInstanceDescriptor{1U, value.id, 42U};
+        readiness = LinuxReadinessAdmission::current();
         if (afterCreate) {
             afterCreate();
         }
@@ -336,9 +339,12 @@ public:
 
     VpnAdapterHealth health(const VpnInstanceHandle handle) noexcept override
     {
-        const auto result = active.has_value() && active->handle == handle && healthy
-            ? VpnAdapterHealth{true, true, true, false, 17U, 23U}
+        auto result = active.has_value() && active->handle == handle && healthy
+            ? VpnAdapterHealth{true, authenticated.load(), true, false, 17U, 23U}
             : VpnAdapterHealth{.hardFailure = true};
+        if (result.nativeAuthenticated && !LinuxReadinessAdmission::publish(readiness, [] { return true; })) {
+            result = {.hardFailure = true};
+        }
         if (afterHealth) {
             afterHealth();
         }
@@ -359,6 +365,7 @@ public:
     std::optional<ProfileValidityClockSample> sample() const noexcept override
     {
         std::scoped_lock lock(mutex_);
+        ++observations_;
         if (failOnce_) {
             failOnce_ = false;
             return std::nullopt;
@@ -376,6 +383,13 @@ public:
     {
         std::scoped_lock lock(mutex_);
         value_ = ProfileValidityClockSample{wall, elapsed, std::string(64U, 'a')};
+        observations_ = 0U;
+    }
+
+    std::size_t observations() const
+    {
+        std::scoped_lock lock(mutex_);
+        return observations_;
     }
 
     void reboot()
@@ -388,6 +402,7 @@ public:
 private:
     mutable std::mutex mutex_;
     mutable bool failOnce_{false};
+    mutable std::size_t observations_{0U};
     ProfileValidityClockSample value_{1000U, 0U, std::string(64U, 'a')};
 };
 
@@ -995,6 +1010,7 @@ int stallCallForRecoveryTest(const std::filesystem::path& directory, const bool 
     LinuxPrivilegedAgentCall call;
     std::promise<void> entered;
     auto ready = entered.get_future();
+    thread_local bool foreignHealthCall = false;
     const auto stall = [&] {
         entered.set_value();
         std::this_thread::sleep_for(120s);
@@ -1002,11 +1018,13 @@ int stallCallForRecoveryTest(const std::filesystem::path& directory, const bool 
     const auto connect = encodeConnectSessionRequest(
         recoveryTestContext(std::string("connect-session:") + RecoveryCommandId), selection());
     if (foreignHealth) {
+        adapter->afterHealth = [&] {
+            if (foreignHealthCall) stall();
+        };
         const auto response = service.exchange(Sender, connect);
         if (!response.succeeded() ||
             !service.acknowledge(Sender, encodeResponseAcknowledgement(RecoveryCommandId)).succeeded()) std::_Exit(2);
         adapter->install();
-        adapter->afterHealth = stall;
     } else {
         adapter->afterCreate = [&] {
             adapter->install();
@@ -1015,6 +1033,7 @@ int stallCallForRecoveryTest(const std::filesystem::path& directory, const bool 
     }
     std::thread worker([&] {
         if (foreignHealth) {
+            foreignHealthCall = true;
             static_cast<void>(service.exchange(foreignSender, encodeSessionHealthRequest(recoveryTestContext())));
         } else {
             static_cast<void>(service.exchange(Sender, connect));
@@ -1446,6 +1465,56 @@ void watchdogExpiresActiveAndPendingWithoutIpc()
            "watchdog-expired pending connect acknowledged");
 }
 
+void watchdogRetiresHeadlessUnreadyConnection()
+{
+    for (const bool guarded : {false, true}) {
+        BackendFixture fixture;
+        fixture.adapter->authenticated = false;
+        auto backend = fixture.backend();
+        auto stage = stageWireRequest(fixture.identity->identity);
+        const auto stageId = stage.context.requestId;
+        expect(backend->handle(Sender, std::move(stage)).error == LocalAgentError::None &&
+            backend->acknowledge(Sender, stageId), "readiness fixture stage failed");
+        auto request = connectWireRequest();
+        const auto requestId = request.context.requestId;
+        request.linuxKillSwitchRequested = guarded;
+        expect(backend->handle(Sender, std::move(request)).session->succeeded() &&
+            backend->acknowledge(Sender, requestId), "readiness fixture Connect failed");
+        backend->abandon(Sender, requestId);
+        fixture.clock->set(1000U + DefaultConnectGraceSeconds, DefaultConnectGraceSeconds * 1000U);
+        awaitCleanup(fixture.adapter->destroyCount);
+        const auto status = backend->handle(Sender, commandRequest(LocalAgentCommand::SessionStatus));
+        expect(status.session && status.session->state == LocalAgentConnectionState::Disconnected &&
+            fixture.adapter->releaseCount.load() == 0U,
+            "readiness timeout did not retire the engine with its protection choice intact");
+    }
+}
+
+void nativeReadinessSurvivesDeadlineBeforeHealthReturns()
+{
+    BackendFixture fixture;
+    auto backend = fixture.backend();
+    auto stage = stageWireRequest(fixture.identity->identity);
+    const auto stageId = stage.context.requestId;
+    expect(backend->handle(Sender, std::move(stage)).error == LocalAgentError::None &&
+        backend->acknowledge(Sender, stageId), "readiness fixture stage failed");
+    auto request = connectWireRequest();
+    const auto requestId = request.context.requestId;
+    expect(backend->handle(Sender, std::move(request)).session->succeeded() &&
+        backend->acknowledge(Sender, requestId), "readiness fixture Connect failed");
+    fixture.adapter->afterHealth = [&] {
+        fixture.clock->set(1000U + DefaultConnectGraceSeconds, DefaultConnectGraceSeconds * 1000U);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (fixture.clock->observations() < 2U && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    const auto response = backend->handle(Sender, commandRequest(LocalAgentCommand::SessionHealth));
+    expect(fixture.clock->observations() >= 2U && fixture.adapter->destroyCount.load() == 0U &&
+        response.health && response.health->snapshot && response.health->snapshot->nativeAuthenticated,
+        "readiness expiry tore down a proven active binding before health could return");
+}
+
 void clockRollbackAndEpochDowngradeFailClosed()
 {
     BackendFixture fixture;
@@ -1535,6 +1604,26 @@ void protectionReleaseRequiresExplicitIdleCommand()
            "stopped watchdog backend accepted a new connection");
     expect(std::chrono::steady_clock::now() - shutdownStarted < std::chrono::seconds(2),
            "portable watchdog shutdown did not wake and join promptly");
+}
+
+void orderlyShutdownReleasesGuardWithoutGui()
+{
+    BackendFixture fixture;
+    auto backend = fixture.backend();
+    stageValidProfile(fixture, *backend);
+    auto request = connectWireRequest();
+    const auto id = request.context.requestId;
+    auto protectedRequest = encodeLinuxProtectedConnectSessionRequest(request.context, *request.sessionSelection, {});
+    expect(!decodeLocalAgentRequest(protectedRequest).decoded(),
+        "Windows-compatible wire decoder admitted Linux protection override");
+    auto decoded = decodeLocalAgentRequest(protectedRequest, true);
+    expect(decoded.decoded() && decoded.value->linuxKillSwitchRequested,
+        "Linux Connect did not carry its explicit kill switch");
+    expect(backend->handle(Sender, std::move(*decoded.value)).session->succeeded() &&
+        backend->acknowledge(Sender, id), "protected session could not be established");
+    expect(backend->shutdown() && fixture.adapter->destroyCount.load() == 1U &&
+        fixture.adapter->releaseCount.load() == 1U,
+        "orderly unattended shutdown stranded idle protection");
 }
 
 void unsupportedLanCommandsPreservePrimarySession()
@@ -1669,7 +1758,7 @@ void abandonedHigherEpochCannotReconnectPreviousStage()
     backend->abandon(Sender, id);
     const auto oldConnect = backend->handle(Sender, connectWireRequest());
     expect(oldConnect.session &&
-               oldConnect.session->sessionError == LocalAgentSessionError::CandidateUnavailable &&
+               oldConnect.session->sessionError == LocalAgentSessionError::ProfileNotApplied &&
                fixture.adapter->createCount == 0U,
            "abandoned higher epoch resurrected previous staged connection");
 }
@@ -2009,7 +2098,7 @@ void shadowsocksIsNeitherAdvertisedNorStagedOnLinux()
         const auto status = backend.handle(
             Sender, commandRequest(LocalAgentCommand::SessionStatus));
         expect(connected.session && connected.session->sessionError ==
-                   LocalAgentSessionError::CandidateUnavailable &&
+                   LocalAgentSessionError::ProfileNotApplied &&
                    status.session && status.session->state == LocalAgentConnectionState::Disconnected &&
                    fixture.adapter->createCount == 0U && !fixture.adapter->active,
                "acknowledgement resurrected a rejected Shadowsocks stage");
@@ -2392,6 +2481,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         {"active replay rejects changed authority", activeReplayRejectsEveryChangedAuthority},
         {"active replay retains lease and failed ACK", activeReplayRetainsOriginalLeaseAndFailedAckBarrier},
         {"startup releases predecessor protection", startupReleasesPredecessorProtection},
+        {"orderly unattended shutdown releases the admitted guard", orderlyShutdownReleasesGuardWithoutGui},
         {"deferred startup exposes recovery and releases guards per engine", deferredStartupRemainsRecoveringAndReleasesGuardsPerEngine},
         {"unstarted backend disposal avoids native cleanup", deferredStartupDisposalDoesNotEnterNativeCleanup},
         {"incomplete migration never rearms a sealed plan", incompleteMigrationKeepsSealedPlansInactive},
@@ -2413,6 +2503,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         {"authenticated current elapsed capabilities", authenticatedCapabilitiesBindCurrentElapsedIssuance},
         {"exact active tunnel route and continuation", tunnelRouteRequiresExactActiveBindingAndContinuation},
         {"blocked health deadline revocation", blockedHealthDoesNotDelayDeadlineRevocation},
+        {"headless readiness deadline", watchdogRetiresHeadlessUnreadyConnection},
+        {"native readiness survives deadline before health returns", nativeReadinessSurvivesDeadlineBeforeHealthReturns},
         {"private diagnostics independent expiry", diagnosticsCaptureIndependentExpiryWithoutProfileData},
         {"device routing rules and session-scoped journal", deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped},
         {"owner fence retires foreign Stage and proves journal absence at ACK", ownerFenceRetiresForeignStageAndRequiresJournalAbsenceAtAck},

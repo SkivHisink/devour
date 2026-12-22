@@ -348,8 +348,24 @@ public:
     bool unmanagedEngineAvailable(const LocalAgentSessionSelection& selection) override
     { ++unmanagedChecks; lastUnmanagedCandidate = selection.candidateId; return unmanagedAvailable && selection.candidateId == unmanagedCandidateId; }
     WindowsProtectionSelectionProofResult originalSelectionProof(const std::optional<LocalAgentSessionSelection>& selection) override
-    { if (onSelectionProof) onSelectionProof(); lastProofHadSelection = selection.has_value(); return {.proof = proof, .originalValidityExpired = originalValidityExpired, .lanRestoreProofMissing = lanRestoreProofMissing}; }
+    {
+        if (onSelectionProof) onSelectionProof();
+        lastProofHadSelection = selection.has_value();
+        return {.proof = proof, .originalValidityExpired = originalValidityExpired,
+            .lanRestoreProofMissing = lanRestoreProofMissing, .originalSelectionRemoved = originalSelectionRemoved,
+            .lanConnected = lanConnected,
+            .originalSignedProfile = originalSignedProfile,
+            .originalValidityRefreshRequired = originalValidityRefreshRequired};
+    }
+    std::optional<Digest32> startupSelectionContinuity(const SelectionReference&) override { return selectionContinuity; }
+    WindowsProtectionSelectionProofResult restoreSuccessorSelectionProof(const SelectionReference&,
+        const std::optional<Digest32>& continuity) override
+    {
+        if (onSuccessorProof) return onSuccessorProof(continuity);
+        return {};
+    }
     ConnectionReadinessEvidence readinessEvidence() override { ++readinessCalls; return readiness; }
+    bool connectionPayloadRetired() override { return payloadRetired; }
 
     ProtectionError armAndObserveBlock(const Generation& expected) override
     {
@@ -399,9 +415,16 @@ public:
     bool unmanagedAvailable{false};
     std::string unmanagedCandidateId{"awg-unmanaged"};
     std::optional<SelectionReference> proof{selectionProof()};
+    std::optional<Digest32> selectionContinuity;
+    std::function<WindowsProtectionSelectionProofResult(const std::optional<Digest32>&)> onSuccessorProof;
     bool originalValidityExpired{false};
+    bool originalSignedProfile{false};
+    bool originalValidityRefreshRequired{false};
     bool lanRestoreProofMissing{false};
+    bool lanConnected{false};
+    bool originalSelectionRemoved{false};
     ConnectionReadinessEvidence readiness{.engineAccepted = false, .nativeHandshakeFresh = false, .peerRxObserved = false, .peerRxRequired = true};
+    bool payloadRetired{false};
     ProtectionError armError{ProtectionError::None};
     ProtectionError configureError{ProtectionError::None};
     ProtectionError stopError{ProtectionError::None};
@@ -11208,6 +11231,580 @@ void automaticAgentRestartRestoresOnceAndPublishesOnlineInEveryMode()
     }
 }
 
+void repeatedRetiredOutagesRetainHeadlessBackoff()
+{
+    Fixture fixture(ProtectionMode::Strict);
+    seed(fixture, ownedRecord(ProtectionMode::Strict));
+    (void)fixture.coordinator.initialize();
+    expect(fixture.coordinator.retryStartupConnectionRestore().error == ProtectionError::None && fixture.native.resumes == 1,
+        "backoff fixture did not restore its saved request");
+    const auto online = [&] {
+        fixture.native.payloadRetired = false;
+        fixture.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+        expect(fixture.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+            "backoff fixture could not publish Online");
+    };
+    const auto outage = [&] {
+        fixture.native.payloadRetired = true;
+        fixture.native.readiness = {};
+        expect(fixture.coordinator.observeConnection().record.phase == ProtectionPhase::ConnectingProtected,
+            "backoff fixture could not publish a retired outage");
+        (void)fixture.coordinator.retryStartupConnectionRestore();
+    };
+
+    online();
+    outage();
+    expect(fixture.native.resumes == 2, "the first retired outage did not try immediate recovery");
+    online();
+    fixture.retryNow += 31s;
+    outage();
+    expect(fixture.native.resumes == 2, "a newly Online replacement cleared the repeat-outage backoff");
+    fixture.retryNow += 3s;
+    (void)fixture.coordinator.retryStartupConnectionRestore();
+    expect(fixture.native.resumes == 3, "repeat-outage backoff did not allow the bounded retry");
+    online();
+    fixture.retryNow += 31s;
+    outage();
+    fixture.retryNow += 3s;
+    (void)fixture.coordinator.retryStartupConnectionRestore();
+    expect(fixture.native.resumes == 3, "repeat-outage backoff did not grow");
+    fixture.retryNow += 3s;
+    (void)fixture.coordinator.retryStartupConnectionRestore();
+    expect(fixture.native.resumes == 4, "grown backoff did not allow the bounded retry");
+    online();
+    fixture.retryNow += 6min;
+    outage();
+    expect(fixture.native.resumes == 5, "an old outage delayed first recovery after a stable interval");
+}
+
+JournalRecord selectorlessStartupHistory()
+{
+    auto record = ownedRecord(ProtectionMode::NoBlocking, ProtectionPhase::IdleOpen);
+    record.generation = generation(417U);
+    record.generationFloor = 416U;
+    record.resumeSelection.reset();
+    record.lastError = ProtectionError::RecoveryRequired;
+    for (const auto& receipt : {
+        IdempotencyReceipt{.idempotency = {.keyDigest = digest(81U), .requestDigest = digest(91U)},
+            .generation = generation(406U), .command = ProtectionCommandKind::Release,
+            .deadlineElapsedMs = ExplicitOwnerStopDeadline, .completed = true},
+        IdempotencyReceipt{.idempotency = {.keyDigest = digest(82U), .requestDigest = digest(92U)},
+            .generation = generation(415U), .command = ProtectionCommandKind::StartupObserved,
+            .deadlineElapsedMs = AutomaticRestoreAttemptDeadline, .completed = true},
+        IdempotencyReceipt{.idempotency = {.keyDigest = digest(83U), .requestDigest = digest(93U)},
+            .generation = generation(416U), .command = ProtectionCommandKind::StartupObserved,
+            .deadlineElapsedMs = OrderlyServiceStopDeadline, .completed = true}})
+        expect(retainProtectionReceipt(record, receipt), "could not seed historical receipt");
+    return record;
+}
+
+void selectorlessStartupHistorySettlesAndAdmitsConnect()
+{
+    Fixture fixture(ProtectionMode::NoBlocking);
+    const auto history = selectorlessStartupHistory();
+    seed(fixture, history);
+    fixture.native.now = clock(4'000U, 2U);
+    fixture.native.cleanHandoffProof = true;
+    (void)fixture.coordinator.initialize();
+    (void)fixture.coordinator.tick();
+    const auto settled = fixture.coordinator.retryStartupConnectionRestore();
+    expect(settled.error == ProtectionError::None && !settled.automaticRestoreAdmissionPending &&
+        settled.automaticRestoreDecision == static_cast<std::uint64_t>(WindowsProtectionAutomaticRestoreDecision::RetiredStale) &&
+        settled.record.phase == ProtectionPhase::IdleOpen && settled.record.mode == ProtectionMode::NoBlocking &&
+        settled.record.generation.value > history.generation.value && !settled.record.resumeSelection &&
+        settled.record.lastError == ProtectionError::None && settled.record.clockAnchor == fixture.native.now &&
+        lastExplicitOwnerStopGeneration(settled.record) == generation(406U) && fixture.native.resumes == 0U,
+        "selectorless boot history did not retire to clean idle" + describeCoordinator(settled));
+    expect(protectionHasAutomaticRestoreAttempt(settled.record) && protectionHasOrderlyServiceStop(settled.record),
+        "startup retirement deleted historical receipts");
+    const auto writes = fixture.io.writes.size();
+    fixture.retryNow += 1min;
+    expect(!fixture.coordinator.retryStartupConnectionRestore().automaticRestoreAdmissionPending &&
+        fixture.io.writes.size() == writes && fixture.native.resumes == 0U, "settled history ran another restore");
+
+    LocalAgentWireRequest request;
+    request.command = LocalAgentCommand::ConnectSession;
+    request.context = context("87000000-0000-4000-8000-000000000009", "r9-clean-idle-connect");
+    request.sessionSelection = sessionSelection();
+    const auto captured = fixture.coordinator.captureGeneration();
+    request.connectAuthority = captured;
+    unsigned connects = 0U;
+    const auto connected = fixture.coordinator.handle(actor(), request, captured, [&] { ++connects; return legacySession(); });
+    expect(connected.session && connected.session->succeeded() && connects == 1U &&
+        fixture.coordinator.snapshot().record.resumeSelection &&
+        lastExplicitOwnerStopGeneration(fixture.coordinator.snapshot().record) == generation(406U),
+        "authenticated Connect after old Stop did not supersede retired history");
+}
+
+void selectorlessStartupHistoryDoesNotReattachIntent()
+{
+    const auto history = selectorlessStartupHistory();
+    expect(!retainsReconnectProtection(history), "historical receipts acquired a selectorless connection request");
+    Fixture fixture(ProtectionMode::NoBlocking);
+    seed(fixture, history);
+    fixture.native.cleanHandoffProof = true;
+    (void)fixture.coordinator.initialize();
+    (void)fixture.coordinator.tick();
+    LocalAgentWireRequest reattach;
+    reattach.command = LocalAgentCommand::ReattachProtectionOwner;
+    reattach.context = context("r9-selectorless-reattach", "r9-selectorless-reattach-key");
+    const auto captured = fixture.coordinator.captureGeneration();
+    reattach.protectionMutation = ProtectionMutation{.expected = captured};
+    const auto rebound = fixture.coordinator.handle(actor(31U, 10U, 21U), reattach, captured, [] { return legacySession(); });
+    const auto record = fixture.coordinator.snapshot().record;
+    expect(rebound.protection && rebound.protection->error == ProtectionError::None &&
+        record.generation.value > captured.value && !retainsReconnectProtection(record) && !record.resumeSelection &&
+        lastExplicitOwnerStopGeneration(record) == generation(406U), "metadata Reattach revived or replaced old history");
+    const auto settled = fixture.coordinator.retryStartupConnectionRestore();
+    expect(settled.automaticRestoreDecision ==
+        static_cast<std::uint64_t>(WindowsProtectionAutomaticRestoreDecision::RetiredStale) &&
+        settled.record.generation.value > record.generation.value && !settled.automaticRestoreAdmissionPending,
+        "metadata Reattach prevented startup from retiring the stale history");
+}
+
+void bootRestoreUsesSuccessorAndOnlyRetriesNetwork()
+{
+    Fixture before(ProtectionMode::NoBlocking);
+    auto old = ownedRecord(ProtectionMode::NoBlocking, ProtectionPhase::IdleOpen);
+    old.resumeSelection.reset();
+    seed(before, old);
+    expect(before.coordinator.initialize().error == ProtectionError::None, "initial selection authority");
+    before.native.selectionContinuity = digest(81U);
+    LocalAgentWireRequest request;
+    request.command = LocalAgentCommand::ConnectSession;
+    request.context = context("87000000-0000-4000-8000-000000000017", "r9-connect-before-stage-update");
+    request.sessionSelection = sessionSelection();
+    const auto captured = before.coordinator.captureGeneration();
+    request.connectAuthority = captured;
+    const auto connected = before.coordinator.handle(actor(), request, captured, [] { return legacySession(); });
+    expect(connected.session && connected.session->succeeded(), "could not capture the original Connect");
+
+    for (const bool removed : {true, false}) {
+        Fixture boot(ProtectionMode::NoBlocking);
+        boot.io.files = before.io.files;
+        boot.native.now = clock(4'000U, 2U);
+        boot.native.now.wallUnixSeconds = before.native.now.wallUnixSeconds + 60U;
+        boot.native.proof = selectionProof();
+        boot.native.proof->stagedSelectionDigest = digest(88U);
+        boot.native.selectionContinuity = digest(82U);
+        boot.native.onSuccessorProof = [&](const std::optional<Digest32>& continuity) {
+            expect(continuity == before.native.selectionContinuity, "boot lost the signed candidate identity receipt");
+            if (removed) return WindowsProtectionSelectionProofResult{.startupProofPermanentFailure = true};
+            return WindowsProtectionSelectionProofResult{
+                .proof = boot.native.proof, .originalSignedProfile = true, .startupSuccessor = true};
+        };
+        (void)boot.coordinator.initialize();
+        boot.native.resumeError = ProtectionError::Unavailable;
+        const auto first = boot.coordinator.retryStartupConnectionRestore();
+        if (removed) {
+            expect(first.automaticRestoreDecision ==
+                static_cast<std::uint64_t>(WindowsProtectionAutomaticRestoreDecision::RetiredUnusable) &&
+                first.record.phase == ProtectionPhase::IdleOpen && !first.record.resumeSelection &&
+                !first.automaticRestoreAdmissionPending && boot.native.resumes == 0,
+                "removed candidate did not retire" + describeCoordinator(first));
+            const auto writes = boot.io.writes.size();
+            boot.retryNow += 1min;
+            expect(!boot.coordinator.retryStartupConnectionRestore().automaticRestoreAdmissionPending &&
+                boot.io.writes.size() == writes && boot.native.resumes == 0, "removed candidate retried");
+            continue;
+        }
+        expect(first.automaticRestoreAdmissionPending && boot.native.resumes == 1 &&
+            first.record.resumeSelection == boot.native.proof, "network outage lost the successor" + describeCoordinator(first) +
+            " decision=" + std::to_string(first.automaticRestoreDecision) +
+            " reason=" + std::to_string(first.automaticRestoreSubreason));
+        boot.native.resumeError = ProtectionError::None;
+        (void)boot.coordinator.retryStartupConnectionRestore();
+        expect(boot.native.resumes == 1, "network retry ignored backoff");
+        boot.retryNow += 3s;
+        boot.native.now.bootElapsedMs += 3'000U;
+        const auto restored = boot.coordinator.retryStartupConnectionRestore();
+        expect(restored.error == ProtectionError::None && boot.native.resumes == 2 &&
+            boot.native.lastResume == boot.native.proof, "network recovery did not restore the successor");
+        boot.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+        expect(boot.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+            "successor did not reach Online");
+        (void)boot.coordinator.retryStartupConnectionRestore();
+        expect(boot.native.resumes == 2, "successor restored more than once after network recovery");
+    }
+}
+
+void bootRestorePreservesTheExactRequestAndOwnerStop()
+{
+    for (const auto mode : {ProtectionMode::NoBlocking, ProtectionMode::Normal, ProtectionMode::Strict}) {
+        Fixture before(mode);
+        seed(before, ownedRecord(mode));
+        const auto interrupted = before.coordinator.initialize();
+        expect(retainsReconnectProtection(interrupted.record), "power-loss fixture must retain intent before reboot");
+
+        Fixture boot(mode);
+        boot.io.files = before.io.files;
+        boot.native.now = clock(4'000U, 2U);
+        boot.native.now.wallUnixSeconds = before.native.now.wallUnixSeconds + 60U;
+        const auto initial = boot.coordinator.initialize();
+        (void)boot.coordinator.tick();
+        boot.native.resumeError = ProtectionError::Unavailable;
+        const auto offline = boot.coordinator.retryStartupConnectionRestore();
+        expect(offline.automaticRestoreAdmissionPending && boot.native.resumes == 1,
+            "new boot did not try the exact saved selection with network unavailable, decision=" +
+            std::to_string(offline.automaticRestoreDecision) + ", initial=" + describeCoordinator(initial) +
+            describeCoordinator(offline));
+        expect(mode != ProtectionMode::NoBlocking || boot.native.arms == 0,
+            "boot recovery armed a global block with blocking disabled");
+        LocalAgentWireRequest status;
+        status.command = LocalAgentCommand::SessionStatus;
+        status.context = context("88000000-0000-4000-8000-000000000001", "");
+        const auto disconnected = [&status] {
+            return LocalAgentWireResponse{.requestId = status.context.requestId,
+                .session = LocalAgentSessionResult{.state = LocalAgentConnectionState::Disconnected}};
+        };
+        const auto ownPending = boot.coordinator.handle(actor(), status, boot.coordinator.captureGeneration(), disconnected);
+        const auto foreignPending = boot.coordinator.handle(actor(31U, 11U), status, boot.coordinator.captureGeneration(), disconnected);
+        const auto pendingWire = decodeLocalAgentResponse(encodeLocalAgentResponse(ownPending));
+        expect(pendingWire.decoded() && pendingWire.value->session &&
+            pendingWire.value->session->adapterErrorCode == "service_reconnect_pending" &&
+            (!foreignPending.session || foreignPending.session->adapterErrorCode != "service_reconnect_pending"),
+            "owner could not stop a pending service reconnect or the signal leaked to another principal");
+        boot.native.resumeError = ProtectionError::None;
+        boot.retryNow += 3s;
+        boot.native.now.bootElapsedMs += 3'000U;
+        const auto reconnecting = boot.coordinator.retryStartupConnectionRestore();
+        expect(reconnecting.error == ProtectionError::None && boot.native.resumes == 2 &&
+            boot.native.lastResume == interrupted.record.resumeSelection && reconnecting.record.owner == interrupted.record.owner &&
+            reconnecting.record.generation.machineSessionId == interrupted.record.generation.machineSessionId,
+            "late network did not recover the captured owner and exact selection" + describeCoordinator(reconnecting));
+        boot.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+        expect(boot.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+            "boot restore never reached Online");
+        boot.native.readiness = {};
+        expect(boot.coordinator.observeConnection().record.phase == ProtectionPhase::ConnectingProtected,
+            "unready health sample was not reflected in the service snapshot");
+        (void)boot.coordinator.retryStartupConnectionRestore();
+        expect(boot.native.resumes == 2, "unready cached health retired a still-owned native payload");
+        boot.native.payloadRetired = true;
+        const auto resumed = boot.coordinator.retryStartupConnectionRestore();
+        expect(boot.native.resumes == 3 && resumed.record.phase == ProtectionPhase::ConnectingProtected,
+            "sleep/network outage did not schedule a new service connection" + describeCoordinator(resumed));
+        boot.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+        expect(boot.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+            "sleep/network outage did not restore Online");
+
+        const auto generation = boot.coordinator.captureGeneration();
+        LocalAgentWireRequest stop;
+        stop.command = LocalAgentCommand::ReleaseOwnedProtection;
+        stop.context = context("boot-resume-owner-stop", "boot-resume-owner-stop-key");
+        stop.protectionMutation = ProtectionMutation{.expected = generation};
+        expect(ownerStopAccepted(boot.coordinator.handle(actor(), stop, generation, [] { return legacySession(); })),
+            "owner Stop after reboot was refused");
+        boot.retryNow += 1min;
+        (void)boot.coordinator.tick();
+        const auto stoppedJournal = boot.store.loadReadOnly();
+        const auto stopLeaf = boot.store.loadOwnerStop();
+        expect(stoppedJournal.loaded() && (windowsProtectionOwnerStopRequested(*stoppedJournal.record) ||
+            (stopLeaf.tombstone && stopLeaf.tombstone->matches(*stoppedJournal.record))),
+            "owner Stop was not durable before the simulated reboot");
+        Fixture next(mode);
+        next.io.files = boot.io.files;
+        {
+            const std::lock_guard lock(boot.io.ownerStopMutex);
+            next.io.ownerStop = boot.io.ownerStop;
+        }
+        next.native.now = clock(3'000U, 3U);
+        next.native.now.wallUnixSeconds = boot.native.now.wallUnixSeconds + 60U;
+        (void)next.coordinator.initialize();
+        const auto stoppedOnBoot = next.coordinator.retryStartupConnectionRestore();
+        expect(next.native.resumes == 0 && next.native.arms == 0 && !retainsReconnectProtection(stoppedOnBoot.record),
+            "second reboot revived an explicitly stopped request" + describeCoordinator(stoppedOnBoot));
+    }
+}
+
+void signedValidityBootRecoveryOrOwnerRenewal()
+{
+    Fixture before(ProtectionMode::Strict);
+    seed(before, ownedRecord(ProtectionMode::Strict));
+    const auto interrupted = before.coordinator.initialize();
+    expect(retainsReconnectProtection(interrupted.record), "signed boot fixture lost connection intent");
+    for (const bool renewalRequired : {false, true}) {
+        Fixture boot(ProtectionMode::Strict);
+        boot.io.files = before.io.files;
+        boot.native.now = clock(4'000U, 2U);
+        boot.native.now.wallUnixSeconds = before.native.now.wallUnixSeconds - 5U;
+        (void)boot.coordinator.initialize();
+        boot.native.originalSignedProfile = true;
+        if (renewalRequired) {
+            boot.native.proof.reset();
+            boot.native.originalValidityRefreshRequired = true;
+        }
+        const auto restore = boot.coordinator.retryStartupConnectionRestore();
+        if (!renewalRequired) {
+            expect(restore.error == ProtectionError::None && boot.native.resumes == 1,
+                "signed validity proof did not restore across backward RTC" + describeCoordinator(restore));
+            continue;
+        }
+        expect(restore.error == ProtectionError::ClockUntrusted && boot.native.resumes == 0 &&
+            restore.record.phase == ProtectionPhase::IdleOpen && !restore.observation.nativeOwnedGuard,
+            "unrenewable old lease retained a block or started a tunnel" + describeCoordinator(restore));
+        LocalAgentWireRequest status;
+        status.command = LocalAgentCommand::ProtectionStatus;
+        status.context = context("88000000-0000-4000-8000-000000000007", "");
+        const auto own = boot.coordinator.handle(actor(), status, boot.coordinator.captureGeneration(), [] { return legacySession(); });
+        const auto other = boot.coordinator.handle(actor(31U, 11U), status, boot.coordinator.captureGeneration(), [] { return legacySession(); });
+        const auto wire = decodeLocalAgentResponse(encodeLocalAgentResponse(own));
+        expect(wire.decoded() && wire.value->protection && wire.value->protection->profileExpired &&
+            wire.value->protection->error == ProtectionError::ClockUntrusted &&
+            other.protection && !other.protection->profileExpired,
+            "signed renewal was indistinguishable from a missing stage or leaked to another principal");
+    }
+}
+
+void expiredStartupSelectionOpensStrictAndReportsToOwner()
+{
+    Fixture fixture(ProtectionMode::Strict);
+    seed(fixture, ownedRecord(ProtectionMode::Strict));
+    (void)fixture.coordinator.initialize();
+    fixture.native.originalValidityExpired = true;
+    const auto expired = fixture.coordinator.retryStartupConnectionRestore();
+    expect(!expired.automaticRestoreAdmissionPending && fixture.native.resumes == 0 &&
+        expired.error == ProtectionError::ProfileExpired && expired.record.mode == ProtectionMode::Strict &&
+        expired.record.phase == ProtectionPhase::IdleOpen && !expired.observation.nativeOwnedGuard,
+        "expired profile left a block or lost the owner's protection preference" + describeCoordinator(expired));
+    LocalAgentWireRequest status;
+    status.command = LocalAgentCommand::ProtectionStatus;
+    status.context = context("expired-startup-status", "");
+    const auto own = fixture.coordinator.handle(actor(), status, fixture.coordinator.captureGeneration(), [] { return legacySession(); });
+    const auto other = fixture.coordinator.handle(actor(31U, 11U), status, fixture.coordinator.captureGeneration(), [] { return legacySession(); });
+    expect(own.protection && own.protection->profileExpired &&
+        other.protection && !other.protection->profileExpired,
+        "startup failure was hidden from the owner or leaked to another principal");
+    Fixture next(ProtectionMode::Strict);
+    next.io.files = fixture.io.files;
+    next.native.now = clock(4'000U, 2U);
+    (void)next.coordinator.initialize();
+    const auto afterReboot = next.coordinator.retryStartupConnectionRestore();
+    expect(next.native.arms == 0 && next.native.resumes == 0 &&
+        afterReboot.record.mode == ProtectionMode::Strict && afterReboot.error == ProtectionError::ProfileExpired,
+        "retired Strict intent rearmed or lost the owner's notice on a later reboot" + describeCoordinator(afterReboot));
+
+    Fixture unavailable(ProtectionMode::Strict);
+    unavailable.native.proof.reset();
+    unavailable.native.originalSelectionRemoved = true;
+    seed(unavailable, ownedRecord(ProtectionMode::Strict));
+    (void)unavailable.coordinator.initialize();
+    const auto opened = unavailable.coordinator.retryStartupConnectionRestore();
+    expect(opened.error == ProtectionError::ProfileExpired && opened.record.mode == ProtectionMode::Strict &&
+        opened.record.phase == ProtectionPhase::IdleOpen && !opened.automaticRestoreAdmissionPending &&
+        !opened.observation.nativeOwnedGuard && unavailable.native.resumes == 0,
+        "deleted stage retained Strict enforcement" + describeCoordinator(opened));
+}
+
+void startupRestoresExactPrimaryWhenLanLeaseIsMissing()
+{
+    const auto primary = [] {
+        auto proof = selectionProof();
+        proof.lanRequested = false;
+        proof.lanSelectionPresent = false;
+        proof.lanSelectionDigest = {};
+        return proof;
+    }();
+    for (const auto mode : {ProtectionMode::NoBlocking, ProtectionMode::Normal, ProtectionMode::Strict}) {
+        Fixture boot(mode);
+        seed(boot, ownedRecord(mode));
+        boot.native.proof = primary;
+        boot.native.now = clock(3'000U, 2U);
+        boot.native.now.wallUnixSeconds += 60U;
+        (void)boot.coordinator.initialize();
+        (void)boot.coordinator.tick();
+        const auto result = boot.coordinator.retryStartupConnectionRestore();
+        expect(result.error == ProtectionError::None && boot.native.resumes == 1 &&
+            boot.native.lastResume == primary && result.record.resumeSelection == selectionProof(),
+            "lost LAN lease discarded the exact primary request" + describeCoordinator(result));
+        boot.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+        expect(boot.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+            "primary alone could not reach Online");
+        LocalAgentWireRequest status;
+        status.command = LocalAgentCommand::ProtectionStatus;
+        status.context = context("startup-lan-status", "");
+        const auto own = boot.coordinator.handle(actor(), status, boot.coordinator.captureGeneration(), [] { return legacySession(); });
+        const auto other = boot.coordinator.handle(actor(31U, 11U), status, boot.coordinator.captureGeneration(), [] { return legacySession(); });
+        expect(own.protection && own.protection->lanRestoreRequired && !own.protection->profileExpired &&
+            other.protection && !other.protection->lanRestoreRequired,
+            "LAN notice was hidden from the owner or leaked to another principal");
+        if (mode == ProtectionMode::Normal) {
+            expect(!own.protection->capabilities.normalPause,
+                "Pause was offered with the saved LAN lease missing");
+            boot.native.proof = selectionProof();
+            const auto withLan = boot.coordinator.handle(actor(), status, boot.coordinator.captureGeneration(),
+                [] { return legacySession(); });
+            expect(withLan.protection && withLan.protection->capabilities.normalPause &&
+                !withLan.protection->lanRestoreRequired,
+                "an exact replacement of the original proof did not restore Pause");
+        }
+        Fixture anotherBoot(mode);
+        anotherBoot.io.files = boot.io.files;
+        anotherBoot.native.proof = primary;
+        anotherBoot.native.now = clock(3'000U, 3U);
+        anotherBoot.native.now.wallUnixSeconds = boot.native.now.wallUnixSeconds + 60U;
+        (void)anotherBoot.coordinator.initialize();
+        (void)anotherBoot.coordinator.tick();
+        const auto restarted = anotherBoot.coordinator.retryStartupConnectionRestore();
+        expect(restarted.error == ProtectionError::None && anotherBoot.native.lastResume == primary &&
+            restarted.record.resumeSelection == selectionProof(), "second boot lost the primary or LAN notice");
+    }
+
+    Fixture wrongPrimary(ProtectionMode::NoBlocking);
+    seed(wrongPrimary, ownedRecord(ProtectionMode::NoBlocking));
+    wrongPrimary.native.proof = primary;
+    wrongPrimary.native.proof->stagedSelectionDigest[0] ^= 0x01U;
+    (void)wrongPrimary.coordinator.initialize();
+    const auto refused = wrongPrimary.coordinator.retryStartupConnectionRestore();
+    expect(wrongPrimary.native.resumes == 0 && refused.error == ProtectionError::RecoveryRequired,
+        "missing LAN lease authorized an unrelated primary");
+
+    Fixture shutdown(ProtectionMode::NoBlocking);
+    auto prior = ownedRecord(ProtectionMode::NoBlocking);
+    prior.resumeSelection = primary;
+    seed(shutdown, prior);
+    shutdown.native.proof = primary;
+    (void)shutdown.coordinator.initialize();
+    expect(shutdown.coordinator.retryStartupConnectionRestore().error == ProtectionError::None,
+        "shutdown capture fixture lost its primary");
+    shutdown.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+    expect(shutdown.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+        "shutdown capture fixture never reached Online");
+    shutdown.native.proof = selectionProof();
+    expect(shutdown.coordinator.recordOrderlyServiceStop(false) &&
+        shutdown.coordinator.snapshot().record.resumeSelection == primary,
+        "SCM stop altered a selection already captured by the installer");
+    expect(shutdown.coordinator.recordOrderlyServiceStop(true) &&
+        shutdown.coordinator.snapshot().record.resumeSelection == selectionProof(),
+        "system shutdown did not remember a separately connected LAN leg");
+}
+
+void explicitLanDisconnectRetiresOnlyItsSavedSelection()
+{
+    Fixture fixture(ProtectionMode::Normal);
+    const auto primary = windowsProtectionPrimarySelection(selectionProof());
+    seed(fixture, ownedRecord());
+    fixture.native.proof = primary;
+    (void)fixture.coordinator.initialize();
+    expect(fixture.coordinator.retryStartupConnectionRestore().error == ProtectionError::None,
+        "LAN Stop fixture could not restore its primary");
+    fixture.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+    expect(fixture.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+        "LAN Stop fixture did not reach Online");
+    fixture.native.proof = selectionProof();
+    fixture.native.lanConnected = true;
+    LocalAgentWireRequest disconnect;
+    disconnect.command = LocalAgentCommand::DisconnectOpenVpnLan;
+    disconnect.context = context("standalone-lan-stop", "openvpn-lan-disconnect:22222222-2222-4222-8222-222222222222");
+    const auto disconnected = fixture.coordinator.handle(actor(), disconnect, fixture.coordinator.captureGeneration(), [&] {
+        fixture.native.lanConnected = false;
+        fixture.native.proof = primary;
+        return LocalAgentWireResponse{.requestId = disconnect.context.requestId,
+            .openVpnLanStatus = OpenVpnLanStatus{.error = LocalAgentError::None, .available = true}};
+    });
+    expect(disconnected.openVpnLanStatus && disconnected.openVpnLanStatus->error == LocalAgentError::None,
+        "standalone LAN Disconnect did not complete");
+    LocalAgentWireRequest status;
+    status.command = LocalAgentCommand::ProtectionStatus;
+    status.context = context("standalone-lan-stop-status", "");
+    const auto observed = fixture.coordinator.handle(actor(), status, fixture.coordinator.captureGeneration(), [] { return legacySession(); });
+    const auto durable = fixture.store.loadReadOnly();
+    expect(observed.protection && !observed.protection->lanRestoreRequired && durable.loaded() &&
+        durable.record->resumeSelection == primary && durable.record->phase == ProtectionPhase::OnlineProtected,
+        "explicit LAN-only Disconnect brought back LAN recovery or retired the primary request");
+}
+
+void independentlyAttachedLanSurvivesServiceReplacementAsNotice()
+{
+    Fixture fixture(ProtectionMode::NoBlocking);
+    const auto primary = windowsProtectionPrimarySelection(selectionProof());
+    auto prior = ownedRecord(ProtectionMode::NoBlocking);
+    prior.resumeSelection = primary;
+    seed(fixture, prior);
+    fixture.native.proof = primary;
+    (void)fixture.coordinator.initialize();
+    expect(fixture.coordinator.retryStartupConnectionRestore().error == ProtectionError::None,
+        "LAN replacement fixture could not restore its primary");
+    fixture.native.readiness = {.engineAccepted = true, .nativeHandshakeFresh = true, .peerRxObserved = true};
+    expect(fixture.coordinator.observeConnection().record.phase == ProtectionPhase::OnlineProtected,
+        "LAN replacement fixture did not reach Online");
+    LocalAgentWireRequest connect;
+    connect.command = LocalAgentCommand::ConnectOpenVpnLan;
+    connect.context = context("standalone-lan-connect", "openvpn-lan-connect:11111111-1111-4111-8111-111111111111");
+    connect.openVpnLanConnect = OpenVpnLanConnectRequest{
+        .profile = devour::profile::SecretBytes(std::vector<std::uint8_t>{'c', 'l', 'i', 'e', 'n', 't', '\n'}),
+        .routesText = "10.20.0.0/16"};
+    const auto connected = fixture.coordinator.handle(actor(), connect, fixture.coordinator.captureGeneration(), [&] {
+        fixture.native.lanConnected = true;
+        fixture.native.proof = selectionProof();
+        return LocalAgentWireResponse{.requestId = connect.context.requestId,
+            .openVpnLanStatus = OpenVpnLanStatus{.error = LocalAgentError::None, .available = true,
+                .connected = true, .protectionRetained = true, .interfaceLuid = 123U,
+                .nativeAuthenticated = true, .routes = {"10.20.0.0/16"}}};
+    });
+    expect(connected.openVpnLanStatus && connected.openVpnLanStatus->connected,
+        "standalone LAN Connect did not complete");
+    // The updater's read-only capture runs before SCM Stop can take any new
+    // observation. It must see the acknowledged LAN request in the journal.
+    const auto captured = fixture.store.loadReadOnly();
+    expect(captured.loaded() && captured.record->resumeSelection == selectionProof(),
+        "replacement capture lost a separately connected LAN leg");
+    fixture.native.lanConnected = false;
+    fixture.native.proof = primary;
+    expect(fixture.coordinator.recordOrderlyServiceStop(false), "SCM stop could not record orderly retirement");
+    Fixture restart(ProtectionMode::NoBlocking);
+    restart.io.files = fixture.io.files;
+    restart.native.proof = primary;
+    restart.native.now = fixture.native.now;
+    (void)restart.coordinator.initialize();
+    expect(restart.coordinator.retryStartupConnectionRestore().error == ProtectionError::None &&
+        restart.native.resumes == 1 && restart.native.lastResume == primary,
+        "SCM restart did not recover the exact available primary");
+    LocalAgentWireRequest status;
+    status.command = LocalAgentCommand::ProtectionStatus;
+    status.context = context("standalone-lan-restart-status", "");
+    const auto observed = restart.coordinator.handle(actor(), status, restart.coordinator.captureGeneration(), [] { return legacySession(); });
+    expect(observed.protection && observed.protection->lanRestoreRequired,
+        "SCM restart did not publish the saved LAN reconnect notice");
+}
+
+void explicitConnectRetriesRetiredSelectionCleanup()
+{
+    Fixture fixture(ProtectionMode::NoBlocking);
+    seed(fixture, ownedRecord(ProtectionMode::NoBlocking));
+    (void)fixture.coordinator.initialize();
+    fixture.native.originalValidityExpired = true;
+    unsigned passes = 0U;
+    bool dnsClean = false;
+    fixture.disarmConnectionDns = [&] { ++passes; return dnsClean; };
+    const auto retired = fixture.coordinator.retryStartupConnectionRestore();
+    expect(retired.record.phase == ProtectionPhase::IdleOpen && !retired.record.resumeSelection &&
+        retired.automaticRestoreAdmissionPending && passes != 0U,
+        "expired startup selection did not publish its pending cleanup");
+    const auto startupPasses = passes;
+    fixture.native.originalValidityExpired = false;
+    LocalAgentWireRequest request;
+    request.command = LocalAgentCommand::ConnectSession;
+    request.context = context("87000000-0000-4000-8000-000000000001", "r7-retired-selection-connect-key");
+    request.sessionSelection = sessionSelection();
+    const auto generation = fixture.coordinator.captureGeneration();
+    unsigned connects = 0U;
+    const auto dispatch = [&] { ++connects; return legacySession(); };
+
+    (void)fixture.coordinator.handle(actor(31U, 11U), request, generation, dispatch);
+    expect(passes == startupPasses && connects == 0U, "another principal triggered the retired owner's cleanup retry");
+    const auto blocked = fixture.coordinator.handle(actor(), request, generation, dispatch);
+    const auto wire = decodeLocalAgentResponse(encodeLocalAgentResponse(blocked));
+    expect(passes == startupPasses + 1U && connects == 0U && wire.decoded() && wire.value->session &&
+        wire.value->session->adapterErrorCode == "protection_startup_dns_cleanup_required",
+        "owner Connect did not retry cleanup or explain remaining DNS debt");
+
+    dnsClean = true;
+    const auto connected = fixture.coordinator.handle(actor(), request, generation, dispatch);
+    expect(connected.session && connected.session->succeeded() && passes == startupPasses + 2U && connects == 1U,
+        "owner needed to wait for background cleanup after DNS recovered");
+}
+
 void terminalRestoreFailureAndConsumedReceiptKeepRetrying()
 {
     for (const auto mode : {ProtectionMode::NoBlocking, ProtectionMode::Normal, ProtectionMode::Strict}) {
@@ -11524,6 +12121,37 @@ void independentOwnerStopWinsDuringAutomaticRestoreDurableReservation()
     expect(restarted.native.resumes == 0, "Stop lost to late automatic reservation across crash");
 }
 
+void lateOfflineOwnerStopFencesAutomaticRestore()
+{
+    for (const bool duringReservation : {false, true}) {
+        Fixture fixture(ProtectionMode::Strict);
+        seed(fixture, ownedRecord(ProtectionMode::Strict));
+        bool queued = false;
+        Generation expected{};
+        fixture.store.setOfflineOwnerStopMailbox([&](const auto&) -> std::optional<Generation> {
+            return queued ? std::optional{expected} : std::nullopt;
+        }, {});
+        expect(fixture.coordinator.initialize().error == ProtectionError::None, "late offline Stop fixture initialization failed");
+        expected = fixture.coordinator.captureGeneration();
+        if (duringReservation) {
+            fixture.io.onWrite = [&](const WindowsProtectionStateFile file, const std::span<const std::uint8_t> bytes) {
+                if (file != WindowsProtectionStateFile::Record) return;
+                const auto decoded = decodeProtectionJournal(bytes);
+                if (decoded.error == ProtectionError::None && protectionHasAutomaticRestoreAttempt(decoded.record)) queued = true;
+            };
+        } else {
+            queued = true;
+        }
+        const auto stopped = fixture.coordinator.restoreConnectionAfterUnexpectedRestart(expected);
+        expect(queued && fixture.native.resumes == 0 && stopped.automaticRestoreDecision == 2U,
+            "automatic restore crossed a late offline owner Stop after initialization");
+        const auto stored = fixture.store.load();
+        expect(stored.loaded() && !stored.record->resumeSelection &&
+            lastExplicitOwnerStopGeneration(*stored.record).has_value(),
+            "late offline Stop did not preserve the durable negative authority");
+    }
+}
+
 void supersededServiceMarkersNeverResurrectWhenOnlineWitnessIsEvicted()
 {
     for (const auto marker : {AutomaticRestoreAttemptDeadline, OrderlyServiceStopDeadline}) {
@@ -11627,12 +12255,12 @@ void automaticRestoreComposesSavedSitePolicyDnsAuthorizationAndRacingStop()
         bool networkRecovered = mode != SplitTunnelMode::Exclude;
         struct StartupSession {
             struct Result { bool success; bool succeeded() const { return success; } };
-            bool published{false}; unsigned recoveries{0U};
+            unsigned recoveries{0U};
             Result recover()
             {
                 ++recoveries;
-                return {completeWindowsProtectionRecoveryRelease(published, false,
-                    [] { return WindowsWfpProtectionObservation::Protected; }, [] { return false; })};
+                return {completeWindowsBootstrapProtectionCleanup([] { return WindowsWfpOwnedBlockObservation::Present; }) ==
+                    WindowsProtectionRecoveryReleaseFailure::None};
             }
         } startupSession;
         std::atomic<bool> startupSessionComplete{false};
@@ -11662,13 +12290,14 @@ void automaticRestoreComposesSavedSitePolicyDnsAuthorizationAndRacingStop()
         });
         bool startupPending = !inverse->restore();
         expect(startupPending == (mode == SplitTunnelMode::Exclude), "saved Sites recovery did not exercise old leg admission");
-        expect(recoverWindowsBootstrapSession(startupSession, startupSessionComplete), "pre-coordinator native recovery failed");
-        networkRecovered = true; startupSession.published = true;
+        const auto recoverSession = [&] { return startupSession.recover(); };
+        expect(recoverWindowsBootstrapSession(recoverSession, startupSessionComplete), "pre-coordinator native recovery failed");
+        networkRecovered = true;
         unsigned startupRetries = 0U;
         fixture.startupRecovery = [&] {
             if (!startupPending) return ProtectionError::None;
             ++startupRetries;
-            const bool clean = recoverWindowsBootstrapSession(startupSession, startupSessionComplete);
+            const bool clean = recoverWindowsBootstrapSession(recoverSession, startupSessionComplete);
             const bool selectors = inverse->restore();
             startupPending = !(clean && selectors);
             return startupPending ? ProtectionError::CleanupRequired : ProtectionError::None;
@@ -12329,6 +12958,44 @@ int main(int argc, char** argv)
         std::cout << "[SUMMARY] total=" << attempted << " passed=" << attempted - failures << " failed=" << failures << std::endl;
         return failures == 0U ? 0 : 1;
     }
+    if (argc == 2 && std::string(argv[1]) == "--r7-lan-boot-recovery") {
+        run("startupRestoresExactPrimaryWhenLanLeaseIsMissing", startupRestoresExactPrimaryWhenLanLeaseIsMissing);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r8-lan-lifecycle") {
+        run("startupRestoresExactPrimaryWhenLanLeaseIsMissing", startupRestoresExactPrimaryWhenLanLeaseIsMissing);
+        run("explicitLanDisconnectRetiresOnlyItsSavedSelection", explicitLanDisconnectRetiresOnlyItsSavedSelection);
+        run("independentlyAttachedLanSurvivesServiceReplacementAsNotice", independentlyAttachedLanSurvivesServiceReplacementAsNotice);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r9-startup") {
+        run("selectorlessStartupHistorySettlesAndAdmitsConnect", selectorlessStartupHistorySettlesAndAdmitsConnect);
+        run("selectorlessStartupHistoryDoesNotReattachIntent", selectorlessStartupHistoryDoesNotReattachIntent);
+        run("bootRestoreUsesSuccessorAndOnlyRetriesNetwork", bootRestoreUsesSuccessorAndOnlyRetriesNetwork);
+        return failures == 0U ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r7-startup-cleanup") {
+        run("explicitConnectRetriesRetiredSelectionCleanup", explicitConnectRetriesRetiredSelectionCleanup);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r7-signed-validity") {
+        run("signedValidityBootRecoveryOrOwnerRenewal", signedValidityBootRecoveryOrOwnerRenewal);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r8-outage-backoff") {
+        run("repeatedRetiredOutagesRetainHeadlessBackoff", repeatedRetiredOutagesRetainHeadlessBackoff);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r8-late-offline-stop") {
+        run("lateOfflineOwnerStopFencesAutomaticRestore", lateOfflineOwnerStopFencesAutomaticRestore);
+        return failures == 0U ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--r6-boot-recovery") {
+        run("bootRestorePreservesTheExactRequestAndOwnerStop", bootRestorePreservesTheExactRequestAndOwnerStop);
+        run("expiredStartupSelectionOpensStrictAndReportsToOwner", expiredStartupSelectionOpensStrictAndReportsToOwner);
+        std::cout << "[SUMMARY] total=" << attempted << " passed=" << attempted - failures << " failed=" << failures << std::endl;
+        return failures == 0U ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--r3-roundtrip-negative-control") {
         r3RoundTripNegativeControl = true;
         run("r3HealthyStopPublishesBeforeOpeningAndImmediateCrash", r3HealthyStopPublishesBeforeOpeningAndImmediateCrash);
@@ -12406,11 +13073,22 @@ int main(int argc, char** argv)
         run("independentStopAfterAuthorityCheckFencesTheConnectReservation", independentStopAfterAuthorityCheckFencesTheConnectReservation);
         run("automaticAgentRestartRestoresOnceAndPublishesOnlineInEveryMode", automaticAgentRestartRestoresOnceAndPublishesOnlineInEveryMode);
         run("terminalRestoreFailureAndConsumedReceiptKeepRetrying", terminalRestoreFailureAndConsumedReceiptKeepRetrying);
+        run("selectorlessStartupHistorySettlesAndAdmitsConnect", selectorlessStartupHistorySettlesAndAdmitsConnect);
+        run("selectorlessStartupHistoryDoesNotReattachIntent", selectorlessStartupHistoryDoesNotReattachIntent);
+        run("bootRestoreUsesSuccessorAndOnlyRetriesNetwork", bootRestoreUsesSuccessorAndOnlyRetriesNetwork);
         run("startupRestoreRecapturesAuthorityAfterTransientJournalRead", startupRestoreRecapturesAuthorityAfterTransientJournalRead);
         run("acceptedStartupRestoreWithoutReadinessRetriesBeforeThirtySeconds", acceptedStartupRestoreWithoutReadinessRetriesBeforeThirtySeconds);
         run("restartRestoreRequiresDurableAttemptAndOriginalAuthenticatedSelection", restartRestoreRequiresDurableAttemptAndOriginalAuthenticatedSelection);
         run("automaticRestoreReportsPolicyAndResumeFailure", automaticRestoreReportsPolicyAndResumeFailure);
         run("orderlyServiceStopRetainsConnectedIntent", orderlyServiceStopRetainsConnectedIntent);
+        run("bootRestorePreservesTheExactRequestAndOwnerStop", bootRestorePreservesTheExactRequestAndOwnerStop);
+        run("repeatedRetiredOutagesRetainHeadlessBackoff", repeatedRetiredOutagesRetainHeadlessBackoff);
+        run("expiredStartupSelectionOpensStrictAndReportsToOwner", expiredStartupSelectionOpensStrictAndReportsToOwner);
+        run("startupRestoresExactPrimaryWhenLanLeaseIsMissing", startupRestoresExactPrimaryWhenLanLeaseIsMissing);
+        run("explicitLanDisconnectRetiresOnlyItsSavedSelection", explicitLanDisconnectRetiresOnlyItsSavedSelection);
+        run("independentlyAttachedLanSurvivesServiceReplacementAsNotice", independentlyAttachedLanSurvivesServiceReplacementAsNotice);
+        run("signedValidityBootRecoveryOrOwnerRenewal", signedValidityBootRecoveryOrOwnerRenewal);
+        run("explicitConnectRetriesRetiredSelectionCleanup", explicitConnectRetriesRetiredSelectionCleanup);
         run("safeModeCrashGuardRetriesRetainedIntentOnBoundedCadence", safeModeCrashGuardRetriesRetainedIntentOnBoundedCadence);
         run("preOnlineRecoveryProtectionAllowsReplacementConnect", preOnlineRecoveryProtectionAllowsReplacementConnect);
         run("exactProtectedDisconnectSettlesLateAfterTransientCleanupFailure", exactProtectedDisconnectSettlesLateAfterTransientCleanupFailure);
@@ -12419,6 +13097,7 @@ int main(int argc, char** argv)
         run("ownerStopAndNewerGenerationFenceAutomaticRestartRestore", ownerStopAndNewerGenerationFenceAutomaticRestartRestore);
         run("durableStopTombstoneWinsBeforeAutomaticRestoreReservation", durableStopTombstoneWinsBeforeAutomaticRestoreReservation);
         run("independentOwnerStopWinsDuringAutomaticRestoreDurableReservation", independentOwnerStopWinsDuringAutomaticRestoreDurableReservation);
+        run("lateOfflineOwnerStopFencesAutomaticRestore", lateOfflineOwnerStopFencesAutomaticRestore);
         run("supersededServiceMarkersNeverResurrectWhenOnlineWitnessIsEvicted", supersededServiceMarkersNeverResurrectWhenOnlineWitnessIsEvicted);
         run("automaticRestoreWaitsOnlyForStartupAdmissionWithoutConsumingAttempt", automaticRestoreWaitsOnlyForStartupAdmissionWithoutConsumingAttempt);
         run("skippedIpcRestoreFailureStaysVisibleAndExplicitConnectClearsIt", skippedIpcRestoreFailureStaysVisibleAndExplicitConnectClearsIt);

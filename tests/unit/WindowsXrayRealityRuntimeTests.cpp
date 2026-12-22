@@ -396,7 +396,8 @@ public:
                 .hardFailure = hardFailure || (realHttpReply && realHttpReply->hardFailure), .observedAt = observedAt.value_or(std::chrono::steady_clock::now()),
                 .processIdentity = request.process->identity(), .slotEpoch = request.slotEpoch,
                 .lastStage = lastStage, .sequence = sequence,
-                .consecutiveFailures = consecutiveFailures, .actualExitRegion = actualExitRegion};
+                .consecutiveFailures = consecutiveFailures, .actualExitRegion = actualExitRegion,
+                .sustainedFailure = consecutiveFailures >= 2U};
     }
     void stop() noexcept override { held.reset(); }
     std::optional<std::chrono::steady_clock::time_point> observedAt;

@@ -1025,7 +1025,7 @@ private:
         std::move(*generated.material));
 }
 
-[[nodiscard]] SecretBytes wireGuardPlaintext(const std::uint8_t marker)
+[[nodiscard]] SecretBytes wireGuardPlaintext(const std::uint8_t marker, const bool hostname = false)
 {
     using Json = nlohmann::json;
     const auto binary = [](std::vector<std::uint8_t> bytes) {
@@ -1034,7 +1034,7 @@ private:
     const std::vector<std::uint8_t> zeroV4(4U, 0U);
     const std::vector<std::uint8_t> zeroV6(16U, 0U);
     Json value = Json::array({
-        1U,
+        hostname ? 2U : 1U,
         Json::array({
             binary(std::vector<std::uint8_t>(32U, marker)),
             0U,
@@ -1049,7 +1049,7 @@ private:
             binary(std::vector<std::uint8_t>(
                 32U, static_cast<std::uint8_t>(0x80U + marker))),
             nullptr,
-            Json::array({4U,
+            hostname ? Json::array({"reserve.example.net", 51820U}) : Json::array({4U,
                 binary(std::vector<std::uint8_t>{198U, 51U, 100U, marker}),
                 51820U}),
             Json::array({Json::array({4U, binary(zeroV4), 0U}),
@@ -1552,7 +1552,8 @@ struct GenericStandbySessionFixture {
 
     GenericStandbySessionFixture(const std::string& activeProtocol, const std::string& reserveProtocol,
         const devour::agent::AgentHealthProbePolicy reserveProbePolicy =
-            devour::agent::AgentHealthProbePolicy::TunnelNativeHttps204)
+            devour::agent::AgentHealthProbePolicy::TunnelNativeHttps204,
+        const bool reserveHostname = false)
     {
         reserveAdapter = activeProtocol == reserveProtocol ? activeAdapter : std::make_shared<FakeStandbyAdapter>();
         std::vector<VpnAdapterRegistration> registrations{{
@@ -1570,7 +1571,7 @@ struct GenericStandbySessionFixture {
                 request.candidates[index].transport = CandidateTransport::TcpTls;
             if (descriptor->engine == ProtocolEngineKind::Hysteria2)
                 request.candidates[index].transport = CandidateTransport::UdpQuic;
-            const auto plaintext = wireGuardPlaintext(static_cast<std::uint8_t>(index + 1U));
+            const auto plaintext = wireGuardPlaintext(static_cast<std::uint8_t>(index + 1U), reserveHostname && index == 1U);
             auto sealed = devour::agent::sealCredentialEnvelope(material->identity,
                 devour::agent::credentialEnvelopeContext(request, request.candidates[index]), plaintext);
             expect(sealed.sealed(), "unable to seal protocol-bound generic test credential");
@@ -2325,6 +2326,7 @@ void wireGuardApplicationPolicyUsesXrayForActiveAndReserve()
         expect(activeHandle != InvalidVpnInstanceHandle && reserveHandle != InvalidVpnInstanceHandle,
             "WireGuard path created its roles on a different engine");
         if (viaXray) {
+            selected->activeHealth.tracksVpnOutboundLiveness = true;
             selected->activeHealth.entryProbeUnanswered = true;
             const auto failed = session.health();
             expect(failed.snapshot && !failed.snapshot->hardFailure && failed.snapshot->engineHealthy &&
@@ -2366,6 +2368,97 @@ void hysteriaPrivateEntrySilenceLeavesReadyReserveForPromotion()
     expect(silent.snapshot && !silent.snapshot->hardFailure && silent.adapterErrorCode == "egress_probe_failed" &&
         session.standbyHealth().succeeded() && session.promoteStandby(active, reserve, promoteKey()).succeeded(),
         "confirmed Hysteria 2 proxy silence did not preserve and promote the Ready reserve");
+}
+
+void hostnameReserveBindsItsOwnNetworkScopeAtPromotion()
+{
+    using namespace devour::agent;
+    using namespace devour::failover;
+    class Scope final : public INetworkScopeProvider {
+    public:
+        NetworkScopeResult currentScope() override { return {NetworkScopeStatus::Available, std::string(64U, 'b')}; }
+        NetworkScopeResult currentScopeForEndpoint(std::string_view) override {
+            return {NetworkScopeStatus::Available, std::string(64U, 'a')};
+        }
+    };
+    GenericStandbySessionFixture fixture("wg_adaptive", "wg_adaptive", AgentHealthProbePolicy::TunnelNativeHttps204, true);
+    WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+        fixture.adapters, fixture.healthProbe, {}, std::make_shared<Scope>(), {}, {}, {},
+        fixture.standbyJournal, fixture.executor.callback(), {}, {}, fixture.standbyHealthProbe);
+    expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+        "hostname reserve fixture rejected the standby handover mode");
+    const auto [active, reserve] = fixture.ready(session);
+    expect(session.promoteStandby(active, reserve, promoteKey()).succeeded() && session.acknowledgeStandby(promoteKey()),
+        "hostname reserve fixture did not promote the authenticated reserve");
+    expect(session.handleEnvironmentEvents({.networkChanged = true}).succeeded() && session.activeSelection() == reserveSelection(),
+        "the first harmless environment event retained the old numeric endpoint scope and retired the hostname reserve");
+}
+
+void watchdogPrivateEntrySilenceBoundsTheTimeForReadyStandby()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    class Clock final : public IWindowsDiagnosticSteadyClock {
+    public:
+        WindowsDiagnosticSteadyTime current{WindowsDiagnosticSteadyTime{} + 1h};
+        WindowsDiagnosticSteadyTime now() const noexcept override { return current; }
+    };
+    enum class Outcome { Promoted, Deadline, Unready, RecoveredThenStalled };
+    for (const auto outcome : {Outcome::Promoted, Outcome::Deadline, Outcome::Unready,
+            Outcome::RecoveredThenStalled}) {
+        GenericStandbySessionFixture fixture("hysteria2", "amneziawg");
+        const auto watchdog = std::make_shared<FakeConnectWatchdog>();
+        const auto clock = std::make_shared<Clock>();
+        WindowsWireGuardSession session(fixture.material, fixture.stageView, fixture.sessionJournal,
+            fixture.adapters, fixture.healthProbe, watchdog, {}, {}, {}, {}, fixture.standbyJournal,
+            fixture.executor.callback(), clock, {}, fixture.standbyHealthProbe, [clock] { return clock->now(); });
+        expect(session.setWarmStandbyHandoverCheck([] { return WindowsWarmStandbyHandover::NoBlocking; }),
+            "standby watchdog could not enable native handover");
+        const auto [active, reserve] = fixture.ready(session);
+        expect(session.acknowledge(connectKey()) &&
+            watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "standby watchdog could not establish the primary");
+        fixture.activeAdapter->activeHealth.entryProbeUnanswered = true;
+        if (outcome == Outcome::Unready) fixture.reserveAdapter->standbyHealth.nativeAuthenticated = false;
+        // A foreground health sample may have just populated the cache when
+        // the next watchdog tick needs to act on a failed private entry.
+        const auto silent = session.health();
+        const auto firstDecision = watchdog->evaluateLatest(false);
+        if (outcome == Outcome::Unready) {
+            expect(firstDecision == WindowsWireGuardConnectWatchdogDecision::Stop && session.protectionPayloadRetired(),
+                "an unready reserve granted private-entry handover grace");
+            continue;
+        }
+        expect(silent.snapshot && !silent.snapshot->hardFailure && silent.adapterErrorCode == "egress_probe_failed" &&
+            firstDecision == WindowsWireGuardConnectWatchdogDecision::Continue,
+            "the ready reserve did not get a bounded chance to take over");
+        clock->current += 7s;
+        expect(watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
+            session.standbyHealth().status.state == LocalAgentStandbyState::Ready,
+            "the watchdog tore down the ready reserve before the handover deadline");
+        if (outcome == Outcome::RecoveredThenStalled) {
+            fixture.activeAdapter->activeHealth.entryProbeUnanswered = false;
+            expect(session.health().adapterErrorCode.empty() &&
+                watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "recovered entry did not publish healthy evidence");
+            clock->current += 1s;
+            fixture.activeAdapter->activeHealth.entryProbeUnanswered = true;
+            expect(session.health().adapterErrorCode == "egress_probe_failed" &&
+                watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue,
+                "an independent outage inherited the previous handover deadline");
+            clock->current += 7s;
+        }
+        if (outcome == Outcome::Promoted) {
+            expect(session.promoteStandby(active, reserve, promoteKey()).succeeded() &&
+                session.activeSelection() == reserveSelection(),
+                "watchdog grace did not permit foreground promotion");
+        } else {
+            clock->current += 1s;
+            expect(watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Stop &&
+                session.protectionPayloadRetired(),
+                "headless recovery did not retire the silent path when the handover window elapsed");
+        }
+    }
 }
 
 void liveNativePolicyFailureRetainsTheActiveAndReserve()
@@ -5355,6 +5448,9 @@ int main(const int argc, char* argv[])
             wireGuardApplicationPolicyUsesXrayForActiveAndReserve},
         {"Hysteria private entry silence leaves a Ready reserve for promotion",
             hysteriaPrivateEntrySilenceLeavesReadyReserveForPromotion},
+        {"hostname reserve binds its own network scope", hostnameReserveBindsItsOwnNetworkScopeAtPromotion},
+        {"watchdog private entry silence grants only bounded Ready standby grace",
+            watchdogPrivateEntrySilenceBoundsTheTimeForReadyStandby},
         {"Hysteria and Amnezia use a mixed capture reserve", hysteriaCaptureCanPromoteAmneziaAndRetainsTheDeviceRulesDnsOwner},
         {"live Hysteria rules retain roles and transfer DNS on native promotion", liveRulesKeepHysteriaCaptureAndMoveDnsToNativeOnPromotion},
         {"live native policy health failure retains active and reserve", liveNativePolicyFailureRetainsTheActiveAndReserve},

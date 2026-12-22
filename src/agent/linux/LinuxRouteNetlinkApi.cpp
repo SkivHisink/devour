@@ -1403,6 +1403,13 @@ struct HysteriaPolicyRule {
 
 class LinuxRouteNetlinkApi final : public ILinuxRouteConfigurationApi {
 public:
+    [[nodiscard]] bool prepareLink(const LinuxWireGuardNetworkPlan& plan) override
+    {
+        if (!isValidLinuxWireGuardNetworkPlan(plan) || !interfaceOrdinal(plan.interfaceName)) return false;
+        const auto link = findLinuxOwnedTunnelLink(plan.interfaceName);
+        return link && mutateLink(link->index, plan.mtu) && observeLink(link->index, plan.mtu);
+    }
+
     [[nodiscard]] bool apply(
         const LinuxWireGuardNetworkPlan& plan) override
     {

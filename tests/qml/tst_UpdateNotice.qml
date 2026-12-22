@@ -24,6 +24,14 @@ TestCase {
             property string version: "0.5.0"
             property bool busy: false
             property string errorCode: ""
+            property bool canInstallMsi: false
+            property string directDownloadName: ""
+            property string installCommand: ""
+            property string updateStatus: ""
+            property int updatePercent: 0
+            property int primaryCalls: 0
+            function startMsiUpdate() { ++primaryCalls }
+            function openDirectDownload() { ++primaryCalls; return openResult }
             property int openCalls: 0
             property bool openResult: true
             function openReleasePage() {
@@ -98,6 +106,48 @@ TestCase {
         f.controller.version = "0.6.0"
         tryCompare(error, "visible", false)
         compare(f.controller.openCalls, 1)
+    }
+
+    function test_msiProgressAndExplicitAction() {
+        const f = fixture({available: true, canInstallMsi: true})
+        const primary = findChild(f.notice, "updateNoticePrimaryButton")
+        const secondary = findChild(f.notice, "updateNoticeOpenButton")
+        const status = findChild(f.notice, "updateNoticeInstallStatus")
+        verify(primary.visible && secondary.visible)
+        verify(!primary.highlighted && !secondary.highlighted)
+        mouseClick(primary)
+        compare(f.controller.primaryCalls, 1)
+        f.controller.busy = true
+        f.controller.updatePercent = 42
+        f.controller.updateStatus = "downloading"
+        tryVerify(() => status.visible && status.text.includes("42"))
+        verify(!primary.enabled)
+        f.controller.updateStatus = "checking"
+        verify(status.visible)
+        f.controller.updateStatus = "confirming"
+        verify(status.visible)
+        f.controller.busy = false
+        f.controller.updateStatus = "cancelled"
+        verify(status.visible)
+        mouseClick(secondary)
+        compare(f.controller.openCalls, 1)
+    }
+
+    function test_packageLinkAndDebCommand() {
+        const f = fixture({available: true, directDownloadName: "devour_0.6.11-1_amd64.deb",
+            installCommand: "sudo apt install ./devour_0.6.11-1_amd64.deb"})
+        const primary = findChild(f.notice, "updateNoticePrimaryButton")
+        const command = findChild(f.notice, "updateNoticeInstallCommand")
+        const copy = findChild(f.notice, "updateNoticeCopyButton")
+        compare(command.text, f.controller.installCommand)
+        verify(primary.visible && command.visible && copy.visible)
+        mouseClick(primary)
+        compare(f.controller.primaryCalls, 1)
+        f.controller.directDownloadName = "Devour-0.6.11-Android-arm64.apk"
+        f.controller.installCommand = ""
+        verify(primary.visible && !command.visible && !copy.visible)
+        mouseClick(primary)
+        compare(f.controller.primaryCalls, 2)
     }
 
     function test_untrustedVersionIsPlainTextAtNarrowWidths_data() {

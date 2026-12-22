@@ -273,6 +273,13 @@ TestCase {
         verify(findChild(pageLoader.item, "startInTrayRow").visible)
         verify(findChild(pageLoader.item, "startInTrayRow").enabled)
         verify(findChild(pageLoader.item, "diagnosticsLogToggle").visible)
+        for (const source of ["Start the app every time you sign in",
+                              "Turned off in Windows Startup apps.",
+                              "Turned off in desktop autostart settings.",
+                              "Could not change launch at sign-in."]) {
+            verify(driver.expectedTranslation(data.code, "ApplicationSettingsPage", source).length > 0,
+                   "A compiled translation is required: " + source)
+        }
         verifyTranslatedPage(data.code)
         wait(0)
         checkTextLayout(pageLoader.item)

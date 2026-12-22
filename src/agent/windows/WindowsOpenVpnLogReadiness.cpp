@@ -150,13 +150,13 @@ struct Frame {
 {
     // Pinned OpenVPN 2.7.5 error.h: fatal=1<<4, nonfatal=1<<5,
     // usage-small=1<<13. Warnings alone are not a restart signal.
-    if ((frame.flags & (0x10U | 0x20U | 0x2000U)) != 0U) return true;
-    constexpr std::array<std::string_view, 13U> Markers{
-        "SIGUSR1", "SIGTERM", "SIGINT", "SIGHUP", "TLS Error", "TLS ERROR:", "AUTH_FAILED",
-        "Connection reset", "RECONNECTING", "Exiting", "Restart pause",
+    if ((frame.flags & (0x10U | 0x2000U)) != 0U) return true;
+    constexpr std::array<std::string_view, 12U> Markers{
+        "SIGUSR1", "SIGTERM", "SIGINT", "SIGHUP", "AUTH_FAILED", "AUTH: Received control message: AUTH_FAILED",
+        "Connection reset, restarting", "RECONNECTING", "Exiting", "Restart pause",
         "Closing TUN/TAP interface", "Closing DCO interface"};
     return std::ranges::any_of(Markers, [&](const std::string_view marker) {
-        return frame.body.find(marker) != std::string_view::npos;
+        return frame.body.starts_with(marker);
     });
 }
 
@@ -181,7 +181,8 @@ WindowsOpenVpnLogReadiness::WindowsOpenVpnLogReadiness(const WindowsOpenVpnDrive
 void WindowsOpenVpnLogReadiness::consumeLine(const std::string_view line) noexcept
 {
     const auto frame = parseFrame(line);
-    if (!configured_ || !frame || revokesReadiness(*frame)) {
+    if (!configured_ || !frame) return;
+    if (revokesReadiness(*frame)) {
         reset();
         return;
     }
@@ -231,7 +232,6 @@ void WindowsOpenVpnLogReadiness::consumeChunk(const std::string_view chunk) noex
         // Permit 1024 content bytes plus one possible terminal CR. Anything
         // larger is discarded through its LF, never reparsed from a suffix.
         if (lineSize_ >= 1025U || (lineSize_ == 1024U && value != '\r')) {
-            reset();
             lineSize_ = 0U;
             lineBuffer_.fill('\0');
             dropOverflow_ = true;

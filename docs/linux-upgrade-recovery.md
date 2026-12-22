@@ -2,6 +2,10 @@
 
 Devour 0.5.8 refuses to unpack over a running agent, previous-version network state, or unverified objects that collide with its reserved selectors. The preflight also runs on a first install and after a purge. Keep the exact refusal code and the original package command for the supervisor.
 
+A current installation can be upgraded with `sudo apt install ./devour_VERSION-1_amd64.deb` while the agent is running. The upgrade fences new service starts and runs the installed CLI offscreen with a temporary profile and root's agent authorization. It checks network inventory after disconnect, retries once if a session has reappeared, and stops the running agent only when the inventory is clear. Package configuration starts the new agent and waits for ownership and readiness.
+
+If the upgrade has already stopped the installed agent when a check fails, it removes the fence, starts that agent and waits for its readiness record so the agent can release any retained protection. The refusal reports whether readiness was confirmed. For `agent-cleanup-unverified`, use Stop in Devour, confirm normal connectivity, close Devour clients, stop `devour-vpn-agent` with systemctl, and retry. If the agent failed to restart or Stop reports cleanup failure, resolve it before retrying the package.
+
 ## When an old session can be stopped safely
 
 Use a local console with independent baseline access. Have the supervisor identify the installed 0.5.6 or 0.5.7 package and confirm ownership of all affected links, policy rules, routes and nftables chains before operating its agent. A Devour-looking interface name, table number, mark or policy-rule priority alone cannot establish ownership.

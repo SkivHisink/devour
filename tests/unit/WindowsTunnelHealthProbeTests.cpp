@@ -1427,6 +1427,32 @@ void policyValidationUsesAFreshProbeCycle()
         probe.sample(value).consecutiveFailures == 0U, "restored path reused speculative failure");
 }
 
+void healthyWorkerAvoidsContinuousRapidHttpsProbes()
+{
+    const auto native = std::make_shared<FakeNativeApi>();
+    const auto healthy = WindowsTunnelProbeEndpointObservation{.dnsHealthy = true, .httpsHealthy = true};
+    native->setObservations(healthy, healthy);
+    WindowsTunnelHealthProbe probe(configuration(), native);
+    auto value = request();
+    value.fastOutageDetection = true;
+    expect(probe.arm(value), "calm-path probe fixture could not arm");
+    const auto initial = waitForReady(probe, value);
+    expect(initial.egressHealthy, "calm-path probe fixture did not establish a proof");
+    std::this_thread::sleep_for(2300ms);
+    expect(probe.sample(value).sequence == initial.sequence,
+        "a healthy path started another HTTPS cycle at the rapid failure cadence");
+    native->setObservations({}, {});
+    probe.refresh(value);
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    auto sample = probe.sample(value);
+    while (sample.sequence < initial.sequence + 2U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+        sample = probe.sample(value);
+    }
+    expect(sample.sequence >= initial.sequence + 2U && sample.consecutiveFailures >= 2U,
+        "an explicit failure suspicion waited for the healthy path's slower cadence");
+}
+
 void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
 {
     const auto native = std::make_shared<FakeNativeApi>();
@@ -1439,6 +1465,7 @@ void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
     const auto initial = waitForReady(probe, value);
     const auto diedAt = std::chrono::steady_clock::now();
     native->setObservations({}, {});
+    probe.refresh(value);
     WindowsTunnelHealthProbeSnapshot first;
     WindowsTunnelHealthProbeSnapshot second;
     const auto deadline = diedAt + 6s;
@@ -1450,6 +1477,7 @@ void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
     }
     expect(first.ready && first.consecutiveFailures == 1U && !first.egressHealthy &&
         second.ready && second.consecutiveFailures == 2U && second.sequence == first.sequence + 1U &&
+        !second.sustainedFailure &&
         std::chrono::steady_clock::now() - diedAt < 6s,
         "active worker did not publish two attributable failed cycles within six seconds");
     expect(probe.sample(value).sequence == second.sequence,
@@ -1492,6 +1520,7 @@ int main()
         {"Windows 1809 numeric original-host strict TLS fallback dispatch", windows1809DispatchUsesNumericSourceBoundOriginalHostTls},
         {"first bound origin does not join slow losing request", firstBoundOriginPublishesWithoutJoiningSlowLoser},
         {"post-Online worker publishes two bounded distinct failures", workerPublishesTwoDistinctFailuresWithinPostOnlineBudget},
+        {"healthy worker avoids continuous rapid HTTPS probes", healthyWorkerAvoidsContinuousRapidHttpsProbes},
         {"live policy validates its own fresh probe cycle", policyValidationUsesAFreshProbeCycle},
         {"public 204 optional region and async submission", realPublic204DoesNotRequirePrivateRegionHeader},
         {"userspace TCP gate rejects local proxy DNS substitution", tcpGateDoesNotUseLocalProxyUdpDnsSubstitution},

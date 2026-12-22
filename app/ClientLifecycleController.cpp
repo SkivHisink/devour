@@ -221,7 +221,8 @@ void recordRefreshScheduled(const std::int64_t delayMilliseconds,
         return serviceFailureCode(snapshot.agentError);
     if (snapshot.activationError == client::ProfileActivationError::AgentRejected &&
         (snapshot.agentError == agent::LocalAgentError::ClockUntrusted ||
-            snapshot.agentError == agent::LocalAgentError::ProfileExpired)) {
+            snapshot.agentError == agent::LocalAgentError::ProfileExpired ||
+            snapshot.agentError == agent::LocalAgentError::ProfileNotYetValid)) {
         return QStringLiteral("profile_refresh_required");
     }
     return fixedCode(client::profileActivationErrorCode(snapshot.activationError));
@@ -1056,7 +1057,7 @@ ClientLifecycleController::ClientLifecycleController(
     enrollmentRetryTimer_.setObjectName(QStringLiteral("enrollmentRetryTimer"));
     enrollmentRetryTimer_.setTimerType(Qt::PreciseTimer);
     connect(&enrollmentRetryTimer_, &QTimer::timeout, this, [this] {
-        if (!mobileApplicationActive_) return;
+        if (dormant()) return;
         const auto now = std::chrono::steady_clock::now();
         if (now < enrollmentRetryNotBefore_) {
             // Millisecond timers can wake before the complete monotonic
@@ -1798,7 +1799,7 @@ void ClientLifecycleController::refreshPolicy()
 
 bool ClientLifecycleController::busy() const noexcept
 {
-    return busy_;
+    return busy_ && !(initializationRetryNeeded_ && error_ == QStringLiteral("service_unavailable"));
 }
 
 bool ClientLifecycleController::localSourceActive() const noexcept
@@ -2345,8 +2346,11 @@ void ClientLifecycleController::start(const bool observational)
     observational_ = observational;
     keyEditing_ = false;
     busy_ = true;
-    state_ = QStringLiteral("loading");
-    error_ = QStringLiteral("none");
+    // Keep an established unavailable result visible while retrying bootstrap.
+    if (observational || !initializationRetryNeeded_ || error_ != QStringLiteral("service_unavailable")) {
+        state_ = QStringLiteral("loading");
+        error_ = QStringLiteral("none");
+    }
     emit changed();
 
     QPointer<ClientLifecycleController> guard(this);
@@ -2468,7 +2472,7 @@ void ClientLifecycleController::cancelBackgroundRequests()
 
 void ClientLifecycleController::scheduleProfileRetry()
 {
-    if (!mobileApplicationActive_) return;
+    if (dormant()) return;
     if (localSourceActive_ || cachedProfileRetryPending_ || backgroundSuspended_ || observational_ || !profileRefreshEnabled_ || pendingEnrollment_ ||
         pendingDeactivation_ || (!enrolledRefreshAuthorized_ && subscriptionAudience().empty()) || profileRetryBusy_)
         return;
@@ -2545,7 +2549,7 @@ void ClientLifecycleController::requestProfileRenewalAfterConnectionFailure(
 
 void ClientLifecycleController::requestProfileRetry()
 {
-    if (!configured_ || !worker_ || !backgroundRefreshAllowed() || !profileRefreshEnabled_ ||
+    if (dormant() || !configured_ || !worker_ || !backgroundRefreshAllowed() || !profileRefreshEnabled_ ||
         pendingEnrollment_ || pendingDeactivation_ || profileRetryBusy_) return;
     if (std::chrono::steady_clock::now() < apiRetryNotBefore_) { scheduleProfileRetry(); return; }
     if (busy_) { scheduleProfileRetry(); return; }
@@ -2578,8 +2582,11 @@ void ClientLifecycleController::retryInitialization()
 {
     if (!mobileApplicationActive_) return;
     if (localSourceActive_) return;
-    if (!initializationRetryNeeded_) { revalidateProvisioningAfterEvent(); return; }
-    if (!initializationRetryNeeded_ || busy_ || enrollmentRequestInFlight_ ||
+    if (!initializationRetryNeeded_) {
+        if (!dormant() || pendingEnrollmentRetryAfter_) revalidateProvisioningAfterEvent();
+        return;
+    }
+    if (dormant() || busy_ || enrollmentRequestInFlight_ ||
         keyResetInFlight_ || observational_ || backgroundSuspended_) return;
     start();
 }
@@ -2735,6 +2742,8 @@ void ClientLifecycleController::startEnrollmentRequest(const QString& key,
     }
     if (!background) cancelBackgroundRequests();
     enrollmentRetryTimer_.stop();
+    enrollmentRetryNotBefore_ = {};
+    pendingEnrollmentRetryAfter_ = false;
     catalogRefreshTimer_.stop();
     enrollmentRequestInFlight_ = true;
     enrollmentForeground_ = !background;
@@ -2816,11 +2825,12 @@ void ClientLifecycleController::finishEnrollmentRequest(const std::uint64_t gene
     refreshPolicy();
 }
 
-void ClientLifecycleController::scheduleEnrollmentRetry()
+void ClientLifecycleController::scheduleEnrollmentRetry(const bool resuming)
 {
-    if (!mobileApplicationActive_) return;
+    if (dormant()) return;
+    const auto now = std::chrono::steady_clock::now();
     const bool retryChallenge = !enrollmentRetryKey_.isEmpty() && enrollmentRetryKeyDeadline_ &&
-        std::chrono::steady_clock::now() < *enrollmentRetryKeyDeadline_ &&
+        now < *enrollmentRetryKeyDeadline_ &&
         (error_ == QStringLiteral("server_unavailable") || error_ == QStringLiteral("request_timeout"));
     if (!retryChallenge && !pendingEnrollment_) clearEnrollmentRetryKey();
     if (localSourceActive_ || observational_ || backgroundSuspended_ || keyEditing_ || localEnrollmentResetRequired_ || (!pendingEnrollment_ && !retryChallenge) || profileReady_ ||
@@ -2828,23 +2838,28 @@ void ClientLifecycleController::scheduleEnrollmentRetry()
         error_ == QStringLiteral("service_unavailable") || error_ == QStringLiteral("client_storage_unavailable") ||
         error_ == QStringLiteral("identity_failure")) {
         enrollmentRetryTimer_.stop();
-        if (!pendingEnrollment_) enrollmentRetryAttempt_ = 0U;
+        if (!pendingEnrollment_) {
+            enrollmentRetryAttempt_ = 0U;
+            enrollmentRetryNotBefore_ = {};
+        }
         return;
     }
     if (busy_ || enrollmentRequestInFlight_ || keyResetInFlight_ || enrollmentRetryTimer_.isActive()) return;
-    auto delay = enrollmentInitialRetry_;
-    for (std::uint32_t i = 0; i < enrollmentRetryAttempt_ && delay < enrollmentMaximumRetry_; ++i)
-        delay = (std::min)(delay * 2, enrollmentMaximumRetry_);
-    if (enrollmentRetryAttempt_ < 16U) ++enrollmentRetryAttempt_;
-    if (deferredProvisioningFailure(error_)) delay = std::chrono::minutes(15);
-    delay = (std::max)(delay, std::chrono::ceil<std::chrono::milliseconds>(
-        apiRetryNotBefore_ - std::chrono::steady_clock::now()));
-    enrollmentRetryNotBefore_ = std::chrono::steady_clock::now() + delay;
+    if (!resuming || enrollmentRetryNotBefore_ == std::chrono::steady_clock::time_point{}) {
+        auto delay = enrollmentInitialRetry_;
+        for (std::uint32_t i = 0; i < enrollmentRetryAttempt_ && delay < enrollmentMaximumRetry_; ++i)
+            delay = (std::min)(delay * 2, enrollmentMaximumRetry_);
+        if (enrollmentRetryAttempt_ < 16U) ++enrollmentRetryAttempt_;
+        if (deferredProvisioningFailure(error_)) delay = std::chrono::minutes(15);
+        enrollmentRetryNotBefore_ = now + delay;
+    }
+    enrollmentRetryNotBefore_ = (std::max)(enrollmentRetryNotBefore_, apiRetryNotBefore_);
     if (retryChallenge && enrollmentRetryNotBefore_ >= *enrollmentRetryKeyDeadline_) {
         clearEnrollmentRetryKey();
         return;
     }
-    enrollmentRetryTimer_.start(static_cast<int>(delay.count()));
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(enrollmentRetryNotBefore_ - now);
+    enrollmentRetryTimer_.start(static_cast<int>((std::max)(std::chrono::milliseconds::zero(), remaining).count()));
 }
 
 void ClientLifecycleController::clearEnrollmentRetryKey()
@@ -3163,6 +3178,8 @@ void ClientLifecycleController::resetForAccountSwitch()
     ++enrollmentGeneration_;
     enrollmentStop_.request_stop();
     enrollmentRetryTimer_.stop();
+    enrollmentRetryNotBefore_ = {};
+    pendingEnrollmentRetryAfter_ = false;
     enrollmentDeadlineTimer_.stop();
     enrollmentRequestInFlight_ = false;
     keyResetInFlight_ = false;
@@ -4372,12 +4389,18 @@ void ClientLifecycleController::updateRefreshActivity(const bool wasDormant)
         metadataRefreshTimer_.stop();
         subscriptionRefreshTimer_.stop();
         optionalMetadataResumeTimer_.stop();
+        profileRenewalTimer_.stop();
+        profileRetryTimer_.stop();
+        enrollmentRetryTimer_.stop();
+        initializationRetryTimer_.stop();
         if (!mobileApplicationActive_) diagnosticPollTimer_.stop();
         else if (diagnosticPollTimer_.isActive()) diagnosticPollTimer_.start(60000);
         catalogEventPending_ = false;
-        scheduleProfileRenewal();
     } else if (wasDormant) {
         optionalMetadataSuspended_ = false;
+        if (automaticInitializationRetry_) retryInitialization();
+        if (profileRefreshFailed_ || (!profileReady_ && enrolledRefreshAuthorized_)) requestProfileRetry();
+        scheduleEnrollmentRetry(true);
         refreshForegroundResources();
     }
 }
@@ -4435,7 +4458,7 @@ void ClientLifecycleController::refreshForegroundResources()
 void ClientLifecycleController::scheduleProfileRenewal(const bool attempted)
 {
     profileRenewalTimer_.stop();
-    if (!backgroundRefreshAllowed() || !profileRefreshEnabled_ || !profileReady_ ||
+    if (dormant() || !backgroundRefreshAllowed() || !profileRefreshEnabled_ || !profileReady_ ||
         !profileRefreshAfter_ || profileRefreshFailed_ || profileRetryBusy_ || catalogProfileInFlight_ ||
         (catalogRefreshEnabled_ && !catalogScheduleInitialized_)) return;
     auto delay = std::chrono::ceil<std::chrono::milliseconds>(*profileRefreshAfter_ - refreshWallNow());
@@ -4540,6 +4563,8 @@ void ClientLifecycleController::applySnapshot(
         snapshot.profileReady ? 1 : 0, snapshot.connectionCandidates.size());
 #endif
     if (localSourceActive_) return;
+    pendingEnrollmentRetryAfter_ = snapshot.pendingEnrollment && snapshot.retryAfter &&
+        *snapshot.retryAfter >= std::chrono::milliseconds::zero();
     if (lifecycleSucceeded(snapshot)) apiRetryNotBefore_ = {};
     else if (snapshot.retryAfter && *snapshot.retryAfter > std::chrono::milliseconds::zero())
         apiRetryNotBefore_ = std::chrono::steady_clock::now() +
@@ -4570,12 +4595,12 @@ void ClientLifecycleController::applySnapshot(
     bootstrapped_ = true;
     pendingDeactivation_ = snapshot.pendingDeactivation;
     initializationRetryNeeded_ = snapshot.initializationFailure;
+    automaticInitializationRetry_ = initializationRetryNeeded_ &&
+        (snapshot.agentError == agent::LocalAgentError::None || snapshot.agentError == agent::LocalAgentError::Unavailable);
     if (!initializationRetryNeeded_) {
         initializationRetryTimer_.stop();
         initializationRetryAttempt_ = 0U;
-    } else if (mobileApplicationActive_ && !observational_ && !backgroundSuspended_ &&
-        (snapshot.agentError == agent::LocalAgentError::None ||
-         snapshot.agentError == agent::LocalAgentError::Unavailable)) {
+    } else if (!dormant() && !observational_ && !backgroundSuspended_ && automaticInitializationRetry_) {
         auto delay = initializationInitialRetry_;
         for (std::uint32_t step = 0; step < initializationRetryAttempt_ &&
             delay < initializationMaximumRetry_; ++step)

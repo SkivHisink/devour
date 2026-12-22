@@ -36,4 +36,8 @@ using GuiInstanceIdentityProbe =
 // Other desktop platforms retain the existing user-based endpoint name.
 [[nodiscard]] GuiInstanceScope currentGuiInstanceScope();
 
+#ifdef _WIN32
+[[nodiscard]] std::optional<GuiInstanceIdentity> currentWindowsGuiIdentity();
+#endif
+
 } // namespace devour::app

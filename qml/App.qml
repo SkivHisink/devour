@@ -19,6 +19,7 @@ ApplicationWindow {
     property var openVpnComponent: null
     property var mods: null
     property bool suppressAutoConnect: false
+    property bool restoreLinuxDesktopInTray: false
     readonly property int homeTabIndex: 0
     readonly property int serversTabIndex: 1
     readonly property int settingsTabIndex: 2
@@ -58,7 +59,7 @@ ApplicationWindow {
     maximumHeight: mobilePlatform ? 16777215 : desktopHeight
     // Started at sign-in with "Start minimized": only the tray icon appears.
     // Decided once at launch: Component.onCompleted freezes it (see there).
-    visible: !(preferences !== null && preferences.startedAtSignIn
+    visible: !restoreLinuxDesktopInTray && !(preferences !== null && preferences.startedAtSignIn
                && preferences.startInTray)
     title: qsTr("Devour")
     color: Theme.background
@@ -169,6 +170,14 @@ ApplicationWindow {
         // window the user had opened from the tray, e.g. when the protocol
         // pin was saved.
         window.visible = window.visible
+        if (window.restoreLinuxDesktopInTray) {
+            Qt.callLater(() => {
+                // The tray loader finishes as the shell is constructed.
+                // Keep the restored session reachable when it has no icon.
+                if (!window.trayResident && !window.quitting)
+                    window.show()
+            })
+        }
         window.tryAutoConnect()
     }
 
@@ -282,13 +291,13 @@ ApplicationWindow {
             return
         }
         window.restoreSavedProtocol()
-        if (window.suppressAutoConnect || window.autoConnectSettled || window.preferences === null
-                || !window.preferences.connectOnStart
+        if (window.autoConnectSettled || window.preferences === null
+                || window.suppressAutoConnect || !window.preferences.connectOnStart
                 || !(window.protocolRestoreSettled || window.protocolRestoreTimedOut)) {
             return
         }
-        // A tunnel already running at launch settles the one-shot.
-        if (controller.online || controller.busy) {
+        // A service-owned session can be preparing before it can report Online.
+        if (controller.online || controller.busy || controller.canDisconnect) {
             window.autoConnectSettled = true
             return
         }
@@ -298,7 +307,7 @@ ApplicationWindow {
         }
         window.autoConnectSettled = true
         if (routeState.applyManagedProtocolPin()) {
-            controller.start()
+            controller.startOnApplicationStartup()
         }
     }
 
@@ -396,6 +405,12 @@ ApplicationWindow {
             window: window
             applicationController: window.applicationController
             onQuitRequested: window.quitApplication()
+            onProtectionSettingsRequested: {
+                window.showTab(window.settingsTabIndex)
+                if (settingsStack.depth > 1) settingsStack.pop(null, StackView.Immediate)
+                const settings = settingsStack.push(applicationSettingsPageComponent, {}, StackView.Immediate)
+                if (settings) Qt.callLater(settings.showProtectionSection)
+            }
         }
     }
 

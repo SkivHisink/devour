@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <optional>
 
 namespace devour::agent {
@@ -123,6 +124,12 @@ public:
     explicit WindowsProtectionStateStore(IWindowsProtectionStateFileIo& io) noexcept;
     explicit WindowsProtectionStateStore(std::shared_ptr<IWindowsProtectionStateFileIo> io) noexcept;
     [[nodiscard]] std::shared_ptr<WindowsProtectionStateStore> sharedPublicationStore() const;
+    // The production service configures these before sharing the store. A
+    // read-only observer or independently queued Stop writer has no mailbox.
+    void setOfflineOwnerStopMailbox(
+        std::function<std::optional<protection::Generation>(const protection::JournalRecord&)> read,
+        std::function<void(const protection::JournalRecord&)> publish);
+    [[nodiscard]] std::optional<protection::Generation> offlineOwnerStop(const protection::JournalRecord&) const;
     // Captured by successful journal reads/publications, including a readable
     // floor with an unreadable record. Reading this cache performs no IO.
     [[nodiscard]] std::optional<std::uint64_t> lastAuthenticatedFloor() const noexcept;
@@ -171,11 +178,14 @@ public:
 
 private:
     void rememberAuthenticatedFloor(const std::optional<WindowsProtectionStateStamp>&) noexcept;
+    void publishOfflineOwnerScope(const protection::JournalRecord&) const noexcept;
     void rememberJournalLease() noexcept;
     std::atomic<std::uint64_t> authenticatedFloor_{0U};
     std::atomic<bool> hasAuthenticatedFloor_{false};
     std::shared_ptr<IWindowsProtectionStateFileIo> ioOwner_;
     IWindowsProtectionStateFileIo& io_;
+    std::function<std::optional<protection::Generation>(const protection::JournalRecord&)> readOfflineStop_;
+    std::function<void(const protection::JournalRecord&)> publishOfflineScope_;
 };
 
 } // namespace devour::agent

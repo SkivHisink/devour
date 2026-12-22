@@ -680,11 +680,14 @@ class ConfiguredClientLifecycleRuntime final
         const auto maximum = (std::max)(std::size_t{1U}, bootstrapOrigins_.origins.size() + policyOrigins_.size());
         std::vector<ConfiguredClientApiDoorPosition> visited{
             {.signedPolicy = signedOriginIndex_.has_value(), .index = signedOriginIndex_.value_or(originIndex_)}};
+        bool signedTlsRefused = false;
         return retryConfiguredClientApiDoors(maximum, std::forward<Request>(request),
-            [&error, replaySafeRead](const auto& result) {
-                return configuredClientApiDoorRetryAllowed(std::invoke(error, result), replaySafeRead);
+            [this, &error, replaySafeRead, &signedTlsRefused](const auto& result) {
+                const auto failure = std::invoke(error, result);
+                signedTlsRefused |= signedOriginIndex_.has_value() && failure == client::ClientApiError::TlsIntercepted;
+                return configuredClientApiDoorRetryAllowed(failure, replaySafeRead);
             },
-            [this, &visited] { return rotateOrigin(visited); });
+            [this, &visited, &signedTlsRefused] { return rotateOrigin(visited, signedTlsRefused); });
     }
 
     // Nested refresh/profile/door retries borrow the caller's remaining time;
@@ -736,10 +739,12 @@ public:
                   ? client::ClientApiTransportMode::Http3Udp : client::ClientApiTransportMode::HttpsTcp,
               .udpHelperPath = configuredUdpHelperPath(),
               .udpHelperExpectedSha256 = std::string(bootstrap::ClientApiUdpHelperSha256),
-              .trustMode = configuredApiTrustMode(),
+              .trustMode = dependencies_.bootstrapApiSpkiPin
+                  ? client::ClientApiTrustMode::SpkiSha256 : configuredApiTrustMode(),
               .leafCertificateSha256 = std::string(bootstrap::ClientApiTlsLeafSha256),
-              .spkiSha256 = bootstrap::ClientApiTlsTrustMode == "spki-sha256"
-                  ? configuredClientApiSpkiPin(bootstrap::ClientApiTlsSpkiSha256) : std::string{},
+              .spkiSha256 = dependencies_.bootstrapApiSpkiPin.value_or(
+                  bootstrap::ClientApiTlsTrustMode == "spki-sha256"
+                      ? configuredClientApiSpkiPin(bootstrap::ClientApiTlsSpkiSha256) : std::string{}),
               .tcpFallbackSpkiSha256 = configuredClientApiSpkiPin(bootstrap::ClientApiTlsSpkiSha256),
           })
         , manifestCache_(
@@ -1193,11 +1198,10 @@ public:
                 return activationRequestFailure(client::EnrollmentLifecycleError::RequestIdentityFailure,
                     client::ClientApiError::None);
             }
-            // This public availability GET carries no credential or mutation;
-            // a timeout may safely try the next trusted door before enrollment.
-            if (probeError != client::ClientApiError::TransportFailure &&
-                probeError != client::ClientApiError::RequestTimeout &&
-                probeError != client::ClientApiError::ServerUnavailable) break;
+            // A malformed public availability reply is isolated to this door.
+            // Select a usable trusted door before sending enrollment material.
+            if (!configuredClientApiDoorRetryAllowed(probeError, true) &&
+                probeError != client::ClientApiError::InvalidResponse) break;
         }
         if (probeError != client::ClientApiError::None) {
             return activationRequestFailure(client::EnrollmentLifecycleError::ApiFailure, probeError);
@@ -1211,17 +1215,35 @@ public:
                 .identityReactivationRequired = identityReactivationRequired_};
         }
 
+        const auto attemptActivationRequest = [this](const auto& request) {
+            auto result = request();
+            // The transport only reports TLS refusal for a mutation when it
+            // can rule out delivery. The next key door must verify its own
+            // fresh handshake, regardless of the previous health response.
+            for (std::size_t next = originIndex_ + 1U; next < bootstrapOrigins_.origins.size() &&
+                    result.apiError == client::ClientApiError::TlsIntercepted; ++next) {
+                if (!moveToOrigin(next)) continue;
+                if (!saveClientBootstrapOrigins(dependencies_.rootDirectory, bootstrapOrigins_,
+                        dependencies_.storageMutationAdmission)) {
+                    return client::EnrollmentLifecycleResult{
+                        .error = client::EnrollmentLifecycleError::CredentialStoreFailure,
+                        .credentialStoreError = client::DeviceCredentialStoreError::StorageFailure,
+                        .state = lifecycle_.state(), .identityReactivationRequired = identityReactivationRequired_};
+                }
+                result = request();
+            }
+            return result;
+        };
+
         if (resumeExistingDevice) {
             // Replay an existing refresh/reconcile/revoke first with its
             // original idempotency key and credentials. This also handles a
             // response lost before the previous binary saved its outcome.
-            auto resumed = lifecycle_.resumePendingControlOperation();
-            if (resumed.error == client::EnrollmentLifecycleError::NoPendingControlOperation) {
-                resumed = lifecycle_.refreshSession();
-            } else if (resumed.succeeded() &&
-                resumed.state != client::EnrollmentState::Revoked &&
-                !lifecycle_.hasUsableAccessToken()) {
-                resumed = lifecycle_.refreshSession();
+            auto resumed = attemptActivationRequest([this] { return lifecycle_.resumePendingControlOperation(); });
+            if (resumed.error == client::EnrollmentLifecycleError::NoPendingControlOperation ||
+                (resumed.succeeded() && resumed.state != client::EnrollmentState::Revoked &&
+                    !lifecycle_.hasUsableAccessToken())) {
+                resumed = attemptActivationRequest([this] { return lifecycle_.refreshSession(); });
             }
             if (!resumed.succeeded()) {
                 // The normal lifecycle retains an ambiguous refresh journal
@@ -1233,14 +1255,24 @@ public:
             if (resumed.state == client::EnrollmentState::Revoked) {
                 return describe(std::move(resumed));
             }
-            auto result = describe(lifecycle_.updateProfile(renewal_.requiredVersion()));
+            auto result = describe(attemptActivationRequest([this] {
+                return lifecycle_.updateProfile(renewal_.requiredVersion());
+            }));
             if (result.error == client::EnrollmentLifecycleError::None) (void)refreshPolicy();
             return result;
         }
 
-        auto result = describe(identityReactivationRequired_
-            ? lifecycle_.reenrollWithAccessKey(std::move(*parsed.material))
-            : lifecycle_.enrollWithAccessKey(std::move(*parsed.material)));
+        auto result = describe(attemptActivationRequest([this, &parsed, &accessKey] {
+            if (!parsed.material) parsed = client::parseAccessKey(accessKey);
+            if (!parsed.parsed()) return client::EnrollmentLifecycleResult{
+                .error = client::EnrollmentLifecycleError::InvalidInput, .state = lifecycle_.state()};
+            auto material = std::move(*parsed.material);
+            parsed.material.reset();
+            // The lifecycle reuses the exact pending completion, if any. Its
+            // new DPoP target is persisted with the original idempotency key.
+            return identityReactivationRequired_ ? lifecycle_.reenrollWithAccessKey(std::move(material))
+                : lifecycle_.enrollWithAccessKey(std::move(material));
+        }));
         if (!result.pendingEnrollment && result.state == client::EnrollmentState::Enrolling &&
             result.error != client::EnrollmentLifecycleError::None) {
             result.state = client::EnrollmentState::Unenrolled;
@@ -1862,11 +1894,13 @@ public:
 
     // Signed policy doors first, original key doors last. No address comes
     // from an executable or from a numeric index saved by an older version.
-    bool rotateOrigin(std::vector<ConfiguredClientApiDoorPosition>& visited)
+    bool rotateOrigin(std::vector<ConfiguredClientApiDoorPosition>& visited, const bool signedTlsRefused)
     {
+        // A signed pin refusal may try other signed pins. It cannot reach
+        // bootstrap hints, even if a later signed door is unreachable.
         return advanceConfiguredClientApiDoor(
             {.signedPolicy = signedOriginIndex_.has_value(), .index = signedOriginIndex_.value_or(originIndex_)},
-            policyOrigins_.size(), bootstrapOrigins_.origins.size(),
+            policyOrigins_.size(), signedTlsRefused ? 0U : bootstrapOrigins_.origins.size(),
             [this, &visited](const auto next) {
                 if (std::ranges::any_of(visited, [next](const auto previous) {
                         return previous.signedPolicy == next.signedPolicy && previous.index == next.index;
@@ -2152,7 +2186,8 @@ private:
             snapshot.activationError ==
                 client::ProfileActivationError::AgentRejected &&
             (snapshot.agentError == agent::LocalAgentError::ClockUntrusted ||
-                snapshot.agentError == agent::LocalAgentError::ProfileExpired);
+                snapshot.agentError == agent::LocalAgentError::ProfileExpired ||
+                snapshot.agentError == agent::LocalAgentError::ProfileNotYetValid);
     }
 
     [[nodiscard]] static bool deferCachedProfileActivation(ClientLifecycleSnapshot& snapshot) noexcept

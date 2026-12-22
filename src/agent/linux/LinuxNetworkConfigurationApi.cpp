@@ -17,6 +17,11 @@ LinuxNetworkConfigurationApi::LinuxNetworkConfigurationApi(
     }
 }
 
+bool LinuxNetworkConfigurationApi::prepareLink(const LinuxWireGuardNetworkPlan& plan)
+{
+    return isValidLinuxWireGuardNetworkPlan(plan) && routes_->prepareLink(plan);
+}
+
 bool LinuxNetworkConfigurationApi::apply(
     const LinuxWireGuardNetworkPlan& plan)
 {

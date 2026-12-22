@@ -287,6 +287,72 @@ void projectOwnerStopCleanup(ProtectionSnapshot& status, const WindowsProtection
         reason == ProtectionReleaseReason::ProfileExpired;
 }
 
+[[nodiscard]] bool isNewStartupBoot(const ClockSample& startup, const ClockSample& now,
+    const ClockSample& previous, const bool signedWindowProven = false) noexcept
+{
+    return startup.trusted && now.trusted && now.bootIdDigest == startup.bootIdDigest &&
+        !isZeroDigest(now.bootIdDigest) && previous.trusted && now.bootIdDigest != previous.bootIdDigest &&
+        (signedWindowProven || now.wallUnixSeconds >= previous.wallUnixSeconds);
+}
+
+[[nodiscard]] bool signedValidityRenewalPending(const JournalRecord& record)
+{
+    if (record.lastError != ProtectionError::ClockUntrusted || record.phase != ProtectionPhase::IdleOpen ||
+        record.resumeSelection || windowsProtectionOwnerStopRequested(record)) return false;
+    const auto key = digestText("unusable-service-selection:" + std::to_string(record.generation.value), 57U);
+    return std::any_of(record.idempotencyReceipts.begin(), record.idempotencyReceipts.begin() + record.idempotencyReceiptCount,
+        [&](const IdempotencyReceipt& receipt) {
+            return receipt.completed && receipt.generation == record.generation &&
+                receipt.command == ProtectionCommandKind::StartupObserved && receipt.result == record.lastError &&
+                receipt.idempotency.keyDigest == key;
+        });
+}
+
+[[nodiscard]] bool staleStartupHistory(const JournalRecord& record) noexcept
+{
+    if (record.phase != ProtectionPhase::IdleOpen || record.resumeSelection || record.legacyUnmanagedSession ||
+        record.pendingTransition || record.pendingStage || record.pause ||
+        windowsProtectionMaintenanceReleaseCompleted(record) || retainsReconnectProtection(record) ||
+        (!protectionHasAutomaticRestoreAttempt(record) && !protectionHasOrderlyServiceStop(record)))
+        return false;
+    std::uint64_t history = 0U;
+    std::uint64_t retired = 0U;
+    for (std::size_t i = 0; i < record.idempotencyReceiptCount; ++i) {
+        const auto& receipt = record.idempotencyReceipts[i];
+        if (!receipt.completed || receipt.command != ProtectionCommandKind::StartupObserved) continue;
+        if (receipt.deadlineElapsedMs == StartupRestoreRetiredDeadline)
+            retired = std::max(retired, receipt.generation.value);
+        if (receipt.deadlineElapsedMs == AutomaticRestoreAttemptDeadline || receipt.deadlineElapsedMs == OrderlyServiceStopDeadline)
+            history = std::max(history, receipt.generation.value);
+    }
+    return history > retired;
+}
+
+[[nodiscard]] std::optional<Digest32> startupSelectionContinuity(const JournalRecord& record)
+{
+    if (!record.resumeSelection) return std::nullopt;
+    for (std::size_t i = 0; i < record.idempotencyReceiptCount; ++i) {
+        const auto& receipt = record.idempotencyReceipts[i];
+        if (receipt.completed && receipt.result == ProtectionError::None &&
+            receipt.command == ProtectionCommandKind::StartupObserved &&
+            receipt.deadlineElapsedMs == StartupSelectionContinuityDeadline &&
+            receipt.idempotency.requestDigest == record.resumeSelection->stagedSelectionDigest &&
+            !isZeroDigest(receipt.responseDigest))
+            return receipt.responseDigest;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool retainStartupSelectionContinuity(JournalRecord& record, const Digest32& continuity)
+{
+    const auto& binding = record.resumeSelection->stagedSelectionDigest;
+    const auto key = digestText(std::string_view(reinterpret_cast<const char*>(binding.data()), binding.size()), 58U);
+    return retainProtectionReceipt(record, IdempotencyReceipt{
+        .idempotency = {.keyDigest = key, .requestDigest = binding},
+        .generation = record.generation, .command = ProtectionCommandKind::StartupObserved,
+        .deadlineElapsedMs = StartupSelectionContinuityDeadline, .responseDigest = continuity, .completed = true});
+}
+
 [[nodiscard]] bool interruptedOwnerRelease(const JournalRecord& record) noexcept
 {
     return record.pendingTransition && record.pendingTransition->command == ProtectionCommandKind::Release &&
@@ -473,6 +539,30 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retryStartupC
         result.automaticRestoreDecision = 9U;
         return result;
     };
+    if (failedRestoreCleanupGeneration_ == record_.generation && !adoptFastOwnerReleaseLocked())
+        return retireUnusableStartupSelectionLocked(record_.lastError);
+    if (onlineOutageGeneration_ == record_.generation && !adoptFastOwnerReleaseLocked() &&
+        !journalReloadPending_ && !authorityReadPending_.load(std::memory_order_acquire)) {
+        if (native_.connectionPayloadRetired()) {
+            // The live generation still owns the request, but the native
+            // engine retired it. Reconcile it as we would at service start.
+            const bool repeatedOutage = retiredOutage_ && retiredOutage_->owner == record_.owner &&
+                retiredOutage_->selection == record_.resumeSelection && now >= retiredOutage_->observedAt &&
+                now - retiredOutage_->observedAt < std::chrono::minutes(5);
+            retiredOutage_ = RetiredOutage{record_.owner, record_.resumeSelection, now};
+            (void)initializeLocked();
+            startupRestoreGeneration_ = record_.generation;
+            onlineOutageGeneration_.reset();
+            startupRestoreReadinessDeadline_.reset();
+            if (repeatedOutage) {
+                nextStartupRestore_ = now + startupRestoreBackoff_;
+                startupRestoreBackoff_ = std::min(std::chrono::seconds(29), startupRestoreBackoff_ * 2);
+            } else {
+                nextStartupRestore_ = {};
+                startupRestoreBackoff_ = std::chrono::seconds(3);
+            }
+        }
+    }
     if (now < nextStartupRestore_) return pending();
     if (journalReloadPending_) (void)initializeLocked();
     if (!startupRestoreGeneration_) return pending();
@@ -496,7 +586,16 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retryStartupC
             startupRestoreReadinessDeadline_.reset();
         }
     }
-    auto result = restoreConnectionAfterRestartLocked(*startupRestoreGeneration_);
+    // Metadata can advance an idle record without creating a connection.
+    // Retire that history under its current generation, with the usual Stop fence.
+    const auto expected = staleStartupHistory(record_) ? record_.generation : *startupRestoreGeneration_;
+    auto result = restoreConnectionAfterRestartLocked(expected);
+    if (result.automaticRestoreDecision == 10U &&
+        ((result.automaticRestoreSubreason & WindowsProtectionAutomaticRestoreFailure::UnusableSelectionProof) ||
+        result.error == ProtectionError::ProfileExpired ||
+        (result.error == ProtectionError::ClockUntrusted &&
+            (result.automaticRestoreSubreason & WindowsProtectionAutomaticRestoreFailure::ProfileExpired))) &&
+        !adoptFastOwnerReleaseLocked()) return retireUnusableStartupSelectionLocked(result.error);
     if (result.automaticRestoreDecision == 1U && result.record.phase == ProtectionPhase::ConnectingProtected) {
         startupRestoreGeneration_ = record_.generation;
         startupRestoreReadinessDeadline_ = now + std::chrono::seconds(24);
@@ -533,7 +632,8 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
     const bool resumeAfterTerminalRelease = normalReconnectReleased_ && completedNormalRequestRelease(record_) &&
         normalTerminalReleaseDurable_.load(std::memory_order_acquire) && record_.resumeSelection.has_value();
     const bool openNormalRecovery = record_.mode == ProtectionMode::Normal && resumeAfterTerminalRelease;
-    if (windowsBootstrapProtectionHasNoConnectionRequest(record_) && !resumeAfterTerminalRelease) return declined(5U);
+    const bool staleHistory = staleStartupHistory(record_);
+    if (!staleHistory && windowsBootstrapProtectionHasNoConnectionRequest(record_) && !resumeAfterTerminalRelease) return declined(5U);
     if (record_.phase == ProtectionPhase::PausedOpen || record_.phase == ProtectionPhase::OnlineProtected)
         return declined(6U);
     if (record_.phase == ProtectionPhase::ConnectingProtected && !record_.pendingTransition && !record_.pendingStage &&
@@ -569,9 +669,29 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
         record_ = authority.ownerStop.tombstone->releasedRecord;
         auto stopped = initializeOwnerStopLocked(); stopped.automaticRestoreDecision = 2U; return stopped;
     }
+    const auto settleOfflineStop = [&]() -> std::optional<WindowsProtectionCoordinatorSnapshot> {
+        const auto stop = importWindowsOfflineOwnerStop(store_, record_);
+        if (stop.error == WindowsProtectionStateStoreError::NotFound) return std::nullopt;
+        if (stop.error != WindowsProtectionStateStoreError::None || !stop.tombstone)
+            return pendingAdmission(ProtectionError::DurableWriteRequired);
+        record_ = stop.tombstone->releasedRecord;
+        auto stopped = initializeOwnerStopLocked();
+        stopped.automaticRestoreDecision = 2U;
+        return stopped;
+    };
+    if (const auto stopped = settleOfflineStop()) return *stopped;
     const auto now = native_.trustedClock();
-    const bool orderedReboot = (protectionHasOrderlyServiceStop(record_) || resumeAfterTerminalRelease) &&
-        now.trusted && !isZeroDigest(now.bootIdDigest) && now.bootIdDigest != record_.clockAnchor.bootIdDigest;
+    if (!startupRestoreBoot_.trusted && now.trusted) startupRestoreBoot_ = now;
+    if (staleHistory) {
+        observation_ = native_.observeProtection();
+        if (!now.trusted || isZeroDigest(now.bootIdDigest)) return pendingAdmission(ProtectionError::ClockUntrusted);
+        if (observation_.state != WindowsProtectionObservedState::CleanOpen ||
+            !windowsProtectionOpenAdmissionAllowed(ProtectionMode::NoBlocking, observation_) ||
+            !native_.cleanHandoffNativeProof() || (config_.disarmConnectionDns && !config_.disarmConnectionDns()))
+            return pendingAdmission(ProtectionError::CleanupRequired);
+        if (adoptFastOwnerReleaseLocked()) return declined(2U);
+        return retireUnusableStartupSelectionLocked(ProtectionError::None, now);
+    }
     std::optional<Digest32> successorLocator;
     bool successorAmbiguous = false;
     if (record_.resumeSelection) {
@@ -588,28 +708,48 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
             }
         }
     }
-    const auto proof = successorAmbiguous ? WindowsProtectionSelectionProofResult{} :
+    auto proof = successorAmbiguous ? WindowsProtectionSelectionProofResult{.startupProofPermanentFailure = true} :
         successorLocator ? native_.restoreReplacementSelectionProof(*record_.resumeSelection, *successorLocator) :
         record_.resumeSelection ? native_.restoreOriginalSelectionProof(*record_.resumeSelection) :
         native_.originalSelectionProof(std::nullopt);
+    if (!successorLocator && record_.resumeSelection &&
+        (!proof.proof || (*proof.proof != *record_.resumeSelection &&
+            !windowsProtectionMatchesPrimaryWithoutLan(*record_.resumeSelection, proof)))) {
+        const auto continuity = startupSelectionContinuity(record_);
+        const auto successor = native_.restoreSuccessorSelectionProof(*record_.resumeSelection, continuity);
+        if (successor.startupSuccessor || (!proof.originalValidityExpired && !proof.originalValidityRefreshRequired))
+            proof = successor.proof || successor.startupProofPermanentFailure || continuity ? successor : proof;
+    }
+    const bool newStartupBoot = isNewStartupBoot(startupRestoreBoot_, now, record_.clockAnchor,
+        proof.originalSignedProfile && proof.proof && proof.proof->originalValidityProofPreserved);
     if (adoptFastOwnerReleaseLocked()) return declined(2U);
     std::uint64_t proofFailures = 0U;
     if (!now.trusted) proofFailures |= Failure::ClockUntrusted;
-    if (!orderedReboot && now.bootIdDigest != record_.clockAnchor.bootIdDigest) proofFailures |= Failure::BootAnchorMismatch;
-    if (!orderedReboot && now.bootElapsedMs < record_.clockAnchor.bootElapsedMs) proofFailures |= Failure::ClockRegressed;
+    if (!newStartupBoot && now.bootIdDigest != record_.clockAnchor.bootIdDigest) proofFailures |= Failure::BootAnchorMismatch;
+    if (!newStartupBoot && now.bootElapsedMs < record_.clockAnchor.bootElapsedMs) proofFailures |= Failure::ClockRegressed;
     if (!record_.resumeSelection) proofFailures |= Failure::ResumeSelectionMissing;
     if (!proof.proof) proofFailures |= Failure::NativeSelectionMissing;
-    if (proof.proof && record_.resumeSelection && *proof.proof != *record_.resumeSelection)
+    const bool lostLanSelection = record_.resumeSelection &&
+        (windowsProtectionMatchesPrimaryWithoutLan(*record_.resumeSelection, proof) ||
+            (proof.startupSuccessor && proof.proof && record_.resumeSelection->lanRequested && !proof.proof->lanRequested));
+    if (proof.proof && record_.resumeSelection && *proof.proof != *record_.resumeSelection && !lostLanSelection &&
+        !proof.startupSuccessor)
         proofFailures |= Failure::ProofMismatch;
-    if (proof.originalValidityExpired) proofFailures |= Failure::ProfileExpired;
-    if (proof.lanRestoreProofMissing || (record_.resumeSelection && record_.resumeSelection->lanRequested &&
+    if ((!record_.resumeSelection && !record_.legacyUnmanagedSession) || proof.startupProofPermanentFailure)
+        proofFailures |= Failure::UnusableSelectionProof;
+    const bool unusableProfile = proof.originalValidityExpired || proof.originalSelectionRemoved ||
+        proof.originalValidityRefreshRequired;
+    if (unusableProfile) proofFailures |= Failure::ProfileExpired;
+    if (proof.lanRestoreProofMissing || (record_.resumeSelection && record_.resumeSelection->lanRequested && !lostLanSelection &&
         (!proof.proof || !proof.proof->lanRequested || !proof.proof->lanSelectionPresent ||
             proof.proof->lanSelectionDigest != record_.resumeSelection->lanSelectionDigest)))
         proofFailures |= Failure::LanProofMissing;
     if (!native_.guardedEngineAvailable(std::nullopt)) proofFailures |= Failure::EngineUnavailable;
     if (adoptFastOwnerReleaseLocked()) return declined(2U);
     if (proofFailures != 0U)
-        return failConnectionRestoreLocked(proof.originalValidityExpired ? ProtectionError::ProfileExpired : ProtectionError::RecoveryRequired,
+        return failConnectionRestoreLocked(proof.originalValidityRefreshRequired ? ProtectionError::ClockUntrusted
+                : unusableProfile && !proof.startupProofPermanentFailure ? ProtectionError::ProfileExpired
+                : ProtectionError::RecoveryRequired,
             WindowsProtectionStateStoreError::None, proofFailures);
     if (record_.mode == ProtectionMode::Normal && !openNormalRecovery && !reconnectWindowValidLocked()) {
         auto expired = releaseNormalInternetLocked(ProtectionReleaseReason::FailedConnectTerminal, ProtectionError::None);
@@ -622,7 +762,22 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
     // Persist the attempt before native work. The receipt records the latest
     // attempt while the durable Connected request survives a failed resume.
     reserved.phase = ProtectionPhase::RecoveryProtected;
-    if (orderedReboot) reserved.clockAnchor = now;
+    if (newStartupBoot) reserved.clockAnchor = now;
+    if (proof.startupSuccessor) {
+        reserved.resumeSelection = proof.proof;
+        if (lostLanSelection) {
+            reserved.resumeSelection->lanRequested = record_.resumeSelection->lanRequested;
+            reserved.resumeSelection->lanSelectionPresent = record_.resumeSelection->lanSelectionPresent;
+            reserved.resumeSelection->lanSelectionDigest = record_.resumeSelection->lanSelectionDigest;
+        }
+    }
+    if (reserved.resumeSelection && (proof.startupSuccessor || !startupSelectionContinuity(reserved))) {
+        const auto continuity = native_.startupSelectionContinuity(*reserved.resumeSelection);
+        if (proof.startupSuccessor && !continuity) return pendingAdmission(ProtectionError::RecoveryRequired);
+        if (continuity && !retainStartupSelectionContinuity(reserved, *continuity))
+            return failConnectionRestoreLocked(ProtectionError::DurableWriteRequired, WindowsProtectionStateStoreError::None,
+                Failure::AttemptReceipt);
+    }
     const auto text = "automatic-service-restore:" + std::to_string(expected.value);
     const IdempotencyReceipt attempt{.idempotency = {
             .keyDigest = digestText(text, 51U), .requestDigest = digestJournalRecord(record_)},
@@ -637,6 +792,9 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
     if (record_.phase == ProtectionPhase::SafeModeProtected)
         nextSafeModeAttempt_ = config_.cleanupRetryNow() + std::chrono::milliseconds(SafeModeRetryMilliseconds);
     record_ = std::move(reserved);
+    // The reservation retains the original generation. A Quit that flushed
+    // its ticket while that write was in progress still owns this request.
+    if (const auto stopped = settleOfflineStop()) return *stopped;
     if (openNormalRecovery) (void)configureNativeProtectionMode(ProtectionMode::NoBlocking);
     if (const auto begun = native_.beginConnectionProtection(); begun != ProtectionError::None) {
         (void)retainReconnectFailureLocked(begun);
@@ -650,6 +808,7 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
         return failConnectionRestoreLocked(ProtectionError::RecoveryRequired, WindowsProtectionStateStoreError::None, Failure::PolicyRestore);
     }
     if (adoptFastOwnerReleaseLocked()) return declined(2U);
+    if (const auto stopped = settleOfflineStop()) return *stopped;
     automaticRestoreFailure_ = ProtectionError::None;
     ProtectionCommand resume{.kind = ProtectionCommandKind::Resume,
         .actor = {.identity = record_.owner, .processOwnerKey = digestText("service-restore", 52U), .authenticated = true},
@@ -657,6 +816,9 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
         .idempotency = {.keyDigest = digestText(text, 53U), .requestDigest = digestText(text, 54U)},
         .releaseReason = ProtectionReleaseReason::StartupRecovery, .selection = *proof.proof};
     auto restored = applyLocked(resume);
+    if (restored.error == ProtectionError::None && restored.record.phase != ProtectionPhase::ConnectingProtected &&
+        restored.record.phase != ProtectionPhase::OnlineProtected && !windowsProtectionOwnerStopRequested(restored.record))
+        restored.error = ProtectionError::RecoveryRequired;
     restored.automaticRestoreDecision = restored.error == ProtectionError::None ? 1U : 10U;
     restored.automaticRestoreSubreason = restored.error == ProtectionError::None ? 0U : Failure::Resume;
     if (restored.error != ProtectionError::None && !adoptFastOwnerReleaseLocked())
@@ -668,6 +830,102 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
         {diagnostics::Field::Epoch, restored.record.generation.value},
     });
     return restored;
+}
+
+WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retireUnusableStartupSelectionLocked(
+    const ProtectionError reason, const std::optional<ClockSample> cleanIdleClock)
+{
+    if (adoptFastOwnerReleaseLocked() || windowsProtectionOwnerStopRequested(record_))
+        return snapshotLocked(lastError_, lastStorageError_);
+    if (failedRestoreCleanupGeneration_ != record_.generation) {
+        if (record_.generation.value == (std::numeric_limits<std::uint64_t>::max)())
+            return snapshotLocked(ProtectionError::Overflow);
+        auto idle = record_;
+        idle.generationFloor = idle.generation.value;
+        ++idle.generation.value;
+        idle.phase = ProtectionPhase::IdleOpen;
+        idle.resumeSelection.reset();
+        idle.recoveryDeadlineElapsedMs.reset();
+        idle.pendingTransition.reset();
+        idle.pendingStage.reset();
+        idle.crash = {};
+        // The StageProfile successor decision is a service diagnostic. The
+        // desktop still owns its saved intent and can submit a fresh selection.
+        idle.lastError = reason == ProtectionError::RecoveryRequired ? ProtectionError::None : reason;
+        if (cleanIdleClock) idle.clockAnchor = *cleanIdleClock;
+        const auto text = (cleanIdleClock ? "stale-service-selection:" : "unusable-service-selection:") +
+            std::to_string(idle.generation.value);
+        const IdempotencyReceipt receipt{.idempotency = {
+                .keyDigest = digestText(text, 57U), .requestDigest = digestJournalRecord(record_)},
+            .generation = idle.generation, .command = ProtectionCommandKind::StartupObserved,
+            .result = reason, .deadlineElapsedMs = StartupRestoreRetiredDeadline, .completed = true};
+        if (!retainProtectionReceipt(idle, receipt)) return snapshotLocked(ProtectionError::Overflow);
+        const auto saved = saveRecord(idle, stamp_);
+        if (saved.stamp) stamp_ = saved.stamp;
+        if (adoptFastOwnerReleaseLocked()) return snapshotLocked(lastError_, lastStorageError_);
+        if (!saved.saved()) {
+            journalReloadPending_ = true;
+            auto pending = snapshotLocked(ProtectionError::DurableWriteRequired, saved.error);
+            pending.automaticRestoreAdmissionPending = true;
+            return pending;
+        }
+        record_ = std::move(idle);
+        failedRestoreCleanupGeneration_ = record_.generation;
+        normalUnreadyDeadline_.reset();
+        retireNormalDeadlineLocked();
+    }
+    // The failed profile is retired durably. Disable enforcement for this
+    // idle connection without changing the saved mode or issuing an owner Stop.
+    if (!cleanIdleClock) native_.stopConnectionProtection();
+    const bool dnsClean = cleanIdleClock || !config_.disarmConnectionDns || config_.disarmConnectionDns();
+    const auto configured = cleanIdleClock ? ProtectionError::None : configureNativeProtectionMode(ProtectionMode::NoBlocking);
+    const auto opened = cleanIdleClock ? ProtectionError::None :
+        native_.releaseNormalFailureGuard(ProtectionReleaseReason::ProfileExpired, record_.generation);
+    const auto cleaned = cleanIdleClock ? ProtectionError::None :
+        native_.stopAllAndProveClean(ProtectionReleaseReason::ProfileExpired, record_.generation);
+    if (adoptFastOwnerReleaseLocked()) return snapshotLocked(lastError_, lastStorageError_);
+    observation_ = native_.observeProtection();
+    auto result = snapshotLocked(reason);
+    using Failure = WindowsProtectionAutomaticRestoreFailure;
+    if (!dnsClean) result.automaticRestoreSubreason |= Failure::RetiredDnsCleanup;
+    if (configured != ProtectionError::None || opened != ProtectionError::None)
+        result.automaticRestoreSubreason |= Failure::RetiredGuardCleanup;
+    if (cleaned != ProtectionError::None) result.automaticRestoreSubreason |= Failure::RetiredTunnelCleanup;
+    result.automaticRestoreAdmissionPending = result.automaticRestoreSubreason != 0U;
+    if (result.automaticRestoreAdmissionPending) {
+        result.automaticRestoreDecision = 10U;
+    } else {
+        const auto now = native_.trustedClock();
+        if (!cleanIdleClock && now.trusted && !isZeroDigest(now.bootIdDigest) &&
+            (now.bootIdDigest != record_.clockAnchor.bootIdDigest || now.bootElapsedMs < record_.clockAnchor.bootElapsedMs)) {
+            auto idle = record_;
+            idle.clockAnchor = now;
+            const auto saved = saveRecord(idle, stamp_);
+            if (saved.stamp) stamp_ = saved.stamp;
+            if (adoptFastOwnerReleaseLocked()) return snapshotLocked(lastError_, lastStorageError_);
+            if (!saved.saved()) {
+                auto pending = snapshotLocked(ProtectionError::DurableWriteRequired, saved.error);
+                pending.automaticRestoreAdmissionPending = true;
+                pending.automaticRestoreDecision = 10U;
+                return pending;
+            }
+            record_ = std::move(idle);
+        }
+        failedRestoreCleanupGeneration_.reset();
+        // Keep the captured generation as a fence against later user mutations.
+        startupRestoreReadinessDeadline_.reset();
+        nextStartupRestore_ = {};
+        startupRestoreBackoff_ = std::chrono::seconds(3);
+        automaticRestoreFailure_ = record_.lastError;
+        lastError_ = record_.lastError;
+        normalReconnectReleased_ = false;
+        normalTerminalReleaseDurable_.store(false, std::memory_order_release);
+        result = snapshotLocked(reason);
+        result.automaticRestoreDecision = static_cast<std::uint64_t>(cleanIdleClock
+            ? WindowsProtectionAutomaticRestoreDecision::RetiredStale
+            : WindowsProtectionAutomaticRestoreDecision::RetiredUnusable);
+    }
+    return result;
 }
 
 WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::failConnectionRestoreLocked(
@@ -714,13 +972,25 @@ void WindowsProtectionCoordinator::failConnectionRestore(const Generation& expec
     publishFastSnapshotLocked();
 }
 
-bool WindowsProtectionCoordinator::recordOrderlyServiceStop()
+bool WindowsProtectionCoordinator::recordOrderlyServiceStop(const bool systemShutdown)
 {
     std::lock_guard lock(mutex_);
     if (adoptFastOwnerReleaseLocked() || !initialized_ || zeroPrincipal(record_.owner) ||
         windowsProtectionOwnerStopRequested(record_) || windowsBootstrapProtectionHasNoConnectionRequest(record_)) return true;
     if (!journalAuthorityValid_ || authorityReadPending_.load(std::memory_order_acquire)) return false;
     auto stopped = record_;
+    if (systemShutdown && stopped.phase == ProtectionPhase::OnlineProtected && stopped.resumeSelection) {
+        // The LAN command runs on a separate lane after primary Connect.
+        // Capture its in-memory lease before this process can lose it. An SCM
+        // stop during replacement must preserve any already captured proof.
+        const auto observed = native_.originalSelectionProof(std::nullopt);
+        if (observed.proof && observed.proof->lanRequested && observed.proof->lanSelectionPresent &&
+            !observed.originalValidityExpired && !observed.originalSelectionRemoved &&
+            !observed.lanRestoreProofMissing &&
+            windowsProtectionPrimarySelection(*stopped.resumeSelection) ==
+                windowsProtectionPrimarySelection(*observed.proof))
+            stopped.resumeSelection = observed.proof;
+    }
     stopped.crash.markerOpen = false;
     const auto text = "orderly-service-stop:" + std::to_string(stopped.generation.value);
     const IdempotencyReceipt receipt{.idempotency = {
@@ -749,6 +1019,7 @@ void WindowsProtectionCoordinator::setAuthorityReadPendingLocked(const bool pend
 
 WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::initializeLocked(const bool allowBlockingRecovery)
 {
+    if (!startupRestoreGeneration_ && !startupRestoreBoot_.trusted) startupRestoreBoot_ = native_.trustedClock();
     const auto captureStartup = std::shared_ptr<void>(nullptr, [this](void*) {
         // Bind only the first authenticated startup initialization, including
         // its own durable startup reservation. A worker cannot recapture a
@@ -848,7 +1119,10 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::initializeLoc
     journalReloadPending_ = false;
     if (loaded.loaded() || restoreOwnerStop) {
         record_ = restoreOwnerStop ? ownerStop.tombstone->releasedRecord : *loaded.record;
-        automaticRestoreFailure_ = protectionHasAutomaticRestoreAttempt(record_)
+        const bool retiredProfile = (record_.phase == ProtectionPhase::IdleOpen && !record_.resumeSelection &&
+            record_.lastError == ProtectionError::ProfileExpired) || signedValidityRenewalPending(record_);
+        automaticRestoreFailure_ = (retiredProfile || (!windowsBootstrapProtectionHasNoConnectionRequest(record_) &&
+            protectionHasAutomaticRestoreAttempt(record_)))
             ? (record_.lastError == ProtectionError::None ? ProtectionError::RecoveryRequired : record_.lastError)
             : ProtectionError::None;
         reconnectEpoch_ = {};
@@ -1082,7 +1356,8 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::initializeLoc
                 return releaseNormalInternetLocked(ProtectionReleaseReason::FailedConnectTerminal, ProtectionError::None);
         }
         if (record_.mode == ProtectionMode::Normal && retainsReconnectProtection(record_) &&
-            record_.recoveryDeadlineElapsedMs && !reconnectWindowValidLocked())
+            record_.recoveryDeadlineElapsedMs && !reconnectWindowValidLocked() &&
+            !isNewStartupBoot(startupRestoreBoot_, native_.trustedClock(), record_.clockAnchor))
             return releaseNormalInternetLocked(ProtectionReleaseReason::FailedConnectTerminal, ProtectionError::None);
         // An unresolved owner reattach cannot reserve a newer connection
         // generation or restore native protection. Authenticate it before
@@ -1340,6 +1615,8 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::initializeLoc
             stamp_ = saved.stamp;
         }
         observation_ = native_.observeProtection();
+        if (staleStartupHistory(record_) && windowsProtectionOpenAdmissionAllowed(ProtectionMode::NoBlocking, observation_))
+            return snapshotLocked(ProtectionError::None);
         if (retainsReconnectProtection(record_)) {
             if (record_.mode == ProtectionMode::Normal && !reconnectWindowValidLocked())
                 return releaseNormalInternetLocked(ProtectionReleaseReason::FailedConnectTerminal, ProtectionError::None);
@@ -1720,6 +1997,8 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::observeConnec
         return snapshotLocked(dnsDisarmed ? ProtectionError::None : ProtectionError::CleanupRequired);
     }
     const auto readiness = native_.readinessEvidence();
+    const bool observingEstablishedRequest = record_.phase == ProtectionPhase::OnlineProtected ||
+        onlineOutageGeneration_ == record_.generation;
     // A busy session lock is not evidence. Keep the phase (and its generation)
     // for at most 3 s, the session's own observation freshness window; a
     // longer gap is treated as before, as an unready path.
@@ -1751,7 +2030,15 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::observeConnec
         .idempotency = {.keyDigest = digestText("observe:" + generationText, 10U),
             .requestDigest = digestText("readiness:" + generationText + ":" + readinessText, 11U)},
         .readiness = readiness};
-    return applyLocked(command);
+    const auto observed = applyLocked(command);
+    const bool ready = readiness.engineAccepted && readiness.nativeHandshakeFresh &&
+        (!readiness.peerRxRequired || readiness.peerRxObserved);
+    if (observingEstablishedRequest && !ready &&
+        observed.record.phase == ProtectionPhase::ConnectingProtected && observed.error == ProtectionError::None &&
+        observed.record.resumeSelection && !windowsProtectionOwnerStopRequested(observed.record))
+        onlineOutageGeneration_ = observed.record.generation;
+    else if (observed.record.phase == ProtectionPhase::OnlineProtected) onlineOutageGeneration_.reset();
+    return observed;
 }
 
 WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::snapshot() const
@@ -2570,6 +2857,25 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
     }
     if (request.command == LocalAgentCommand::ConnectSession && store_.hasUnknownPublicationDebt())
         return splitSessionFailure(221U, request, ProtectionError::CleanupRequired);
+    if (request.command == LocalAgentCommand::ConnectSession && failedRestoreCleanupGeneration_ == record_.generation) {
+        if (!actor.authenticated() || !actor.alive() || !actor.hasProtectionScope() ||
+            actor.principalKey() != record_.owner.principalDigest ||
+            actor.authorizationEpoch() != record_.owner.authorizationEpoch || !sameGeneration(captured, record_.generation))
+            return splitSessionFailure(221U, request, ProtectionError::CleanupRequired);
+        const auto retried = retireUnusableStartupSelectionLocked(record_.lastError);
+        if (retried.automaticRestoreAdmissionPending || !sameGeneration(captured, record_.generation) ||
+            windowsProtectionOwnerStopRequested(record_) || fastOwnerReleased_.load(std::memory_order_acquire)) {
+            auto response = splitSessionFailure(221U, request, ProtectionError::CleanupRequired);
+            using Failure = WindowsProtectionAutomaticRestoreFailure;
+            if (retried.automaticRestoreSubreason & Failure::RetiredDnsCleanup)
+                response.session->adapterErrorCode = "protection_startup_dns_cleanup_required";
+            else if (retried.automaticRestoreSubreason & Failure::RetiredGuardCleanup)
+                response.session->adapterErrorCode = "protection_startup_guard_cleanup_required";
+            else if (retried.automaticRestoreSubreason & Failure::RetiredTunnelCleanup)
+                response.session->adapterErrorCode = "protection_startup_tunnel_cleanup_required";
+            return response;
+        }
+    }
     if (request.command == LocalAgentCommand::ConnectSession && ownerReleaseCleanupPending_) {
         recordOwnerReleaseDebtLocked(221U);
         return splitSessionFailure(221U, request, ProtectionError::CleanupRequired);
@@ -3007,6 +3313,22 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
         return {.requestId = request.context.requestId, .error = LocalAgentError::Rejected};
     }
     if (request.command == LocalAgentCommand::SessionStatus) {
+        const auto reconnectPending = [] {
+            return LocalAgentSessionResult{.error = LocalAgentError::Rejected,
+                .sessionError = LocalAgentSessionError::RecoveryRequired,
+                .adapterErrorCode = "service_reconnect_pending", .state = LocalAgentConnectionState::Disconnected};
+        };
+        const auto serviceRestorePending = [&] {
+            if (record_.owner.principalDigest != actor.principalKey() ||
+                record_.owner.authorizationEpoch != actor.authorizationEpoch() || !record_.resumeSelection ||
+                windowsProtectionOwnerStopRequested(record_) || ownerReleaseCleanupPending_ ||
+                fastOwnerReleased_.load(std::memory_order_acquire)) return false;
+            if (onlineOutageGeneration_ == record_.generation) return true;
+            return startupRestoreGeneration_ == record_.generation &&
+                (retainsReconnectProtection(record_) || record_.phase == ProtectionPhase::ConnectingProtected ||
+                    (normalReconnectReleased_ && completedNormalRequestRelease(record_) &&
+                        normalTerminalReleaseDurable_.load(std::memory_order_acquire)));
+        };
         const auto sanitizeEndedRequest = [&]() -> std::optional<LocalAgentWireResponse> {
             (void)adoptFastOwnerReleaseLocked();
             const bool dnsClean = !config_.connectionDnsCleanupComplete || config_.connectionDnsCleanupComplete();
@@ -3015,6 +3337,8 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
             const bool noRequest = windowsBootstrapProtectionHasNoConnectionRequest(record_) ||
                 windowsProtectionOwnerStopRequested(record_) || ownerReleaseCleanupPending_ || stopped;
             if (!noRequest) return std::nullopt;
+            if (serviceRestorePending())
+                return LocalAgentWireResponse{.requestId = request.context.requestId, .session = reconnectPending()};
             // Native status can lag a completed release or return an old
             // Connected snapshot after a Stop accepted during that read. It
             // cannot mint requested intent absent from durable authority.
@@ -3039,6 +3363,44 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
         if (auto ended = sanitizeEndedRequest()) return std::move(*ended);
         auto response = dispatchLegacy();
         if (auto ended = sanitizeEndedRequest()) return std::move(*ended);
+        if (response.session &&
+            response.session->state == LocalAgentConnectionState::Disconnected && serviceRestorePending())
+            response.session = reconnectPending();
+        return response;
+    }
+    const bool attachLan = request.command == LocalAgentCommand::ConnectOpenVpnLan;
+    if ((attachLan || request.command == LocalAgentCommand::DisconnectOpenVpnLan) &&
+        record_.resumeSelection && !windowsBootstrapProtectionHasNoConnectionRequest(record_) &&
+        journalAuthorityValid_ && requestActor(actor).identity == record_.owner) {
+        auto response = dispatchLegacy();
+        const auto& lan = response.openVpnLanStatus;
+        if (response.error != LocalAgentError::None || !lan || lan->error != LocalAgentError::None ||
+            !lan->available || lan->cleanupRequired || lan->connected != attachLan ||
+            (attachLan && !lan->nativeAuthenticated)) return response;
+
+        // A standalone operation changes only the LAN fields. Persist them
+        // before reporting success so replacement can capture the same intent
+        // even though service shutdown discards the in-memory credential.
+        auto next = record_;
+        next.resumeSelection = windowsProtectionPrimarySelection(*record_.resumeSelection);
+        if (attachLan) {
+            const auto observed = native_.originalSelectionProof(std::nullopt);
+            if (!observed.lanConnected || !observed.proof || !observed.proof->lanRequested ||
+                !observed.proof->lanSelectionPresent || isZeroDigest(observed.proof->lanSelectionDigest) ||
+                observed.originalValidityExpired || observed.originalSelectionRemoved || observed.lanRestoreProofMissing ||
+                windowsProtectionPrimarySelection(*observed.proof) != *next.resumeSelection) return response;
+            next.resumeSelection = observed.proof;
+        }
+        if (next.resumeSelection == record_.resumeSelection) return response;
+
+        const auto saved = saveRecord(next, stamp_);
+        if (saved.stamp) stamp_ = saved.stamp;
+        const bool ownerStopped = adoptFastOwnerReleaseLocked();
+        if (!saved.saved() || ownerStopped)
+            return {.requestId = request.context.requestId, .error = ownerStopped
+                ? LocalAgentError::Rejected : protectionToLocal(storageToProtection(saved.error))};
+        record_ = std::move(next);
+        rememberNormalOnlineReadinessAuthorityLocked();
         return response;
     }
     return dispatchLegacy();
@@ -3150,12 +3512,21 @@ LocalAgentWireResponse WindowsProtectionCoordinator::responseFromSnapshot(
         !snapshot.observation.nativeOwnedGuard && !snapshot.observation.preexistingGuard && !snapshot.observation.selectiveGuard)
         publicSnapshot.observed = ProtectionObservation::Unknown;
     publicSnapshot.remainingPauseSeconds = static_cast<std::uint32_t>(remainingSeconds(snapshot.record, native_.trustedClock()));
-    publicSnapshot.profileExpired = snapshot.error == ProtectionError::ProfileExpired;
+    publicSnapshot.profileExpired = snapshot.error == ProtectionError::ProfileExpired ||
+        (snapshot.error == ProtectionError::ClockUntrusted && signedValidityRenewalPending(snapshot.record));
     const auto original = native_.originalSelectionProof(std::nullopt);
-    publicSnapshot.profileExpired = publicSnapshot.profileExpired || original.originalValidityExpired;
+    // In IdleOpen this pair identifies an authenticated startup renewal.
+    // An unrelated clock error does not imply a pending connection request.
+    if (snapshot.error != ProtectionError::ClockUntrusted || snapshot.record.phase != ProtectionPhase::IdleOpen)
+        publicSnapshot.profileExpired = publicSnapshot.profileExpired || original.originalValidityExpired;
     publicSnapshot.lanRestoreRequired = original.lanRestoreProofMissing ||
-        (snapshot.record.resumeSelection && snapshot.record.resumeSelection->lanRequested &&
+        (!original.lanConnected && snapshot.record.resumeSelection && snapshot.record.resumeSelection->lanRequested &&
             (!original.proof || original.proof->lanSelectionDigest != snapshot.record.resumeSelection->lanSelectionDigest));
+    // Pause must supply the same complete selection that the reducer would
+    // save for Resume. A boot restored with only the primary cannot prove it.
+    publicSnapshot.capabilities.normalPause = publicSnapshot.capabilities.normalPause &&
+        original.proof == snapshot.record.resumeSelection && !original.originalValidityExpired &&
+        !original.originalSelectionRemoved && !original.lanRestoreProofMissing;
     publicSnapshot.error = snapshot.error;
     if (request.command == LocalAgentCommand::ProtectionStatus) projectOwnerStopCleanup(publicSnapshot, snapshot);
     if (request.command == LocalAgentCommand::ProtectionStatus && ownerReleaseCleanupPending_ &&
@@ -3400,6 +3771,12 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::applyLocked(
         if (!normalUnreadyDeadline_) normalUnreadyDeadline_ = config_.cleanupRetryNow() + std::chrono::milliseconds(NormalUnreadyWindowMilliseconds);
         if (!publishNormalDeadlineLocked(*normalUnreadyDeadline_))
             return snapshotLocked(ProtectionError::RecoveryRequired);
+    }
+    if (command.kind == ProtectionCommandKind::ConnectIntent && decision.error == ProtectionError::None &&
+        decision.effectCount != 0U && decision.record.resumeSelection) {
+        const auto continuity = native_.startupSelectionContinuity(*decision.record.resumeSelection);
+        if (continuity && !retainStartupSelectionContinuity(decision.record, *continuity))
+            return snapshotLocked(ProtectionError::DurableWriteRequired);
     }
     auto applied = persistAndRunEffectsLocked(decision, command.kind == ProtectionCommandKind::SetMode, connectAuthority);
     if (record_.mode != ProtectionMode::Normal && !completedNormalRequestRelease(record_) &&
@@ -3649,6 +4026,13 @@ ProtectionError WindowsProtectionCoordinator::applyNativeEffectLocked(
         return native_.releaseOwnedGuard(effect.reason, effect.expected);
     case EffectKind::ResumeStagedSelection:
         if (!record.resumeSelection) return ProtectionError::ProfileExpired;
+        if (effect.reason == ProtectionReleaseReason::StartupRecovery && record.resumeSelection->lanRequested) {
+            // Keep the intended LAN leg in the journal and recheck the exact
+            // primary here. Native Resume checks the supplied proof again.
+            const auto observed = native_.originalSelectionProof(std::nullopt);
+            if (windowsProtectionMatchesPrimaryWithoutLan(*record.resumeSelection, observed))
+                return native_.resumeOriginalSelection(*observed.proof, effect.expected);
+        }
         return native_.resumeOriginalSelection(*record.resumeSelection, effect.expected);
     case EffectKind::PersistJournal:
     case EffectKind::PublishStatus:
@@ -5338,6 +5722,8 @@ LocalAgentWireResponse WindowsProtectionCoordinator::fastStatusResponse(const Au
     result.mode = snapshot.record.mode; result.phase = snapshot.record.phase; result.generation = snapshot.record.generation;
     result.lastOwnerStop = lastExplicitOwnerStopGeneration(snapshot.record);
     result.capabilities = snapshot.record.capabilities; result.capabilities.strictPause = false;
+    if (snapshot.record.resumeSelection && snapshot.record.resumeSelection->lanRequested)
+        result.capabilities.normalPause = false;
     result.observed = toPublicObservation(snapshot.observation);
     if ((snapshot.record.mode == ProtectionMode::NoBlocking || completedOwnerRelease(snapshot.record) ||
             snapshot.record.phase == ProtectionPhase::IdleOpen) &&
@@ -5352,6 +5738,8 @@ LocalAgentWireResponse WindowsProtectionCoordinator::fastStatusResponse(const Au
         !snapshot.observation.nativeOwnedGuard && !snapshot.observation.preexistingGuard && !snapshot.observation.selectiveGuard)
         result.observed = ProtectionObservation::Unknown;
     result.error = overrideError != ProtectionError::None ? overrideError : snapshot.error;
+    result.profileExpired = result.error == ProtectionError::ProfileExpired ||
+        (result.error == ProtectionError::ClockUntrusted && signedValidityRenewalPending(snapshot.record));
     if (request.command == LocalAgentCommand::ProtectionStatus && overrideError == ProtectionError::None)
         projectOwnerStopCleanup(result, snapshot);
     if (request.command == LocalAgentCommand::ProtectionStatus && fastOwnerReleased_.load(std::memory_order_acquire) &&

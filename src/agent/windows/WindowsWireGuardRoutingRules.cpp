@@ -677,6 +677,14 @@ struct WindowsWireGuardRoutingRules::Program {
     std::vector<WindowsRoutingRuleBlock> blocked;
 };
 
+std::optional<ProtocolEngineKind> windowsConnectionRoutingRulesEngine(const ProtocolDescriptor& protocol,
+    const bool applicationSplit, const bool hysteriaCapture) noexcept
+{
+    if (!routingRulesProtocolSupported(protocol.code) ||
+        (protocol.engine == ProtocolEngineKind::Hysteria2 && !hysteriaCapture)) return std::nullopt;
+    return applicationSplit ? ProtocolEngineKind::XrayReality : protocol.engine;
+}
+
 bool windowsWireGuardRoutingRuleNetworksSupported(const SplitTunnelPolicy& policy) noexcept
 {
     // A Windows route has no transport selector. Refuse rather than silently

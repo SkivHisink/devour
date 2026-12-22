@@ -84,6 +84,9 @@ struct VpnAdapterHealth {
     // Freshness is the backend's configured handshake window; it is separate
     // from established-path liveness proved by native peer responses.
     std::uint8_t handshakeAgeBucket{0U};
+    // Opaque native timestamp. Only equality within the same peer epoch
+    // matters, so the session can detect a new response without a wall clock.
+    std::uint64_t peerHandshakeTimestamp{0U};
     // Independent proof from this exact engine instance; never inferred from
     // handshake, traffic counters or another adapter's default route.
     bool dnsHealthy{false};
@@ -99,6 +102,9 @@ struct VpnAdapterHealth {
     // Positive entry evidence: native signals, or successful exact-owned Xray
     // private-proxy traffic. Unknown cannot authenticate a new path.
     EntryLiveness entryLiveness{EntryLiveness::Unknown};
+    // This process reported native authentication and tracks active VPN
+    // streams independently of Direct traffic on the same interface.
+    bool tracksVpnOutboundLiveness{false};
     // Repeated unanswered requests through the exact owned engine proxy.
     // Kept separate from lifecycle failure so the session can hand over
     // while the existing route and engine still belong to it.

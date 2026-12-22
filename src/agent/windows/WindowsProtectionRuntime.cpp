@@ -431,6 +431,45 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::originalSelectio
     return selectionProof(selection(requested), true);
 }
 
+static Digest32 stagedSelectionDigest(const StageProfileJournalRecord& stage, const LocalAgentSessionSelection& selected)
+{
+    return hash(nlohmann::json::array({"Devour staged protection selection v2", stage.payloadDigest,
+        selected.profileId, selected.deviceId, selected.manifestVersion, selected.candidateId}).dump());
+}
+
+static Digest32 startupContinuityDigest(
+    const StageProfileRequest& stage, const AgentProfileCandidate& candidate, const std::uint64_t savedManifest)
+{
+    auto digest = hash(nlohmann::json::array({"Devour startup candidate continuity v1", savedManifest,
+        stage.profileId, stage.deviceId, candidate.entryCode, candidate.protocol, candidate.id}).dump());
+    if (isZeroDigest(digest)) return {};
+    // Keep the accepted manifest in the authenticated receipt alongside the
+    // tuple digest. An orderly native release can discard its own locator.
+    for (std::size_t byte = 0U; byte < sizeof(savedManifest); ++byte)
+        digest[byte] = static_cast<std::uint8_t>(savedManifest >> (8U * byte));
+    return digest;
+}
+
+static void classifyStartupValidity(const StageProfileJournalRecord& stage,
+    const std::shared_ptr<IProfileValidityClock>& clock, WindowsProtectionSelectionProofResult& proof)
+{
+    if (!proof.originalValidityRefreshRequired || !stage.request.validity) return;
+    const auto& validity = *stage.request.validity;
+    bool unusable = proof.originalValidityExpired;
+    if (!unusable && stage.validityAcceptancePolicy) {
+        const auto verified = clock->verifyAcceptedIssuance(stage.validityAcceptancePolicy->originalBootId,
+            validity.bootElapsedMilliseconds, validity.bootSessionId);
+        unusable = (verified && !*verified) || stage.validityFailure == LocalAgentSessionError::ClockUntrusted;
+    } else if (!unusable) {
+        const auto now = clock->sample();
+        // A legacy validity anchor without the accepted-issuance policy must
+        // still belong to this boot. A clock sample may itself be unavailable.
+        unusable = now && stage.validityAnchor && now->bootId != stage.validityAnchor->bootId;
+    }
+    proof.originalValidityRefreshRequired = unusable;
+    proof.startupProofPermanentFailure = unusable;
+}
+
 WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreOriginalSelectionProof(const SelectionReference& expected)
 {
     // Deployed .38/.39 may replace the Connect locator with a successful
@@ -439,7 +478,13 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreOriginalS
     // Never substitute another candidate for a still-present old locator.
     if (const auto selected = selection(std::nullopt)) {
         const auto stage = config_.stageJournal->load();
-        const auto proof = originalSelectionProof(std::nullopt);
+        auto proof = originalSelectionProof(std::nullopt);
+        if (proof.originalValidityRefreshRequired) {
+            if (stage.loaded() && stagedSelectionDigest(*stage.record, *selected) == expected.stagedSelectionDigest)
+                classifyStartupValidity(*stage.record, config_.clock, proof);
+            else
+                proof.originalValidityRefreshRequired = false;
+        }
         diagnostics::record(diagnostics::Event::RuntimeFailure, {
             {diagnostics::Field::Operation, 94U}, {diagnostics::Field::NativeSubstep, 6U},
             {diagnostics::Field::ProbeStage, !stage.loaded() ? 1U :
@@ -458,19 +503,24 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreOriginalS
         journal.record->result != LocalAgentSessionError::None ||
         journal.record->selection != LocalAgentSessionSelection{}) return {};
     const auto stage = config_.stageJournal->load();
-    if (!stage.loaded()) return {};
+    if (!stage.loaded()) return {.originalSelectionRemoved = stage.error == StageProfileJournalError::NotFound};
     WindowsProtectionSelectionProofResult observed;
     std::optional<LocalAgentSessionSelection> matched;
     for (const auto& candidate : stage.record->request.candidates) {
         const LocalAgentSessionSelection selected{.profileId = stage.record->request.profileId,
             .deviceId = stage.record->request.deviceId, .manifestVersion = stage.record->request.manifestVersion,
             .candidateId = candidate.id};
-        const auto proof = selectionProof(selected, false);
+        auto proof = selectionProof(selected, false);
         observed.originalValidityExpired = observed.originalValidityExpired || proof.originalValidityExpired;
+        if (proof.originalValidityRefreshRequired && stagedSelectionDigest(*stage.record, selected) == expected.stagedSelectionDigest) {
+            classifyStartupValidity(*stage.record, config_.clock, proof);
+            observed.originalValidityRefreshRequired = proof.originalValidityRefreshRequired;
+            observed.startupProofPermanentFailure = proof.startupProofPermanentFailure;
+        }
         observed.lanRestoreProofMissing = observed.lanRestoreProofMissing || proof.lanRestoreProofMissing;
         if (!proof.proof) continue;
         if (!observed.proof) observed.proof = proof.proof;
-        if (*proof.proof != expected) continue;
+        if (*proof.proof != expected && !windowsProtectionMatchesPrimaryWithoutLan(expected, proof)) continue;
         // Ambiguity is a refusal, even if a corrupted/injected stage view
         // repeats an identical candidate. No exploratory candidate is cached.
         if (matched) return {};
@@ -480,9 +530,96 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreOriginalS
     // Re-evaluate after the bounded search, then remember only the exact match
     // for the later real Resume, which verifies its proof again before Connect.
     const auto verified = selectionProof(matched, false);
-    if (!verified.proof || *verified.proof != expected) return verified;
+    if (!verified.proof || (*verified.proof != expected &&
+        !windowsProtectionMatchesPrimaryWithoutLan(expected, verified))) return verified;
     originalSelection_ = matched;
     return verified;
+}
+
+std::optional<Digest32> WindowsProtectionRuntime::startupSelectionContinuity(const SelectionReference& expected)
+{
+    const auto selected = selection(std::nullopt);
+    const auto stage = config_.stageJournal->load();
+    if (!selected || !stage.loaded() || !stage.record->request.validity || !stage.record->validityAcceptancePolicy)
+        return std::nullopt;
+    const auto observed = windowsProtectionStagedSelectionProof(*stage.record, *selected, config_.clock);
+    if (!observed.proof || !windowsProtectionStagedProofMatchesReference(*observed.proof, expected)) return std::nullopt;
+    const auto& candidates = stage.record->request.candidates;
+    if (std::ranges::count(candidates, selected->candidateId, &AgentProfileCandidate::id) != 1) return std::nullopt;
+    const auto candidate = std::ranges::find(candidates, selected->candidateId, &AgentProfileCandidate::id);
+    const auto continuity = startupContinuityDigest(stage.record->request, *candidate, selected->manifestVersion);
+    return isZeroDigest(continuity) ? std::nullopt : std::optional{continuity};
+}
+
+WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreSuccessorSelectionProof(
+    const SelectionReference& expected, const std::optional<Digest32>& continuity)
+{
+    const WindowsProtectionSelectionProofResult unusable{.startupProofPermanentFailure = true};
+    const auto stage = config_.stageJournal->load();
+    if (!stage.loaded()) {
+        return stage.error == StageProfileJournalError::NotFound || stage.error == StageProfileJournalError::InvalidRecord
+            ? unusable : WindowsProtectionSelectionProofResult{};
+    }
+    const auto& current = *stage.record;
+    if (current.legacyRetired) return unusable;
+    if (current.phase == StageProfileJournalPhase::Prepared) return {};
+    if (current.result != LocalAgentError::None || !expected.stagedSelectionPresent) return unusable;
+
+    const auto& request = current.request;
+    LocalAgentSessionSelection selected{.profileId = request.profileId, .deviceId = request.deviceId,
+        .manifestVersion = request.manifestVersion};
+    const AgentProfileCandidate* matched = nullptr;
+    std::uint64_t savedManifest = 0U;
+    if (continuity) {
+        for (std::size_t byte = 0U; byte < sizeof(savedManifest); ++byte)
+            savedManifest |= static_cast<std::uint64_t>((*continuity)[byte]) << (8U * byte);
+    }
+    for (const auto& candidate : request.candidates) {
+        selected.candidateId = candidate.id;
+        if (stagedSelectionDigest(current, selected) == expected.stagedSelectionDigest) {
+            const auto staged = windowsProtectionStagedSelectionProof(current, selected, config_.clock);
+            if (staged.proof && !windowsProtectionStagedProofMatchesReference(*staged.proof, expected)) return unusable;
+            // An unavailable journal can recover. A known unrelated or lost
+            // native locator cannot prove this exact staged selection.
+            const auto journal = config_.sessionJournal->load();
+            if (journal.error == WindowsWireGuardSessionJournalError::StorageFailure) return {};
+            if (!journal.loaded()) return unusable;
+            const auto& receipt = *journal.record;
+            if (receipt.selection == selected || (receipt.selection == LocalAgentSessionSelection{} &&
+                    receipt.operation == WindowsWireGuardSessionOperation::ReleaseProtection &&
+                    receipt.phase == WindowsWireGuardSessionJournalPhase::Acknowledged &&
+                    receipt.state == LocalAgentConnectionState::Disconnected && receipt.result == LocalAgentSessionError::None)) return {};
+            return unusable;
+        }
+        if (savedManifest != 0U && startupContinuityDigest(request, candidate, savedManifest) == *continuity) {
+            if (matched) return unusable;
+            matched = &candidate;
+        }
+    }
+    if (!matched || !request.validity || request.localKeySource || !current.validityAcceptancePolicy ||
+        selected.manifestVersion <= savedManifest || stageProfilePayloadDigest(request) != std::optional{current.payloadDigest} ||
+        stageProfileIdempotencyKey(request) != current.idempotencyKey) return unusable;
+    if (config_.session->activeSelection() || config_.adapters->hasInstances()) return {};
+
+    selected.candidateId = matched->id;
+    if (std::ranges::count(request.candidates, selected.candidateId, &AgentProfileCandidate::id) != 1) return unusable;
+    // Re-read the stage in the ordinary full proof, and reject a stage swap
+    // even if the concurrently published record kept the manifest number.
+    auto proof = selectionProof(selected, false);
+    classifyStartupValidity(current, config_.clock, proof);
+    if (!proof.proof) {
+        // A stage replacement between reads has not proved that the original
+        // request is obsolete. Retry against a fresh stage on the next pass.
+        proof.originalSelectionRemoved = false;
+        return proof;
+    }
+    if (stagedSelectionDigest(current, selected) != proof.proof->stagedSelectionDigest ||
+        !proof.originalSignedProfile || !proof.proof->originalValidityProofPreserved) return {};
+    if (proof.proof->lanRequested && (!expected.lanRequested || !expected.lanSelectionPresent ||
+        proof.proof->lanSelectionDigest != expected.lanSelectionDigest)) return unusable;
+    originalSelection_ = selected;
+    proof.startupSuccessor = true;
+    return proof;
 }
 
 WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreReplacementSelectionProof(
@@ -491,8 +628,11 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreReplaceme
     // After a successful replacement Resume, subsequent ordinary agent kills
     // retain the NEW Connect locator. Its exact original proof wins directly;
     // the pre-stop attestation cannot force a second old-locator rebase.
+    const auto matches = [&expected](const WindowsProtectionSelectionProofResult& observed) {
+        return (observed.proof && *observed.proof == expected) || windowsProtectionMatchesPrimaryWithoutLan(expected, observed);
+    };
     const auto exact = originalSelectionProof(std::nullopt);
-    if (exact.proof && *exact.proof == expected) return exact;
+    if (matches(exact)) return exact;
     const auto journal = config_.sessionJournal->load();
     const auto stage = config_.stageJournal->load();
     std::uint64_t verdict = 1U;
@@ -504,14 +644,17 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreReplaceme
             {diagnostics::Field::ManifestVersion, stage.loaded() ? stage.record->request.manifestVersion : 0U},
             {diagnostics::Field::Success, verdict == 5U}});
     });
+    const WindowsProtectionSelectionProofResult unusable{.startupProofPermanentFailure = true};
+    if ((!journal.loaded() && journal.error == WindowsWireGuardSessionJournalError::StorageFailure) ||
+        (!stage.loaded() && stage.error == StageProfileJournalError::StorageFailure) ||
+        config_.session->activeSelection() || config_.adapters->hasInstances()) return {};
     if (isZeroDigest(oldLocatorDigest) || !journal.loaded() ||
         !isValidWindowsWireGuardSessionJournalRecord(*journal.record) ||
         journal.record->operation != WindowsWireGuardSessionOperation::Connect ||
         journal.record->phase != WindowsWireGuardSessionJournalPhase::Acknowledged ||
         journal.record->state != LocalAgentConnectionState::Disconnected ||
         journal.record->result != LocalAgentSessionError::ConnectDeadlineExceeded ||
-        windowsProtectionSessionLocatorDigest(journal.record->selection) != oldLocatorDigest ||
-        config_.session->activeSelection() || config_.adapters->hasInstances()) return {};
+        windowsProtectionSessionLocatorDigest(journal.record->selection) != oldLocatorDigest) return unusable;
     verdict = 2U;
     if (!stage.loaded() || stage.record->phase != StageProfileJournalPhase::Acknowledged ||
         stage.record->request.localKeySource || !stage.record->validityAcceptancePolicy ||
@@ -519,18 +662,22 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreReplaceme
         stage.record->request.deviceId != journal.record->selection.deviceId ||
         stage.record->request.manifestVersion <= journal.record->selection.manifestVersion ||
         std::ranges::count(stage.record->request.candidates, journal.record->selection.candidateId,
-            &AgentProfileCandidate::id) != 1) return {};
+            &AgentProfileCandidate::id) != 1) return unusable;
     auto selected = journal.record->selection;
     selected.manifestVersion = stage.record->request.manifestVersion;
     verdict = 3U;
-    const auto verified = selectionProof(selected, false);
-    if (!verified.proof || *verified.proof != expected) return verified;
+    auto verified = selectionProof(selected, false);
+    classifyStartupValidity(*stage.record, config_.clock, verified);
+    if (!matches(verified)) {
+        if (verified.proof) verified.startupProofPermanentFailure = true;
+        return verified;
+    }
     // A second bounded read closes stage replacement/locator races before a
     // cache is installed. Resume repeats the exact full proof before Connect.
     verdict = 4U;
     const auto after = config_.sessionJournal->load();
     const auto repeated = selectionProof(selected, false);
-    if (!after.loaded() || *after.record != *journal.record || !repeated.proof || *repeated.proof != expected) return {};
+    if (!after.loaded() || *after.record != *journal.record || !matches(repeated)) return {};
     originalSelection_ = selected;
     verdict = 5U;
     return repeated;
@@ -538,7 +685,7 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::restoreReplaceme
 
 WindowsProtectionSelectionProofResult windowsProtectionStagedSelectionProof(
     const StageProfileJournalRecord& stage, const LocalAgentSessionSelection& requested,
-    const std::shared_ptr<IProfileValidityClock>& clock)
+    const std::shared_ptr<IProfileValidityClock>& clock, std::string* const verifiedProtocol)
 {
     const std::optional<LocalAgentSessionSelection> selected{requested};
     WindowsProtectionSelectionProofResult result;
@@ -548,8 +695,7 @@ WindowsProtectionSelectionProofResult windowsProtectionStagedSelectionProof(
     const auto candidate = std::ranges::find(stage.request.candidates, selected->candidateId, &AgentProfileCandidate::id);
     if (candidate == stage.request.candidates.end()) return result;
     SelectionReference proof;
-    proof.stagedSelectionDigest = hash(nlohmann::json::array({"Devour staged protection selection v2", stage.payloadDigest,
-        selected->profileId, selected->deviceId, selected->manifestVersion, selected->candidateId}).dump());
+    proof.stagedSelectionDigest = stagedSelectionDigest(stage, *selected);
     proof.stagedSelectionPresent = !isZeroDigest(proof.stagedSelectionDigest);
     if (stage.request.localKeySource) {
         const auto payloadDigest = stageProfilePayloadDigest(stage.request);
@@ -565,14 +711,23 @@ WindowsProtectionSelectionProofResult windowsProtectionStagedSelectionProof(
         proof.profileValidityAnchorPresent = !isZeroDigest(proof.profileValidityAnchorDigest);
         proof.originalValidityProofPreserved = proof.profileValidityAnchorPresent;
     }
-    if (stage.validityFailure == LocalAgentSessionError::ProfileExpired) { result.originalValidityExpired = true; return result; }
+    result.originalSignedProfile = stage.request.validity.has_value();
+    const auto requireRenewal = [&result](const LocalAgentSessionError error) {
+        result.originalValidityExpired = error == LocalAgentSessionError::ProfileExpired;
+        result.originalValidityRefreshRequired = result.originalSignedProfile &&
+            (result.originalValidityExpired || error == LocalAgentSessionError::ClockUntrusted ||
+                error == LocalAgentSessionError::ProfileNotYetValid);
+    };
+    if (stage.validityFailure != LocalAgentSessionError::None) {
+        requireRenewal(stage.validityFailure);
+        return result;
+    }
     if (stage.request.validity && stage.validityAnchor && stage.validityFailure == LocalAgentSessionError::None) {
         ProfileValidityLease original(clock);
         const auto restored = original.restore(stage.request.validity, *stage.validityAnchor,
             stage.validityAcceptancePolicy);
         const auto valid = restored == LocalAgentSessionError::None ? original.checkNewConnection() : restored;
-        if (valid == LocalAgentSessionError::ProfileExpired) { result.originalValidityExpired = true; return result; }
-        if (valid != LocalAgentSessionError::None) return result;
+        if (valid != LocalAgentSessionError::None) { requireRenewal(valid); return result; }
         if (stage.validityAcceptancePolicy) {
             const auto& policy = *stage.validityAcceptancePolicy;
             const auto& validity = *stage.request.validity;
@@ -591,6 +746,7 @@ WindowsProtectionSelectionProofResult windowsProtectionStagedSelectionProof(
         proof.profileValidityAnchorPresent = !isZeroDigest(proof.profileValidityAnchorDigest);
         proof.originalValidityProofPreserved = proof.profileValidityAnchorPresent;
     }
+    if (verifiedProtocol) *verifiedProtocol = candidate->protocol;
     result.proof = proof;
     return result;
 }
@@ -629,7 +785,7 @@ std::optional<WindowsProtectionReplacementSelection> captureWindowsProtectionRep
         journal.state != LocalAgentConnectionState::Connected || journal.result != LocalAgentSessionError::None ||
         stage.phase != StageProfileJournalPhase::Acknowledged || stage.request.localKeySource ||
         !stage.request.validity || !stage.validityAnchor || !stage.validityAcceptancePolicy ||
-        authority.resumeSelection->lanRequested || stage.request.profileId != journal.selection.profileId ||
+        stage.request.profileId != journal.selection.profileId ||
         stage.request.deviceId != journal.selection.deviceId ||
         stage.request.manifestVersion <= journal.selection.manifestVersion ||
         stageProfilePayloadDigest(stage.request) != std::optional{stage.payloadDigest} ||
@@ -639,24 +795,35 @@ std::optional<WindowsProtectionReplacementSelection> captureWindowsProtectionRep
     auto refreshed = journal.selection;
     refreshed.manifestVersion = stage.request.manifestVersion;
     const auto proof = windowsProtectionStagedSelectionProof(stage, refreshed, clock);
+    const auto& original = *authority.resumeSelection;
     if (!proof.proof || proof.originalValidityExpired || proof.lanRestoreProofMissing ||
         !proof.proof->stagedSelectionPresent || !proof.proof->profileValidityAnchorPresent ||
-        !proof.proof->originalValidityProofPreserved || *proof.proof == *authority.resumeSelection)
+        !proof.proof->originalValidityProofPreserved || *proof.proof == windowsProtectionPrimarySelection(original) ||
+        (original.lanRequested && (!original.lanSelectionPresent || isZeroDigest(original.lanSelectionDigest))))
         return std::nullopt;
+    // Signed refresh replaces the staged primary proof only. The LAN proof
+    // is already bound to this journal owner, and carries no credentials.
+    auto successor = *proof.proof;
+    successor.lanRequested = original.lanRequested;
+    successor.lanSelectionPresent = original.lanSelectionPresent;
+    successor.lanSelectionDigest = original.lanSelectionDigest;
     return WindowsProtectionReplacementSelection{.originalLocatorDigest = windowsProtectionSessionLocatorDigest(journal.selection),
-        .refreshedSelection = *proof.proof};
+        .refreshedSelection = successor};
 }
 
 WindowsProtectionSelectionProofResult WindowsProtectionRuntime::selectionProof(
-    const std::optional<LocalAgentSessionSelection>& selected, const bool rememberSelection)
+    const std::optional<LocalAgentSessionSelection>& selected, const bool rememberSelection,
+    std::string* const verifiedProtocol)
 {
     const auto stage = config_.stageJournal->load();
-    if (!selected || !stage.loaded()) return {};
-    auto result = windowsProtectionStagedSelectionProof(*stage.record, *selected, config_.clock);
+    if (!selected) return {};
+    if (!stage.loaded()) return {.originalSelectionRemoved = stage.error == StageProfileJournalError::NotFound};
+    auto result = windowsProtectionStagedSelectionProof(*stage.record, *selected, config_.clock, verifiedProtocol);
     if (!result.proof) return result;
     auto proof = *result.proof;
     if (config_.lan) {
         const auto lan = config_.lan->status();
+        result.lanConnected = lan.connected && lan.nativeAuthenticated;
         proof.lanSelectionDigest = config_.lan->resumeProof();
         proof.lanRequested = lan.connected || !isZeroDigest(proof.lanSelectionDigest);
         proof.lanSelectionPresent = !isZeroDigest(proof.lanSelectionDigest);
@@ -670,6 +837,7 @@ WindowsProtectionSelectionProofResult WindowsProtectionRuntime::selectionProof(
     return result;
 }
 ConnectionReadinessEvidence WindowsProtectionRuntime::readinessEvidence() { return config_.session->protectionReadiness(); }
+bool WindowsProtectionRuntime::connectionPayloadRetired() { return config_.session->protectionPayloadRetired(); }
 ProtectionError WindowsProtectionRuntime::armAndObserveBlock(const Generation&)
 {
     if (protectionMode_.load(std::memory_order_acquire) == ProtectionMode::NoBlocking) return ProtectionError::None;
@@ -868,9 +1036,12 @@ ProtectionError WindowsProtectionRuntime::releaseNormalFailureGuard(
 }
 ProtectionError WindowsProtectionRuntime::resumeOriginalSelection(const SelectionReference& expectedSelection, const Generation& expected)
 {
-    const auto proof = originalSelectionProof(std::nullopt);
+    std::string protocol;
+    const auto proof = selectionProof(selection(std::nullopt), true, &protocol);
     if (proof.originalValidityExpired) return ProtectionError::ProfileExpired;
     if (!proof.proof || *proof.proof != expectedSelection || !originalSelection_) return ProtectionError::RecoveryRequired;
+    if (config_.prepareResumeRoutingRules && !config_.prepareResumeRoutingRules(protocol))
+        return ProtectionError::RecoveryRequired;
     const auto id = operationUuid(expected);
     const auto connected = config_.session->connect(*originalSelection_, "connect-session:" + id);
     if (!connected.succeeded()) {

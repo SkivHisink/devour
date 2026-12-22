@@ -1058,7 +1058,6 @@ WindowsSystemAmneziaWireGuardRuntimeApi::observe(
         const auto statistics = queryUapi(serviceName);
         if (!statistics.has_value()) {
             recordAwgNativeObservationFailure(56U);
-            return {.hardFailure = true};
         }
         SERVICE_STATUS_PROCESS statusAfter{};
         NET_LUID luidAfter{};
@@ -1088,18 +1087,17 @@ WindowsSystemAmneziaWireGuardRuntimeApi::observe(
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
-        const bool authenticated =
-            statistics->latestHandshakeSeconds != 0U &&
-            statistics->latestHandshakeSeconds <= now &&
-            now - statistics->latestHandshakeSeconds <=
+        const auto handshake = statistics ? statistics->latestHandshakeSeconds : 0U;
+        const bool authenticated = handshake != 0U && handshake <= now &&
+            now - handshake <=
                 static_cast<std::uint64_t>(maximumHandshakeAge.count());
         return {
             .engineHealthy = true,
             .nativeAuthenticated = authenticated,
-            .rxObserved = statistics->rxBytes != 0U,
+            .rxObserved = statistics && statistics->rxBytes != 0U,
             .interfaceLuid = luid.Value,
-            .rxBytes = statistics->rxBytes,
-            .txBytes = statistics->txBytes,
+            .rxBytes = statistics ? statistics->rxBytes : 0U,
+            .txBytes = statistics ? statistics->txBytes : 0U,
             .counterIdentity = counterIdentity,
             .helperPid = beforeIdentity ? beforeIdentity->processId : 0U,
             .helperCreationTime = beforeIdentity ? beforeIdentity->creationTime : 0U,
@@ -1107,8 +1105,10 @@ WindowsSystemAmneziaWireGuardRuntimeApi::observe(
             .adapterGuid = observedGuid,
             .helperIdentityVerified = heldHelper && heldHelper->alive(),
             .heldHelper = std::move(heldHelper),
-            .handshakeAgeBucket = static_cast<std::uint8_t>(statistics->latestHandshakeSeconds == 0U ? 1U
-                : statistics->latestHandshakeSeconds > now ? 4U : authenticated ? 2U : 3U),
+            .handshakeAgeBucket = static_cast<std::uint8_t>(!statistics ? 0U : handshake == 0U ? 1U
+                : handshake > now ? 4U : authenticated ? 2U : 3U),
+            .peerHandshakeTimestamp = handshake,
+            .observationUnavailable = !statistics,
         };
     } catch (...) {
         recordAwgNativeObservationFailure(58U);
@@ -1402,15 +1402,22 @@ VpnAdapterHealth WindowsAmneziaWireGuardRuntime::health(
                  !sha256Equals(observation.helperImageSha256, active_->startup.helperImageSha256)))) {
             return {.hardFailure = true};
         }
+        // A missing UAPI reply says nothing about data plane progress once the
+        // same LocalSystem helper and exact interface have been reverified.
+        if (observation.observationUnavailable && !active_->startup.helperIdentityVerified) {
+            return {.hardFailure = true, .error = VpnAdapterError::ObservationFailure, .peerStatisticsAvailable = false};
+        }
         return {
             .engineHealthy = observation.engineHealthy,
-            .nativeAuthenticated = observation.nativeAuthenticated,
-            .rxObserved = observation.rxObserved,
+            .nativeAuthenticated = !observation.observationUnavailable && observation.nativeAuthenticated,
+            .rxObserved = !observation.observationUnavailable && observation.rxObserved,
             .hardFailure = observation.hardFailure,
             .rxBytes = observation.rxBytes,
             .txBytes = observation.txBytes,
             .counterIdentity = observation.counterIdentity,
+            .peerStatisticsAvailable = !observation.observationUnavailable,
             .handshakeAgeBucket = observation.handshakeAgeBucket,
+            .peerHandshakeTimestamp = observation.peerHandshakeTimestamp,
         };
     } catch (...) {
         return {.hardFailure = true};

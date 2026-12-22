@@ -34,6 +34,7 @@ public:
         LinuxUserspaceHostNetworkConfiguration configuration,
         std::shared_ptr<ILinuxNetworkConfigurationApi> network);
 
+    [[nodiscard]] bool prepareLink(const LinuxUserspaceTunnelPlan& plan) override;
     [[nodiscard]] bool apply(
         const LinuxUserspaceTunnelPlan& plan) override;
     [[nodiscard]] bool observe(

@@ -19,9 +19,14 @@ Platform.SystemTrayIcon {
 
     property bool hintShown: false
     property bool subscriptionMessageShown: false
+    property string lastRecoveryMessage: ""
+    readonly property bool protectionNeedsAttention: !!tray.applicationController
+        && !tray.applicationController.online && !!tray.applicationController.protectionController
+        && tray.applicationController.protectionController.recoveryRequired === true
 
     signal quitRequested()
     signal subscriptionMessageClicked()
+    signal protectionSettingsRequested()
 
     visible: available
     // The plain mark when off; a blue check badge while the VPN carries the
@@ -76,6 +81,21 @@ Platform.SystemTrayIcon {
         tray.showMessage(title, body)
     }
 
+    property Connections recoveryObserver: Connections {
+        target: tray.applicationController
+        ignoreUnknownSignals: true
+        function onPresentationChanged() {
+            const controller = tray.applicationController
+            const message = controller.protectionRecoveryBusy ? "" : controller.protectionRecoveryMessage || ""
+            if (message === tray.lastRecoveryMessage) return
+            tray.lastRecoveryMessage = message
+            if (message.length > 0 && !tray.window.visible && tray.available && tray.supportsMessages) {
+                tray.subscriptionMessageShown = false
+                tray.showMessage(qsTr("Devour"), message)
+            }
+        }
+    }
+
     onActivated: function(reason) {
         if (reason === Platform.SystemTrayIcon.Trigger
                 || reason === Platform.SystemTrayIcon.DoubleClick) {
@@ -106,11 +126,13 @@ Platform.SystemTrayIcon {
         Platform.MenuSeparator {}
 
         Platform.MenuItem {
-            text: qsTr("Lift blocking")
-            visible: !!tray.applicationController
-            enabled: !!tray.applicationController && !tray.applicationController.protectionController.busy
-            onTriggered: tray.applicationController.protectionController.available
-                ? tray.applicationController.releaseOwnedProtection() : tray.applicationController.recoverOwnedProtection()
+            text: qsTranslate("ApplicationSettingsPage", "Connection protection")
+            visible: tray.protectionNeedsAttention
+            onTriggered: {
+                if (!tray.protectionNeedsAttention) return
+                tray.protectionSettingsRequested()
+                tray.restore()
+            }
         }
 
         Platform.MenuItem {

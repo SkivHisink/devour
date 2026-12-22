@@ -14,9 +14,11 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -93,6 +95,51 @@ public:
 private:
     int descriptor_{-1};
 };
+
+[[nodiscard]] bool xrayReadinessResponse(const std::string& path, const pid_t process) noexcept
+{
+    sockaddr_un address{};
+    if (path.size() >= sizeof(address.sun_path)) return false;
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(path, address.sun_path);
+    const FileDescriptor socketFd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (!socketFd || connect(socketFd.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        return false;
+    }
+    ucred peer{};
+    socklen_t peerSize = sizeof(peer);
+    if (getsockopt(socketFd.get(), SOL_SOCKET, SO_PEERCRED, &peer, &peerSize) != 0 ||
+        peerSize != sizeof(peer) || peer.pid != process || peer.uid != geteuid()) {
+        return false;
+    }
+    // The pinned Xray child sends this fixed request through its TLS-verified
+    // outbound chain. The local socket cannot resolve or reach the public host.
+    constexpr std::string_view request =
+        "GET http://cp.cloudflare.com/generate_204 HTTP/1.1\r\n"
+        "Host: cp.cloudflare.com\r\nConnection: close\r\n\r\n";
+    if (send(socketFd.get(), request.data(), request.size(), MSG_NOSIGNAL) !=
+        static_cast<ssize_t>(request.size())) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::array<char, 256U> line{};
+    std::size_t length = 0;
+    while (length < line.size()) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        pollfd event{.fd = socketFd.get(), .events = POLLIN, .revents = 0};
+        if (remaining.count() <= 0 || poll(&event, 1, static_cast<int>(remaining.count())) <= 0) break;
+        const auto count = recv(socketFd.get(), line.data() + length, line.size() - length, 0);
+        if (count <= 0) break;
+        length += static_cast<std::size_t>(count);
+        const std::string_view response(line.data(), length);
+        if (const auto end = response.find("\r\n"); end != std::string_view::npos) {
+            const auto status = response.substr(0, end);
+            return status.starts_with("HTTP/1.1 204 ") || status.starts_with("HTTP/1.0 204 ");
+        }
+    }
+    return false;
+}
 
 class ConfigurationAlias final {
 public:
@@ -402,6 +449,8 @@ struct ProcessState {
     std::string authenticationLine;
     bool authenticationLineOverflow{false};
     bool authenticationObserved{false};
+    std::string xrayReadinessSocket;
+    std::chrono::steady_clock::time_point nextReadinessCheck{};
 };
 
 constexpr std::size_t MaximumAuthenticationLineBytes = 4096U;
@@ -684,6 +733,12 @@ public:
             secretConfiguration.size() > configuration.maximumConfigurationBytes) {
             return std::nullopt;
         }
+        if (!configuration.xrayReadinessSocket.empty()) {
+            // An exited child may leave its socket name after a crash. This
+            // path belongs to the runtime's private directory, and there is no
+            // live child when the process API opens a new binding.
+            (void)unlink(configuration.xrayReadinessSocket.c_str());
+        }
         auto executable = openVerifiedExecutable(configuration);
         if (executable && executable->get() <= ConfigurationDescriptor) {
             // Child setup reserves descriptor 3 for the sealed configuration.
@@ -793,6 +848,8 @@ public:
             .readyImpliesAuthenticated =
                 configuration.readyImpliesAuthenticated,
             .authenticationMessage = configuration.authenticatedLogMessage,
+            .xrayReadinessSocket = configuration.xrayReadinessSocket,
+            .nextReadinessCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1),
         };
 
         const auto deadline = std::chrono::steady_clock::now() +
@@ -894,15 +951,28 @@ public:
     }
 
     LinuxUserspaceProcessHealth health(
-        const std::uint64_t token) noexcept override
+        const std::uint64_t token) noexcept override try
     {
-        std::scoped_lock lock(mutex_);
-        const auto state = std::ranges::find(states_, token, &ProcessState::token);
+        std::unique_lock lock(mutex_);
+        auto state = std::ranges::find(states_, token, &ProcessState::token);
         if (state == states_.end()) {
             return {};
         }
         if (!state->quiesceRequested) {
             drainLogs(*state);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (state->ready && !state->quiesceRequested && !state->authenticationObserved &&
+            !state->xrayReadinessSocket.empty() && now >= state->nextReadinessCheck) {
+            const auto pid = state->process;
+            const auto path = state->xrayReadinessSocket;
+            state->nextReadinessCheck = now + std::chrono::seconds(5);
+            lock.unlock();
+            const bool authenticated = xrayReadinessResponse(path, pid);
+            lock.lock();
+            state = std::ranges::find(states_, token, &ProcessState::token);
+            if (state == states_.end()) return {};
+            if (authenticated && !state->quiesceRequested) state->authenticationObserved = true;
         }
         const bool alive =
             !state->exitObserved && !state->reaped &&
@@ -914,6 +984,9 @@ public:
                 (state->readyImpliesAuthenticated ||
                  state->authenticationObserved),
         };
+    }
+    catch (...) {
+        return {};
     }
 
     std::uint32_t trafficJournalProcess() noexcept override

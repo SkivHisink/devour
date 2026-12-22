@@ -23,7 +23,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Devour desktop client\0"
-            VALUE "FileVersion", "@PROJECT_VERSION@\0"
+            VALUE "FileVersion", "@PROJECT_VERSION@.0\0"
             VALUE "InternalName", "Devour\0"
             VALUE "OriginalFilename", "Devour.exe\0"
             VALUE "ProductName", "Devour\0"

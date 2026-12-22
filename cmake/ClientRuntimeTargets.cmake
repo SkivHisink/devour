@@ -43,6 +43,7 @@ add_library(devour_client_runtime STATIC
     app/ProtectionController.cpp app/ProtectionController.h
     app/ClientUpdateController.cpp app/ClientUpdateController.h
     app/ClientUpdateDiscoveryController.cpp app/ClientUpdateDiscoveryController.h
+    app/GitHubReleaseAsset.cpp app/GitHubReleaseAsset.h
     app/QtUpdateFeedTransport.cpp app/QtUpdateFeedTransport.h
     app/WindowsUsersController.cpp app/WindowsUsersController.h
     app/ClientSignedUpdateRuntime.cpp app/ClientSignedUpdateRuntime.h)
@@ -53,7 +54,7 @@ if(WIN32)
         src/client_runtime/windows/WindowsRuntimeOwnerLease.h
         src/client_runtime/windows/WindowsDpapiRuntimeStateStore.cpp
         src/client_runtime/windows/WindowsDpapiRuntimeStateStore.h)
-    target_link_libraries(devour_client_runtime PRIVATE advapi32)
+    target_link_libraries(devour_client_runtime PRIVATE advapi32 user32)
 elseif(ANDROID)
     target_sources(devour_client_runtime PRIVATE app/ClientLifecycleCompositionAndroid.cpp
         app/AndroidRoutingRules.cpp app/AndroidRoutingRules.h)

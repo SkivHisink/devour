@@ -6,8 +6,11 @@
 #include "failover/FailoverStateStore.h"
 #include "failover/NetworkScope.h"
 
+#include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <optional>
 
 namespace devour::failover::linux_runtime {
 
@@ -40,7 +43,8 @@ private:
 // identity never leave this platform object or reach persistent state.
 class LinuxNetworkRuntime final {
 public:
-    LinuxNetworkRuntime();
+    using SuspendTimeSource = std::function<std::optional<std::chrono::milliseconds>()>;
+    explicit LinuxNetworkRuntime(SuspendTimeSource suspendTime = {});
     ~LinuxNetworkRuntime();
 
     LinuxNetworkRuntime(const LinuxNetworkRuntime&) = delete;

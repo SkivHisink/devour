@@ -262,6 +262,8 @@ private:
     // mistaken for a connected old process that is safe to resume.
     bool processRetirementRequired_{false};
     bool processStoppedForHandover_{false};
+    bool nativeWasReady_{false};
+    std::optional<std::chrono::steady_clock::time_point> nativeRestartDeadline_;
     std::uint64_t processToken_{0U};
     VpnInstanceHandle nextHandle_{1U};
 };

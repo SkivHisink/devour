@@ -6,6 +6,7 @@
 #include "agent/TrafficJournal.h"
 #include "agent/linux/LinuxAgentIpcContract.h"
 #include "agent/linux/LinuxDeviceRoutingRules.h"
+#include "agent/linux/LinuxConnectProtection.h"
 #include "agent/linux/LinuxProfileIdentifier.h"
 #include "diagnostics/DiagnosticLog.h"
 
@@ -164,13 +165,16 @@ LinuxVpnAgentBackend::~LinuxVpnAgentBackend()
     static_cast<void>(shutdown());
 }
 
-void LinuxVpnAgentBackend::startRecovery(std::function<void()> startupRecovered, const bool startupPrerequisitesMet)
+void LinuxVpnAgentBackend::startRecovery(std::function<void()> startupRecovered, const bool startupPrerequisitesMet,
+    std::function<bool()> retireStartupGuards)
 {
     if (startupRecoveryStarted_) return;
     startupRecovered_ = std::move(startupRecovered);
+    retireStartupGuards_ = std::move(retireStartupGuards);
     startupPrerequisitesMet_ = startupPrerequisitesMet;
     if (startupRecoveryDeadline_.load() == LinuxAgentClock::time_point::max())
         startupRecoveryDeadline_.store(LinuxAgentClock::now() + startupRecoveryBudget_);
+    readinessWorker_ = std::jthread([this](std::stop_token stop) { watchReadiness(stop); });
     watchdog_ = std::thread([this] { watchValidity(); });
     startupRecoveryStarted_ = true;
 }
@@ -331,7 +335,8 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
     enforceValidityUnlocked();
     if (stopped_ || recoveryRequired() || !active_ || generation != activeGeneration_ ||
         active_->selection != binding.selection || active_->handle != binding.handle ||
-        active_->adapter != binding.adapter || validityError_ != LocalAgentSessionError::None) {
+        active_->adapter != binding.adapter || active_->readinessExpired ||
+        validityError_ != LocalAgentSessionError::None) {
         response.health = LocalAgentHealthResult{
             .error = LocalAgentError::Unavailable,
             .sessionError = LocalAgentSessionError::HealthUnavailable,
@@ -340,6 +345,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         };
         return response;
     }
+    acceptReadinessUnlocked(native);
     response.health = LocalAgentHealthResult{
         .error = LocalAgentError::None,
         .sessionError = LocalAgentSessionError::None,
@@ -394,7 +400,15 @@ bool LinuxVpnAgentBackend::acknowledge(
             return false;
         }
         active_ = std::move(pending->second.instance);
+        const auto clock = clock_->sample();
+        const auto grace = std::chrono::seconds(stagedProfile_->connectGraceSeconds);
+        const auto budget = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(grace).count());
+        active_->readinessFallbackDeadline = LinuxAgentClock::now() + grace;
+        active_->readinessDeadlineMs = clock
+            ? std::min(clock->elapsedMilliseconds, (std::numeric_limits<std::uint64_t>::max)() - budget) + budget
+            : 0U;
         ++activeGeneration_;
+        readinessWake_.notify_one();
         refreshTrafficJournalUnlocked();
         diagnosticCleanup_.reset();
     }
@@ -445,6 +459,8 @@ bool LinuxVpnAgentBackend::shutdown() noexcept
         watchdogStop_.store(true, std::memory_order_release);
     }
     watchdogWake_.notify_all();
+    readinessWorker_.request_stop();
+    if (readinessWorker_.joinable()) readinessWorker_.join();
     if (watchdog_.joinable()) {
         watchdog_.join();
     }
@@ -475,6 +491,9 @@ bool LinuxVpnAgentBackend::shutdown() noexcept
             }
         }
         succeeded = adapters_->destroyAll().succeeded() && succeeded;
+        // A stopped daemon no longer has a recovery request. Release exact
+        // guard ownership after native teardown, even if a GUI is absent.
+        succeeded = adapters_->releaseProtection().succeeded() && succeeded;
         stagedProfile_.reset();
         lease_.reset();
         if (!succeeded) {
@@ -573,6 +592,10 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         return response;
     }
     if (active_.has_value()) {
+        if (active_->readinessExpired) {
+            response.session = statusUnlocked();
+            return response;
+        }
         // SessionStatus can observe a surviving tunnel. Only the sender that
         // admitted it can obtain a successful replay of its Connect.
         if (active_->sender == uniqueSender && active_->selection == *request.sessionSelection) {
@@ -585,6 +608,10 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
                 LocalAgentSessionError::SelectionMismatch,
                 "linux_session_already_active");
         }
+        return response;
+    }
+    if (!stagedProfile_) {
+        response.session = sessionFailure(LocalAgentSessionError::ProfileNotApplied, "linux_profile_not_staged");
         return response;
     }
     const AgentProfileCandidate* candidate =
@@ -637,6 +664,19 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         response.error = LocalAgentError::Unavailable;
         return response;
     }
+    if (!request.linuxKillSwitchRequested && guardsRetained_) {
+        if (!adapters_->releaseProtection().succeeded()) {
+            scheduleRecoveryUnlocked();
+            response.session = sessionFailure(LocalAgentSessionError::CleanupFailure,
+                "linux_runtime_recovery_required");
+            return response;
+        }
+        guardsRetained_ = false;
+    }
+    const LinuxConnectProtection protection(request.linuxKillSwitchRequested);
+    auto readiness = std::make_shared<LinuxReadinessAdmission>();
+    const LinuxReadinessAdmission::Scope bindReadiness(readiness);
+    guardsRetained_ = request.linuxKillSwitchRequested;
     const VpnInstanceResult created = adapter->create(
         *candidate, std::move(*opened.plaintext));
     if (!created.created()) {
@@ -698,6 +738,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         .handle = created.handle,
         .sender = uniqueSender,
         .ownerUid = ownerUid,
+        .readiness = std::move(readiness),
     };
     diagnosticCleanup_.reset();
     pending_.emplace(uniqueSender, std::move(pending));
@@ -757,6 +798,7 @@ LocalAgentSessionResult LinuxVpnAgentBackend::releaseIdleProtection()
     if (!recovering_) {
         const bool journalAbsent = retireTrafficJournalUnlocked();
         const bool guardsAbsent = adapters_->releaseProtection().succeeded();
+        if (guardsAbsent) guardsRetained_ = false;
         if (!journalAbsent || !guardsAbsent) scheduleRecoveryUnlocked();
     }
     return ownerReleaseStatusUnlocked();
@@ -785,7 +827,7 @@ void LinuxVpnAgentBackend::refreshTrafficJournalUnlocked() noexcept
 {
     auto& journal = TrafficJournal::instance();
     try {
-        if (!journal.enabled() || !active_ || recoveryRequired() || stopped_) {
+        if (!journal.enabled() || !active_ || active_->readinessExpired || recoveryRequired() || stopped_) {
             if (journalObserver_) journalObserver_->refresh(std::nullopt);
             else journal.setState(TrafficJournalState::NotConnected);
             return;
@@ -840,6 +882,9 @@ LocalAgentSessionResult LinuxVpnAgentBackend::statusUnlocked() const
             return sessionFailure(validityError_, "linux_profile_validity");
         }
         return disconnectedSession();
+    }
+    if (active_->readinessExpired) {
+        return sessionFailure(LocalAgentSessionError::CleanupFailure, "linux_unready_cleanup_pending");
     }
     LocalAgentSessionResult result;
     result.state = LocalAgentConnectionState::Connected;
@@ -1020,6 +1065,8 @@ void LinuxVpnAgentBackend::recoverResourcesUnlocked() noexcept
 {
     if (!recovering_ || !startupPrerequisitesMet_ || LinuxAgentClock::now() < nextRecovery_ ||
         startupRecoveryPhase() == LinuxStartupRecoveryPhase::Failed) return;
+    std::optional<LinuxConnectProtection> startupGuardPolicy;
+    if (startupRecoveryPhase() == LinuxStartupRecoveryPhase::Pending) startupGuardPolicy.emplace(false);
     const auto report = [](LinuxRecoveryState& state, const bool absent, const char* name, const unsigned engine) {
         const auto current = absent ? LinuxRecoveryState::Absent : LinuxRecoveryState::Failed;
         if (current != state) {
@@ -1061,11 +1108,18 @@ void LinuxVpnAgentBackend::recoverResourcesUnlocked() noexcept
         lease_.reset();
         LinuxDeviceRoutingRules::set(std::nullopt);
     }
-    recovering_ = !recovery_.complete();
+    if (recovery_.complete() && retireStartupGuards_) {
+        try {
+            if (retireStartupGuards_()) retireStartupGuards_ = {};
+        } catch (...) {
+        }
+    }
+    recovering_ = !recovery_.complete() || static_cast<bool>(retireStartupGuards_);
     if (recovering_) {
         nextRecovery_ = LinuxAgentClock::now() + recoveryBackoff_;
         recoveryBackoff_ = (std::min)(recoveryBackoff_ * 2, std::chrono::milliseconds(2000));
     } else {
+        guardsRetained_ = false;
         if (connectRetired_) connectRetired_();
         auto pending = startupRecoveryPhase();
         if (pending == LinuxStartupRecoveryPhase::Pending && startupRecovered_) {
@@ -1209,6 +1263,69 @@ void LinuxVpnAgentBackend::recordCleanupUnlocked(const bool succeeded) noexcept
     recordSessionStateUnlocked();
 }
 
+void LinuxVpnAgentBackend::acceptReadinessUnlocked(const VpnAdapterHealth& health) noexcept
+{
+    if (active_->readinessDeadlineMs && !active_->readinessExpired &&
+        health.engineHealthy && health.nativeAuthenticated && !health.hardFailure &&
+        LinuxReadinessAdmission::publish(active_->readiness, [] { return true; })) {
+        active_->readinessDeadlineMs.reset();
+    }
+}
+
+void LinuxVpnAgentBackend::watchReadiness(const std::stop_token stop) noexcept
+{
+    std::unique_lock lock(mutex_);
+    const auto pending = [this] {
+        return active_ && active_->readinessDeadlineMs && !active_->readinessExpired &&
+            !active_->readiness->ready() && !recoveryRequired();
+    };
+    while (readinessWake_.wait(lock, stop, pending)) {
+        const auto generation = activeGeneration_;
+        // The desktop will normally sample first. Native I/O runs on this
+        // worker independently of the validity and retirement deadlines.
+        readinessWake_.wait_for(lock, stop, std::chrono::milliseconds(500),
+            [&] { return !pending() || generation != activeGeneration_; });
+        if (stop.stop_requested()) return;
+        if (!pending() || generation != activeGeneration_) continue;
+        const auto adapter = active_->adapter;
+        const auto handle = active_->handle;
+        lock.unlock();
+        const auto health = adapter->health(handle);
+        lock.lock();
+        if (pending() && generation == activeGeneration_) acceptReadinessUnlocked(health);
+    }
+}
+
+void LinuxVpnAgentBackend::expireReadinessUnlocked() noexcept
+{
+    if (recoveryRequired() || !active_ || !active_->readinessDeadlineMs) return;
+    if (active_->readiness->ready()) {
+        active_->readinessDeadlineMs.reset();
+        return;
+    }
+    const auto clock = clock_->sample();
+    const bool due = LinuxAgentClock::now() >= active_->readinessFallbackDeadline ||
+        (clock && *active_->readinessDeadlineMs != 0U && clock->elapsedMilliseconds >= *active_->readinessDeadlineMs);
+    if (!active_->readinessExpired) {
+        if (!due || !active_->readiness->expire()) return;
+        active_->readinessExpired = true;
+        diagnostics::record(Event::DeadlineExpired,
+            {{Field::Error, static_cast<std::uint64_t>(LocalAgentSessionError::ConnectDeadlineExceeded)},
+             {Field::Command, static_cast<std::uint64_t>(LocalAgentCommand::ConnectSession)}});
+    }
+    // Keep retrying exact native cleanup without releasing the opt-in guard.
+    const bool journalAbsent = retireTrafficJournalUnlocked();
+    const bool destroyed = active_->adapter->destroy(active_->handle).succeeded();
+    if (!destroyed || !journalAbsent) {
+        recordCleanupUnlocked(false);
+        return;
+    }
+    active_.reset();
+    LinuxDeviceRoutingRules::set(std::nullopt);
+    if (connectRetired_) connectRetired_();
+    recordCleanupUnlocked(true);
+}
+
 void LinuxVpnAgentBackend::watchValidity() noexcept
 {
     while (!watchdogStop_.load(std::memory_order_acquire)) {
@@ -1216,6 +1333,7 @@ void LinuxVpnAgentBackend::watchValidity() noexcept
         {
             std::scoped_lock lock(mutex_);
             enforceValidityUnlocked();
+            expireReadinessUnlocked();
             recoverResourcesUnlocked();
         }
         {

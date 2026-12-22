@@ -2014,6 +2014,15 @@ LocalAgentWireBytes encodeConnectSessionRequest(const LocalAgentRequestContext& 
         std::move(payload)}));
 }
 
+LocalAgentWireBytes encodeLinuxProtectedConnectSessionRequest(const LocalAgentRequestContext& context,
+    const LocalAgentSessionSelection& selection, const SplitTunnelPolicy& policy)
+{
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::ConnectSession), encodeContext(context),
+        Json::array({"linux_protected_connect_v1", encodeSessionSelection(selection),
+            encodeConnectionSplitPolicy(policy)})}));
+}
+
 LocalAgentWireBytes encodeDisconnectSessionRequest(
     const LocalAgentRequestContext& context)
 {
@@ -2382,7 +2391,7 @@ LocalAgentWireBytes encodeDiagnosticTunnelRouteRequest(const LocalAgentRequestCo
 }
 
 LocalAgentDecodeResult<LocalAgentWireRequest>
-decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
+decodeLocalAgentRequest(const LocalAgentWireBytes& frame, const bool allowLinuxProtectedConnect)
 {
     Json value = parseFrame(frame);
     const LanProfileJsonWiper wipe{value};
@@ -2553,6 +2562,10 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame)
                 !decodeProtectionGeneration(payload[3], authority) ||
                 protection::isZeroSessionId(authority.machineSessionId) || authority.value == 0U) return {};
             request.connectAuthority = authority;
+        } else if (allowLinuxProtectedConnect && isExactArray(payload, 3U) &&
+            payload[0] == "linux_protected_connect_v1") {
+            if (!decodeConnectionPayload(payload, "linux_protected_connect_v1", selection, policy)) return {};
+            request.linuxKillSwitchRequested = true;
         } else if (!decodeConnectionPayload(payload, "connect_policy_v1", selection, policy)) {
             return {};
         }

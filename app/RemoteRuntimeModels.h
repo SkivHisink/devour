@@ -363,6 +363,7 @@ class RemoteProtectionModel final : public RemoteObjectModel {
     Q_PROPERTY(bool releaseAllowed READ releaseAllowed NOTIFY changed)
     Q_PROPERTY(bool reattachAllowed READ reattachAllowed NOTIFY changed)
     Q_PROPERTY(bool safeMode READ safeMode NOTIFY changed)
+    Q_PROPERTY(bool recoveryRequired READ recoveryRequired NOTIFY changed)
     Q_PROPERTY(bool lanRestoreRequired READ lanRestoreRequired NOTIFY changed)
     Q_PROPERTY(bool profileExpired READ profileExpired NOTIFY changed)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
@@ -385,6 +386,7 @@ public:
     [[nodiscard]] bool releaseAllowed() const { return value("releaseAllowed").toBool(); }
     [[nodiscard]] bool reattachAllowed() const { return value("reattachAllowed").toBool(); }
     [[nodiscard]] bool safeMode() const { return value("safeMode").toBool(); }
+    [[nodiscard]] bool recoveryRequired() const { return value("recoveryRequired").toBool(); }
     [[nodiscard]] bool lanRestoreRequired() const { return value("lanRestoreRequired").toBool(); }
     [[nodiscard]] bool profileExpired() const { return value("profileExpired").toBool(); }
     [[nodiscard]] QString errorMessage() const { return textValue("errorMessage", QStringLiteral("runtime_unavailable")); }
@@ -451,12 +453,23 @@ class RemoteUpdateDiscoveryModel final : public RemoteObjectModel {
     Q_PROPERTY(QString version READ version NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(QString errorCode READ errorCode NOTIFY changed)
+    Q_PROPERTY(bool canInstallMsi READ canInstallMsi NOTIFY changed)
+    Q_PROPERTY(QString directDownloadName READ directDownloadName NOTIFY changed)
+    Q_PROPERTY(QString installCommand READ installCommand NOTIFY changed)
+    Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY changed)
+    Q_PROPERTY(int updatePercent READ updatePercent NOTIFY changed)
 public:
     explicit RemoteUpdateDiscoveryModel(QObject* parent = nullptr);
     [[nodiscard]] bool available() const { return value("available").toBool(); }
     [[nodiscard]] QString version() const { return textValue("version", {}); }
     [[nodiscard]] bool busy() const { return value("busy").toBool(); }
     [[nodiscard]] QString errorCode() const { return textValue("errorCode", QStringLiteral("runtime_unavailable")); }
+    // The local GUI owns release downloads. Remote presentation offers the page link.
+    [[nodiscard]] bool canInstallMsi() const { return false; }
+    [[nodiscard]] QString directDownloadName() const { return {}; }
+    [[nodiscard]] QString installCommand() const { return {}; }
+    [[nodiscard]] QString updateStatus() const { return {}; }
+    [[nodiscard]] int updatePercent() const { return 0; }
     Q_INVOKABLE bool openReleasePage();
 signals:
     void changed();

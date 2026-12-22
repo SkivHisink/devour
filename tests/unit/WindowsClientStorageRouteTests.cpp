@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsPrivateReceipt.h"
+#include "agent/windows/WindowsProcessIdentity.h"
 #include "app/ClientAccounts.h"
 #include "profile/ClientStoragePaths.h"
 #include "profile/StorageSupport.h"
@@ -19,11 +20,29 @@
 #include <stdexcept>
 #include <filesystem>
 #include <windows.h>
+#include <sddl.h>
 #include <shlobj.h>
 using namespace devour;
 namespace {
 void require(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 std::filesystem::path known(REFKNOWNFOLDERID id){PWSTR p{};require(SUCCEEDED(SHGetKnownFolderPath(id,KF_FLAG_DONT_VERIFY,nullptr,&p)),"known folder lookup");std::filesystem::path result(p);CoTaskMemFree(p);return result;}
+
+void createPrivateStorageFixture(const std::filesystem::path& directory)
+{
+    // Model a private LocalAppData directory regardless of the build volume's
+    // ACL. ClientAccounts must still refuse writes through a shared lock file.
+    const auto sid = agent::currentProcessUserSid();
+    require(sid.has_value(), "scratch fixture owner SID unavailable");
+    const auto sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + *sid + L")";
+    PSECURITY_DESCRIPTOR descriptor{};
+    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+        &descriptor, nullptr) != FALSE, "scratch fixture ACL creation failed");
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    const BOOL created = CreateDirectoryW(directory.c_str(), &security);
+    LocalFree(descriptor);
+    require(created != FALSE, "private scratch fixture directory was not created");
+}
+
 void stores(const std::filesystem::path& root){
     require(agent::admitWindowsStateStoragePath(root).route==agent::WindowsStateStorageRoute::CurrentUser,"actual user store was not current-user");
     const std::array<std::uint8_t,3> one{1,2,3},two{4,5,6};
@@ -76,8 +95,10 @@ void stores(const std::filesystem::path& root){
         failoverStore.load(context).status == failover::FailoverStateLoadStatus::Loaded, "production failover state refused Qt layout");
     require(failoverStore.save(context, 1, state).status == failover::FailoverStateSaveStatus::Saved,"existing failover revision replacement refused");
     app::ClientAccounts accounts(root);
-    const auto account=accounts.create();require(!account.empty()&&accounts.setActive(account),"production account create/switch refused Qt layout");
-    accounts.describe({.title="SYNTHETIC ACCOUNT"});
+    const auto account=accounts.create();
+    require(!account.empty(), "production account creation refused the private Qt layout");
+    require(accounts.setActive(account), "production account switch refused the private Qt layout");
+    require(accounts.describe({.title="SYNTHETIC ACCOUNT"}), "production account description was not saved");
     app::ClientAccounts reopenedAccounts(root);
     require(reopenedAccounts.activeId()==account&&reopenedAccounts.list().back().title=="SYNTHETIC ACCOUNT","account save/restart failed");
     require(reopenedAccounts.setActive("")&&reopenedAccounts.remove(account),"account delete with held parent failed");
@@ -107,7 +128,7 @@ int main(int argc,char** argv){
         const auto tempRoot=agent::resolveWindowsKnownFolderStorageRoot(std::filesystem::temp_directory_path().lexically_normal());
         require(tempRoot.held!=nullptr,"native temporary canonical root refused");
         const auto temporary=tempRoot.path/std::filesystem::path(L"r9-user-route-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
-        std::filesystem::create_directory(temporary);
+        createPrivateStorageFixture(temporary);
         struct Cleanup{std::filesystem::path p;~Cleanup(){std::error_code ec;std::filesystem::remove_all(p,ec);}} cleanup{temporary};
         const auto root=profile::storage::clientRootFromAppLocalData(temporary/profile::storage::ClientOrganization/profile::storage::ClientApplication);
         stores(root);

@@ -36,6 +36,14 @@
 #include <utility>
 
 namespace devour::agent {
+namespace {
+constexpr std::chrono::seconds UnavailableUnderlayGrace{20};
+constexpr std::chrono::seconds NativeReadbackConfirmation{4};
+constexpr std::chrono::seconds EgressReceiveVeto{5};
+constexpr std::chrono::seconds PeerNoReceiveTimeout{60};
+constexpr std::chrono::seconds XrayCaptureReceiveVeto{30};
+}
+
 bool WindowsWireGuardSession::rebindCredentialScope(
     std::shared_ptr<const AgentEncryptionIdentityMaterial> identity,
     std::shared_ptr<IStageProfileJournal> journal,
@@ -1722,6 +1730,9 @@ void WindowsWireGuardSession::
     ++connectWatchdogGeneration_;
     connectWatchdogPending_ = false;
     connectHealthEstablished_ = false;
+    retirementRetry_.reset();
+    unavailableUnderlayDeadline_.reset();
+    nativeReadbackFailures_.reset();
     activeConnectIdempotencyKey_.clear();
     primaryTransportEligible_ = false;
     primaryTransportAcknowledged_ = false;
@@ -1746,6 +1757,7 @@ void WindowsWireGuardSession::requestConnectCancellation() noexcept
 WindowsWireGuardSessionResult
 WindowsWireGuardSession::enforceContinuationLocked() noexcept
 {
+    if (retirementRetry_) return {.error = WindowsWireGuardSessionError::CleanupFailure};
     if (!activeSelection_.has_value()) {
         return {};
     }
@@ -1912,10 +1924,12 @@ WindowsWireGuardSession::terminateConnectLocked(
                         WindowsWireGuardSessionError::CleanupFailure,
                         reserveCleaned.error));
             }
-        } else if (standbyJournal_ && !reserveKey.empty() &&
-            standbyJournal_->markRecoveredAfterCleanup() !=
-                WindowsWireGuardStandbyJournalError::None) {
-            standbyCleanupCheckpointed = false;
+        } else {
+            if (standbyJournal_ && !reserveKey.empty() &&
+                standbyJournal_->markRecoveredAfterCleanup() != WindowsWireGuardStandbyJournalError::None) {
+                standbyCleanupCheckpointed = false;
+            }
+            standbyProtectedTerminal_ = !standbyCleanupCheckpointed;
         }
     }
     const auto cleaned = releaseActiveInstanceLocked();
@@ -1943,9 +1957,19 @@ WindowsWireGuardSession::terminateConnectLocked(
         });
         return outcome;
     };
-    connectWatchdogPending_ = false;
+    const bool nativeCleanupRequired = !cleaned.succeeded() || !reserveCleaned.succeeded();
+    const bool lostEstablishedEntry = connectHealthEstablished_ &&
+        (reason == WindowsWireGuardSessionError::HealthUnavailable || reason == WindowsWireGuardSessionError::AdapterFailure);
+    if (!prepared && connectWatchdogPending_ && (lostEstablishedEntry || retirementRetry_) && nativeCleanupRequired) {
+        retirementRetry_ = RetirementRetry{reason, nativeError, diagnosticClock_->now() + WireGuardOnlineNativePollInterval};
+    } else {
+        retirementRetry_.reset();
+        connectWatchdogPending_ = false;
+        activeConnectIdempotencyKey_.clear();
+    }
     connectHealthEstablished_ = false;
-    activeConnectIdempotencyKey_.clear();
+    unavailableUnderlayDeadline_.reset();
+    nativeReadbackFailures_.reset();
     primaryTransportEligible_ = false;
     primaryTransportAcknowledged_ = false;
     primaryTransportConnectKey_.clear();
@@ -2003,9 +2027,12 @@ WindowsWireGuardSession::
     releaseGlobalGuardAfterDisconnectedFailureLocked(
         const GlobalGuardReleaseReason reason,
         const bool skipSuccessfulReleaseProtection,
-        const bool standbyCleanupProven) noexcept
+        const bool standbyCleanupProven,
+        const std::function<bool()>* const startupProtectionCleanup) noexcept
 {
-    if (!releaseGlobalGuard_) return WindowsWireGuardSessionError::None;
+    const auto& protectionCleanup = startupProtectionCleanup ? *startupProtectionCleanup : releaseGlobalGuard_;
+    if (!protectionCleanup) return startupProtectionCleanup ? WindowsWireGuardSessionError::HealthUnavailable
+                                                           : WindowsWireGuardSessionError::None;
     try {
         if (!recoveryCompleted_ || activeSelection_.has_value() ||
             standbyMutationOrDebtLocked() ||
@@ -2049,13 +2076,14 @@ WindowsWireGuardSession::
             reason == GlobalGuardReleaseReason::RecoveryCleanDisconnected &&
             durable.record->phase != WindowsWireGuardSessionJournalPhase::Prepared &&
             durable.record->state == WindowsWireGuardConnectionState::Disconnected &&
-            !(skipSuccessfulReleaseProtection ||
+            (startupProtectionCleanup || !(skipSuccessfulReleaseProtection ||
               (durable.record->operation ==
                       WindowsWireGuardSessionOperation::ReleaseProtection &&
-                  durable.record->result == WindowsWireGuardSessionError::None));
+                   durable.record->result == WindowsWireGuardSessionError::None)));
         if (reason == GlobalGuardReleaseReason::FailedConnectTerminal
                 ? !failedConnectTerminal : !cleanRecoveryDisconnected) {
-            return WindowsWireGuardSessionError::None;
+            return startupProtectionCleanup ? WindowsWireGuardSessionError::HealthUnavailable
+                                            : WindowsWireGuardSessionError::None;
         }
     }
     if (standbyJournal_) {
@@ -2083,7 +2111,7 @@ WindowsWireGuardSession::
         }
     }
     try {
-        const bool released = releaseGlobalGuard_();
+        const bool released = protectionCleanup();
         diagnostics::record(diagnostics::Event::ProtectionRelease, {
             {diagnostics::Field::Operation, operation},
             {diagnostics::Field::Success, released ? 1U : 0U},
@@ -2179,24 +2207,68 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
     const PrimaryOperationScope operationScope(this);
     try {
         std::scoped_lock stateLock(stateMutex_);
-        if (!connectWatchdogPending_ ||
-            generation != connectWatchdogGeneration_ ||
-            activeConnectIdempotencyKey_ != idempotencyKey || !activeSelection_ ||
-            activeSelection_->candidateId != selection.candidateId) {
+        if (!connectWatchdogPending_ || generation != connectWatchdogGeneration_ ||
+            activeConnectIdempotencyKey_ != idempotencyKey) {
+            return WindowsWireGuardConnectWatchdogDecision::Stop;
+        }
+        const auto retirementDecision = [this] {
+            return retirementRetry_ ? WindowsWireGuardConnectWatchdogDecision::Continue
+                                    : WindowsWireGuardConnectWatchdogDecision::Stop;
+        };
+        if (retirementRetry_) {
+            const auto retry = *retirementRetry_;
+            if (diagnosticClock_->now() >= retry.nextAttempt) {
+                static_cast<void>(terminateConnectLocked(idempotencyKey, retry.reason, false, 0U, retry.nativeError));
+            }
+            return retirementDecision();
+        }
+        if (!activeSelection_ || activeSelection_->candidateId != selection.candidateId) {
             return WindowsWireGuardConnectWatchdogDecision::Stop;
         }
 
         if (connectCancellationRequested_.load(std::memory_order_acquire)) {
             static_cast<void>(terminateConnectLocked(idempotencyKey,
                 WindowsWireGuardSessionError::ConnectDeadlineExceeded));
-            return WindowsWireGuardConnectWatchdogDecision::Stop;
+            return retirementDecision();
         }
 
         const auto validity = checkProfileValidityLocked(!connectHealthEstablished_);
         if (validity != WindowsWireGuardSessionError::None) {
             static_cast<void>(terminateConnectLocked(
                 idempotencyKey, validity));
-            return WindowsWireGuardConnectWatchdogDecision::Stop;
+            return retirementDecision();
+        }
+
+        if (unavailableUnderlayDeadline_ && diagnosticClock_->now() >= *unavailableUnderlayDeadline_) {
+            unavailableUnderlayDeadline_.reset();
+            const auto scope = activeEndpointAddress_
+                ? networkScopeProvider_->currentScopeForEndpoint(*activeEndpointAddress_)
+                : networkScopeProvider_->currentScope();
+            const bool recoveredScope = scope.status == failover::NetworkScopeStatus::Available &&
+                failover::isValidNetworkScopeId(scope.scopeId);
+            if (!recoveredScope || scope.scopeId != activeNetworkScopeId_) {
+                if (instanceBoundLocked(*activeSelection_)) {
+                    const auto native = observeOwnerNativeHealthLocked();
+                    const auto now = diagnosticClock_->now();
+                    const bool recentReceive = activePeerRxProofAt_ && now >= *activePeerRxProofAt_ &&
+                        now - *activePeerRxProofAt_ <= WireGuardOnlineNativePollInterval;
+                    const bool userspaceAlive = activeProbeRequest_->requireTcpEgress &&
+                        native.entryLiveness == EntryLiveness::Alive;
+                    // A recovered endpoint route does not need an idle peer
+                    // to send traffic. Exact ownership and health still apply.
+                    if (ownerEntryReadyLocked(native) && !native.entryProbeUnanswered &&
+                        (recoveredScope || recentReceive || userspaceAlive)) {
+                        if (recoveredScope) {
+                            activeNetworkScopeId_ = scope.scopeId;
+                        } else {
+                            unavailableUnderlayDeadline_ = now + WireGuardOnlineNativePollInterval;
+                        }
+                        return WindowsWireGuardConnectWatchdogDecision::Continue;
+                    }
+                }
+                static_cast<void>(terminateConnectLocked(idempotencyKey, WindowsWireGuardSessionError::HealthUnavailable));
+                return retirementDecision();
+            }
         }
 
         // Cancellation and signed validity retain the 250 ms timer above.
@@ -2211,11 +2283,13 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
             if (observed.instanceHandle == activeInstance_ &&
                 observed.activeGeneration == activeGeneration_ &&
                 observed.watchdogGeneration == connectWatchdogGeneration_ &&
-                ownerEntryReadyLocked(observed.health) && then >= 0 && now >= then &&
+                !observed.health.entryProbeUnanswered && ownerEntryReadyLocked(observed.health) &&
+                then >= 0 && now >= then &&
                 static_cast<std::uint64_t>(now) - static_cast<std::uint64_t>(then) <
                     static_cast<std::uint64_t>(interval)) {
                 // Keep native observations current even for local/unsigned
                 // profiles when the GUI is absent; protection uses this cache.
+                standbyHandoverDeadline_.reset();
                 return WindowsWireGuardConnectWatchdogDecision::Continue;
             }
         }
@@ -2228,13 +2302,14 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
             probe = healthProbe_->sample(
                 *activeProbeRequest_);
         }
-        // Ready as the official WireGuard client is: the engine is up, the
-        // handshake completed and data came back. DNS/egress probe results
-        // are diagnostics only - they never hold an attempt back, end it, or
-        // tear a tunnel down (the kill switch, not the probe, prevents leaks).
+        // Confirmed silence through the exact engine's private proxy remains
+        // visible as a diagnostic to the client so it can promote the reserve.
+        // The service watchdog also acts on it when there is no client.
+        const bool stalledEntry = connectHealthEstablished_ &&
+            (native.entryProbeUnanswered || (native.counterIdentity.isPeer() && activePeerRxStalled_));
         const bool hardFailure =
             !exactBinding || native.hardFailure || native.entryLiveness == EntryLiveness::Dead ||
-                native.error != WindowsWireGuardAdapterError::None;
+                native.error != WindowsWireGuardAdapterError::None || stalledEntry;
         const bool complete =
             !hardFailure && ownerEntryReadyLocked(native);
         if (complete) {
@@ -2275,13 +2350,15 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
             !standbyProtectedTerminal_ && !reserveProfileSupersededLocked() && reserveInstanceBoundLocked()) {
             const auto now = connectMonotonicNow_();
             if (!standbyHandoverDeadline_) standbyHandoverDeadline_ = now + std::chrono::seconds{8};
-            if (now < *standbyHandoverDeadline_) return WindowsWireGuardConnectWatchdogDecision::Continue;
+            if (now < *standbyHandoverDeadline_ && (!stalledEntry || reserveReadyForHandoverLocked()))
+                return WindowsWireGuardConnectWatchdogDecision::Continue;
         }
 
         // Which readiness checks were still failing, so a log says why the
         // attempt ended: bit 0 engine, 1 native authentication (handshake),
         // 2 received data, 3 probe ready, 4 DNS, 5 egress, 6 no exact
-        // instance binding, 7 native hard failure, 8 probe hard failure.
+        // instance binding, 7 native hard failure, 8 probe hard failure,
+        // 9 established entry stalled.
         const auto bit = [](const bool missing, const unsigned position) {
             return missing ? (std::uint64_t{1U} << position) : std::uint64_t{0U};
         };
@@ -2294,7 +2371,8 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
             bit(!probe.egressHealthy, 5U) |
             bit(!exactBinding, 6U) |
             bit(native.hardFailure, 7U) |
-            bit(probe.hardFailure, 8U);
+            bit(probe.hardFailure, 8U) |
+            bit(stalledEntry, 9U);
         static_cast<void>(terminateConnectLocked(
             idempotencyKey,
             native.error != WindowsWireGuardAdapterError::None
@@ -2306,18 +2384,33 @@ WindowsWireGuardSession::evaluateConnectWatchdog(
             false,
             readinessMissing,
             native.error));
-        return WindowsWireGuardConnectWatchdogDecision::Stop;
+        return retirementDecision();
     } catch (...) {
         std::scoped_lock stateLock(stateMutex_);
+        if (generation != connectWatchdogGeneration_ || activeConnectIdempotencyKey_ != idempotencyKey)
+            return WindowsWireGuardConnectWatchdogDecision::Stop;
         static_cast<void>(terminateConnectLocked(
             idempotencyKey,
             WindowsWireGuardSessionError::HealthUnavailable));
-        return WindowsWireGuardConnectWatchdogDecision::Stop;
+        return retirementRetry_ ? WindowsWireGuardConnectWatchdogDecision::Continue
+                                : WindowsWireGuardConnectWatchdogDecision::Stop;
     }
 }
 
 WindowsWireGuardSessionResult
 WindowsWireGuardSession::recover() noexcept
+{
+    return recoverWithProtectionCleanup(nullptr);
+}
+
+WindowsWireGuardSessionResult
+WindowsWireGuardSession::recoverForStartup(const std::function<bool()>& proveProtectionCleanup) noexcept
+{
+    return recoverWithProtectionCleanup(&proveProtectionCleanup);
+}
+
+WindowsWireGuardSessionResult
+WindowsWireGuardSession::recoverWithProtectionCleanup(const std::function<bool()>* const startupProtectionCleanup) noexcept
 {
     const PrimaryOperationScope operationScope(this);
     diagnostics::record(diagnostics::Event::RecoveryStarted);
@@ -2493,7 +2586,8 @@ WindowsWireGuardSession::recover() noexcept
             releaseGlobalGuardAfterDisconnectedFailureLocked(
                 GlobalGuardReleaseReason::RecoveryCleanDisconnected,
                 skipSuccessfulReleaseProtection,
-                standbyCleanupProven);
+                standbyCleanupProven,
+                startupProtectionCleanup);
         if (releaseError != WindowsWireGuardSessionError::None) {
             return finish({.error = releaseError});
         }
@@ -3419,6 +3513,13 @@ WindowsWireGuardSession::handleEnvironmentEvents(
                 ? networkScopeProvider_->currentScopeForEndpoint(*boundEndpointAddress)
                 : networkScopeProvider_->currentScope();
             scopeSpan.finish();
+            if (current.status == failover::NetworkScopeStatus::Unavailable) {
+                std::scoped_lock stateLock(stateMutex_);
+                if (activeNetworkScopeId_ == boundNetworkScopeId && connectHealthEstablished_ && connectWatchdogPending_) {
+                    if (!unavailableUnderlayDeadline_) unavailableUnderlayDeadline_ = diagnosticClock_->now() + UnavailableUnderlayGrace;
+                    return {};
+                }
+            }
             if (current.status ==
                     failover::NetworkScopeStatus::Available &&
                 current.scopeId == *boundNetworkScopeId &&
@@ -3430,6 +3531,7 @@ WindowsWireGuardSession::handleEnvironmentEvents(
                     activeProbeRequest_.has_value() &&
                     activeNetworkScopeId_ ==
                         boundNetworkScopeId) {
+                    unavailableUnderlayDeadline_.reset();
                     diagnostics::DiagnosticSpan nativeSpan(diagnostics::SpanPhase::EnvironmentNativeProof);
                     const auto native =
                         observeOwnerNativeHealthLocked();
@@ -3439,6 +3541,25 @@ WindowsWireGuardSession::handleEnvironmentEvents(
                         (ownerEntryReadyLocked(native) || pendingNativeLink)) {
                         return {};
                     }
+                }
+            } else if (current.status == failover::NetworkScopeStatus::Available && failover::isValidNetworkScopeId(current.scopeId)) {
+                std::scoped_lock stateLock(stateMutex_);
+                if (connectHealthEstablished_ && activeNetworkScopeId_ == boundNetworkScopeId && activeSelection_ &&
+                    instanceBoundLocked(*activeSelection_)) {
+                    const auto previousReceive = activePeerRxProofAt_;
+                    const auto native = observeOwnerNativeHealthLocked();
+                    const bool positiveReceive = activePeerRxProofAt_ && activePeerRxProofAt_ != previousReceive;
+                    const bool userspaceAlive = activeProbeRequest_->requireTcpEgress &&
+                        native.entryLiveness == EntryLiveness::Alive;
+                    if (ownerEntryReadyLocked(native) && (positiveReceive || userspaceAlive)) {
+                        activeNetworkScopeId_ = current.scopeId;
+                        unavailableUnderlayDeadline_.reset();
+                        return {};
+                    }
+                    // The new network can appear before the old peer has had
+                    // time to reply. Give it the remainder of the same window.
+                    if (unavailableUnderlayDeadline_ && native.engineHealthy && !native.hardFailure &&
+                        native.error == WindowsWireGuardAdapterError::None) return {};
                 }
             }
         } catch (...) {
@@ -3739,13 +3860,29 @@ LocalAgentHealthResult WindowsWireGuardSession::health()
         // failure uses the existing bounded diagnostic category, without
         // discarding ownership or turning a probe verdict into entry death.
         const bool hardFailure = native.hardFailure || native.entryLiveness == EntryLiveness::Dead;
-        const bool egressProofAllowed = !native.entryProbeUnanswered && !native.confirmedEgressFailure;
-        const bool egressFailed = native.engineHealthy && !hardFailure &&
-            native.entryLiveness != EntryLiveness::Dead &&
-            (native.confirmedEgressFailure || native.entryProbeUnanswered ||
-                (probe.ready && probe.sequence != 0U && !probe.inconclusive &&
-                    (!activeProbeRequest_->fastOutageDetection || probe.consecutiveFailures >= 2U) &&
-                    (!probe.dnsHealthy || !probe.egressHealthy || probe.hardFailure)));
+        const auto now = diagnosticClock_->now();
+        const bool recentPeerReceive = activePeerRxProofAt_ && now >= *activePeerRxProofAt_ &&
+            now - *activePeerRxProofAt_ <= EgressReceiveVeto;
+        const auto* protocol = findProtocolDescriptor(activeProtocol_);
+        const bool usesNativeUserspaceProof = usesXray(adapter_) || (protocol && protocol->engine == ProtocolEngineKind::Hysteria2);
+        const bool recentCaptureReceive = untrackedXrayReceiveAt_ && now >= *untrackedXrayReceiveAt_ &&
+            now - *untrackedXrayReceiveAt_ < XrayCaptureReceiveVeto;
+        const bool nativeForwarding = recentPeerReceive || recentCaptureReceive ||
+            (usesNativeUserspaceProof && native.entryLiveness == EntryLiveness::Alive);
+        const bool egressProofAllowed = nativeForwarding ||
+            (!native.entryProbeUnanswered && !native.confirmedEgressFailure);
+        const bool boundProbeFailed = probe.ready && probe.sequence != 0U && !probe.inconclusive &&
+            (!probe.dnsHealthy || !probe.egressHealthy || probe.hardFailure);
+        // Entry traffic, including locally generated TUN RX, cannot answer
+        // for the exit. A sustained failure also counts when bound DNS could
+        // not resolve either HTTPS origin.
+        const bool sustainedBoundFailure = boundProbeFailed && probe.sustainedFailure && !probe.hardFailure;
+        const bool credibleObservation = native.peerStatisticsAvailable || native.nativeAuthenticated ||
+            native.confirmedEgressFailure || native.entryProbeUnanswered || nativeForwarding;
+        const bool egressFailed = credibleObservation && native.engineHealthy && !hardFailure &&
+            (sustainedBoundFailure || (!nativeForwarding &&
+                (native.confirmedEgressFailure || native.entryProbeUnanswered ||
+                    (boundProbeFailed && (!activeProbeRequest_->fastOutageDetection || probe.sustainedFailure)))));
         return {
             .adapterErrorCode = egressFailed ? "egress_probe_failed" : "",
             .snapshot =
@@ -4898,7 +5035,6 @@ LocalAgentPromotionResult WindowsWireGuardSession::promoteStandby(
 
     const auto oldAdapter = adapter_;
     const auto oldHandle = activeInstance_;
-    const auto oldNetworkScopeId = activeNetworkScopeId_;
     const bool oldCapture = usesXray(oldAdapter);
     const bool reserveCapture = usesXray(reserveAdapter_);
     const bool switchRulesDns = routingRulesDnsHandover_ && oldCapture != reserveCapture &&
@@ -5229,11 +5365,13 @@ LocalAgentPromotionResult WindowsWireGuardSession::promoteStandby(
     activeRxBaseline_ = publishedNative.rxBytes;
     activeTxBaseline_ = publishedNative.txBytes;
     activeProbeRequest_ = promotedProbe;
-    activeNetworkScopeId_ = oldNetworkScopeId;
+    activeNetworkScopeId_.reset();
     activeEndpointAddress_ = reserveEndpointAddress_;
-    if (networkScopeProvider_ && activeEndpointAddress_) {
+    if (networkScopeProvider_) {
         try {
-            const auto scope = networkScopeProvider_->currentScopeForEndpoint(*activeEndpointAddress_);
+            const auto scope = activeEndpointAddress_
+                ? networkScopeProvider_->currentScopeForEndpoint(*activeEndpointAddress_)
+                : networkScopeProvider_->currentScope();
             activeNetworkScopeId_ = scope.status == failover::NetworkScopeStatus::Available &&
                     failover::isValidNetworkScopeId(scope.scopeId)
                 ? std::optional<std::string>{scope.scopeId} : std::nullopt;
@@ -5255,6 +5393,8 @@ LocalAgentPromotionResult WindowsWireGuardSession::promoteStandby(
     connectWatchdogPending_ = true;
     connectWatchdogArmedAt_ = connectMonotonicNow_();
     standbyHandoverDeadline_.reset();
+    unavailableUnderlayDeadline_.reset();
+    nativeReadbackFailures_.reset();
     activeConnectGrace_ = std::max<std::chrono::steady_clock::duration>(
         ConnectLinkDeadline, std::chrono::seconds(loaded.record->request.connectGraceSeconds));
     const bool watchdogArmed = connectWatchdog_->arm(
@@ -5676,6 +5816,16 @@ bool WindowsWireGuardSession::ownerEntryReadyLocked(
         vpnAdapterEntryReady(native, connectHealthEstablished_);
 }
 
+bool WindowsWireGuardSession::reserveReadyForHandoverLocked() const noexcept
+{
+    // The caller has proved that the reserve is still the exact staged role.
+    // A prepared handle without current native readiness cannot take over.
+    if (warmStandbyHandoverLocked() == WindowsWarmStandbyHandover::Unavailable) return false;
+    const auto reserve = reserveAdapter_->health(reserveInstance_);
+    return standbyFresh(reserve) && (!reserve.peerStatisticsAvailable ||
+        (reserve.handshakeAgeBucket != 3U && reserve.handshakeAgeBucket != 4U));
+}
+
 WindowsWireGuardAdapterHealth WindowsWireGuardSession::observeOwnerNativeHealthLocked() noexcept
 {
     const WindowsRouteDiagnosticScope routeScope(WindowsRouteReason::NativeObservation,
@@ -5689,6 +5839,8 @@ WindowsWireGuardAdapterHealth WindowsWireGuardSession::observeOwnerNativeHealthL
         previous->watchdogGeneration == connectWatchdogGeneration_;
     const auto* protocol = findProtocolDescriptor(activeProtocol_);
     const bool xray = usesXray(adapter_);
+    if (!xray || native.tracksVpnOutboundLiveness || !sameOwner || observedAt < previous->observedAt ||
+        native.rxBytes < previous->health.rxBytes) untrackedXrayReceiveAt_.reset();
     if (!xray && protocol && (protocol->engine == ProtocolEngineKind::WireGuard ||
             protocol->engine == ProtocolEngineKind::AmneziaWireGuard) && activeProbeRequest_) {
         const bool sameBinding = sameOwner &&
@@ -5720,16 +5872,84 @@ WindowsWireGuardAdapterHealth WindowsWireGuardSession::observeOwnerNativeHealthL
             (vpnAdapterReady(native) || (sameBinding && recentRx))) {
             native.entryLiveness = EntryLiveness::Alive;
         }
-    } else if (xray || (protocol && protocol->engine == ProtocolEngineKind::Hysteria2)) {
-        // The private probes supply demand. Independently observed inbound
-        // traffic is a veto, even when the cached probe verdict has failed.
-        if (!sameOwner || native.rxBytes < previous->health.rxBytes) {
-            activePeerRxProofAt_.reset();
-        } else if (native.rxBytes > previous->health.rxBytes) {
-            activePeerRxProofAt_ = observedAt;
+        const bool trustworthyPeerCounters = native.peerStatisticsAvailable && native.counterIdentity.isPeer() &&
+            native.peerHandshakeTimestamp != 0U;
+        const bool sameHandshake = trustworthyPeerCounters && sameBinding && previous->health.peerStatisticsAvailable &&
+            previous->health.peerHandshakeTimestamp == native.peerHandshakeTimestamp && observedAt >= previous->observedAt &&
+            native.rxBytes >= previous->health.rxBytes && native.txBytes >= previous->health.txBytes;
+        if (!sameHandshake) {
+            activePeerRxStall_.reset();
+            activePeerRxStalled_ = false;
+        } else {
+            if (native.rxBytes > previous->health.rxBytes) activePeerRxStalled_ = false;
         }
-        if (activePeerRxProofAt_ && observedAt >= *activePeerRxProofAt_ &&
-            observedAt - *activePeerRxProofAt_ <= std::chrono::seconds(3)) {
+        // The last handshake can remain in the driver's freshness bucket
+        // until its session key expires and payload TX stops. Count demand
+        // during sustained silence, and reset on every actual new handshake.
+        if (activePeerRxStall_.observe(failover::FailoverPolicy{}, activeGeneration_, activeInstance_,
+                true, {.engineHealthy = native.engineHealthy,
+                    .nativeAuthenticated = connectHealthEstablished_,
+                    .rxObserved = native.rxObserved,
+                    .hardFailure = native.entryLiveness == EntryLiveness::Dead,
+                    .rxBytes = native.rxBytes,
+                    .txBytes = native.txBytes,
+                    .counterIdentity = native.counterIdentity,
+                    .peerStatisticsAvailable = trustworthyPeerCounters},
+                observedAt) == failover::PeerRxStallEvidence::SustainedDemand) {
+            activePeerRxStalled_ = true;
+        }
+        // Sparse TX can stop growing when the last session key expires. A
+        // missed statistics read does not erase its established handshake or
+        // demand, and supplies no fresh evidence for a retirement decision.
+        if (!sameOwner) activePeerHandshake_.reset();
+        bool staleHandshakeWithDemand = false;
+        if (trustworthyPeerCounters) {
+            if (!activePeerHandshake_ || activePeerHandshake_->identity != native.counterIdentity ||
+                activePeerHandshake_->timestamp != native.peerHandshakeTimestamp ||
+                native.rxBytes < activePeerHandshake_->rx || native.txBytes < activePeerHandshake_->tx ||
+                observedAt < activePeerHandshake_->lastReceiveAt ||
+                (activePeerHandshake_->noReceiveSince && observedAt < *activePeerHandshake_->noReceiveSince)) {
+                activePeerHandshake_ = PeerHandshakeObservation{native.counterIdentity, native.peerHandshakeTimestamp,
+                    native.rxBytes, native.txBytes, observedAt, observedAt};
+            } else {
+                auto& handshake = *activePeerHandshake_;
+                if (native.rxBytes > handshake.rx) {
+                    handshake.lastReceiveAt = observedAt;
+                    handshake.noReceiveSince.reset();
+                } else if (native.txBytes > handshake.tx && !handshake.noReceiveSince) {
+                    // Recent RX bounds an ongoing exchange. The first send
+                    // after an idle period starts its own response window.
+                    handshake.noReceiveSince = observedAt - handshake.lastReceiveAt >= PeerNoReceiveTimeout
+                        ? observedAt : handshake.lastReceiveAt;
+                }
+                handshake.rx = native.rxBytes;
+                handshake.tx = native.txBytes;
+                staleHandshakeWithDemand = connectHealthEstablished_ && handshake.noReceiveSince &&
+                    observedAt - handshake.firstObservedAt >= std::chrono::seconds(180) &&
+                    observedAt - *handshake.noReceiveSince >= PeerNoReceiveTimeout;
+            }
+        } else if (native.peerStatisticsAvailable) {
+            activePeerHandshake_.reset();
+        }
+        activePeerRxStalled_ = activePeerRxStalled_ || staleHandshakeWithDemand;
+        if (activePeerRxStalled_) native.entryLiveness = EntryLiveness::Dead;
+    } else if (xray || (protocol && protocol->engine == ProtocolEngineKind::Hysteria2)) {
+        // Native QUIC and REALITY liveness attribute traffic to the outbound.
+        // Xray capture modes without that signal require both private HTTPS
+        // silence and lack of receive progress on the exact owned TUN.
+        activePeerRxProofAt_.reset();
+        if (xray && !native.tracksVpnOutboundLiveness && sameOwner && observedAt >= previous->observedAt &&
+            native.rxBytes > previous->health.rxBytes) untrackedXrayReceiveAt_ = observedAt;
+        const bool recentCaptureReceive = untrackedXrayReceiveAt_ &&
+            observedAt - *untrackedXrayReceiveAt_ < XrayCaptureReceiveVeto;
+        if (native.entryLiveness == EntryLiveness::Alive || recentCaptureReceive) {
+            native.entryProbeUnanswered = false;
+        }
+        // A QUIC close can outlive its own grace while the underlay is still
+        // roaming. Keep verified ownership until the original roam deadline.
+        if (!xray && unavailableUnderlayDeadline_ && native.entryLiveness == EntryLiveness::Dead &&
+            native.engineHealthy && !native.hardFailure && native.error == WindowsWireGuardAdapterError::None) {
+            native.entryLiveness = EntryLiveness::Unknown;
             native.entryProbeUnanswered = false;
         }
         if (native.entryProbeUnanswered && (!sameOwner || !previous->health.entryProbeUnanswered)) {
@@ -5738,11 +5958,30 @@ WindowsWireGuardAdapterHealth WindowsWireGuardSession::observeOwnerNativeHealthL
                 {diagnostics::Field::RoleGeneration, activeGeneration_},
                 {diagnostics::Field::Protocol, static_cast<std::uint64_t>(
                     xray ? ProtocolEngineKind::XrayReality : ProtocolEngineKind::Hysteria2) + 1U},
-                {diagnostics::Field::Count, 2U},
+                {diagnostics::Field::Count, 5U},
             });
         }
     }
     if (native.entryLiveness == EntryLiveness::Dead) native.hardFailure = true;
+    if (connectHealthEstablished_ && native.error == WindowsWireGuardAdapterError::ObservationFailure) {
+        if (!sameOwner || !nativeReadbackFailures_ || observedAt < nativeReadbackFailures_->last) {
+            nativeReadbackFailures_ = NativeReadbackFailures{observedAt, observedAt};
+        } else if (observedAt - nativeReadbackFailures_->last >= WireGuardOnlineNativePollInterval) {
+            nativeReadbackFailures_->last = observedAt;
+            ++nativeReadbackFailures_->samples;
+        }
+        if (unavailableUnderlayDeadline_ || nativeReadbackFailures_->samples < 3U ||
+            observedAt - nativeReadbackFailures_->first < NativeReadbackConfirmation) {
+            native.engineHealthy = true;
+            native.hardFailure = false;
+            native.nativeAuthenticated = false;
+            native.peerStatisticsAvailable = false;
+            native.entryLiveness = EntryLiveness::Unknown;
+            native.error = WindowsWireGuardAdapterError::None;
+        }
+    } else {
+        nativeReadbackFailures_.reset();
+    }
     // Only actual native authentication establishes a new owned generation.
     // Unknown liveness can retain it later without manufacturing fresh auth.
     if (vpnAdapterReady(native) && !connectHealthEstablished_) {
@@ -5965,6 +6204,16 @@ WindowsWireGuardSession::activeSelection() const noexcept
     std::scoped_lock lifecycleLock(lifecycleMutex_);
     std::scoped_lock stateLock(stateMutex_);
     return activeSelection_;
+}
+
+bool WindowsWireGuardSession::protectionPayloadRetired() noexcept
+{
+    const PrimaryOperationScope operationScope(this);
+    std::unique_lock lifecycleLock(lifecycleMutex_, std::try_to_lock);
+    if (!lifecycleLock.owns_lock()) return false;
+    std::unique_lock stateLock(stateMutex_, std::try_to_lock);
+    return stateLock.owns_lock() && !retirementRetry_ && !activeSelection_ &&
+        activeInstance_ == InvalidWindowsWireGuardInstanceHandle && !standbyMutationOrDebtLocked();
 }
 
 protection::ConnectionReadinessEvidence WindowsWireGuardSession::protectionReadiness() noexcept

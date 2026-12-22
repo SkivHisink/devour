@@ -47,6 +47,7 @@ class ProtectionController final : public QObject {
     Q_PROPERTY(bool releaseAllowed READ releaseAllowed NOTIFY changed)
     Q_PROPERTY(bool reattachAllowed READ reattachAllowed NOTIFY changed)
     Q_PROPERTY(bool safeMode READ safeMode NOTIFY changed)
+    Q_PROPERTY(bool recoveryRequired READ recoveryRequired NOTIFY changed)
     Q_PROPERTY(bool lanRestoreRequired READ lanRestoreRequired NOTIFY changed)
     Q_PROPERTY(bool profileExpired READ profileExpired NOTIFY changed)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] bool releaseAllowed() const noexcept;
     [[nodiscard]] bool reattachAllowed() const noexcept;
     [[nodiscard]] bool safeMode() const noexcept;
+    [[nodiscard]] bool recoveryRequired() const noexcept;
     [[nodiscard]] bool lanRestoreRequired() const noexcept;
     [[nodiscard]] bool profileExpired() const noexcept;
     [[nodiscard]] QString errorMessage() const;

@@ -1821,7 +1821,8 @@ WindowsWireGuardAdapterHealth WindowsWireGuardNtAdapter::healthLocked(
                 {diagnostics::Field::Success, 0U},
                 {diagnostics::Field::HardFailure, 1U},
             });
-            return {.hardFailure = true, .error = WindowsWireGuardAdapterError::ObservationFailure,
+            return {.hardFailure = true, .error = state.has_value() && !*state
+                    ? WindowsWireGuardAdapterError::AdapterStateFailure : WindowsWireGuardAdapterError::ObservationFailure,
                 .peerStatisticsAvailable = false};
         }
         WindowsWireGuardAdapterHealth result{
@@ -1851,6 +1852,7 @@ WindowsWireGuardAdapterHealth WindowsWireGuardNtAdapter::healthLocked(
                 {slot.handle, *slot.luid}),
         };
         if (!statistics) return result;
+        result.peerHandshakeTimestamp = statistics->lastHandshakeWindowsFileTime;
         const std::uint64_t now = currentWindowsFileTime();
         const auto maximumAgeSeconds = static_cast<std::uint64_t>(
             maximumHandshakeAge.count());

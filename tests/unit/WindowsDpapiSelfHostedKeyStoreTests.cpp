@@ -49,21 +49,14 @@ public:
         const auto unique = static_cast<std::uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch().count()) +
             sequence.fetch_add(1U, std::memory_order_relaxed);
-        // The build harness sets TEMP/TMP inside this checkout. Never let a
-        // missing harness redirect these fixtures to real app data.
+        // CTest assigns this target its own scratch directory as both its
+        // working directory and TEMP/TMP, including for out-of-tree builds.
         const auto temporary = std::filesystem::temp_directory_path();
-        auto workspace = std::filesystem::current_path();
-        for (std::size_t parent = 0U; parent < 4U &&
-             !std::filesystem::is_regular_file(workspace / "src" / "client" / "SelfHostedKeyCatalog.h"); ++parent) {
-            workspace = workspace.parent_path();
-        }
-        expect(std::filesystem::is_regular_file(workspace / "src" / "client" / "SelfHostedKeyCatalog.h"),
-            "client test workspace could not be located");
-        const auto relative = temporary.lexically_relative(workspace);
-        expect(!relative.empty() && !relative.is_absolute() &&
-            *relative.begin() != "..", "TEMP/TMP must be inside the client test workspace");
-        path_ = temporary / ("devour-self-hosted-key-tests-" + std::to_string(unique));
-        std::filesystem::create_directories(path_);
+        expect(std::filesystem::equivalent(temporary, std::filesystem::current_path()),
+            "TEMP/TMP must point to the CTest scratch directory");
+        path_ = temporary / ("devour-self-hosted-key-tests-" + std::to_string(GetCurrentProcessId()) +
+            "-" + std::to_string(unique));
+        expect(std::filesystem::create_directory(path_), "could not create a fresh protected catalog fixture");
     }
     TemporaryDirectory(const TemporaryDirectory&) = delete;
     TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;

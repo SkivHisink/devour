@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.6.11
+    VERSION 0.7.0
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -25,7 +25,10 @@ include(FetchContent)
 include(GNUInstallDirs)
 include(cmake/InstallerNative.cmake)
 if(WIN32)
+    enable_language(RC)
+    include(cmake/WindowsVersionResource.cmake)
     add_library(devour_msi_guard SHARED packaging/windows/DevourMsiGuard.cpp)
+    devour_add_windows_version_resource(devour_msi_guard "Devour installer guard" devour_msi_guard.dll VFT_DLL)
     target_link_libraries(devour_msi_guard PRIVATE msi shell32 ole32 advapi32 bcrypt userenv wtsapi32)
     target_compile_features(devour_msi_guard PRIVATE cxx_std_20)
     set_target_properties(devour_msi_guard PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
@@ -3385,6 +3388,8 @@ if(WIN32)
             src/agent/windows/WindowsUpdateLaunch.cpp src/agent/windows/WindowsUpdateLaunch.h
             src/agent/windows/WindowsProtectionCoordinator.cpp
             src/agent/windows/WindowsProtectionCoordinator.h
+            src/agent/windows/WindowsOfflineOwnerStop.cpp
+            src/agent/windows/WindowsOfflineOwnerStop.h
             src/agent/windows/WindowsProtectionRuntime.cpp
             src/agent/windows/WindowsProtectionRuntime.h
             src/agent/windows/WindowsProtectionLifecycleGate.cpp
@@ -3703,6 +3708,7 @@ if(WIN32)
         endif()
     endif()
     add_executable(devour-update-verifier agent/windows/UpdateVerifierMain.cpp)
+    devour_add_windows_version_resource(devour-update-verifier "Devour update verifier" devour-update-verifier.exe VFT_APP)
     target_link_libraries(devour-update-verifier PRIVATE devour_core)
     target_compile_features(devour-update-verifier PRIVATE cxx_std_20)
     devour_enable_warnings(devour-update-verifier)
@@ -5231,6 +5237,7 @@ if(DEVOUR_BUILD_GUI)
             list(APPEND CPACK_WIX_BUILD_EXTRA_FLAGS
                 "-d" "DevourGuardDirectory=Devour" "-d" "DevourGuardFile=provision-agent.ps1"
                 "-d" "DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27"
+                "-d" "DevourPackageFileVersion=${PROJECT_VERSION}.0"
                 "-d" "DevourMsiGuardDll=${CMAKE_CURRENT_BINARY_DIR}/devour_msi_guard.dll")
         elseif(APPLE)
             set(CPACK_GENERATOR "DragNDrop")
@@ -5455,6 +5462,9 @@ if(DEVOUR_BUILD_TESTS)
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME windows-msi-relocation-sequence COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsMsiRelocationSequenceTests.ps1"
+            -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME windows-msi-selective-upgrade COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsMsiSelectiveUpgradeTests.ps1"
             -SourceDirectory "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME windows-installer-resilience COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsInstallerResilienceTests.ps1"
@@ -5732,6 +5742,14 @@ if(DEVOUR_BUILD_TESTS)
 
     if(WIN32)
         add_test(
+            NAME windows-github-msi-launch-contract
+            COMMAND
+                "${CMAKE_COMMAND}"
+                "-DDEVOUR_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                -P
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsGitHubMsiLaunchContractTests.cmake"
+        )
+        add_test(
             NAME windows-msi-handoff-contract
             COMMAND
                 "${CMAKE_COMMAND}"
@@ -5740,6 +5758,20 @@ if(DEVOUR_BUILD_TESTS)
                 -P
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsMsiHandoffContractTests.cmake"
         )
+        set_tests_properties(windows-msi-handoff-contract PROPERTIES
+            SKIP_REGULAR_EXPRESSION "SKIP: incoming MSI payload validation")
+        add_test(
+            NAME windows-msi-handoff-released-metadata
+            COMMAND
+                "${CMAKE_COMMAND}"
+                "-DDEVOUR_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                "-DDEVOUR_INSTALLER_NATIVE_DIRECTORY=${DEVOUR_INSTALLER_NATIVE_DIRECTORY}"
+                "-DDEVOUR_MSI_HANDOFF_RELEASED_METADATA=ON"
+                -P
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/WindowsMsiHandoffContractTests.cmake"
+        )
+        set_tests_properties(windows-msi-handoff-released-metadata PROPERTIES
+            SKIP_REGULAR_EXPRESSION "SKIP: released MSI metadata fixture")
     endif()
 
     add_test(
@@ -8565,8 +8597,13 @@ if(DEVOUR_BUILD_TESTS)
         target_link_libraries(devour_dpapi_self_hosted_key_store_tests PRIVATE devour_core)
         target_compile_features(devour_dpapi_self_hosted_key_store_tests PRIVATE cxx_std_20)
         devour_enable_warnings(devour_dpapi_self_hosted_key_store_tests)
+        set(DEVOUR_DPAPI_SELF_HOSTED_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary/dpapi-self-hosted")
+        file(MAKE_DIRECTORY "${DEVOUR_DPAPI_SELF_HOSTED_TEST_DIR}")
+        cmake_path(NATIVE_PATH DEVOUR_DPAPI_SELF_HOSTED_TEST_DIR DEVOUR_DPAPI_SELF_HOSTED_TEST_TEMP)
         add_test(NAME dpapi-self-hosted-key-store COMMAND devour_dpapi_self_hosted_key_store_tests
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+            WORKING_DIRECTORY "${DEVOUR_DPAPI_SELF_HOSTED_TEST_DIR}")
+        set_tests_properties(dpapi-self-hosted-key-store PROPERTIES
+            ENVIRONMENT "TEMP=${DEVOUR_DPAPI_SELF_HOSTED_TEST_TEMP};TMP=${DEVOUR_DPAPI_SELF_HOSTED_TEST_TEMP}")
 
         target_link_libraries(
             devour_dpapi_catalog_refresh_state_tests
@@ -8731,7 +8768,8 @@ if(DEVOUR_BUILD_TESTS)
         set_tests_properties(key-pool-controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 
         qt_add_executable(devour_key_pool_application_controller_tests tests/qt/KeyPoolApplicationControllerTests.cpp
-            app/AppPreferences.cpp app/AppPreferences.h)
+            app/AppPreferences.cpp app/AppPreferences.h
+            app/SignInIntegration.cpp app/SignInIntegration.h)
         # This C++ controller test has no QML module or engine-loaded QML.
         # Avoid Qt's directory-wide import scan across unrelated diagnostic trees.
         set_target_properties(devour_key_pool_application_controller_tests PROPERTIES
@@ -8744,6 +8782,7 @@ if(DEVOUR_BUILD_TESTS)
         # own-network restage/lease tests with real bounded timer waits.
         set_tests_properties(key-pool-application-controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
         if(WIN32)
+            target_link_libraries(devour_key_pool_application_controller_tests PRIVATE advapi32 shell32)
             # The Windows suite also runs the native pipe and typed protection rows.
             set_tests_properties(key-pool-application-controller PROPERTIES TIMEOUT 900)
         endif()
@@ -8817,12 +8856,20 @@ if(DEVOUR_BUILD_TESTS)
         add_test(NAME gui-instance-health COMMAND devour_gui_instance_health_tests)
         set_tests_properties(gui-instance-health PROPERTIES TIMEOUT 20)
 
+        # Keep the downloaded fixture independent of the application's debug symbols.
+        add_executable(devour_mod_panel_worker_fixture tests/qt/ModPanelWorkerFixture.cpp)
+        target_link_libraries(devour_mod_panel_worker_fixture PRIVATE Qt6::Core)
+        devour_enable_warnings(devour_mod_panel_worker_fixture)
+
         qt_add_executable(devour_mods_mcp_tests
             tests/qt/ModsMcpTests.cpp app/AgentMcp.cpp app/ModManager.cpp app/ModManager.h
             app/ModPanelSession.cpp app/ModPanelSession.h)
         set_target_properties(devour_mods_mcp_tests PROPERTIES
             WIN32_EXECUTABLE FALSE QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
         target_link_libraries(devour_mods_mcp_tests PRIVATE devour_application Qt6::Network Qt6::Test)
+        target_compile_definitions(devour_mods_mcp_tests PRIVATE
+            DEVOUR_MOD_PANEL_WORKER_NAME="$<TARGET_FILE_NAME:devour_mod_panel_worker_fixture>")
+        add_dependencies(devour_mods_mcp_tests devour_mod_panel_worker_fixture)
         if(WIN32)
             target_link_libraries(devour_mods_mcp_tests PRIVATE advapi32)
         endif()

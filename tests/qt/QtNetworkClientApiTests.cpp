@@ -28,6 +28,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkDatagram>
 #include <QNetworkInterface>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QObject>
@@ -490,7 +491,7 @@ private:
 {
     return QtNetworkClientApi({
         .baseUrl = server.baseUrl(),
-        .appVersion = "0.3.0",
+        .appVersion = "0.7.0",
         .profileBootId = std::string(64U, 'a'),
         .profileBootElapsedMilliseconds = 100000U,
         .requestDeadline = deadline,
@@ -765,7 +766,7 @@ void allOperationsUseTheWireContract()
                 request.headers.at("dpop") == dpop &&
                 request.headers.at("if-none-match") ==
                     "\"profile-old\"" &&
-                request.headers.at("x-devour-client-version") == "0.3.0",
+                request.headers.at("x-devour-client-version") == "0.7.0",
             "profile request headers drifted");
 #ifdef _WIN32
         expect(request.headers.contains("x-rb-lan-capabilities") &&
@@ -1039,7 +1040,7 @@ void additiveResponseFieldsKeepKnownContractsAndTypedRefusals()
 void independentHealthProbeSharesTheOriginalBudget()
 {
     static_assert(devour::client::ClientApiOriginProbeBudget == std::chrono::seconds(5));
-    static_assert(devour::client::ClientApiOriginProbeUdpShare == std::chrono::milliseconds(1500));
+    static_assert(devour::client::ClientApiOriginProbeUdpShare == std::chrono::milliseconds(3750));
     LoopbackHttpServer server;
     auto client = makeClient(server, std::chrono::milliseconds(100));
     const ClientRequestContext context{.requestId = std::string(RequestId)};
@@ -3574,6 +3575,8 @@ public:
     [[nodiscard]] std::size_t requestCount() const noexcept { return requestCount_; }
     [[nodiscard]] const std::vector<QByteArray>& capturedRequests() const noexcept { return capturedRequests_; }
     void holdResponses(const bool hold) noexcept { holdResponses_ = hold; }
+    void delayResponses(const std::chrono::milliseconds delay) noexcept { responseDelay_ = delay; }
+    void acceptConnectProxy() noexcept { acceptConnectProxy_ = true; }
     void replyMode(const ReplyMode mode) noexcept { replyMode_ = mode; }
 
 protected:
@@ -3587,6 +3590,7 @@ protected:
         socket->setProtocol(QSsl::TlsV1_2OrLater);
         auto buffer = std::make_shared<QByteArray>();
         QObject::connect(socket, &QSslSocket::readyRead, this, [this, socket, buffer] {
+            if (!socket->isEncrypted()) return;
             buffer->append(socket->readAll());
             if (!buffer->contains("\r\n\r\n")) return;
             const auto end = buffer->indexOf("\r\n\r\n") + 4;
@@ -3625,11 +3629,28 @@ protected:
                 QByteArray(profile ? "application/vnd.devour.profile+json" : "application/json") + "\r\nETag: " +
                 QByteArray::fromStdString(metadataTag(document)) + "\r\nContent-Length: " +
                 QByteArray::number(body.size()) + "\r\n\r\n" + body;
-            socket->write(response);
-            socket->disconnectFromHost();
+            QTimer::singleShot(responseDelay_, Qt::PreciseTimer, socket, [socket, response] {
+                socket->write(response);
+                socket->disconnectFromHost();
+            });
         });
         QObject::connect(socket, &QSslSocket::disconnected, socket, &QObject::deleteLater);
-        socket->startServerEncryption();
+        if (acceptConnectProxy_) {
+            auto connection = std::make_shared<QMetaObject::Connection>();
+            *connection = QObject::connect(socket, &QSslSocket::readyRead, socket, [socket, connection] {
+                const auto request = socket->peek(4096);
+                const auto end = request.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                expect(request.startsWith("CONNECT 198.51.100.123:8443 "), "unexpected offline proxy origin");
+                socket->read(end + 4);
+                QObject::disconnect(*connection);
+                socket->write("HTTP/1.1 200 Connection Established\r\n\r\n");
+                socket->flush();
+                socket->startServerEncryption();
+            });
+        } else {
+            socket->startServerEncryption();
+        }
     }
 
 private:
@@ -3638,6 +3659,8 @@ private:
     std::size_t requestCount_{0};
     std::vector<QByteArray> capturedRequests_;
     bool holdResponses_{false};
+    std::chrono::milliseconds responseDelay_{};
+    bool acceptConnectProxy_{false};
     ReplyMode replyMode_{ReplyMode::Normal};
 };
 
@@ -3705,6 +3728,114 @@ void replaySafeReadsRotateRealTlsDoorsWithinOneDeadline()
     expect(refused.error == ClientApiError::ServerUnavailable && mutationFirst.requestCount() == 1U &&
         mutationSecond.requestCount() == 0U, "mutation infrastructure503 unexpectedly rotated API doors");
 }
+
+void rejectedTlsDoorCanTryAnIndependentlyPinnedOrigin()
+{
+    EphemeralTlsIdentity oldFirstPin;
+    EphemeralTlsIdentity currentFirstIdentity;
+    EphemeralTlsIdentity secondIdentity;
+    LoopbackTlsHttpServer first(currentFirstIdentity.certificate(), currentFirstIdentity.privateKey());
+    LoopbackTlsHttpServer second(secondIdentity.certificate(), secondIdentity.privateKey());
+    QtNetworkClientApi api({.baseUrl = first.baseUrl(), .requestDeadline = std::chrono::seconds(2)});
+    expect(api.setSignedOrigin(first.baseUrl(), oldFirstPin.pin()), "test first signed door was not selected");
+    const auto fetched = devour::app::retryConfiguredClientApiDoors(2U, [&] {
+        return api.fetchProfile({.requestId = std::string(RequestId)}, DeviceId, bytes(AccessToken), proof(), {});
+    }, [](const auto& result) { return devour::app::configuredClientApiDoorRetryAllowed(result.error, true); }, [&] {
+        return api.setSignedOrigin(second.baseUrl(), secondIdentity.pin());
+    });
+    expect(fetched.succeeded() && first.requestCount() == 0U && second.requestCount() == 1U,
+        "local TLS refusal stranded the permitted door or let HTTP reach the wrong pin");
+    expect(api.setSignedOrigin(first.baseUrl(), oldFirstPin.pin()), "test first signed door was not selected again");
+    const auto mutation = devour::app::retryConfiguredClientApiDoors(2U, [&] {
+        return api.reconcileProfile(mutationContext(), DeviceId, ProfileId, ReconcileReason::ManualRepair,
+            7U, bytes(AccessToken), proof());
+    }, [](const auto& result) { return devour::app::configuredClientApiDoorRetryAllowed(result.error, false); }, [&] {
+        return api.setSignedOrigin(second.baseUrl(), secondIdentity.pin());
+    });
+    expect(mutation.succeeded() && first.requestCount() == 0U && second.requestCount() == 2U,
+        "pre-delivery TLS refusal did not rotate the mutation safely to the permitted door");
+}
+
+#ifdef _WIN32
+void slowUdpHealthProbeLeavesTimeForAuthenticatedTcp()
+{
+    EphemeralTlsIdentity identity;
+    LoopbackTlsHttpServer tcp(identity.certificate(), identity.privateKey());
+    tcp.delayResponses(std::chrono::milliseconds(2500));
+    tcp.acceptConnectProxy();
+    struct RestoreProxy {
+        QNetworkProxy previous{QNetworkProxy::applicationProxy()};
+        ~RestoreProxy() { QNetworkProxy::setApplicationProxy(previous); }
+    } restoreProxy;
+    QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::HttpProxy,
+        QStringLiteral("127.0.0.1"), tcp.serverPort()));
+    const auto path = QCoreApplication::applicationDirPath() + "/devour_client_api_udp_test_helper.exe";
+    QFile binary(path);
+    expect(binary.open(QIODevice::ReadOnly), "offline API helper binary missing");
+    const auto digest = QCryptographicHash::hash(binary.readAll(), QCryptographicHash::Sha256).toHex().toStdString();
+    binary.close();
+    QtNetworkClientApi api({.baseUrl = "https://198.51.100.123:8443", .requestDeadline = std::chrono::seconds(5),
+        .transportMode = devour::client::ClientApiTransportMode::Http3Udp,
+        .udpHelperPath = std::filesystem::path(path.toStdWString()), .udpHelperExpectedSha256 = digest,
+        .trustMode = devour::client::ClientApiTrustMode::SpkiSha256, .spkiSha256 = identity.pin()});
+
+    const auto probe = api.probeOrigin({.requestId = "11111111-2222-4333-8444-555555555559"});
+    expect(probe.succeeded() && tcp.requestCount() == 1U,
+        "working TCP health probe lost its response budget to silent UDP: " +
+            std::string(devour::client::clientApiErrorCode(probe.error)));
+}
+
+void shortHealthProbeLeavesUdpAvailableForActivation()
+{
+    EphemeralTlsIdentity identity;
+    const auto path = QCoreApplication::applicationDirPath() + "/devour_client_api_udp_test_helper.exe";
+    QFile binary(path);
+    expect(binary.open(QIODevice::ReadOnly), "offline API helper binary missing");
+    const auto digest = QCryptographicHash::hash(binary.readAll(), QCryptographicHash::Sha256).toHex().toStdString();
+    binary.close();
+    QTcpServer tcpFailure;
+    expect(tcpFailure.listen(QHostAddress::LocalHost, 0), "offline TCP failure proxy could not listen");
+    unsigned tcpAttempts = 0U;
+    QObject::connect(&tcpFailure, &QTcpServer::newConnection, &tcpFailure, [&] {
+        if (auto* socket = tcpFailure.nextPendingConnection()) {
+            ++tcpAttempts;
+            socket->abort();
+            socket->deleteLater();
+        }
+    });
+    struct RestoreProxy {
+        QNetworkProxy previous{QNetworkProxy::applicationProxy()};
+        ~RestoreProxy() { QNetworkProxy::setApplicationProxy(previous); }
+    } restoreProxy;
+    // The test child never opens sockets. Its documentation-only origin also
+    // cannot leave this process through TCP: the proxy closes every CONNECT.
+    QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::HttpProxy,
+        QStringLiteral("127.0.0.1"), tcpFailure.serverPort()));
+
+    const auto configuration = [&] {
+        return devour::client::QtNetworkClientApiConfiguration{
+            .baseUrl = "https://198.51.100.123:8443", .requestDeadline = std::chrono::seconds(5),
+            .transportMode = devour::client::ClientApiTransportMode::Http3Udp,
+            .udpHelperPath = std::filesystem::path(path.toStdWString()), .udpHelperExpectedSha256 = digest,
+            .trustMode = devour::client::ClientApiTrustMode::SpkiSha256, .spkiSha256 = identity.pin()};
+    };
+    QtNetworkClientApi afterMiss(configuration());
+    expect(!afterMiss.probeOrigin({.requestId = "11111111-2222-4333-8444-555555555555"}).succeeded() && tcpAttempts > 0U,
+        "fixture did not observe the bounded UDP miss and TCP failure");
+    const auto attemptsAfterFailure = tcpAttempts;
+    const auto catalog = afterMiss.fetchCatalog({.requestId = "11111111-2222-4333-8444-555555555558"});
+    const auto retry = afterMiss.probeOrigin({.requestId = "11111111-2222-4333-8444-555555555556"});
+    QtNetworkClientApi slowUdp(configuration());
+    const auto beforeSlow = tcpAttempts;
+    const auto lateReply = slowUdp.probeOrigin({.requestId = "11111111-2222-4333-8444-555555555557"});
+    expect(catalog.succeeded() && retry.succeeded() && beforeSlow == attemptsAfterFailure && lateReply.succeeded() &&
+        tcpAttempts == beforeSlow,
+        "a short UDP miss disabled the next attempt or an admissible slow UDP response lost to dead TCP: retry=" +
+            std::string(devour::client::clientApiErrorCode(retry.error)) + " catalog=" +
+            std::string(devour::client::clientApiErrorCode(catalog.error)) + " slow=" +
+            std::string(devour::client::clientApiErrorCode(lateReply.error)));
+}
+#endif
 
 void tlsPreDeliveryTimeoutCanRotateButAuthenticatedTimeoutCannot()
 {
@@ -4353,8 +4484,8 @@ void activated073CacheUpgradeReachesApiAndKeyFallbackWithoutNetworkMutation()
     expect(api.setTunnelRoute(captured.required, captured.route), "captured direct route rejected");
     devour::app::ConfiguredClientApiDoorPosition position{true, 0U};
     // Public .example policy origins are represented by isolated loopback TLS
-    // transports. Keep the signed pins verbatim: a trust refusal must stop
-    // without HTTP or door fallback, even though the old key door is usable.
+    // transports. Keep the signed pins verbatim. Each signed door may prove
+    // its own identity without authorizing the older bootstrapped key door.
     const std::array<std::string, 2U> transportOrigins{refusedOne.baseUrl(), refusedTwo.baseUrl()};
     const auto select = [&] {
         return position.signedPolicy
@@ -4363,38 +4494,56 @@ void activated073CacheUpgradeReachesApiAndKeyFallbackWithoutNetworkMutation()
     };
     expect(select(), "initial signed TLS test door refused");
     unsigned attempts = 0U;
+    std::vector<devour::app::ConfiguredClientApiDoorPosition> visited{position};
     const auto fetch = [&] {
         ++attempts;
         return api.fetchProfile({.requestId = std::string(RequestId)}, DeviceId, bytes(AccessToken), proof(), {});
     };
+    bool signedTlsRefused = false;
     const auto nextDoor = [&] {
-            const auto next = devour::app::nextConfiguredClientApiDoor(position,
-                policy.config->apiEndpoints.size(), restoredHints.origins.size());
-            if (!next) return false;
-            position = *next; return select();
-        };
-    const auto replaySafeFailure = [](const auto& result) {
+        return devour::app::advanceConfiguredClientApiDoor(position, policy.config->apiEndpoints.size(),
+            signedTlsRefused ? 0U : restoredHints.origins.size(), [&](const auto next) {
+                if (std::ranges::any_of(visited, [=](const auto previous) {
+                    return next.signedPolicy == previous.signedPolicy && next.index == previous.index;
+                })) return false;
+                visited.push_back(next);
+                position = next;
+                return select();
+            });
+    };
+    const auto replaySafeFailure = [&](const auto& result) {
+        signedTlsRefused |= position.signedPolicy && result.error == ClientApiError::TlsIntercepted;
         return devour::app::configuredClientApiDoorRetryAllowed(result.error, true);
     };
     const auto refused = devour::app::retryConfiguredClientApiDoors(
         policy.config->apiEndpoints.size() + restoredHints.origins.size(), fetch, replaySafeFailure, nextDoor);
-    expect(refused.error == ClientApiError::TlsIntercepted && attempts == 1U && position.signedPolicy && position.index == 0U &&
+    expect(refused.error == ClientApiError::TlsIntercepted && attempts == 2U && position.signedPolicy && position.index == 1U &&
         keyDoor.requestCount() == 0U && refusedOne.requestCount() == 0U && refusedTwo.requestCount() == 0U,
-        "wrong-SPKI signed door was retried or received HTTP: error=" +
+        "signed failure did not stay within separately pinned doors: error=" +
             std::to_string(static_cast<unsigned>(refused.error)) + " attempts=" + std::to_string(attempts) +
             " signed=" + std::to_string(position.signedPolicy) + " index=" + std::to_string(position.index) +
             " key_requests=" + std::to_string(keyDoor.requestCount()) +
             " refused_one_requests=" + std::to_string(refusedOne.requestCount()) +
             " refused_two_requests=" + std::to_string(refusedTwo.requestCount()));
 
-    // Now make both signed transports genuinely unreachable, without changing
-    // their trusted pins or inventing authority from a TLS refusal. The normal
-    // bounded door walk must reach the old independently trusted key endpoint.
-    refusedOne.close();
+    const auto resetSignedWalk = [&] {
+        position = {true, 0U};
+        attempts = 0U;
+        signedTlsRefused = false;
+        visited.assign(1U, position);
+        expect(select(), "unreachable signed TLS test door refused its origin");
+    };
     refusedTwo.close();
-    position = {true, 0U};
-    attempts = 0U;
-    expect(select(), "unreachable signed TLS test door refused its origin");
+    resetSignedWalk();
+    const auto mixed = devour::app::retryConfiguredClientApiDoors(
+        policy.config->apiEndpoints.size() + restoredHints.origins.size(), fetch, replaySafeFailure, nextDoor);
+    expect(!mixed.succeeded() && attempts == 2U && position.signedPolicy && keyDoor.requestCount() == 0U,
+        "an unreachable signed door after a pin refusal authorized bootstrap hints");
+
+    // Both signed transports are now genuinely unreachable. That remains an
+    // availability failure and admits the pre-existing trusted key fallback.
+    refusedOne.close();
+    resetSignedWalk();
     const auto fetched = devour::app::retryConfiguredClientApiDoors(
         policy.config->apiEndpoints.size() + restoredHints.origins.size(), fetch, replaySafeFailure, nextDoor);
     expect(fetched.succeeded() && attempts == 3U && !position.signedPolicy && keyDoor.requestCount() == 1U &&
@@ -4576,6 +4725,7 @@ int main(int argc, char* argv[])
             {"local networks device auth, action wire and capability",localNetworksUseDeviceProofAndExactActionPaths},
             {"pre-TLS timeout rotates but authenticated timeout stays ambiguous", tlsPreDeliveryTimeoutCanRotateButAuthenticatedTimeoutCannot},
             {"replay-safe reads rotate real TLS doors within one deadline", replaySafeReadsRotateRealTlsDoorsWithinOneDeadline},
+            {"rejected TLS door rotates to an independent pin", rejectedTlsDoorCanTryAnIndependentlyPinnedOrigin},
             {"permanent provisioning reasons and recovery retry delay", provisioningReasonsAndRecoveryDelayRemainDistinctAndBound},
             {"authenticated Date yields receipt-relative session lease", authenticatedDateSuppliesAReceiptRelativeSessionLease},
             {"enrollment operation deadline and cancellation", enrollmentOperationHasOneDeadlineAndCanBeCancelled},
@@ -4608,6 +4758,8 @@ int main(int argc, char* argv[])
             {"Retry-After HTTP-date and invalid optional metadata", retryAfterHttpDatesAndInvalidOptionalMetadataPreserveResponses},
 #ifdef _WIN32
             {"location switch synthetic UDP helper exchange limit", exitSwitchFitsTheUdpHelperExchangeBudget},
+            {"short health probe leaves UDP available for activation", shortHealthProbeLeavesUdpAvailableForActivation},
+            {"slow UDP health probe leaves time for authenticated TCP", slowUdpHealthProbeLeavesTimeForAuthenticatedTcp},
             {"activated .73 cache upgrade and key-door TLS fallback", activated073CacheUpgradeReachesApiAndKeyFallbackWithoutNetworkMutation},
 #endif
             {

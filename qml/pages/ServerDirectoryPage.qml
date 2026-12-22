@@ -73,12 +73,11 @@ Page {
     property var pingResults: ({})
     property var pingMeasuredAt: ({})
     readonly property int pingInterval: 120000
+    readonly property bool pingVisible: visible && Window.window !== null && Window.window.visible
+        && Window.window.visibility !== Window.Minimized
 
     onPingTargetKeyChanged: schedulePing()
-    onVisibleChanged: {
-        if (visible) schedulePing()
-        else pingDelay.stop()
-    }
+    onPingVisibleChanged: schedulePing()
     Component.onCompleted: schedulePing()
 
     function countryName(code) {
@@ -134,7 +133,7 @@ Page {
 
     function schedulePing() {
         pingDelay.stop()
-        if (!visible || !probe.available || probe.running || pingHosts.length === 0) return
+        if (!pingVisible || !probe.available || probe.running || pingHosts.length === 0) return
         const oldest = Math.min(...pingHosts.map(host => pingMeasuredAt[host] || 0))
         pingDelay.interval = Math.max(200, oldest + pingInterval - Date.now())
         pingDelay.start()
@@ -143,7 +142,7 @@ Page {
     Timer {
         id: pingDelay
         onTriggered: {
-            if (!page.visible || probe.running) return
+            if (!page.pingVisible || probe.running) return
             const due = Date.now() - page.pingInterval
             // ServerPing limits each request to 64 targets. Continue in batches.
             const batch = page.pingHosts.filter(host => (page.pingMeasuredAt[host] || 0) <= due).slice(0, 64)

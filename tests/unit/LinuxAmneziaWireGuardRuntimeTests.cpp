@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxAmneziaWireGuardRuntime.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include <algorithm>
 #include <array>
@@ -109,6 +110,16 @@ public:
         return true;
     }
 
+    bool setPeerKeepalive(const std::string&, const std::array<std::uint8_t, WireGuardKeyBytes>& key,
+        const std::uint16_t interval) override
+    {
+        if (!snapshot || snapshot->peerPublicKey != key) return false;
+        keepaliveUpdates.push_back(interval);
+        return true;
+    }
+
+    std::vector<std::uint16_t> keepaliveUpdates;
+
     std::optional<LinuxWireGuardDeviceSnapshot> observe(
         const std::string& interfaceName) override
     {
@@ -170,6 +181,8 @@ public:
 
 class FakeNetwork final : public ILinuxNetworkConfigurationApi {
 public:
+    bool prepareLink(const LinuxWireGuardNetworkPlan&) override { return true; }
+
     bool apply(const LinuxWireGuardNetworkPlan& value) override
     {
         calls.push_back("apply-network");
@@ -301,6 +314,30 @@ void transactionCommitsAndReportsNativeHealth()
     expect(runtime->releaseProtection() && !fixture.guard->plan &&
                fixture.journal->clearCalls == 1U,
            "AmneziaWG explicit release failed");
+}
+
+void openRoutesRequireNativeHandshake()
+{
+    Fixture fixture;
+    auto runtime = fixture.runtime();
+    const auto name = std::string(LinuxAmneziaWireGuardInterfaceName);
+    const LinuxConnectProtection protection(false);
+    auto peer = configuration();
+    peer.wireGuard.peer.persistentKeepaliveSeconds = 0U;
+    expect(runtime->prepare("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", peer, name,
+               LinuxAmneziaWireGuardFirewallMark, LinuxAmneziaWireGuardRoutingTable) &&
+               runtime->commit(name), "open AmneziaWG creation failed");
+    fixture.device->snapshot->latestHandshakeUnixSeconds = 0;
+    expect(!fixture.network->plan, "open AmneziaWG captured host routes before a handshake");
+    expect(fixture.device->keepaliveUpdates == std::vector<std::uint16_t>{5U},
+        "AmneziaWG did not initiate a handshake with a disabled profile keepalive");
+    const auto pending = runtime->health(name, 1000, std::chrono::seconds(60));
+    expect(!pending.ready && !pending.hardFailure && !fixture.network->plan,
+        "AmneziaWG did not leave the physical path open while waiting");
+    fixture.device->snapshot->latestHandshakeUnixSeconds = 999;
+    expect(runtime->health(name, 1000, std::chrono::seconds(60)).ready && fixture.network->plan &&
+        fixture.device->keepaliveUpdates == std::vector<std::uint16_t>{5U, 0U},
+        "fresh AmneziaWG handshake did not admit routing");
 }
 
 void failedNetworkRollsBackInSafeOrder()
@@ -599,6 +636,7 @@ int main()
 {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"commit and health", transactionCommitsAndReportsNativeHealth},
+        {"open routes require AmneziaWG handshake", openRoutesRequireNativeHandshake},
         {"rollback", failedNetworkRollsBackInSafeOrder},
         {"UUIDv5 exact committed journal recovery", uuidV5IdentitySurvivesCommittedJournalRecovery},
         {"malformed semantic identities before mutation", malformedSemanticIdentitiesStillRefuseBeforeMutation},

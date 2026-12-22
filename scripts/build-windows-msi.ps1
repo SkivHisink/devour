@@ -355,8 +355,7 @@ function Get-RelativeFileMap {
 }
 
 function Get-DevourOptionalMsiFileIds {
-    # Only these optional protocol binaries may fail InstallFiles without
-    # rolling back the core service. Admission and pinned manifests stay intact.
+    # These stay optional; the deferred guard checks selected repin replacements.
     return [ordered]@{
         'bin/wintun.dll' = 'CM_FP_bin.wintun.dll'
         'bin/engines/hysteria2/hysteria.exe' = 'CM_FP_bin.engines.hysteria2.hysteria.exe'
@@ -367,9 +366,30 @@ function Get-DevourOptionalMsiFileIds {
     }
 }
 
+function Get-DevourMsiRepinPlan {
+    param([Parameter(Mandatory)][string]$SourceRoot, [Parameter(Mandatory)]$PayloadFiles)
+    $allowlist = Join-Path $SourceRoot 'packaging/windows/DevourMsiRepinFiles.inc'
+    $linePattern = '^DEVOUR_MSI_REPIN\(L"([A-Za-z0-9]+)", L"([a-z0-9./-]+)", L"(CM_CP_[A-Za-z0-9_.]+)"\)$'
+    foreach ($line in [IO.File]::ReadAllLines($allowlist)) {
+        if ($line -cnotmatch $linePattern) { throw 'Invalid MSI repin allowlist entry.' }
+        $name, $relative, $component = $Matches[1], $Matches[2], $Matches[3]
+        $payload = $PayloadFiles[$relative]
+        if ($null -eq $payload) { continue }
+        $digest = $payload.sha256
+        if ($digest -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid audited PE digest for '$relative'." }
+        [pscustomobject]@{
+            Name = $name
+            Relative = $relative
+            Component = $component
+            Sha256 = $digest
+        }
+    }
+}
+
 function New-DevourOptionalMsiPatch {
     param([Parameter(Mandatory)][string]$BasePatch,
-          [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$PayloadPaths)
+          [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$PayloadPaths,
+          [object[]]$RepinPlan = @())
     [xml]$patch = $BasePatch
     if ($patch.DocumentElement.LocalName -cne 'CPackWiXPatch') { throw 'Invalid base CPack WiX patch.' }
     $optional = Get-DevourOptionalMsiFileIds
@@ -382,7 +402,49 @@ function New-DevourOptionalMsiPatch {
         $fragment.SetAttribute('Vital', 'no')
         [void]$patch.DocumentElement.AppendChild($fragment)
     }
+    foreach ($file in $RepinPlan) {
+        # The root guard sets this directory only for a changed, protected
+        # installed file. MSI performs removal and rollback inside its script.
+        $fragment = $patch.CreateElement('CPackWiXFragment')
+        $fragment.SetAttribute('Id', $file.Component)
+        $remove = $patch.CreateElement('RemoveFile')
+        $remove.SetAttribute('Id', "DevourRepin$($file.Name)")
+        $remove.SetAttribute('Name', [IO.Path]::GetFileName($file.Relative))
+        $remove.SetAttribute('Property', "DevourRepin$($file.Name)Directory")
+        $remove.SetAttribute('On', 'install')
+        [void]$fragment.AppendChild($remove)
+        [void]$patch.DocumentElement.AppendChild($fragment)
+    }
     return $patch.OuterXml
+}
+
+function Assert-DevourMsiRepinTables {
+    param($Database, [object[]]$RepinPlan, [string]$RepinPins)
+    if ($RepinPlan.Count -eq 0) { return }
+    if ((Get-MsiProperty $Database 'DevourRepinPins') -cne $RepinPins) {
+        throw 'MSI replacement pins do not match the audited ZIP.'
+    }
+    $sequence = @{}
+    foreach ($action in @('DevourValidateCanonicalRoot','CostInitialize','InstallInitialize','RemoveFiles','InstallFiles')) {
+        $sequence[$action] = Get-MsiSingleField $Database (
+            "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$action'") 1 -Integer
+    }
+    if ($sequence.DevourValidateCanonicalRoot -ge $sequence.CostInitialize -or
+        $sequence.InstallInitialize -ge $sequence.RemoveFiles -or
+        $sequence.RemoveFiles -ge $sequence.InstallFiles) {
+        throw 'MSI pinned-file removal must run in the rollback transaction before InstallFiles.'
+    }
+    foreach ($file in $RepinPlan) {
+        $row = "DevourRepin$($file.Name)"
+        $where = "FROM ``RemoveFile`` WHERE ``FileKey``='$row'"
+        $name = Get-MsiSingleField $Database "SELECT ``FileName`` $where" 1
+        if (($name -csplit '\|')[-1] -cne [IO.Path]::GetFileName($file.Relative) -or
+            (Get-MsiSingleField $Database "SELECT ``Component_`` $where" 1) -cne $file.Component -or
+            (Get-MsiSingleField $Database "SELECT ``DirProperty`` $where" 1) -cne "${row}Directory" -or
+            (Get-MsiSingleField $Database "SELECT ``InstallMode`` $where" 1 -Integer) -ne 1) {
+            throw "MSI replacement row '$row' is outside the audited file and install-only scope."
+        }
+    }
 }
 
 function Assert-DevourMsiOptionalFileTables {
@@ -584,12 +646,21 @@ function Assert-DevourMsiCanonicalRootTables {
         $guardSequence=Get-MsiSingleField $Database ("SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$guard'") 1 -Integer
         $scriptSequence=Get-MsiSingleField $Database ("SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$script'") 1 -Integer
         if($guard -in @('DevourStageScriptGuard','DevourFinalScriptGuard') -and $guardSequence -le (Get-MsiSingleField $Database "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='InstallFiles'" 1 -Integer)){throw 'MSI installation script leaf guard must follow actual InstallFiles'}
+        if($guard -ceq 'DevourFinalScriptGuard' -and $guardSequence -le (Get-MsiSingleField $Database "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='RemoveExistingProducts'" 1 -Integer)){throw 'MSI repin verification must follow cached product removal'}
         $setter="SELECT ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action``='Set$guard'"
         $setterSequence=Get-MsiSingleField $Database ("SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='Set$guard'") 1 -Integer
-        if($guardSequence -ge $scriptSequence -or $setterSequence -ge $guardSequence -or (Get-MsiSingleField $Database $setter 1 -Integer) -ne 51 -or (Get-MsiSingleField $Database $setter 2) -cne $guard -or (Get-MsiSingleField $Database $setter 3) -cne '[DevourCanonicalGuiRoot]'){throw 'MSI private leaf guard data/order invalid'}
+        $expectedData=if($guard -ceq 'DevourFinalScriptGuard'){'[DevourCanonicalGuiRoot]|[DevourRequiredRepinPins]'}else{'[DevourCanonicalGuiRoot]'}
+        if($guardSequence -ge $scriptSequence -or $setterSequence -ge $guardSequence -or (Get-MsiSingleField $Database $setter 1 -Integer) -ne 51 -or (Get-MsiSingleField $Database $setter 2) -cne $guard -or (Get-MsiSingleField $Database $setter 3) -cne $expectedData){throw 'MSI private leaf guard data/order invalid'}
         $guardCondition=Get-MsiSingleField $Database ("SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$guard'") 1
         $scriptCondition=Get-MsiSingleField $Database ("SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$script'") 1
-        if($guardCondition -cne $scriptCondition){throw 'MSI script action can bypass its leaf guard'}
+        if($guard -ceq 'DevourStageScriptGuard'){
+            if($guardCondition -cne 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL"' -or
+                $scriptCondition -cne 'DevourLegacyUpgradeDetected AND NOT REMOVE~="ALL"'){
+                throw 'MSI cached removals must see the current leaf guard, with early provisioning limited to native-verified legacy upgrades'
+            }
+        }elseif($guardCondition -cne $scriptCondition){
+            throw 'MSI script action can bypass its leaf guard'
+        }
     }
     $commit="SELECT ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action``='DevourCommitInstallSuccess'"
     $remove="SELECT ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action``='DevourRemoveService'"
@@ -619,6 +690,38 @@ function Assert-DevourMsiCanonicalRootTables {
     $commitCommand=Get-MsiSingleField $Database $commitSetter 3
     $expectedCommit='[DevourInstallAttempt]'
     if($commitCommand -cne $expectedCommit){throw 'MSI native commit lost its original attempt-only binding'}
+}
+
+function Assert-DevourMsiSelectiveFileTables {
+    param($Database,[string]$ProductVersion)
+    foreach($table in @('InstallUISequence','InstallExecuteSequence')){
+        $mode=Get-MsiSingleField $Database ("SELECT ``Sequence`` FROM ``$table`` WHERE ``Action``='DevourSelectUpgradeFileMode'") 1 -Integer
+        $cost=Get-MsiSingleField $Database ("SELECT ``Sequence`` FROM ``$table`` WHERE ``Action``='CostInitialize'") 1 -Integer
+        if($mode -ge $cost){throw 'MSI upgrade file mode is decided after costing'}
+    }
+    $selectMode="SELECT ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action``='DevourSelectUpgradeFileMode'"
+    if((Get-MsiSingleField $Database $selectMode 1 -Integer) -ne 51 -or
+        (Get-MsiSingleField $Database $selectMode 2) -cne 'REINSTALLMODE' -or
+        (Get-MsiSingleField $Database $selectMode 3) -cne 'omus' -or
+        (Get-MsiRowCount $Database "SELECT * FROM ``CustomAction`` WHERE ``Action``='DevourForceCurrentPayload'") -ne 0){
+        throw 'MSI must use selective file replacement for upgrades'
+    }
+    $scripts=@('CM_FP_install_devour.ps1','CM_FP_provision_agent.ps1','CM_FP_devour_user_account.ps1',
+        'CM_FP_devour_install_diagnostics.ps1','CM_FP_devour_installer_native.ps1')
+    foreach($file in $scripts){
+        if((Get-MsiSingleField $Database ("SELECT ``Version`` FROM ``File`` WHERE ``File``='$file'") 1) -cne "$ProductVersion.0" -or
+            (Get-MsiRowCount $Database ("SELECT * FROM ``MsiFileHash`` WHERE ``File_``='$file'")) -ne 0){
+            throw "MSI cached action script '$file' has lost its replacement version"
+        }
+    }
+    $releaseBinaries=@('CM_FP_bin.Devour.exe','CM_FP_bin.devour_cli.exe','CM_FP_bin.devour_vpn_agent.exe',
+        'CM_FP_bin.devour_update_verifier.exe','CM_FP_install_support.devour_msi_guard.dll',
+        'CM_FP_DevourInstallerNative.dll')
+    foreach($file in $releaseBinaries){
+        if((Get-MsiSingleField $Database ("SELECT ``Version`` FROM ``File`` WHERE ``File``='$file'") 1) -cne "$ProductVersion.0"){
+            throw "MSI release binary '$file' has lost its replacement version"
+        }
+    }
 }
 
 function Assert-DevourMsiWordingTables {
@@ -867,9 +970,11 @@ try {
     Expand-SafeZip $unsignedZip $zipExtraction
     $zipPayloadRoot = Resolve-SingleArchiveRoot $zipExtraction
     $zipFiles = Get-RelativeFileMap $zipPayloadRoot
+    $repinPlan = @(Get-DevourMsiRepinPlan $sourceRoot $zipFiles)
+    $repinPins = ($repinPlan | ForEach-Object { "$($_.Name):$($_.Sha256)" }) -join ','
     $optionalPatch = Join-Path $scratchRoot 'optional-engine-patch.xml'
     [IO.File]::WriteAllText($optionalPatch,
-        (New-DevourOptionalMsiPatch ([IO.File]::ReadAllText($desktopShortcutPatch)) @($zipFiles.Keys)),
+        (New-DevourOptionalMsiPatch ([IO.File]::ReadAllText($desktopShortcutPatch)) @($zipFiles.Keys) $repinPlan),
         [Text.UTF8Encoding]::new($false))
     Assert-WixStagePathLengths $unsignedZip (
         Join-Path $packageStaging '_CPack_Packages\win64\WIX')
@@ -891,8 +996,11 @@ try {
         '-D', "CPACK_WIX_TEMPLATE=$wixTemplate",
         '-D', "CPACK_WIX_PATCH_FILE=$optionalPatch",
         '-D', 'CPACK_WIX_CULTURES=en-US',
-        '-D', "CPACK_WIX_BUILD_EXTRA_FLAGS=-loc;$installerStrings;-d;DevourGuardDirectory=Devour;-d;DevourGuardFile=provision-agent.ps1;-d;DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27;-d;DevourMsiGuardDll=$rootGuardDll"
+        '-D', "CPACK_WIX_BUILD_EXTRA_FLAGS=-loc;$installerStrings;-d;DevourGuardDirectory=Devour;-d;DevourGuardFile=provision-agent.ps1;-d;DevourGuardComponentGuid=BF36405B-D4EA-5D98-B199-AA1397335B27;-d;DevourPackageFileVersion=$packageVersion.0;-d;DevourMsiGuardDll=$rootGuardDll"
     )
+    if ($repinPlan.Count -gt 0) {
+        $cpackArguments += @('-D', "CPACK_WIX_PROPERTY_DevourRepinPins=$repinPins")
+    }
     $cpackOutput = @(& $cpackExecutable @cpackArguments 2>&1)
     $cpackExitCode = $LASTEXITCODE
     $cpackTextOutput = $cpackOutput | Out-String
@@ -960,24 +1068,23 @@ try {
     # Prove the generated sequence, not only template text. Cached .46 cleanup
     # sees current files and a retained protected recovery bridge before it runs.
     Assert-DevourMsiCanonicalRootTables $database
+    Assert-DevourMsiSelectiveFileTables $database $packageVersion
+    Assert-DevourMsiRepinTables $database $repinPlan $repinPins
     Assert-DevourMsiOptionalFileTables $database $msiFiles
     Assert-DevourMsiUninstallCleanupTables $database
     $sequence = @{}
-    foreach ($action in @('CostFinalize','DevourForceCurrentPayload','InstallFiles',
+    foreach ($action in @('InstallFiles',
             'DevourStageRelocation','InstallExecute','RemoveExistingProducts',
             'DevourProvisionService','DevourCommitInstallSuccess','InstallFinalize')) {
         $sequence[$action] = Get-MsiSingleField $database `
             ("SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='$action'") 1 -Integer
     }
-    if (-not ($sequence.DevourForceCurrentPayload -lt $sequence.CostFinalize -and
-            $sequence.InstallFiles -lt $sequence.DevourStageRelocation -and
+    if (-not ($sequence.InstallFiles -lt $sequence.DevourStageRelocation -and
             $sequence.DevourStageRelocation -lt $sequence.InstallExecute -and
             $sequence.InstallExecute -lt $sequence.RemoveExistingProducts -and
             $sequence.RemoveExistingProducts -lt $sequence.DevourProvisionService -and
             $sequence.DevourProvisionService -lt $sequence.DevourCommitInstallSuccess -and
-            $sequence.DevourCommitInstallSuccess -lt $sequence.InstallFinalize) -or
-            (Get-MsiProperty $database 'REINSTALLMODE') -cne 'amus' -or
-            (Get-MsiSingleField $database "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action``='DevourForceCurrentPayload'" 1) -cne 'amus') {
+            $sequence.DevourCommitInstallSuccess -lt $sequence.InstallFinalize)) {
         throw 'MSI lost transactional current-payload relocation ordering'
     }
     # Stable critical components/keypaths are shared by accepted .45/.46 MSI.

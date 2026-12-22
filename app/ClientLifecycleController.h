@@ -834,7 +834,7 @@ private:
     void publishActivationResult();
     void startEnrollmentRequest(const QString& key, bool recovery, bool background);
     void finishEnrollmentRequest(std::uint64_t generation, ClientLifecycleSnapshot snapshot);
-    void scheduleEnrollmentRetry();
+    void scheduleEnrollmentRetry(bool resuming = false);
     void clearEnrollmentRetryKey();
     void cancelBackgroundRequests();
     [[nodiscard]] client::ClientApiRequestControl backgroundRequestControl() const;
@@ -906,6 +906,7 @@ private:
     bool localSourceActive_{false};
     bool bootstrapped_{false};
     bool initializationRetryNeeded_{false};
+    bool automaticInitializationRetry_{false};
     std::optional<std::stop_token> bootstrapRequest_;
     std::optional<std::stop_token> mobileCancelledBootstrap_;
     std::chrono::milliseconds initializationInitialRetry_{std::chrono::seconds(2)};
@@ -949,6 +950,7 @@ private:
     std::chrono::milliseconds enrollmentMaximumRetry_{std::chrono::minutes(2)};
     std::uint32_t enrollmentRetryAttempt_{0U};
     std::chrono::steady_clock::time_point enrollmentRetryNotBefore_;
+    bool pendingEnrollmentRetryAfter_{false};
     QString enrollmentRetryKey_;
     std::optional<std::chrono::steady_clock::time_point> enrollmentRetryKeyDeadline_;
     QTimer enrollmentDeadlineTimer_;

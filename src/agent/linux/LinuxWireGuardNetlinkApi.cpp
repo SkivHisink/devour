@@ -953,6 +953,33 @@ public:
         return response.has_value();
     }
 
+    [[nodiscard]] bool setPeerKeepalive(const std::string& interfaceName,
+        const PublicKey& peerKey, const std::uint16_t interval) override
+    {
+        const auto family = resolveWireGuardFamily();
+        const auto owned = findLinuxOwnedTunnelLink(interfaceName);
+        if (!family || !owned || owned->kind != WG_GENL_NAME) return false;
+        const auto keys = readDeviceKeys(*family, *owned);
+        if (!keys || !keys->device || keys->peers != std::vector{peerKey}) return false;
+        const auto prefix = wireGuardReceiptPrefix(*owned);
+        const auto records = linux_ownership_detail::listReceipts(prefix);
+        if (!records || std::ranges::find(*records,
+                prefix + keyHex(*keys->device) + '-' + keyHex(peerKey)) == records->end() ||
+            findLinuxOwnedTunnelLink(interfaceName) != owned) return false;
+        const auto sequence = nextSequence();
+        NetlinkMessage message(*family, NLM_F_REQUEST | NLM_F_ACK, sequence,
+            genlmsghdr{.cmd = WG_CMD_SET_DEVICE, .version = WG_GENL_VERSION});
+        if (!message.appendValue(WGDEVICE_A_IFINDEX, owned->index)) return false;
+        const auto peers = message.beginNested(WGDEVICE_A_PEERS);
+        const auto peer = peers ? message.beginNested(0U) : std::nullopt;
+        constexpr std::uint32_t flags = WGPEER_F_UPDATE_ONLY;
+        return peer && message.appendValue(WGPEER_A_PUBLIC_KEY, peerKey) &&
+            message.appendValue(WGPEER_A_FLAGS, flags) &&
+            message.appendValue(WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, interval) &&
+            message.endNested(*peer) && message.endNested(*peers) &&
+            transact(NETLINK_GENERIC, message.bytes(), sequence, false).has_value();
+    }
+
     [[nodiscard]] std::optional<LinuxWireGuardDeviceSnapshot> observe(
         const std::string& interfaceName) override
     {

@@ -1,12 +1,15 @@
 #include "app/ClientUpdateDiscoveryController.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QCryptographicHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QMetaObject>
 #include <QSettings>
+#include <QStandardPaths>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -149,7 +152,9 @@ bool ClientUpdateDiscoveryController::loadAttempt()
     for (const auto& key : keys) {
         if (key == QStringLiteral("schema") || key == QStringLiteral("last_attempt_utc")) continue;
         if (options_.checkGitHubReleases &&
-            (key == QStringLiteral("release_version") || key == QStringLiteral("release_checked_utc"))) continue;
+            (key == QStringLiteral("release_version") || key == QStringLiteral("release_checked_utc") ||
+             key == QStringLiteral("release_asset/name") || key == QStringLiteral("release_asset/url") ||
+             key == QStringLiteral("release_asset/size") || key == QStringLiteral("release_asset/digest"))) continue;
         const auto parts = key.split(QLatin1Char('/'));
         if (options_.checkGitHubReleases || parts.size() != 3 || parts[0] != QStringLiteral("observed") ||
             !client::isCanonicalUpdateSha256(parts[1].toStdString()) ||
@@ -215,7 +220,12 @@ bool ClientUpdateDiscoveryController::loadGitHubOffer(const QSettings& settings,
     if (githubOffer_ && githubOffer_->version == cached.toString() && githubOffer_->expiresAt == expires) {
         deadline = (std::min)(deadline, githubOffer_->deadline);
     }
-    githubOffer_ = GitHubOffer{cached.toString(), expires, deadline};
+    auto asset = validateGitHubAsset(options_.assetKind, cached.toString(),
+        settings.value(QStringLiteral("release_asset/name")).toString(),
+        settings.value(QStringLiteral("release_asset/url")).toString(),
+        settings.value(QStringLiteral("release_asset/size")).toLongLong(),
+        settings.value(QStringLiteral("release_asset/digest")).toString());
+    githubOffer_ = GitHubOffer{cached.toString(), std::move(asset), expires, deadline};
     return true;
 }
 
@@ -459,13 +469,22 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
     schedule();
 }
 
-bool ClientUpdateDiscoveryController::rememberGitHubOffer(const QString& version)
+bool ClientUpdateDiscoveryController::rememberGitHubOffer(
+    const QString& version, const std::optional<GitHubReleaseAsset>& asset)
 {
     QLockFile lock(options_.settingsPath + QStringLiteral(".discovery-lock"));
     if (!lock.tryLock(0) || !loadAttempt()) return false;
     QSettings settings(options_.settingsPath, QSettings::IniFormat);
     settings.setAtomicSyncRequired(true);
     const auto checked = settings.value(QStringLiteral("last_attempt_utc"));
+    settings.remove(QStringLiteral("release_asset"));
+    if (asset) {
+        settings.setValue(QStringLiteral("release_asset/name"), asset->name);
+        settings.setValue(QStringLiteral("release_asset/url"), asset->url.toString());
+        settings.setValue(QStringLiteral("release_asset/size"), asset->size);
+        settings.setValue(QStringLiteral("release_asset/digest"),
+            QStringLiteral("sha256:") + QString::fromLatin1(asset->sha256.toHex()));
+    }
     if (version.isEmpty()) {
         settings.remove(QStringLiteral("release_version"));
         settings.remove(QStringLiteral("release_checked_utc"));
@@ -488,7 +507,25 @@ void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& docum
         return;
     }
     const auto offeredVersion = *candidate > *stableVersion(options_.installedVersion) ? tag.mid(1) : QString{};
-    errorCode_ = rememberGitHubOffer(offeredVersion) ? QStringLiteral("none") : QStringLiteral("settings_error");
+    std::optional<GitHubReleaseAsset> asset;
+    if (!offeredVersion.isEmpty() && options_.assetKind != GitHubAssetKind::None) {
+        const auto expected = githubAssetName(options_.assetKind, offeredVersion);
+        bool seen = false;
+        for (const auto& entry : data.value(QStringLiteral("assets")).toArray()) {
+            const auto assetData = entry.toObject();
+            if (assetData.value(QStringLiteral("name")).toString() != expected) continue;
+            if (seen) {
+                asset.reset();
+                break;
+            }
+            seen = true;
+            asset = validateGitHubAsset(options_.assetKind, offeredVersion, expected,
+                assetData.value(QStringLiteral("browser_download_url")).toString(),
+                assetData.value(QStringLiteral("size")).toInteger(),
+                assetData.value(QStringLiteral("digest")).toString());
+        }
+    }
+    errorCode_ = rememberGitHubOffer(offeredVersion, asset) ? QStringLiteral("none") : QStringLiteral("settings_error");
 }
 
 bool ClientUpdateDiscoveryController::openReleasePage()
@@ -499,6 +536,120 @@ bool ClientUpdateDiscoveryController::openReleasePage()
     if (!isSafeUpdateFeedUrl(page)) return false;
     try { return options_.openUrl(QUrl(QString::fromStdString(page), QUrl::StrictMode)); }
     catch (...) { return false; }
+}
+
+const GitHubReleaseAsset* ClientUpdateDiscoveryController::githubAsset() const
+{
+    if (!options_.checkGitHubReleases || !available() || !githubOffer_->asset) return nullptr;
+    return &*githubOffer_->asset;
+}
+
+bool ClientUpdateDiscoveryController::canInstallMsi() const
+{
+    return options_.assetKind == GitHubAssetKind::WindowsMsi &&
+        !options_.updatesDirectory.isEmpty() && options_.installMsi && githubAsset();
+}
+
+QString ClientUpdateDiscoveryController::directDownloadName() const
+{
+    const auto* asset = githubAsset();
+    if (!asset || options_.assetKind == GitHubAssetKind::WindowsMsi) return {};
+    return asset->name;
+}
+
+QString ClientUpdateDiscoveryController::installCommand() const
+{
+    const auto name = directDownloadName();
+    if (options_.assetKind != GitHubAssetKind::LinuxDeb || name.isEmpty()) return {};
+    const auto downloadDirectory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (downloadDirectory.isEmpty()) return {};
+    const auto path = QDir(downloadDirectory).absoluteFilePath(name);
+    QString command = QStringLiteral("sudo apt install \"");
+    for (const auto character : path) {
+        // Bash also expands ! inside double quotes when history is enabled.
+        if (character == QLatin1Char('!')) {
+            command += QStringLiteral("\"'!'\"");
+            continue;
+        }
+        if (QStringLiteral("\\\"$`").contains(character)) command += QLatin1Char('\\');
+        command += character;
+    }
+    return command + QLatin1Char('"');
+}
+
+bool ClientUpdateDiscoveryController::openDirectDownload()
+{
+    const auto* asset = githubAsset();
+    if (!asset || options_.assetKind == GitHubAssetKind::WindowsMsi || !options_.openUrl) return false;
+    try { return options_.openUrl(asset->url); }
+    catch (...) { return false; }
+}
+
+QString ClientUpdateDiscoveryController::updateStatus() const
+{
+    switch (msiStatus_) {
+    case GitHubMsiStatus::Idle: return {};
+    case GitHubMsiStatus::Downloading: return QStringLiteral("downloading");
+    case GitHubMsiStatus::Checking: return QStringLiteral("checking");
+    case GitHubMsiStatus::Confirming: return QStringLiteral("confirming");
+    case GitHubMsiStatus::DownloadFailed: return QStringLiteral("download_failed");
+    case GitHubMsiStatus::InvalidFile: return QStringLiteral("invalid_file");
+    case GitHubMsiStatus::Cancelled: return QStringLiteral("cancelled");
+    case GitHubMsiStatus::LaunchFailed: return QStringLiteral("launch_failed");
+    }
+    return {};
+}
+
+void ClientUpdateDiscoveryController::cancelForQuit()
+{
+    const std::lock_guard lock(handoffMutex_);
+    quitting_ = true;
+    worker_.request_stop();
+}
+
+void ClientUpdateDiscoveryController::startMsiUpdate()
+{
+    if (quitting_ || busy_ || !canInstallMsi()) return;
+    const auto* offeredAsset = githubAsset();
+    if (!offeredAsset) return;
+    const auto asset = *offeredAsset;
+    busy_ = true;
+    msiStatus_ = GitHubMsiStatus::Downloading;
+    updatePercent_ = 0;
+    worker_ = std::jthread([this, asset](std::stop_token stop) {
+        int lastPercent = -1;
+        GitHubMsiStatus lastStatus = GitHubMsiStatus::Idle;
+        const auto report = [this, &lastPercent, &lastStatus](GitHubMsiStatus state, int percent) {
+            if (lastPercent == percent && lastStatus == state) return;
+            lastPercent = percent;
+            lastStatus = state;
+            QMetaObject::invokeMethod(this, [this, state, percent] {
+                msiStatus_ = state;
+                updatePercent_ = percent;
+                emit changed();
+            }, Qt::QueuedConnection);
+        };
+        bool launched = false;
+        const auto handoff = [this, stop](const std::function<bool()>& launch) {
+            const std::lock_guard lock(handoffMutex_);
+            return !stop.stop_requested() && launch();
+        };
+        try {
+            launched = options_.installMsi(options_.updatesDirectory, asset, stop, report, handoff);
+        } catch (...) {
+            report(GitHubMsiStatus::LaunchFailed, 0);
+        }
+        QMetaObject::invokeMethod(this, [this, launched] {
+            if (launched) {
+                emit msiLaunched();
+                return;
+            }
+            busy_ = false;
+            emit changed();
+            schedule();
+        }, Qt::QueuedConnection);
+    });
+    emit changed();
 }
 
 } // namespace devour::app

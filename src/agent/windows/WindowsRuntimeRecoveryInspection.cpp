@@ -261,9 +261,9 @@ WindowsRuntimeRecoveryInspection inspectWindowsRuntimeRecoveryReadOnly(
             inspectAdapter(*guid);
         }
         WindowsSystemWfpNativeApi wfp;
-        auto policy = WindowsWfpProtectionObservation::Unknown;
-        const bool noOpAdmitted = completeWindowsProtectionRecoveryRelease(false, false,
-            [&] { policy = wfp.observeProtectionPolicy(); return policy; }, [] { return false; });
+        const auto policy = wfp.observeProtectionPolicy();
+        const bool noOpAdmitted = policy == WindowsWfpProtectionObservation::Absent ||
+            policy == WindowsWfpProtectionObservation::OwnedOpen;
         observations.push_back({.object = Object::BootstrapProtectionRelease,
             .operation = Operation::BootstrapReleaseAdmission,
             // Deferred startup release is accepted, but a retained block is

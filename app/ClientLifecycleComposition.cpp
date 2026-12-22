@@ -175,6 +175,16 @@ public:
     { bridge_.setReconnectAuthority(std::move(authority)); }
     void retireExcludedPendingConnect(const std::unordered_set<std::string>& eligible) override
     { bridge_.retireExcludedPendingConnect(eligible); }
+    [[nodiscard]] std::uint64_t acceptedConnectSequence() const noexcept override
+    { return bridge_.acceptedConnectSequence(); }
+    [[nodiscard]] std::uint64_t activeConnectSequence(const failover::TunnelHandle handle) const noexcept override
+    { return bridge_.activeConnectSequence(handle); }
+    [[nodiscard]] bool activeSplitPolicyCurrent(const failover::TunnelHandle handle) const override
+    {
+        const auto snapshot = splitPolicySnapshot();
+        return (snapshot.validationError.empty() || noIntentReleaseAllowed(snapshot)) &&
+            bridge_.activeSplitPolicyMatches(handle, snapshot.policy);
+    }
     void retryRetiredConnectCleanup() override { bridge_.retryRetiredConnectCleanup(); }
 
     [[nodiscard]] bool advanceProfile(const agent::LocalAgentVpnProfileBinding& profile) noexcept override

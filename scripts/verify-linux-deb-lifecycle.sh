@@ -87,13 +87,25 @@ if [ -n "$upgrade_package" ]; then
         fail "unexpected upgrade package name: $upgrade_name"
     dpkg --compare-versions "$upgrade_version" gt "$old_version" ||
         fail "upgrade version '$upgrade_version' is not newer than '$old_version'"
-    dpkg -i "$upgrade_package"
+    if [ -d /run/systemd/system ] && dpkg --compare-versions "$old_version" ge 0.5.8; then
+        systemctl is-active --quiet devour-vpn-agent.service ||
+            fail 'running-agent upgrade requires the old agent to be active'
+        dpkg -i "$upgrade_package"
+        systemctl is-active --quiet devour-vpn-agent.service ||
+            fail 'running-agent upgrade did not restart the agent'
+        printf '%s\n' 'RBLP0003 running-agent upgrade PASS'
+    else
+        dpkg -i "$upgrade_package"
+    fi
     test "$(dpkg-query -W -f='${Version}' devour)" = "$upgrade_version" ||
         fail 'upgrade package version was not installed'
     test -f "$state_sentinel" ||
         fail 'upgrade discarded encrypted-state sentinel'
     printf '%s\n' 'RBLP0003 DEB upgrade and state preservation PASS'
 
+    if [ -d /run/systemd/system ]; then
+        systemctl stop devour-vpn-agent.service
+    fi
     dpkg --force-downgrade -i "$old_package"
     test "$(dpkg-query -W -f='${Version}' devour)" = "$old_version" ||
         fail 'explicit package rollback did not restore the old version'

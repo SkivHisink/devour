@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/SignInIntegration.h"
+
 #include <QObject>
 #include <QPointer>
 #include <QSettings>
@@ -22,9 +24,12 @@ class AppPreferences final : public QObject {
     Q_PROPERTY(bool launchAtSignInAvailable READ launchAtSignInAvailable CONSTANT)
     Q_PROPERTY(
         bool launchAtSignIn READ launchAtSignIn WRITE setLaunchAtSignIn NOTIFY changed)
+    Q_PROPERTY(bool launchAtSignInBlocked READ launchAtSignInBlocked NOTIFY changed)
+    Q_PROPERTY(bool launchAtSignInError READ launchAtSignInError NOTIFY changed)
     Q_PROPERTY(
         bool connectOnStart READ connectOnStart WRITE setConnectOnStart NOTIFY changed)
     Q_PROPERTY(bool startInTray READ startInTray WRITE setStartInTray NOTIFY changed)
+    Q_PROPERTY(bool linuxKillSwitch READ linuxKillSwitch WRITE setLinuxKillSwitch NOTIFY changed)
     // "" follows the system language; otherwise ru/en/de/fr/hi/zh/es.
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY changed)
     // The language the interface is in now: the saved one, or the system's.
@@ -50,6 +55,13 @@ public:
     AppPreferences(bool startedAtSignIn, QSettings& settings,
         QObject* parent = nullptr);
 
+    AppPreferences(bool startedAtSignIn, QSettings& settings, SignInIntegration signIn,
+        QObject* parent = nullptr);
+
+    void reconcileLaunchAtSignIn();
+    [[nodiscard]] bool launchAtSignInBlocked() const;
+    [[nodiscard]] bool launchAtSignInError() const noexcept { return signInError_; }
+
     // Installs the saved language before the first window is created, and
     // keeps the engine so a later change can retranslate what is on screen.
     void attachEngine(QQmlEngine* engine);
@@ -61,6 +73,8 @@ public:
     void setConnectOnStart(bool enabled);
     [[nodiscard]] bool startInTray() const;
     void setStartInTray(bool enabled);
+    [[nodiscard]] bool linuxKillSwitch() const;
+    void setLinuxKillSwitch(bool enabled);
     [[nodiscard]] QString language() const;
     void setLanguage(const QString& language);
     // A supported locale from the display language (not regional format).
@@ -77,7 +91,7 @@ public:
     [[nodiscard]] QString tunnelProtocol() const;
     void setTunnelProtocol(const QString& code);
 
-    // Forgets every setting on this page and removes the sign-in entry.
+    // Forgets every setting on this page and restores the default sign-in state.
     Q_INVOKABLE bool reset();
 
 signals:
@@ -89,9 +103,11 @@ private:
 
     std::unique_ptr<QSettings> ownedSettings_;
     QSettings& settings_;
+    SignInIntegration signIn_;
     QTranslator translator_;
     bool translatorInstalled_{false};
     QPointer<QQmlEngine> engine_;
+    bool signInError_{false};
     bool startedAtSignIn_{false};
     bool nativeIntegrationEnabled_{true};
 };

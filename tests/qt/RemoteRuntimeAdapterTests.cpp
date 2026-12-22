@@ -119,7 +119,7 @@ void compareValues(RemoteSession& f) {
         if(local!=remote)std::cerr<<"value mismatch "<<property.name()<<" local="<<local.toString().toStdString()<<" remote="<<remote.toString().toStdString()<<'\n';
         expect(local==remote,"current root scalar/list/map value parity failed");++values;
     }
-    expect(values==109U && privateFields==1U && localFields==2U,"root value coverage changed without contract review");
+    expect(values==111U && privateFields==1U && localFields==2U,"root value coverage changed without contract review");
     const auto compare=[&](QObject* local,QObject* remote) {
         expect(local && remote,"required current child source is absent");
         const auto* meta=local->metaObject();
@@ -148,7 +148,7 @@ void propertyParity() {
         expect(remote.metaType()==property.metaType() && remote.isWritable()==property.isWritable() && remote.isConstant()==property.isConstant() &&
             remote.notifySignal().name()==property.notifySignal().name(),"remote root property type/writability/CONSTANT/NOTIFY differs");++count;
     }
-    expect(count==122U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
+    expect(count==124U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
     unsigned children=0;
     const auto check=[&](QObject* model,const char* file){children+=childParity(model,file);};
     check(f.remote->keyPool(),"KeyPoolController.h");
@@ -157,7 +157,7 @@ void propertyParity() {
     check(f.remote->localNetworkController(),"LocalNetworkController.h");check(f.remote->subscriptionController(),"ClientSubscriptionController.h");
     check(f.remote->diagnosticsController(),"DiagnosticsController.h");check(f.remote->protectionController(),"ProtectionController.h");
     check(f.remote->updateController(),"ClientUpdateController.h");check(f.remote->updateDiscoveryController(),"ClientUpdateDiscoveryController.h");
-    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==130U,"child property count differs");
+    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==136U,"child property count differs");
     f.open();compareValues(f);
     expect(f.remote->submit("connect",{},"parity-start"),"property parity Start refused");f.pump();compareValues(f);
     f.remote->stop();f.pump();compareValues(f);
@@ -176,6 +176,8 @@ void propertyParity() {
     properties.insert("standbyErrorCode",QStringLiteral("observation_failure"));
     properties.insert("standbyProofKind",QStringLiteral("bound_udp_dns"));
     properties.insert("standbyProofAgeMilliseconds",175.0);
+    properties.insert("desktopRestorePending",true);
+    properties.insert("protectionRecoveryBusy",true);
     properties.insert("nameRulesDnsState",static_cast<int>(ClientOrchestrator::NameRulesDnsState::PausedDnsUnavailable));
     const QJsonObject description{{"en", "Google via EU"}, {"ru", "Google via Moscow"}};
     properties.insert("entryServers", QJsonArray{QJsonObject{
@@ -189,7 +191,8 @@ void propertyParity() {
     raw.insert("properties",properties);
     models.insert("localNetworkController",QJsonObject{{"available",false},{"invite","synthetic-bearer"},{"private_key","synthetic-secret"}});
     models.insert("devicesController",QJsonObject{{"devices",QJsonArray{QJsonObject{{"id","public-id"},{"name","Public name"},{"private_key","synthetic-secret"}}}}});
-    models.insert("protectionController",QJsonObject{{"generationValue",QJsonObject{{"$uint64","18446744073709551615"}}}});
+    models.insert("protectionController",QJsonObject{{"generationValue",QJsonObject{{"$uint64","18446744073709551615"}}},
+        {"recoveryRequired",true}});
     models.insert("diagnosticsController",QJsonObject{{"retentionUntil",QJsonObject{{"$date","2026-11-13T00:00:00.000Z"}}}});
     raw.insert("models",models);raw.insert("password","synthetic-secret");QJsonObject checked;
     expect(redactRuntimePresentation(raw,&checked),"valid metadata negative-control fixture rejected");
@@ -200,6 +203,9 @@ void propertyParity() {
     expect(runtimePresentationProperties(localizeRuntimePresentation(checked)).value("standbyErrorCode").toString()==
         QStringLiteral("observation_failure"),"standby error code changed in the remote presentation");
     const auto projected = runtimePresentationProperties(checked);
+    expect(projected.value("desktopRestorePending").toBool() && projected.value("protectionRecoveryBusy").toBool() &&
+        runtimePresentationModel(checked,"protectionController").value("recoveryRequired").toBool(),
+        "pending restore or protection recovery state was omitted from the wire projection");
     const auto entry = projected.value("entryServers").toList().value(0).toMap();
     const auto exit = projected.value("exits").toMap().value("options").toList().value(0).toMap();
     const auto sample = exit.value("entryPings").toList().value(0).toMap();

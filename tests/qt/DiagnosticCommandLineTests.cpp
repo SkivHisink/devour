@@ -3264,6 +3264,48 @@ void protectedServiceReconnectAndOldServiceFallback(const QString& directory)
 }
 #endif
 
+void explicitCliStopRevokesSavedDesktopIntent(const QString& directory)
+{
+    using namespace devour::app;
+    using namespace devour::agent;
+    const auto previousFormat = QSettings::defaultFormat();
+    struct RestoreFormat {
+        QSettings::Format format;
+        ~RestoreFormat() { QSettings::setDefaultFormat(format); }
+    } restore{previousFormat};
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    const auto disconnect = parseCommandLine({"Devour", "--disconnect"});
+
+    for (const bool serviceAvailable : {true, false}) {
+        const auto scope = directory + QStringLiteral("/explicit-cli-stop-") + QString::number(serviceAvailable);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scope);
+        const auto intent = QStringLiteral("runtime/desktopConnectionIntent");
+        const auto startup = QStringLiteral("app/connectOnStart");
+        QSettings settings;
+        settings.setValue(intent, QVariantMap{{QStringLiteral("poolKey"), QStringLiteral("saved-key")}});
+        settings.setValue(startup, true);
+        settings.sync();
+        expect(settings.status() == QSettings::NoError && settings.contains(intent),
+            "CLI Stop fixture could not save the desktop intent");
+
+        ServiceStopObservation observation;
+        if (!serviceAvailable) observation.release.error = LocalAgentError::Unavailable;
+        bool revokedBeforeTeardown = false;
+        observation.onDisconnect = [&] { revokedBeforeTeardown = !QSettings().contains(intent); };
+        ApplicationController controller(ClientLifecycleRuntimeFactory{});
+        controller.setSessionControlClientFactory([&observation] {
+            return std::make_unique<SessionControlClient>(observation);
+        });
+        expect(runCommandLine(disconnect, controller) == (serviceAvailable ? 0 : 1),
+            "CLI Stop changed its native confirmation result");
+        settings.sync();
+        expect(revokedBeforeTeardown && !settings.contains(intent),
+            "explicit CLI Stop left a desktop intent available for sign-in replay");
+        expect(settings.value(startup).toBool(), "explicit CLI Stop changed Connect on start");
+    }
+    std::cout << "[PASS] explicit CLI Stop revokes saved desktop intent before native teardown\n";
+}
+
 void serviceOwnedDisconnectRegression(const QString& directory)
 {
     using namespace devour::app;
@@ -3346,6 +3388,12 @@ int main(int argc, char** argv)
     QCoreApplication::setApplicationName("DevourDiagnosticTests");
     try {
         const auto arguments = application.arguments();
+        if (arguments.size() == 2 && arguments[1] == "--probe-explicit-cli-stop-intent") {
+            QTemporaryDir temporary;
+            expect(temporary.isValid(), "temporary directory unavailable");
+            explicitCliStopRevokesSavedDesktopIntent(temporary.path());
+            return 0;
+        }
         if (arguments.size() == 2 && arguments[1] == "--probe-exit-switch") {
             QTemporaryDir temporary;
             expect(temporary.isValid(), "temporary directory unavailable");
@@ -3570,6 +3618,7 @@ int main(int argc, char** argv)
         productionCompositionAuthoritySmoke(temporary.path(), false, true, true);
         externalAdministrativeCleanupRevokesPriorAuthority(temporary.path());
 #endif
+        explicitCliStopRevokesSavedDesktopIntent(temporary.path());
         serviceOwnedDisconnectRegression(temporary.path());
         cliConnectWaitsForStartupDiscovery(temporary.path());
         cliHoldAllowsServiceCrashRecoveryButKeepsItsDeadlineAndExplicitStop(temporary.path());

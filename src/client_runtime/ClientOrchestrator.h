@@ -58,6 +58,9 @@ namespace devour::app {
 class ClientKeyPool;
 class OwnLocalNetworkController;
 class RuntimePresentationView;
+#ifdef _WIN32
+struct WindowsForeignVpnRouteSource;
+#endif
 
 // Runtime-only receipt projection. Status polls cannot complete an older
 // mutation; only that mutation's captured worker callback publishes a result.
@@ -153,6 +156,11 @@ public:
 
     [[nodiscard]] QString connectionState() const;
     [[nodiscard]] bool serviceStopCleanupPending() const noexcept { return desktopOwnerStopCleanupPending_; }
+    [[nodiscard]] bool awaitingDesktopOwnerStop() const noexcept
+    {
+        return desktopOwnerStopPending_ && !desktopOwnerStopAcknowledged_;
+    }
+    [[nodiscard]] bool desktopInstallerExitReady() const noexcept { return !desktopOwnerStopPending_; }
     [[nodiscard]] QString activeCandidateId() const;
     [[nodiscard]] QString activeEntryCode() const;
     [[nodiscard]] QString activeProtocol() const;
@@ -328,6 +336,7 @@ public:
     Q_INVOKABLE void selectExit(const QString& code);
 
     Q_INVOKABLE void start();
+    Q_INVOKABLE void startOnApplicationStartup();
     // Applies a hard protocol pin to the immutable managed candidate plan.
     // The empty string restores automatic selection. This is accepted only
     // while disconnected and never mutates the signed profile itself.
@@ -346,6 +355,12 @@ public:
     Q_INVOKABLE void stop();
     void quitDevour();
     void enableDesktopConnectionIntent(const QString& settingsFile = {});
+    [[nodiscard]] bool hasSavedDesktopConnectionIntent() const noexcept
+    {
+        return desktopConnectionIntentToRestore_.has_value();
+    }
+    [[nodiscard]] bool desktopRestorePending() const noexcept;
+    Q_INVOKABLE void cancelDesktopRestore();
     // Explicit process-independent Stop. A newly opened client has no local
     // tunnel handles, so Disconnected in its core is not service evidence.
     // The platform factory must use the primary authenticated agent endpoint;
@@ -456,6 +471,8 @@ public:
     Q_INVOKABLE void refreshProtectionStatus();
     Q_INVOKABLE bool releaseOwnedProtection();
     Q_INVOKABLE bool recoverOwnedProtection();
+    [[nodiscard]] bool protectionRecoveryBusy() const noexcept
+    { return protectionRecoveryMessage_ == RecoveryMessage::Running; }
 
     Q_INVOKABLE void openConnectionDiagnostics();
     [[nodiscard]] QObject* subscriptionController() const noexcept;
@@ -479,6 +496,10 @@ public:
     void pollHealthForTesting();
     void setForeignVpnSourceForTesting(std::function<QString()> source)
     { foreignVpnSourceForTesting_ = std::move(source); }
+#ifdef _WIN32
+    void setWindowsForeignVpnRouteSourceForTesting(std::shared_ptr<const WindowsForeignVpnRouteSource> source)
+    { windowsForeignVpnRouteSourceForTesting_ = std::move(source); }
+#endif
     void waitForNetworkForTesting();
     [[nodiscard]] bool connectionRequestedForTesting() const noexcept;
     [[nodiscard]] std::uint64_t requestGenerationForTesting() const noexcept;
@@ -564,7 +585,9 @@ protected:
     void setHomeActionError(QString code);
     // The alias of another VPN's adapter when it carries the public internet
     // right now; empty for a physical network (or off Windows).
-    [[nodiscard]] QString foreignVpnCarryingInternet(bool includeSplitForRefusal = false) const;
+    [[nodiscard]] bool hasForeignVpnConflict() const;
+    [[nodiscard]] bool refreshForeignVpnConflict();
+    [[nodiscard]] std::optional<QString> foreignVpnCarryingInternet(bool useExistingRoutesOnly) const;
     // Whether the active agent is the real VPN service rather than the demo
     // or unavailable placeholder.
     [[nodiscard]] bool realTunnelAgent() const noexcept;
@@ -584,7 +607,8 @@ protected:
     void retryConnectionIntent();
     [[nodiscard]] bool requestedPoolKeyNeedsStaging() const;
     void rememberDesktopConnectionIntent(const QString& pendingPoolKey = {});
-    void clearDesktopConnectionIntent();
+    void clearDesktopConnectionIntent(bool includeDesktopSettings = false, const QString& externalStopSerial = {});
+    bool discardPendingDesktopRestore();
     void setDesktopOwnerStopPending(bool pending, bool cleanupAccepted = false, bool acknowledged = false);
     void refreshPendingDesktopOwnerStop();
     void acceptPendingDesktopOwnerStop();
@@ -610,6 +634,7 @@ protected:
         agent::protection::ProtectionError protectionError{agent::protection::ProtectionError::None};
 #if defined(__linux__) && !defined(__ANDROID__)
         std::optional<agent::LinuxNetworkRestoreResult> linuxRestore;
+        bool linuxSuccessorSessionObserved{false};
 #endif
     };
     [[nodiscard]] std::function<ServiceStopOutcome()> serviceOwnerStopWork(bool explicitRecoveryRetry,
@@ -718,6 +743,7 @@ protected:
     void refreshDisplayedTrafficSample() noexcept;
     void recordPrimaryReadyNotification();
     void publishConnectionChange();
+    void reconcileDeferredRouteNotices(bool splitPolicyApplied);
     void updateProtectionContext();
     void applyProtectionStatus(agent::ProtectionSnapshot, quint64 context, quint64 sequence);
 
@@ -778,6 +804,12 @@ protected:
         QString deviceId;
         QString poolKey;
         std::optional<agent::protection::Generation> authority;
+#if defined(__linux__) && !defined(__ANDROID__)
+        QString protocolPin;
+        QStringList entries;
+        QString exitRegion;
+        QString lastCandidate;
+#endif
     };
     bool desktopConnectionIntentEnabled_{false};
     bool desktopIntentNeedsAuthority_{false};
@@ -789,6 +821,7 @@ protected:
     bool desktopOwnerStopStatusInFlight_{false};
     QString desktopConnectionIntentSettingsFile_;
     std::optional<DesktopConnectionIntent> desktopConnectionIntentToRestore_;
+    std::optional<agent::protection::Generation> desktopValidityRefreshAuthority_;
     QTimer connectionIntentRetryTimer_;
     std::optional<agent::LocalAgentVpnProfileBinding> connectionValidityRenewalProfile_;
     std::uint64_t connectionValidityRenewalGeneration_{0U};
@@ -800,11 +833,22 @@ protected:
     QTimer serviceDiscoveryTimer_;
     bool lifecycleBootstrapFinished_{false};
     bool initialServiceDiscoveryFinished_{false};
+    bool startupProtectionObserved_{false};
+    std::optional<std::uint64_t> pendingStartupConnect_;
     bool serviceSessionPresent_{false};
+    bool serviceReconnectPending_{false};
     bool serviceConnectionActive_{false};
     bool serviceSessionUnadopted_{false};
 #if defined(__linux__) && !defined(__ANDROID__)
     bool requireNewLinuxCliSession_{false};
+    bool linuxDesktopRestageProfile_{false};
+    bool linuxDesktopRestagePoolKey_{false};
+    std::chrono::steady_clock::time_point linuxDesktopStopRetryNotBefore_{};
+    QString linuxDesktopStopSerial_;
+    bool linuxExternalStopObserved_{false};
+    [[nodiscard]] QString currentLinuxDesktopStopSerial() const;
+    [[nodiscard]] bool reconcileExternalLinuxDesktopStop();
+    void restoreLinuxDesktopConnectionIntent();
 #endif
     std::optional<std::uint64_t> serviceRecoveryRequest_;
     std::chrono::steady_clock::time_point serviceRecoveryStartedAt_{};
@@ -850,6 +894,10 @@ protected:
     bool serviceStopProtectionRetained_{false};
     bool homeConnectionActionPending_{false};
     QString homeActionErrorCode_;
+    QString deferredSplitPolicyNotice_;
+    std::optional<ExitIntentObservation> deferredExitNotice_;
+    std::pair<const agent::ILocalAgentSessionControl*, std::uint64_t> homeErrorConnectReceipt_{};
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> homeReadyConnection_;
     std::optional<agent::LocalAgentVpnProfileBinding>
         configuredProfile_;
     std::string configuredExitRegion_;
@@ -909,6 +957,9 @@ protected:
     QString connectionFailure_;
     OwnedAdapterIdsSource ownedAdapterIdsSource_;
     std::function<QString()> foreignVpnSourceForTesting_;
+#ifdef _WIN32
+    std::shared_ptr<const WindowsForeignVpnRouteSource> windowsForeignVpnRouteSourceForTesting_;
+#endif
     std::chrono::steady_clock::time_point nextForeignVpnCheck_{};
     PendingCommand pendingCommand_{PendingCommand::None};
     bool pendingStartExplicit_{false};
@@ -957,7 +1008,7 @@ protected:
     bool openVpnComponentProcessActive_{false};
     bool openVpnComponentFailed_{false};
     bool mobileApplicationActive_{true};
-    std::array<bool, 5> mobilePausedPolling_{};
+    std::array<bool, 6> mobilePausedPolling_{};
 };
 
 } // namespace devour::app

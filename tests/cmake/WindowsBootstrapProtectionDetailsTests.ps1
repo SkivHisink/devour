@@ -71,4 +71,15 @@ $prior=[Console]::Out;$captured=[IO.StringWriter]::new()
 try{[Console]::SetOut($captured);Write-DevourStableInstallFailure $failure ''}finally{[Console]::SetOut($prior)}
 $msi=$captured.ToString();$captured.Dispose()
 Check ($msi.Contains('RB_BOOT_FAILURE reason=9; code=RB_BOOT_PROTECTION_STATE') -and $msi.Contains('RB_INSTALL_DETAIL1') -and $msi.Contains('object=identity/protection-v2; operation=ParentPath')) 'MSI console lost native reason and bounded first-origin details'
+
+# Read the native call sites without opening or modifying the Windows registry.
+$nonVolatileWriters = @(foreach ($source in @('WindowsProfileDnsPolicy.cpp', 'WindowsInverseDnsNative.cpp')) {
+    $writer = Get-Content -LiteralPath (Join-Path $SourceDirectory (Join-Path 'src/agent/windows' $source)) -Raw
+    if ($writer -notmatch 'RegCreateKeyTransactedW\(HKEY_LOCAL_MACHINE,\s*LocalNrpt,\s*0U,\s*nullptr,\s*REG_OPTION_NON_VOLATILE' -or
+        $writer -notmatch 'RegCreateKeyTransactedW\((?:nrptRoot\.value|root),\s*[^,]+,\s*0U,\s*nullptr,\s*REG_OPTION_VOLATILE') {
+        $source
+    }
+})
+Check ($nonVolatileWriters.Count -eq 0) ('Only owned local NRPT child keys should be volatile: ' + ($nonVolatileWriters -join ', '))
+Write-Output 'Owned local NRPT rule lifetime: volatile child keys under a nonvolatile parent PASS. Source contract only.'
 Write-Output 'Bootstrap protection details: fixed object/operation, bounded numbers, rejection of unknown/duplicate metadata, immutable reason and precise protected message PASS. Fake IO only.'

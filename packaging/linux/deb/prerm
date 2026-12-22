@@ -3,17 +3,100 @@ set -e
 
 unit='devour-vpn-agent.service'
 
+network_tables_clear() {
+    tables=$(timeout 3s nft list tables) || return 2
+    candidates=$(printf '%s\n' "$tables" | awk '
+        $1 == "table" && $2 == "inet" &&
+        $3 ~ /^devour_(rbwg(0|[1-9][0-9]?)|rbaw0|rbxr0|rbov0|u_hy2|u_xray|u_openvpn|journal)$/ {print $3}')
+    for table in $candidates; do
+        content=$(timeout 3s nft list table inet "$table") || return 2
+        if printf '%s\n' "$content" | grep -Eq 'comment "(devour-vpn:[vu]1:|devour-journal:v1[:"])'; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+cleanup_unverified() {
+    echo 'Devour removal could not verify agent cleanup. Start the agent and restore network access before retrying.' >&2
+    exit 51
+}
+
+disconnect_for_maintenance() (
+    budget=$1
+    cli_home=$(mktemp -d -- /run/.devour-preinst-home.XXXXXXXX) || exit 1
+    trap 'rm -rf -- "$cli_home"' EXIT
+    timeout --kill-after=1s "$budget" env -u DISPLAY -u WAYLAND_DISPLAY \
+        -u SUDO_UID -u SUDO_GID -u PKEXEC_UID -u DBUS_SESSION_BUS_ADDRESS \
+        -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+        HOME="$cli_home" XDG_RUNTIME_DIR="$cli_home" TMPDIR="$cli_home" \
+        QT_QPA_PLATFORM=offscreen /usr/bin/devour-cli disconnect
+)
+
 if [ "${1:-}" = 'upgrade' ] && [ -d /run/systemd/system ] &&
     [ ! -e /run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf ] &&
     timeout 3s systemctl --system is-active --quiet "$unit"; then
     # dpkg runs this script from the installed package before unpacking.
-    timeout --kill-after=1s 12s /usr/bin/devour-cli disconnect || true
+    disconnect_for_maintenance 12s || true
 fi
 
 # On removal the privileged process stops before its executable disappears.
 if [ "${1:-}" = 'remove' ] && [ -d /run/systemd/system ]; then
+    if ! timeout 3s systemctl --system is-active --quiet "$unit"; then
+        if network_tables_clear; then
+            :
+        else
+            # The installed agent can compare boot-local receipts with the
+            # current kernel objects. Keep the payload if that proof fails.
+            [ "$?" = 1 ] || cleanup_unverified
+            timeout --kill-after=1s 32s systemctl --system start "$unit" >/dev/null || cleanup_unverified
+        fi
+    fi
+
+    fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+    condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+    expected=$(printf '[Unit]\n%s\n# Devour preinst dpkg pid=%s' "$condition" "$PPID")
+    temporary=
+    created=no
+    removal_unwind() {
+        if [ -n "$temporary" ]; then rm -f -- "$temporary"; fi
+        if [ "$created" = yes ] && [ -f "$fence" ] && [ ! -L "$fence" ] &&
+            printf '%s\n' "$expected" | cmp -s - "$fence"; then
+            rm -- "$fence"
+            timeout 5s systemctl --system daemon-reload >/dev/null || true
+        fi
+    }
+    trap 'status=$?; if [ "$status" -ne 0 ]; then removal_unwind; fi' EXIT
+    trap 'exit 51' HUP INT TERM
+    mkdir -p -- "${fence%/*}"
+    temporary=$(mktemp -- "${fence%/*}/.devour-prerm.XXXXXXXX")
+    printf '%s\n' "$expected" > "$temporary"
+    chmod 0644 -- "$temporary"
+    # Keep D-Bus activation fenced until postrm removes the executable and
+    # clears the exact drop-in. An unrelated drop-in is never overwritten.
+    ln -T -- "$temporary" "$fence"
+    created=yes
+    rm -- "$temporary"
+    temporary=
+    timeout 5s systemctl --system daemon-reload >/dev/null
+
+    active=no
+    if timeout 3s systemctl --system is-active --quiet "$unit"; then
+        active=yes
+        # Stop on the authenticated root lane while the service can still
+        # verify exact ownership. The daemon also releases guards on exit.
+        disconnect_for_maintenance 25s || true
+    fi
     deb-systemd-invoke stop devour-network-restore.service >/dev/null || true
-    deb-systemd-invoke stop "$unit" >/dev/null || true
+    timeout --kill-after=1s 20s systemctl --system stop "$unit" >/dev/null
+    stopped=$(timeout 3s systemctl --system show "$unit" --all \
+        --property=Result,ExecMainCode,ExecMainStatus) || cleanup_unverified
+    fields='Result=success ExecMainStatus=0'
+    if [ "$active" = yes ]; then fields="$fields ExecMainCode=1"; fi
+    for field in $fields; do
+        printf '%s\n' "$stopped" | grep -Fxq "$field" || cleanup_unverified
+    done
+    network_tables_clear || cleanup_unverified
 fi
 
 exit 0

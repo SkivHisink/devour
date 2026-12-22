@@ -318,9 +318,104 @@ void acceptedPolicyPreservesAbsoluteDeadlineAcrossBoots()
         "original signed continuation bound was lost");
 }
 
-void acceptedPolicyRejectsRollbackMissingAndChangedAuthority()
+void acceptedPolicyAgesThroughBackwardWallSteps()
 {
-    for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U}) {
+    for (const auto secondsBack : {1U, 3600U}) {
+        auto clock = std::make_shared<Clock>();
+        auto document = validity();
+        document.issuedAtUnixSeconds += 10000U;
+        document.refreshAfterUnixSeconds += 10000U;
+        document.notBeforeUnixSeconds += 10000U;
+        document.offlineUsableUntilUnixSeconds += 10000U;
+        document.continueExistingUntilUnixSeconds += 10000U;
+        document.notAfterUnixSeconds += 10000U;
+        clock->value.wallUnixSeconds += 10000U;
+        const auto anchor = clock->value;
+        const ProfileValidityAcceptancePolicy policy{
+            .originalOfflineUsableUntilUnixSeconds = document.offlineUsableUntilUnixSeconds,
+            .originalBootId = anchor.bootId};
+        ProfileValidityLease lease(clock);
+        expect(lease.restore(document, anchor, policy) == LocalAgentSessionError::None,
+            "accepted clock-step fixture failed");
+        clock->value.wallUnixSeconds -= secondsBack;
+        clock->value.elapsedMilliseconds += 1000U;
+        expect(lease.checkContinuation() == LocalAgentSessionError::None &&
+            lease.checkpoint()->wallUnixSeconds == anchor.wallUnixSeconds + 1U,
+            "backward wall step interrupted an accepted tunnel or delayed its effective age");
+        clock->value.elapsedMilliseconds += 199000U;
+        expect(lease.checkContinuation() == LocalAgentSessionError::ProfileExpired,
+            "backward wall step extended an accepted tunnel past signed expiry");
+    }
+}
+
+void acceptedPolicyRestoresBeforeCutoffAfterRtcCorrection()
+{
+    struct Reboot {
+        std::uint64_t initialLag;
+        std::uint64_t newLag;
+        std::uint64_t uptime;
+    };
+    for (const Reboot reboot : {Reboot{0U, 5U, 1U}, Reboot{600U, 540U, 60U}, Reboot{0U, 10800U, 30U}}) {
+        auto clock = std::make_shared<Clock>();
+        auto document = validity();
+        document.issuedAtUnixSeconds = 12000U;
+        document.notBeforeUnixSeconds = 12000U;
+        document.refreshAfterUnixSeconds = 12070U;
+        document.offlineUsableUntilUnixSeconds = 12100U;
+        document.continueExistingUntilUnixSeconds = 12200U;
+        document.notAfterUnixSeconds = 12250U;
+        clock->value.wallUnixSeconds = document.issuedAtUnixSeconds - reboot.initialLag;
+        ProfileValidityLease accepted(clock);
+        expect(accepted.begin(document) == LocalAgentSessionError::None, "RTC fixture acceptance failed");
+        const auto checkpoint = *accepted.checkpoint();
+        const ProfileValidityAcceptancePolicy policy{
+            .originalOfflineUsableUntilUnixSeconds = document.offlineUsableUntilUnixSeconds,
+            .originalBootId = checkpoint.bootId};
+        clock->value = {.wallUnixSeconds = checkpoint.wallUnixSeconds - reboot.newLag,
+            .elapsedMilliseconds = reboot.uptime * 1000U, .bootId = std::string(64U, 'b')};
+        ProfileValidityLease restored(clock);
+        expect(restored.restore(document, checkpoint, policy) == LocalAgentSessionError::None &&
+            restored.checkpoint()->wallUnixSeconds == checkpoint.wallUnixSeconds + reboot.uptime,
+            "legitimate RTC regression prevented restore or discarded elapsed boot time");
+    }
+}
+
+void observedOfflineExpiryCannotBeRolledBackByRtcChanges()
+{
+    auto clock = std::make_shared<Clock>();
+    const auto document = validity();
+    const auto anchor = clock->value;
+    const ProfileValidityAcceptancePolicy policy{
+        .originalOfflineUsableUntilUnixSeconds = document.offlineUsableUntilUnixSeconds,
+        .originalBootId = anchor.bootId};
+    ProfileValidityLease live(clock);
+    expect(live.restore(document, anchor, policy) == LocalAgentSessionError::None,
+        "observed expiry fixture failed");
+    clock->value.wallUnixSeconds = document.offlineUsableUntilUnixSeconds;
+    expect(live.checkNewConnection() == LocalAgentSessionError::ProfileExpired &&
+        live.checkContinuation() == LocalAgentSessionError::None,
+        "offline cutoff and signed continuation were conflated");
+    const auto cutoff = *live.checkpoint();
+    clock->value.wallUnixSeconds = anchor.wallUnixSeconds;
+    expect(live.checkNewConnection() == LocalAgentSessionError::ProfileExpired,
+        "wall rollback revived an expired profile within the current boot");
+    clock->value.elapsedMilliseconds += 99000U;
+    expect(live.checkContinuation() == LocalAgentSessionError::None,
+        "clock correction exhausted the original continuation grace early");
+    clock->value.elapsedMilliseconds += 1000U;
+    expect(live.checkContinuation() == LocalAgentSessionError::ProfileExpired,
+        "clock correction turned the original continuation grace into a longer lease");
+    clock->value.wallUnixSeconds = document.offlineUsableUntilUnixSeconds - 1U;
+    clock->value.bootId = std::string(64U, 'b');
+    clock->value.elapsedMilliseconds = 1000U;
+    ProfileValidityLease restored(clock);
+    expect(restored.restore(document, cutoff, policy) == LocalAgentSessionError::ProfileExpired,
+        "RTC rollback revived a durably expired acceptance after boot");
+}
+
+void acceptedPolicyRejectsMissingAndChangedAuthority()
+{
+    for (const unsigned scenario : {1U, 2U, 3U, 4U, 5U}) {
         auto clock = std::make_shared<Clock>();
         const auto document = validity();
         auto anchor = clock->value;
@@ -328,7 +423,6 @@ void acceptedPolicyRejectsRollbackMissingAndChangedAuthority()
             .originalOfflineUsableUntilUnixSeconds = document.offlineUsableUntilUnixSeconds,
             .originalBootId = anchor.bootId};
         clock->value = {.wallUnixSeconds = 1010U, .elapsedMilliseconds = 1000U, .bootId = std::string(64U, 'b')};
-        if (scenario == 0U) clock->value.wallUnixSeconds = anchor.wallUnixSeconds - 1U;
         if (scenario == 1U) policy.reset();
         if (scenario == 2U) policy->version = 2U;
         if (scenario == 3U) ++policy->originalOfflineUsableUntilUnixSeconds;
@@ -337,7 +431,7 @@ void acceptedPolicyRejectsRollbackMissingAndChangedAuthority()
         ProfileValidityLease lease(clock);
         expect(lease.restore(document, anchor, policy) == (scenario == 5U ?
             LocalAgentSessionError::JournalFailure : LocalAgentSessionError::ClockUntrusted),
-            "missing, malformed, extended or rollback acceptance authority admitted cross-boot cache");
+            "missing, malformed or extended acceptance authority admitted cross-boot cache");
     }
     auto clock = std::make_shared<Clock>();
     const auto document = validity();
@@ -348,10 +442,10 @@ void acceptedPolicyRejectsRollbackMissingAndChangedAuthority()
     ProfileValidityLease lease(clock);
     expect(lease.restore(document, anchor, policy) == LocalAgentSessionError::None,
         "accepted rollback fixture failed");
-    --clock->value.wallUnixSeconds;
+    --clock->value.elapsedMilliseconds;
     expect(lease.checkNewConnection() == LocalAgentSessionError::ClockUntrusted,
-        "accepted policy ignored a wall rollback");
-    clock->value.wallUnixSeconds += 2U;
+        "accepted policy ignored a monotonic rollback");
+    clock->value.elapsedMilliseconds += 2U;
     expect(lease.revalidateClockFailure(document, anchor) == LocalAgentSessionError::ClockUntrusted &&
         lease.checkNewConnection() == LocalAgentSessionError::ClockUntrusted,
         "local repair erased accepted-policy rollback evidence without new API authority");
@@ -374,7 +468,10 @@ int main()
         {"unseen cache boot binding", previouslyUnseenProfileCannotAcquireAnotherBootAnchor},
         {"unseen cache signed elapsed", signedElapsedSampleProtectsUnstagedSameBootCache},
         {"accepted policy retains original cutoff across boots", acceptedPolicyPreservesAbsoluteDeadlineAcrossBoots},
-        {"accepted policy rejects rollback and missing authority", acceptedPolicyRejectsRollbackMissingAndChangedAuthority},
+        {"accepted policy ages through backward wall steps", acceptedPolicyAgesThroughBackwardWallSteps},
+        {"accepted policy restores after RTC correction", acceptedPolicyRestoresBeforeCutoffAfterRtcCorrection},
+        {"observed signed cutoff survives RTC rollback", observedOfflineExpiryCannotBeRolledBackByRtcChanges},
+        {"accepted policy rejects missing authority", acceptedPolicyRejectsMissingAndChangedAuthority},
     };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

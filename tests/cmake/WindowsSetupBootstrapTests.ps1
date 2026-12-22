@@ -110,7 +110,7 @@ $enabledCommand = $defaultCommand.Replace('-WireGuardOnly -TargetUserSid', '-Wir
 foreach ($action in @('DevourStageRelocation', 'DevourProvisionService')) {
     $branches = @($wxs.SelectNodes("//*[local-name()='SetProperty' and @Id='$action']"))
     Assert-True ($branches.Count -eq 2) "Expected exactly two fixed command branches for $action"
-    $baseCondition = if ($action -ceq 'DevourStageRelocation') { 'WIX_UPGRADE_DETECTED AND NOT REMOVE~="ALL"' } else { 'NOT REMOVE~="ALL"' }
+    $baseCondition = if ($action -ceq 'DevourStageRelocation') { 'DevourLegacyUpgradeDetected AND NOT REMOVE~="ALL"' } else { 'NOT REMOVE~="ALL"' }
     $disabled = @($branches | Where-Object { $_.Condition -ceq ($baseCondition + ' AND DEVOUR_ENABLE_OPENVPN = "0"') })
     $enabled = @($branches | Where-Object { $_.Condition -ceq ($baseCondition + ' AND DEVOUR_ENABLE_OPENVPN = "1"') })
     Assert-True ($disabled.Count -eq 1 -and $disabled[0].Value -ceq $defaultCommand) "Default command changed for $action"

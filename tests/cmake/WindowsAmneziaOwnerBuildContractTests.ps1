@@ -75,6 +75,8 @@ $modPath=Join-Path $fixtureRoot 'security.mod'
 $sumPath=Join-Path $fixtureRoot 'security.sum'
 $fakePaths=@($tunnelPath,$wintunPath,$licensePath,$manifestPath,$modPath,$sumPath)
 $smokeRoot='C:\TEST-ONLY\zip'
+$agentPath=Join-Path $smokeRoot 'devour-vpn-agent.exe'
+$packagedAgents=@([pscustomobject]@{FullName=$agentPath})
 $AmneziaWireGuardTunnelLibrary=$tunnelPath
 $modHash='d333001f2f6fce3fddcbcfe8f1fdd7746ff8da818bc848bbfc8ac2c806b53284'
 $sumHash='4058419c3f5c8a71eb7ffa796aaccf45f80f70feaf9998a67b7642560bb3abc9'
@@ -126,6 +128,10 @@ function Get-FileHash {param($LiteralPath,$Algorithm)
     }
     return [pscustomobject]@{Hash=$hash}
 }
+function Get-AsciiTokenCount {param($Path,$Token)
+    Expect ($Path -ceq $agentPath -and $Token -ceq $script:dllHash) 'Verifier inspected the wrong fake agent or engine digest'
+    return 1
+}
 function Get-Item {param($LiteralPath) Expect ($LiteralPath -ceq $tunnelPath) 'Length read escaped fake bundle';return [pscustomobject]@{Length=$script:dllBytes}}
 function Get-Content {param($LiteralPath,[switch]$Raw,$Encoding) Expect ($LiteralPath -ceq $manifestPath -and $Raw -and $Encoding -ceq 'utf8') 'Manifest read escaped fake bundle';return ($script:manifest|ConvertTo-Json -Depth 8 -Compress)}
 function Get-AuthenticodeSignature {param($LiteralPath)
@@ -142,6 +148,7 @@ function Invoke-FakeBundle([bool]$OwnerOptIn=$false){
         -ExpectedSha256 $PinnedAmneziaWireGuardTunnelSha256 -AllowOwnerSingleEngineBuild:$OwnerOptIn|Out-Null
 }
 function Invoke-FakeVerifier([bool]$OwnerOptIn=$false){
+    $ProductionRuntime=$true
     $AllowOwnerSingleEngineBuild=[switch]$OwnerOptIn
     & $runVerifyBlock
 }

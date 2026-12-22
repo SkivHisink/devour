@@ -118,6 +118,20 @@ void sessionTimeUsesStableBootAnchor()
         "Linux boot session clock is unstable or non-monotonic");
 }
 
+void sameScopeResumeIsReportedOnce()
+{
+    using namespace std::chrono_literals;
+    auto suspendTime = 0ms;
+    linux_runtime::LinuxNetworkRuntime runtime([&] { return suspendTime; });
+    expect(!runtime.consumeEvents().resumed, "initial route sampling reported a wake");
+    suspendTime += 1ms;
+    expect(!runtime.consumeEvents().resumed, "small clock sampling skew reported a wake");
+    suspendTime += 1h;
+    (void)runtime.currentScope();
+    expect(runtime.consumeEvents().resumed, "suspend without topology change did not report a wake");
+    expect(!runtime.consumeEvents().resumed, "unchanged suspend time reported a second wake");
+}
+
 } // namespace
 
 int main()
@@ -128,6 +142,7 @@ int main()
             {"exclusive controller lease", leaseIsExclusiveAndReleased},
             {"hashed network scope", networkScopeExposesOnlyADigest},
             {"stable boot session time", sessionTimeUsesStableBootAnchor},
+            {"same scope suspend produces one resume", sameScopeResumeIsReportedOnce},
         };
     std::size_t passed = 0U;
     for (const auto& [name, test] : tests) {

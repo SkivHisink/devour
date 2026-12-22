@@ -1183,23 +1183,25 @@ WindowsOpenVpnProcessHealth WindowsSystemOpenVpnProcessApi::health(
             std::scoped_lock readinessLock(record.readinessMutex);
             category = record.failureLog.category();
         }
-        if (category != WindowsOpenVpnFailureCategory::None) {
+        if (category != WindowsOpenVpnFailureCategory::None && category != WindowsOpenVpnFailureCategory::TlsHandshake) {
             const WindowsOpenVpnStartFailure failure{.stage = WindowsOpenVpnStartStage::Readiness, .category = category};
             if (!record.fatalReported) { record.fatalReported = true; recordOpenVpnFailure(failure, 110U); }
             return {.alive = true, .error = windowsOpenVpnFailureAdapterError(failure)};
         }
         const auto counters = interfaceCounters(interfaceLuidValue);
         if (!counters.has_value()) {
-            return {};
+            return {.alive = true};
         }
         if (state_->active->tapNegotiation) {
             std::scoped_lock readinessLock(state_->active->readinessMutex);
+            if (!state_->active->readiness->ready()) return {.alive = true};
             const auto addresses = interfaceIpv4Addresses(interfaceLuidValue);
             const auto gateway = tapDhcpGateway(interfaceLuidValue, addresses);
-            if (!state_->active->readiness->ready() ||
-                state_->active->readiness->tapNegotiation() != state_->active->tapNegotiation ||
+            if (state_->active->readiness->tapNegotiation() != state_->active->tapNegotiation ||
                 addresses != std::vector<WireGuardIpPrefix>{state_->active->tapNegotiation->address} ||
-                !gateway || *gateway != state_->active->tapNegotiation->gateway) return {};
+                !gateway || *gateway != state_->active->tapNegotiation->gateway) {
+                return {.alive = true, .error = VpnAdapterError::ObservationFailure};
+            }
         }
         return {
             .alive = true,
@@ -1564,6 +1566,8 @@ VpnInstanceResult WindowsOpenVpnRuntime::startInternal(const std::string_view ca
         const bool bootstrapClean = processClean && releaseBootstrapLocked();
         return {.error = processClean && policyClean && bootstrapClean ? VpnAdapterError::NetworkGuardFailure : VpnAdapterError::CleanupFailure};
     }
+    nativeWasReady_ = false;
+    nativeRestartDeadline_.reset();
     active_ = VpnInstanceDescriptor{
         .handle = handle,
         .candidateId = std::string(candidateIdValue),
@@ -1815,16 +1819,26 @@ VpnAdapterHealth WindowsOpenVpnRuntime::health(
             networkPolicy_->observeCurrent(active_->interfaceLuid) &&
             (!configuration_.lanOnly || networkPolicy_->observeCurrent(WindowsOpenVpnLanBootstrapLuid)) &&
             primaryTransportHealthyLocked();
+        const bool engineOwned = process.alive && networkHealthy && process.error == VpnAdapterError::None;
+        bool restarting = false;
+        if (engineOwned && process.ready) {
+            nativeWasReady_ = true;
+            nativeRestartDeadline_.reset();
+        } else if (engineOwned && nativeWasReady_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!nativeRestartDeadline_) nativeRestartDeadline_ = now + std::chrono::seconds(15);
+            restarting = now < *nativeRestartDeadline_;
+        }
         return {
-            .engineHealthy = process.alive && process.ready && networkHealthy && process.error == VpnAdapterError::None,
+            .engineHealthy = engineOwned && (process.ready || restarting),
             .nativeAuthenticated = process.ready,
             .rxObserved = process.rxBytes > 0U,
-            .hardFailure =
-                !process.alive || !process.ready || !networkHealthy || process.error != VpnAdapterError::None,
+            .hardFailure = !engineOwned || (!process.ready && !restarting),
             .rxBytes = process.rxBytes,
             .txBytes = process.txBytes,
             .receiveRequired = !payloadSuspended_,
             .error = process.error,
+            .peerStatisticsAvailable = !restarting,
         };
     } catch (...) {
         return {.hardFailure = true};

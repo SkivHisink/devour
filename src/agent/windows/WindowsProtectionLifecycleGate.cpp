@@ -4,7 +4,7 @@
 
 namespace devour::agent {
 namespace {
-void revokeMaintenanceConnectionRequest(protection::JournalRecord& record) noexcept
+void revokeMaintenanceConnectionRequest(protection::JournalRecord& record, const bool completed) noexcept
 {
     using namespace protection;
     for (std::size_t i = 0U; i < record.idempotencyReceiptCount; ++i) {
@@ -12,6 +12,8 @@ void revokeMaintenanceConnectionRequest(protection::JournalRecord& record) noexc
         if (receipt.deadlineElapsedMs == RetainedReconnectDeadline) receipt.deadlineElapsedMs = 0U;
     }
     record.recoveryDeadlineElapsedMs.reset();
+    // Keep the exact selector as cleanup evidence while the release is pending.
+    if (completed) record.resumeSelection.reset();
     record.pause.reset();
     record.legacyUnmanagedSession = false;
     record.crash = {};
@@ -75,8 +77,7 @@ std::optional<protection::JournalRecord> normalizeWindowsProtectionMaintenanceRe
     const bool completed = windowsProtectionMaintenanceReleaseCompleted(current);
     if (!completed && !windowsProtectionMaintenanceReleaseRequested(current)) return std::nullopt;
     auto normalized = current;
-    revokeMaintenanceConnectionRequest(normalized);
-    if (completed) normalized.resumeSelection.reset();
+    revokeMaintenanceConnectionRequest(normalized, completed);
     return normalized;
 }
 
@@ -176,7 +177,7 @@ std::optional<protection::JournalRecord> prepareWindowsProtectionUninstallIntent
     intent.generationFloor = intent.generation.value;
     // The administrative operation already canceled this connection. Persist
     // that authority before native cleanup so a crash cannot revive its lease.
-    revokeMaintenanceConnectionRequest(intent);
+    revokeMaintenanceConnectionRequest(intent, false);
     intent.phase = ProtectionPhase::ReleasePreparing;
     intent.pause.reset();
     intent.pendingStage.reset();
@@ -215,7 +216,7 @@ std::optional<protection::JournalRecord> completeWindowsProtectionUninstallInten
     // preference, floors and receipts survive; no historical receipt is Start.
     // ReleasedReconnectDeadline is terminal proof, not requested authority;
     // Normal's internal terminal cleanup also uses this publication helper.
-    revokeMaintenanceConnectionRequest(complete);
+    revokeMaintenanceConnectionRequest(complete, true);
     auto stage = *complete.pendingStage; stage.nativeApplied = true; stage.result = ProtectionError::None;
     if (complete.stageReceiptCount == MaxProtectionReceipts) {
         for (std::size_t i = 1; i < MaxProtectionReceipts; ++i) complete.stageReceipts[i - 1] = complete.stageReceipts[i];
@@ -243,7 +244,7 @@ std::optional<protection::JournalRecord> completeWindowsProtectionUninstallInten
         complete.modeExplicitlyChosen = false;
     }
     complete.legacyUnmanagedSession = false;
-    complete.resumeSelection.reset(); complete.crash.markerOpen = false;
+    complete.crash.markerOpen = false;
     complete.pendingTransition.reset(); complete.pendingStage.reset();
     complete.lastError = ProtectionError::None;
     return validProtectionJournalRecord(complete) ? std::optional{complete} : std::nullopt;

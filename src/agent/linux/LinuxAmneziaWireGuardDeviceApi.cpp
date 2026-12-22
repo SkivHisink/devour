@@ -537,6 +537,17 @@ public:
         }
     }
 
+    bool setPeerKeepalive(const std::string& interfaceName,
+        const std::array<std::uint8_t, WireGuardKeyBytes>& peerKey, const std::uint16_t interval) override
+    {
+        std::scoped_lock lock(mutex_);
+        if (!live(interfaceName)) return false;
+        const auto request = renderLinuxAmneziaWireGuardUapiKeepalive(peerKey, interval);
+        const auto response = exchange(socketPath(interfaceName), configuration_.uapiTimeout,
+            process_->trafficJournalProcess(), request);
+        return response && successfulSetResponse(*response);
+    }
+
     std::optional<LinuxWireGuardDeviceSnapshot> observe(
         const std::string& interfaceName) override
     {

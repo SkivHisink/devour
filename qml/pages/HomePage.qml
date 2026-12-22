@@ -442,6 +442,35 @@ Page {
                     wrapMode: Text.WordWrap
                 }
 
+                Label {
+                    objectName: "lanRestoreNotice"
+                    Layout.fillWidth: true
+                    visible: page.protectedConnection && !!page.applicationController.protectionController
+                        && page.applicationController.protectionController.lanRestoreRequired
+                    text: qsTranslate("ProtectionPanel", "Reconnect the LAN: its password was not kept in memory.")
+                    color: Theme.textSecondary
+                    font.pixelSize: Theme.fontCaption
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: page.applicationController.desktopRestorePending === true && !page.protectedConnection
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Waiting to restore the saved connection.")
+                        color: Theme.textSecondary
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                    AppButton {
+                        text: qsTr("Cancel restore")
+                        onClicked: page.applicationController.cancelDesktopRestore()
+                    }
+                }
+
                 // The location in use at a glance; pressing it opens the
                 // Locations page. Keeps the former button's object name for
                 // the UI tests.

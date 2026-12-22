@@ -152,7 +152,9 @@ void completeMutation(Decision& decision, const ProtectionError result = Protect
         const auto& transition = *decision.record.pendingTransition;
         const bool retain = retainsReconnectProtection(decision.record) &&
             transition.command != ProtectionCommandKind::Release &&
-            transition.command != ProtectionCommandKind::Pause && transition.targetPhase != ProtectionPhase::OnlineProtected;
+            transition.command != ProtectionCommandKind::Pause && transition.targetPhase != ProtectionPhase::OnlineProtected &&
+            (transition.command != ProtectionCommandKind::Reattach || transition.targetPhase != ProtectionPhase::IdleOpen ||
+                decision.record.resumeSelection || decision.record.legacyUnmanagedSession);
         const IdempotencyReceipt* latest = nullptr;
         for (std::size_t i = 0U; i < decision.record.idempotencyReceiptCount; ++i) {
             const auto& receipt = decision.record.idempotencyReceipts[i];
@@ -546,6 +548,10 @@ bool retainProtectionReceipt(JournalRecord& record, const IdempotencyReceipt& re
     for (std::size_t i = 0U; i < record.idempotencyReceiptCount; ++i) {
         const auto& candidate = record.idempotencyReceipts[i];
         if (candidate.completed && candidate.generation.value < record.generation.value &&
+            !(candidate.deadlineElapsedMs == StartupSelectionContinuityDeadline && record.resumeSelection &&
+                candidate.idempotency.requestDigest == record.resumeSelection->stagedSelectionDigest) &&
+            !(candidate.deadlineElapsedMs == StartupRestoreRetiredDeadline && !record.resumeSelection &&
+                receipt.deadlineElapsedMs != StartupRestoreRetiredDeadline) &&
             !protectionReceiptCarriesLatestRequestEpoch(record, candidate) &&
             !protectionReceiptCarriesLatestOwnerStop(record, candidate) &&
             !protectionReceiptCarriesAutomaticReattachParent(record, candidate) &&
@@ -614,11 +620,15 @@ bool retainsReconnectProtection(const JournalRecord& record) noexcept
     for (std::size_t i = 0U; i < record.idempotencyReceiptCount; ++i) {
         const auto& receipt = record.idempotencyReceipts[i];
         if (receipt.completed && !protectionReceiptIsExplicitOwnerStopMarker(receipt) &&
+            receipt.deadlineElapsedMs != StartupSelectionContinuityDeadline &&
             (!latest || receipt.generation.value > latest->generation.value)) latest = &receipt;
     }
-    return latest && (latest->deadlineElapsedMs == RetainedReconnectDeadline ||
-        latest->deadlineElapsedMs == AutomaticRestoreAttemptDeadline ||
-        latest->deadlineElapsedMs == OrderlyServiceStopDeadline);
+    return latest &&
+        ((latest->deadlineElapsedMs == RetainedReconnectDeadline &&
+            (record.resumeSelection || record.legacyUnmanagedSession || latest->command != ProtectionCommandKind::Reattach)) ||
+         ((record.resumeSelection || record.legacyUnmanagedSession) &&
+            (latest->deadlineElapsedMs == AutomaticRestoreAttemptDeadline ||
+                latest->deadlineElapsedMs == OrderlyServiceStopDeadline)));
 }
 
 void recordInterruptedProtectionStart(JournalRecord& record, const ClockSample& serviceClock) noexcept

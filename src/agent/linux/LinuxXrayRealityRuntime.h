@@ -59,6 +59,7 @@ public:
         std::shared_ptr<ILinuxTunnelInterfaceApi> interfaceApi,
         std::shared_ptr<ILinuxUserspaceRuntimeJournal> journal,
         std::shared_ptr<ILinuxUserspaceNetworkApi> network);
+    ~LinuxXrayRealityRuntime() override;
 
     [[nodiscard]] std::size_t capacity() const noexcept override;
     [[nodiscard]] VpnInstanceResult start(
@@ -81,8 +82,10 @@ public:
         VpnInstanceHandle handle) noexcept override;
 
 private:
+    class ReadinessSocket;
     LinuxXrayRealityRuntimeConfiguration configuration_;
     std::shared_ptr<ILinuxXrayEndpointUnderlayApi> endpointUnderlay_;
+    std::unique_ptr<ReadinessSocket> readinessSocket_;
     std::unique_ptr<LinuxUserspaceTunnelRuntime> runtime_;
 };
 

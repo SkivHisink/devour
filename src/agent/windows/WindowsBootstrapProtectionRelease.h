@@ -1,28 +1,26 @@
 #pragma once
 #ifdef _WIN32
+#include "agent/ProtectionJournalCodec.h"
 #include "agent/ProtectionState.h"
+#include "agent/windows/WindowsProtectionCoordinator.h"
 #include "agent/windows/WindowsProtectionLifecycleGate.h"
 #include "agent/windows/WindowsProtectionStateStore.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <utility>
 
 namespace devour::agent {
-// The initial session recovery runs before coordinator publication. A later
-// selector/journal retry must not repeat that successful destructive recovery:
-// its final global-release callback now requires the coordinator's permit,
-// which a still-requested saved connection deliberately does not grant. Cache
-// only the complete succeeded() outcome, never recoveryCompleted() (that lower
-// level flag is set before the final release callback). This latch belongs to
-// this startup session only; owner Stop and ordinary recovery never use it.
-template <typename Session>
-[[nodiscard]] bool recoverWindowsBootstrapSession(Session& session,
+// Cache the complete startup cleanup proof, including the final native
+// observation. The session's recoveryCompleted() flag precedes that proof.
+template <typename Recover>
+[[nodiscard]] bool recoverWindowsBootstrapSession(Recover&& recover,
     std::atomic<bool>& completed) noexcept
 {
     if (completed.load(std::memory_order_acquire)) return true;
     try {
-        if (!session.recover().succeeded()) return false;
+        if (!std::forward<Recover>(recover)().succeeded()) return false;
         completed.store(true, std::memory_order_release);
         return true;
     } catch (...) { return false; }
@@ -49,12 +47,56 @@ struct WindowsBootstrapProtectionAuthority {
     }
 };
 
+[[nodiscard]] inline WindowsProtectionStopLoadResult importWindowsOfflineOwnerStop(
+    WindowsProtectionStateStore& store, const protection::JournalRecord& active,
+    const std::function<std::optional<protection::Generation>(const protection::JournalRecord&)>& offlineStop = {})
+{
+    if (windowsProtectionOwnerStopRequested(active) ||
+        (offlineStop ? offlineStop(active) : store.offlineOwnerStop(active)) != active.generation)
+        return {.error = WindowsProtectionStateStoreError::NotFound};
+
+    // The mailbox authenticates only the negative request for this exact
+    // journal owner and generation. Commit through the ordinary Stop leaf
+    // before native bootstrap can decide to retain or rearm protection.
+    protection::ProtectionCommand command{.kind = protection::ProtectionCommandKind::Release,
+        .actor = {.identity = active.owner, .authenticated = true}, .expected = active.generation,
+        .releaseReason = protection::ProtectionReleaseReason::ExplicitOwnerRelease};
+    command.idempotency.requestDigest = protection::digestJournalRecord(active);
+    command.idempotency.keyDigest = protection::digestProtectionCommand(command);
+    command.actor.processOwnerKey = command.idempotency.keyDigest;
+    auto decision = protection::reduceProtection(active, command, active.clockAnchor);
+    if (decision.error != protection::ProtectionError::None || decision.duplicateAccepted ||
+        !protection::retainExplicitOwnerStopMarker(decision.record))
+        return {.error = WindowsProtectionStateStoreError::RecoveryRequired};
+    const WindowsProtectionStopTombstone tombstone{.earliestConnection = active.generation,
+        .latestConnection = active.generation, .releasedRecord = std::move(decision.record)};
+    const auto error = store.writeOwnerStop(tombstone);
+    if (error != WindowsProtectionStateStoreError::None) return {.error = error};
+    auto imported = store.loadOwnerStop();
+    if (!imported.tombstone || !imported.tombstone->matches(active)) {
+        // A matched inbox request may only disappear after its durable leaf
+        // has been authenticated against the journal.
+        if (imported.error == WindowsProtectionStateStoreError::None ||
+            imported.error == WindowsProtectionStateStoreError::NotFound)
+            return {.error = WindowsProtectionStateStoreError::RecoveryRequired};
+    }
+    return imported;
+}
+
 [[nodiscard]] inline WindowsBootstrapProtectionAuthority readWindowsBootstrapProtectionAuthority(
-    WindowsProtectionStateStore& store, const bool readOnly = false)
+    WindowsProtectionStateStore& store, const bool readOnly = false,
+    const std::function<std::optional<protection::Generation>(const protection::JournalRecord&)>& offlineStop = {})
 {
     auto state = readOnly ? store.loadReadOnly() : store.load();
     auto ownerStop = store.loadOwnerStop();
-    return {.state = std::move(state), .ownerStop = std::move(ownerStop)};
+    WindowsBootstrapProtectionAuthority authority{.state = std::move(state), .ownerStop = std::move(ownerStop)};
+    if (readOnly || !authority.authenticated() || !authority.state.loaded()) return authority;
+    if (authority.ownerStopRequested() &&
+        protection::lastExplicitOwnerStopGeneration(authority.ownerStop.tombstone->releasedRecord) ==
+            authority.ownerStop.tombstone->releasedRecord.generation) return authority;
+    auto imported = importWindowsOfflineOwnerStop(store, *authority.state.record, offlineStop);
+    if (imported.error != WindowsProtectionStateStoreError::NotFound) authority.ownerStop = std::move(imported);
+    return authority;
 }
 
 [[nodiscard]] inline bool windowsBootstrapProtectionHasNoConnectionRequest(
@@ -159,6 +201,16 @@ template <typename Guard, typename Restore>
         authenticatedGlobalRequested, authenticatedPersistent, std::forward<Restore>(restore));
 }
 
+template <typename Guard, typename Restore>
+[[nodiscard]] bool restoreWindowsBootstrapSelectivePolicy(Guard& guard,
+    const WindowsBootstrapProtectionAuthority& authority, const WindowsBootstrapProtectionRestorePlan& plan,
+    Restore&& restore) noexcept
+{
+    return authority.authenticated() && guard.setBootstrapGlobalProtectionRequested(
+        plan.globalProtectionRequested, plan.persistent, plan.mode == protection::ProtectionMode::NoBlocking) &&
+        restoreWindowsBootstrapSelectivePolicy(guard, std::forward<Restore>(restore));
+}
+
 // The first bootstrap read is only an observation, never a permanent process
 // veto. Clearing its denial requires another authenticated ownership+scope
 // check; normal coordinator caller admission remains mandatory afterwards.
@@ -177,24 +229,37 @@ template <typename Reauthenticate>
     } catch (...) { return protection::ProtectionError::RecoveryRequired; }
 }
 
-// Startup constructs the session before the coordinator. Without a published
-// coordinator there can be no release permit. Positively observed owned policy
-// may remain held until the coordinator decides its Normal/Strict lifecycle;
-// recovery success here means native cleanup completed, not that WFP was opened.
-// Unknown policy still refuses; failed startup independently removes only ours.
-// Once published, the coordinator's permit remains mandatory for every release.
-template <typename Observe, typename Release>
-[[nodiscard]] bool completeWindowsProtectionRecoveryRelease(
-    const bool coordinatorAvailable, const bool permitted,
-    Observe&& observe, Release&& release) noexcept
+// RuntimeFailure operation 37 native substeps.
+enum class WindowsProtectionRecoveryReleaseFailure : std::uint8_t {
+    None = 0U,
+    UnknownObservation = 1U,
+    PermitUnavailable = 2U,
+    NativeReleaseFailed = 3U,
+};
+
+// Startup proves session cleanup without changing live WFP policy. If owned
+// blocks remain, the coordinator decides their lifetime from current authority.
+template <typename Observe>
+[[nodiscard]] WindowsProtectionRecoveryReleaseFailure completeWindowsBootstrapProtectionCleanup(
+    Observe&& observe) noexcept
 {
+    using Failure = WindowsProtectionRecoveryReleaseFailure;
     try {
-        if (coordinatorAvailable) return permitted && std::forward<Release>(release)();
         const auto observed = std::forward<Observe>(observe)();
-        return observed == WindowsWfpProtectionObservation::Absent ||
-            observed == WindowsWfpProtectionObservation::OwnedOpen ||
-            observed == WindowsWfpProtectionObservation::Protected;
-    } catch (...) { return false; }
+        if (observed == WindowsWfpOwnedBlockObservation::Absent || observed == WindowsWfpOwnedBlockObservation::Present)
+            return Failure::None;
+    } catch (...) {}
+    return Failure::UnknownObservation;
+}
+
+template <typename Release>
+[[nodiscard]] WindowsProtectionRecoveryReleaseFailure completeWindowsProtectionRecoveryRelease(
+    const bool permitted, Release&& release) noexcept
+{
+    using Failure = WindowsProtectionRecoveryReleaseFailure;
+    if (!permitted) return Failure::PermitUnavailable;
+    try { if (std::forward<Release>(release)()) return Failure::None; } catch (...) {}
+    return Failure::NativeReleaseFailed;
 }
 } // namespace devour::agent
 #endif

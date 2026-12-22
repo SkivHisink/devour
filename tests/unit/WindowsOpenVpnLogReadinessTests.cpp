@@ -166,7 +166,7 @@ void tapRejectsMalformedAndForeignNegotiation()
 void restartFatalAndPipeResetRequireNewBinding()
 {
     for (const auto body : {"SIGUSR1[soft,tls-error] received, process restarting", "SIGTERM received",
-             "SIGINT received", "SIGHUP received", "TLS Error: handshake failed", "TLS ERROR: handshake failed", "AUTH_FAILED",
+             "SIGINT received", "SIGHUP received", "AUTH_FAILED",
              "Connection reset, restarting", "RECONNECTING", "Exiting due to fatal error",
              "Restart pause, 1 second(s)", "Closing TUN/TAP interface", "Closing DCO interface"}) {
         WindowsOpenVpnLogReadiness parser(WindowsOpenVpnDriver::TapWindows6, Alias, Guid);
@@ -177,7 +177,7 @@ void restartFatalAndPipeResetRequireNewBinding()
         expect(!parser.ready(), "old initialization reused a revoked tuple");
         makeTapReady(parser);
     }
-    for (const auto flags : {"10", "11", "20", "2000"}) {
+    for (const auto flags : {"10", "11", "2000"}) {
         WindowsOpenVpnLogReadiness parser(WindowsOpenVpnDriver::TapWindows6, Alias, Guid);
         makeTapReady(parser);
         parser.consumeLine(frame("operation failed", flags));
@@ -190,7 +190,7 @@ void restartFatalAndPipeResetRequireNewBinding()
     expect(!parser.opened() && !parser.ready() && !parser.tapNegotiation(), "pipe reset retained old generation");
     makeTapReady(parser);
     parser.consumeLine("malformed output");
-    expect(!parser.ready() && !parser.tapNegotiation(), "invalid framing retained unprovable readiness");
+    expect(parser.ready() && parser.tapNegotiation(), "invalid framing revoked already-owned readiness");
 }
 
 void driverAndAliasConfigurationAreBounded()
@@ -226,6 +226,29 @@ void ordinaryMessagesDoNotChangeReadyGeneration()
         "unrelated machine-readable output changed the ready generation");
 }
 
+void harmlessEngineOutputPreservesOwnedOpenAndReadiness()
+{
+    for (const auto driver : {WindowsOpenVpnDriver::Dco, WindowsOpenVpnDriver::TapWindows6}) {
+        WindowsOpenVpnLogReadiness parser(driver, Alias, Guid);
+        const auto opened = driver == WindowsOpenVpnDriver::Dco
+            ? "ovpn-dco device [DevourOpenVPNLAN] opened" : tapBody();
+        parser.consumeLine(frame(opened));
+        parser.consumeLine(frame("VERIFY OK: depth=1, O=\xd0\x9e\xd0\x9e\xd0\x9e"));
+        parser.consumeChunk(frame("PUSH: Received control message " + std::string(1100U, 'x')) + "\n");
+        parser.consumeLine(frame(ReadyBody));
+        expect(parser.ready(), "non-ASCII verification or a long PUSH line erased initial owned readiness");
+        const auto tuple = parser.tapNegotiation();
+        parser.consumeLine(frame("AEAD Decrypt error: bad packet ID (may be a replay)", "20"));
+        parser.consumeLine(frame("TLS Error: local/remote TLS keys are out of sync", "20"));
+        parser.consumeLine(frame("VERIFY OK: depth=1, O=\xd0\x9e\xd0\x9e\xd0\x9e"));
+        parser.consumeChunk(frame("PUSH: Received control message " + std::string(1100U, 'x')) + "\n");
+        expect(parser.ready() && parser.tapNegotiation() == tuple,
+            "unrelated or nonfatal engine output revoked live tunnel readiness");
+        parser.consumeLine(frame("SIGUSR1[soft,ping-restart] received, process restarting"));
+        expect(!parser.ready(), "explicit owned restart failed to revoke readiness");
+    }
+}
+
 void pipeChunksRespectCrlfBoundariesAndOverflowDiscard()
 {
     WindowsOpenVpnLogReadiness parser(WindowsOpenVpnDriver::TapWindows6, Alias, Guid);
@@ -250,8 +273,8 @@ void pipeChunksRespectCrlfBoundariesAndOverflowDiscard()
     malformed.insert(malformed.size() / 2U, 1U, '\r');
     parser.consumeChunk(malformed + "\r\n");
     parser.consumeChunk(completed + "\r\n");
-    expect(!parser.opened() && !parser.ready() && !parser.tapNegotiation(),
-        "embedded CR was stripped or reused a previous tuple");
+    expect(parser.opened() && parser.ready() && parser.tapNegotiation(),
+        "embedded CR in unrelated output changed the prior owned tuple");
     parser.consumeChunk(configured + "\r\n" + completed + "\r\n");
     expect(parser.ready(), "fresh frames did not recover after malformed input");
 
@@ -261,8 +284,9 @@ void pipeChunksRespectCrlfBoundariesAndOverflowDiscard()
     parser.consumeChunk("\n");
     expect(parser.ready(), "1024-byte content plus terminal CR exceeded the bound");
     parser.consumeChunk(std::string(1025U, 'x'));
-    expect(!parser.opened() && !parser.ready() && !parser.tapNegotiation(),
-        "overflow did not immediately revoke readiness");
+    expect(parser.opened() && parser.ready() && parser.tapNegotiation(),
+        "overflow revoked previously proved readiness");
+    parser.reset();
     parser.consumeChunk(configured + "\r");
     parser.consumeChunk("\n" + completed + "\n");
     expect(!parser.opened() && !parser.ready(),
@@ -270,7 +294,7 @@ void pipeChunksRespectCrlfBoundariesAndOverflowDiscard()
     parser.consumeChunk(configured + "\r\n" + completed + "\r\n");
     expect(parser.ready(), "fresh DHCP/init did not recover after overflow LF");
     parser.consumeChunk("\r\n");
-    expect(!parser.ready() && !parser.tapNegotiation(), "empty stream line did not fail closed");
+    expect(parser.ready() && parser.tapNegotiation(), "empty stream line revoked readiness");
 }
 
 } // namespace
@@ -286,6 +310,7 @@ int main()
         {"restart and pipe generation", restartFatalAndPipeResetRequireNewBinding},
         {"bounded configuration", driverAndAliasConfigurationAreBounded},
         {"ordinary output", ordinaryMessagesDoNotChangeReadyGeneration},
+        {"harmless output preserves owned readiness", harmlessEngineOutputPreservesOwnedOpenAndReadiness},
         {"pipe CRLF and overflow framing", pipeChunksRespectCrlfBoundariesAndOverflowDiscard},
     };
     std::size_t passed = 0U;

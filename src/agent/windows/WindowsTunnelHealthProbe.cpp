@@ -2145,9 +2145,11 @@ struct WindowsTunnelHealthProbe::State {
             if (currentGeneration != healthyGeneration) {
                 healthySinceArmed = false;
                 healthyGeneration = currentGeneration;
+                firstFailedAt.reset();
             }
             try {
-                if (currentRequest.operatorEgressProbe && !currentRequest.interfaceBoundStandby) {
+                if (currentRequest.operatorEgressProbe && !currentRequest.interfaceBoundStandby &&
+                    (!countryState || SteadyClock::now() - countryState->started >= WindowsOperatorProbeRefreshInterval)) {
                     auto next = std::make_shared<CountryState>();
                     next->started = SteadyClock::now();
                     previousCountryState = countryState;
@@ -2195,7 +2197,7 @@ struct WindowsTunnelHealthProbe::State {
             try {
                 for (std::size_t index = 0U; index < configuration.endpoints.size(); ++index) {
                     const auto endpoint = configuration.endpoints[index];
-                    const auto budget = currentRequest.interfaceBoundStandby || currentRequest.requireTcpEgress
+                    const auto budget = currentRequest.interfaceBoundStandby || currentRequest.requireTcpEgress || currentRequest.fastOutageDetection
                         ? cycleBudget : (std::min)(configuration.endpointTimeout,
                             (std::min)(cycleBudget, std::chrono::duration_cast<std::chrono::milliseconds>(MaximumProbeEndpointBudget)));
                     // Every I/O owner retains its API, request, buffers and
@@ -2284,21 +2286,26 @@ struct WindowsTunnelHealthProbe::State {
                 observed.consecutiveFailures = observed.inconclusive ||
                     (observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure)
                     ? 0U : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
-                snapshot = observed;
                 observedAt = SteadyClock::now();
+                if (observed.consecutiveFailures == 0U) firstFailedAt.reset();
+                else if (!firstFailedAt) firstFailedAt = observedAt;
+                observed.sustainedFailure = observed.consecutiveFailures >= 2U && firstFailedAt &&
+                    observedAt - *firstFailedAt >= WindowsTunnelProbeSustainedFailure;
+                snapshot = observed;
                 if (observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure) {
                     lastProofAt = observedAt;
                     lastProofKind = observed.proofKind;
                 }
                 condition.notify_all();
             }
-            healthySinceArmed = healthySinceArmed ||
-                (observed.dnsHealthy && observed.egressHealthy &&
-                 !observed.hardFailure);
+            const bool healthy = observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure;
+            healthySinceArmed = healthySinceArmed || healthy;
+            const auto activeInterval = healthy ? windowsTunnelProbeHealthyInterval(configuration.staleAfter)
+                                                : WindowsTunnelProbeActiveInterval;
             condition.wait_until(
                 lock,
                 currentRequest.interfaceBoundStandby ? cycleStarted + WindowsStandbyProbeInterval :
-                    currentRequest.fastOutageDetection ? cycleStarted + WindowsTunnelProbeActiveInterval :
+                    currentRequest.fastOutageDetection ? cycleStarted + activeInterval :
                     windowsTunnelProbeNextStart(cycleStarted, healthySinceArmed, configuration.refreshInterval),
                 [this, token, currentGeneration] {
                     return token.stop_requested() ||
@@ -2317,6 +2324,7 @@ struct WindowsTunnelHealthProbe::State {
     std::optional<WindowsTunnelHealthProbeRequest> request;
     WindowsTunnelHealthProbeSnapshot snapshot;
     SteadyClock::time_point lastProofAt{};
+    std::optional<SteadyClock::time_point> firstFailedAt;
     EgressProofKind lastProofKind{EgressProofKind::None};
     bool refreshRequested{false};
     bool cycleRunning{false};
@@ -2458,7 +2466,7 @@ WindowsTunnelHealthProbe::sample(
                 if (!country->completed) continue;
                 const auto& value = country->observation;
                 if (value.observedAt >= country->started && value.observedAt <= now &&
-                    now - value.observedAt <= state_->configuration.staleAfter &&
+                    now - value.observedAt <= WindowsOperatorProbeFreshness &&
                     value.actualExitRegion.size() == 2U && std::ranges::all_of(value.actualExitRegion,
                         [](const char c) { return c >= 'a' && c <= 'z'; }))
                     result.actualExitRegion = value.actualExitRegion;

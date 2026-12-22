@@ -11,6 +11,7 @@
 #include "agent/windows/WindowsWireGuardNtAdapter.h"
 #include "agent/windows/WindowsForeignVpnRouteCheck.h"
 #include "failover/NetworkScope.h"
+#include "failover/PostOnlinePeerRxStall.h"
 #include "diagnostics/DiagnosticSpan.h"
 
 #include <cstdint>
@@ -215,6 +216,11 @@ public:
     [[nodiscard]] WindowsWireGuardSessionResult
     recover() noexcept;
 
+    // Startup proves the same session and journal cleanup without granting a
+    // global guard release. The service supplies the live WFP observation.
+    [[nodiscard]] WindowsWireGuardSessionResult
+    recoverForStartup(const std::function<bool()>& proveProtectionCleanup) noexcept;
+
     [[nodiscard]] WindowsWireGuardSessionResult connect(
         const WindowsWireGuardSessionSelection& selection,
         const std::string& idempotencyKey);
@@ -329,6 +335,7 @@ public:
         const std::shared_ptr<IProfileValidityClock>& clock) const noexcept;
     // Native-only service observation: never uses DNS or egress probes.
     [[nodiscard]] protection::ConnectionReadinessEvidence protectionReadiness() noexcept;
+    [[nodiscard]] bool protectionPayloadRetired() noexcept;
 
 private:
     [[nodiscard]] std::shared_ptr<IVpnAdapter> adapterForCandidate(std::string_view protocol) const noexcept;
@@ -384,7 +391,11 @@ private:
     releaseGlobalGuardAfterDisconnectedFailureLocked(
         GlobalGuardReleaseReason reason,
         bool skipSuccessfulReleaseProtection = false,
-        bool standbyCleanupProven = false) noexcept;
+        bool standbyCleanupProven = false,
+        const std::function<bool()>* startupProtectionCleanup = nullptr) noexcept;
+
+    [[nodiscard]] WindowsWireGuardSessionResult
+    recoverWithProtectionCleanup(const std::function<bool()>* startupProtectionCleanup) noexcept;
 
     [[nodiscard]] WindowsWireGuardSessionResult
     enforceContinuationLocked() noexcept;
@@ -434,6 +445,7 @@ private:
     void invalidateConnectWatchdogLocked() noexcept;
     [[nodiscard]] bool ownerEntryReadyLocked(
         const WindowsWireGuardAdapterHealth& native) const noexcept;
+    [[nodiscard]] bool reserveReadyForHandoverLocked() const noexcept;
 
     // Only existing primary owner observation paths invoke this native read.
     // C5 capture/fence/readback never calls it or refreshes its timestamp.
@@ -541,9 +553,22 @@ private:
     // When the current attempt's watchdog was armed (connectAttemptOverdue).
     std::chrono::steady_clock::time_point connectWatchdogArmedAt_{};
     std::optional<std::chrono::steady_clock::time_point> standbyHandoverDeadline_;
+    std::optional<WindowsDiagnosticSteadyTime> unavailableUnderlayDeadline_;
+    struct NativeReadbackFailures {
+        WindowsDiagnosticSteadyTime first;
+        WindowsDiagnosticSteadyTime last;
+        unsigned samples{1U};
+    };
+    std::optional<NativeReadbackFailures> nativeReadbackFailures_;
     std::chrono::steady_clock::duration activeConnectGrace_{ConnectLinkDeadline};
     bool connectWatchdogPending_{false};
     bool connectHealthEstablished_{false};
+    struct RetirementRetry {
+        WindowsWireGuardSessionError reason;
+        WindowsWireGuardAdapterError nativeError;
+        WindowsDiagnosticSteadyTime nextAttempt;
+    };
+    std::optional<RetirementRetry> retirementRetry_;
     std::atomic_bool connectCancellationRequested_{false};
     WindowsWireGuardAdapterError terminalAdapterError_{WindowsWireGuardAdapterError::None};
     WindowsWireGuardSessionError terminalSessionError_{WindowsWireGuardSessionError::None};
@@ -557,6 +582,19 @@ private:
     // Recent peer RX belongs to this exact active/watchdog/counter epoch;
     // observeOwnerNativeHealthLocked clears it when any binding changes.
     std::optional<WindowsDiagnosticSteadyTime> activePeerRxProofAt_;
+    std::optional<WindowsDiagnosticSteadyTime> untrackedXrayReceiveAt_;
+    struct PeerHandshakeObservation {
+        traffic::TrafficCounterIdentity identity;
+        std::uint64_t timestamp;
+        std::uint64_t rx;
+        std::uint64_t tx;
+        WindowsDiagnosticSteadyTime firstObservedAt;
+        WindowsDiagnosticSteadyTime lastReceiveAt;
+        std::optional<WindowsDiagnosticSteadyTime> noReceiveSince;
+    };
+    std::optional<PeerHandshakeObservation> activePeerHandshake_;
+    failover::PostOnlinePeerRxStall activePeerRxStall_;
+    bool activePeerRxStalled_{false};
 };
 
 [[nodiscard]] std::string_view

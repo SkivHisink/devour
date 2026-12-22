@@ -4921,3 +4921,22 @@ if(WIN32)
 endif()
 
 message(STATUS "Production runtime fail-closed contract is internally consistent")
+
+# Android uses the same Qt discovery as the desktop GUI and delegates the APK
+# to the platform's URL handler. Host Java service tests above remain offline.
+file(READ "${DEVOUR_SOURCE_DIR}/app/main.cpp" release_discovery_entry)
+file(READ "${DEVOUR_SOURCE_DIR}/qml/components/UpdateNotice.qml" release_notice)
+foreach(required IN ITEMS
+        "#if defined(DEVOUR_DESKTOP_CLI) || defined(Q_OS_ANDROID)
+    devour::app::ClientUpdateDiscoveryOptions"
+        "updateOptions.assetKind = devour::app::GitHubAssetKind::AndroidApk"
+        "updateOptions.openUrl = [](const QUrl& url) { return QDesktopServices::openUrl(url); }")
+    string(FIND "${release_discovery_entry}" "${required}" evidence)
+    if(evidence LESS 0)
+        message(FATAL_ERROR "Android release discovery lost '${required}'")
+    endif()
+endforeach()
+if(NOT release_notice MATCHES "visible: Qt.platform.os !== \"ios\"" OR
+   NOT release_notice MATCHES "controller.openDirectDownload[(][)]")
+    message(FATAL_ERROR "Android cannot open the direct release asset")
+endif()

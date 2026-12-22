@@ -469,10 +469,14 @@ struct WindowsUserspaceReserveProbe::State {
             if (currentGeneration != healthyGeneration) {
                 healthySinceArmed = false;
                 healthyGeneration = currentGeneration;
+                firstUnansweredAt.reset();
+                unansweredCycles = 0U;
+                firstFailedAt.reset();
             }
             const auto cycleStarted = Clock::now();
             try {
-                if (current.context.operatorEgressProbe && !current.standby) {
+                if (current.context.operatorEgressProbe && !current.standby &&
+                    (!countryState || cycleStarted - countryState->started >= WindowsOperatorProbeRefreshInterval)) {
                     auto next = std::make_shared<CountryState>();
                     next->started = cycleStarted;
                     previousCountryState = countryState;
@@ -508,13 +512,30 @@ struct WindowsUserspaceReserveProbe::State {
                 result.sequence = snapshot.sequence + 1U;
                 result.consecutiveFailures = result.healthy() ? 0U
                     : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
-                result.confirmedUnanswered = result.unanswered && snapshot.unanswered;
+                if (result.consecutiveFailures == 0U) firstFailedAt.reset();
+                else if (!firstFailedAt || result.observedAt < snapshot.observedAt) firstFailedAt = result.observedAt;
+                result.sustainedFailure = result.consecutiveFailures >= 2U && firstFailedAt &&
+                    result.observedAt - *firstFailedAt >= WindowsTunnelProbeSustainedFailure;
+                if (!result.unanswered) {
+                    firstUnansweredAt.reset();
+                    unansweredCycles = 0U;
+                } else {
+                    if (!firstUnansweredAt || result.observedAt < snapshot.observedAt) {
+                        firstUnansweredAt = result.observedAt;
+                        unansweredCycles = 0U;
+                    }
+                    unansweredCycles = (std::min)(unansweredCycles + 1U, std::size_t{5U});
+                    result.confirmedUnanswered = unansweredCycles >= 5U &&
+                        result.observedAt - *firstUnansweredAt >= std::chrono::seconds(30);
+                }
                 result.lastProofAt = result.healthy() ? result.observedAt : snapshot.lastProofAt;
                 snapshot = result;
             }
             healthySinceArmed = healthySinceArmed || result.healthy();
+            const auto activeInterval = result.healthy() ? windowsTunnelProbeHealthyInterval(configuration.staleAfter)
+                                                        : WindowsTunnelProbeActiveInterval;
             const auto next = current.standby ? cycleStarted + WindowsStandbyProbeInterval :
-                healthySinceArmed ? cycleStarted + WindowsTunnelProbeActiveInterval :
+                healthySinceArmed ? cycleStarted + activeInterval :
                 windowsTunnelProbeNextStart(cycleStarted, false, configuration.refreshInterval);
             condition.wait_until(lock, next, [&] {
                 return stop.stop_requested() || generation != currentGeneration || !request || refreshRequested;
@@ -532,6 +553,9 @@ struct WindowsUserspaceReserveProbe::State {
     std::stop_source cancellation;
     std::uint64_t generation{0U};
     std::uint64_t healthyGeneration{0U};
+    std::optional<Clock::time_point> firstUnansweredAt;
+    std::optional<Clock::time_point> firstFailedAt;
+    std::size_t unansweredCycles{0U};
     bool healthySinceArmed{false};
     bool cycleRunning{false};
     bool refreshRequested{false};
@@ -551,7 +575,9 @@ WindowsUserspaceReserveProbe::~WindowsUserspaceReserveProbe() = default;
 
 void WindowsUserspaceReserveProbe::refresh() noexcept {
     const std::scoped_lock lock(state_->mutex);
-    if (!state_->request || state_->cycleRunning) return;
+    if (!state_->request || (state_->request->standby && state_->cycleRunning)) return;
+    // An active cycle can be finishing a request on the QUIC connection that
+    // just closed. Keep one wake pending to force a new proxy request afterward.
     state_->refreshRequested = true;
     state_->condition.notify_all();
 }
@@ -630,7 +656,7 @@ WindowsUserspaceReserveProbeSnapshot WindowsUserspaceReserveProbe::sample(
                 if (!country->completed) continue;
                 const auto& value = country->observation;
                 if (value.observedAt >= country->started && value.observedAt <= now &&
-                    now - value.observedAt <= state_->configuration.staleAfter &&
+                    now - value.observedAt <= WindowsOperatorProbeFreshness &&
                     value.actualExitRegion.size() == 2U && std::ranges::all_of(value.actualExitRegion,
                         [](const char c) { return c >= 'a' && c <= 'z'; }))
                     result.actualExitRegion = value.actualExitRegion;

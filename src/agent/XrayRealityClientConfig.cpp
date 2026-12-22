@@ -623,7 +623,7 @@ void appendDocumentTail(std::vector<std::uint8_t>& output,
 
 void appendRoutingConfig(std::vector<std::uint8_t>& output, const SplitTunnelPolicy* const policy,
     const std::string_view snapshot, const bool managed, const bool allowLan,
-    const std::span<const std::string> onLink)
+    const std::span<const std::string> onLink, const bool alternateReadiness = false)
 {
     const bool rules = policy && policy->routingRulesEnabled;
     const bool inverse = policy && policy->mode == SplitTunnelMode::Include;
@@ -632,6 +632,10 @@ void appendRoutingConfig(std::vector<std::uint8_t>& output, const SplitTunnelPol
     appendJsonString(output, managed || rules ? "AsIs" : "IPIfNonMatch");
     if (rules) append(output, ",\"devourBounded\":true");
     append(output, ",\"rules\":[");
+    if (alternateReadiness) {
+        append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-readiness\"],"
+                       "\"outboundTag\":\"devour-readiness-tls\"},");
+    }
     if (rules) {
         if (managed) {
             append(output, "{\"type\":\"field\",\"inboundTag\":[\"devour-reserve-probe\"],"
@@ -671,10 +675,12 @@ profile::SecretBytes renderClientJson(
     const std::uint64_t physicalOutboundLuid = 0U,
     const std::string_view entryProbeUrl = {},
     const AmneziaWireGuardObfuscation* const obfuscation = nullptr,
-    const bool allowLan = false, const std::span<const std::string> onLink = {})
+    const bool allowLan = false, const std::span<const std::string> onLink = {},
+    const std::string_view readinessProbeSocket = {})
 {
     constexpr bool wireGuard = std::is_same_v<Configuration, WireGuardConfiguration>;
     constexpr bool hysteria = std::is_same_v<Configuration, Hysteria2Configuration>;
+    const bool alternateReadiness = !readinessProbeSocket.empty();
     const auto mtu = [&] {
         if constexpr (wireGuard) return configuration.interfaceConfiguration.mtu;
         else if constexpr (hysteria) return static_cast<std::uint16_t>(configuration.mtu == 0U ? 1500U : configuration.mtu);
@@ -773,6 +779,11 @@ profile::SecretBytes renderClientJson(
             privateProxy->password.size()));
         append(output, "}],\"allowTransparent\":false");
     }
+    if (alternateReadiness) {
+        append(output, "}},{\"tag\":\"devour-readiness\",\"listen\":");
+        appendJsonString(output, readinessProbeSocket);
+        append(output, ",\"protocol\":\"http\",\"settings\":{\"allowTransparent\":false");
+    }
     append(output,
            "}}],\n\"outbounds\":[{\"tag\":\"devour-reality\",");
     if constexpr (wireGuard) {
@@ -790,6 +801,15 @@ profile::SecretBytes renderClientJson(
         appendUnsigned(output, *outboundSocketMark);
     }
     append(output, "}},\"mux\":{\"enabled\":false}}");
+    if (alternateReadiness) {
+        // Xray's chained outbound applies TLS inside the authenticated entry.
+        // A fixed destination keeps the private socket out of split routing.
+        append(output, ",{\"tag\":\"devour-readiness-tls\",\"protocol\":\"freedom\","
+                       "\"settings\":{\"redirect\":\"cp.cloudflare.com:443\"},"
+                       "\"proxySettings\":{\"tag\":\"devour-reality\"},"
+                       "\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":{"
+                       "\"serverName\":\"cp.cloudflare.com\",\"alpn\":[\"http/1.1\"]}}}");
+    }
     if (applications || rules || liveRules) {
         append(output, ",{\"tag\":\"devour-direct\",\"protocol\":\"freedom\",\"settings\":{\"domainStrategy\":\"ForceIP\"},"
                        "\"streamSettings\":{\"sockopt\":{\"interface\":");
@@ -802,7 +822,8 @@ profile::SecretBytes renderClientJson(
     }
     if (rules || liveRules) append(output, ",{\"tag\":\"devour-block\",\"protocol\":\"blackhole\",\"settings\":{}}");
     append(output, "],\n\"routing\":");
-    appendRoutingConfig(output, splitTunnel, routingSnapshotPath, privateProxy != nullptr, allowLan, onLink);
+    appendRoutingConfig(output, splitTunnel, routingSnapshotPath, privateProxy != nullptr,
+                        allowLan, onLink, alternateReadiness);
     appendDocumentTail(output, entryProbeUrl);
     return profile::SecretBytes(std::move(output));
 }
@@ -815,7 +836,8 @@ profile::SecretBytes renderXrayRealityClientJsonForPlatform(
     const std::string_view outboundInterface,
     const std::optional<std::uint32_t> outboundSocketMark,
     const SplitTunnelPolicy* const routingRules,
-    const std::string_view entryProbeUrl)
+    const std::string_view entryProbeUrl,
+    const std::string_view readinessProbeSocket)
 {
     // Only a rules-mode policy is accepted here; legacy selectors stay Windows.
     if (routingRules != nullptr && !routingRules->routingRulesEnabled) {
@@ -823,7 +845,7 @@ profile::SecretBytes renderXrayRealityClientJsonForPlatform(
     }
     return renderClientJson(configuration, tunnelInterface, outboundInterface,
                             outboundSocketMark, nullptr, routingRules, {}, 0U,
-                            entryProbeUrl);
+                            entryProbeUrl, nullptr, false, {}, readinessProbeSocket);
 }
 
 #ifdef _WIN32

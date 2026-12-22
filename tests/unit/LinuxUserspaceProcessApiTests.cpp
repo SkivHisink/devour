@@ -4,9 +4,12 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -92,11 +95,13 @@ public:
     ~Fixture() { cleanup(); }
     fs::path executable() const { return root_ / "fixture"; }
     fs::path linked() const { return root_ / "linked"; }
+    fs::path readinessSocket() const { return root_ / "ready.sock"; }
     std::string pin;
 private:
     void cleanup() noexcept
     {
         if (!root_.empty()) {
+            (void)unlink(readinessSocket().c_str());
             (void)unlink(linked().c_str());
             (void)unlink(executable().c_str());
             (void)rmdir(root_.c_str());
@@ -247,6 +252,63 @@ int publicFixtureChild()
     for (;;) { pause(); }
 }
 
+int publicFixtureReadinessChild(const std::string_view path, const std::string_view mode)
+{
+    if (!sealedPublicConfiguration()) return 125;
+    if (mode == "other-process") {
+        const auto child = fork();
+        if (child < 0) return 126;
+        if (child > 0) for (;;) { pause(); }
+    }
+    sockaddr_un address{};
+    if (path.size() >= sizeof(address.sun_path)) return 126;
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(path, address.sun_path);
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0 || bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+        listen(listener, 1) != 0 || !writeAll(ReadyMarker)) return 126;
+    const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    constexpr std::string_view good = "HTTP/1.1 204 No Content\r\n\r\n";
+    constexpr std::string_view bad = "HTTP/1.1 503 Service Unavailable\r\n\r\n";
+    const auto response = mode == "service-unavailable" ? bad : good;
+    std::array<char, 256U> request{};
+    if (client >= 0) {
+        std::size_t length = 0;
+        while (length < request.size()) {
+            const auto count = recv(client, request.data() + length, request.size() - length, 0);
+            if (count <= 0) break;
+            length += static_cast<std::size_t>(count);
+            const std::string_view message(request.data(), length);
+            if (message.starts_with("GET http://cp.cloudflare.com/generate_204 HTTP/1.1\r\n") &&
+                message.ends_with("\r\n\r\n")) {
+                (void)send(client, response.data(), response.size(), MSG_NOSIGNAL);
+                break;
+            }
+        }
+        (void)close(client);
+    }
+    (void)close(listener);
+    for (;;) { pause(); }
+}
+
+void alternateReadinessRequiresExactChildResponse(ILinuxUserspaceProcessApi& api, const Fixture& fixture)
+{
+    for (const std::string mode : {"service-unavailable", "other-process", "exact-child"}) {
+        auto config = configuration(fixture);
+        config.xrayReadinessSocket = fixture.readinessSocket().string();
+        config.arguments = {"--public-fixture-readiness-child", config.xrayReadinessSocket, mode};
+        const auto started = api.start(config, publicConfiguration());
+        expect(started && started->started(), "private response fixture start failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        const auto observed = api.health(started->token);
+        expect(observed.alive && observed.ready && observed.authenticated == (mode == "exact-child"),
+            "private response authentication returned the wrong verdict for " + mode);
+        expect(api.stop(started->token), "private response fixture stop failed");
+        (void)unlink(fixture.readinessSocket().c_str());
+    }
+    std::cout << "[PASS] private readiness validates the exact process and the remote 204 response\n";
+}
+
 constexpr std::string_view ProbeMessage =
     "[Info] app/observatory: the outbound devour-reality is alive:";
 
@@ -302,6 +364,9 @@ int main(const int argc, char** argv)
     if (argc == 3 && std::string_view(argv[1]) == "--public-fixture-auth-child") {
         return publicFixtureAuthenticationChild(argv[2]);
     }
+    if (argc == 4 && std::string_view(argv[1]) == "--public-fixture-readiness-child") {
+        return publicFixtureReadinessChild(argv[2], argv[3]);
+    }
     if (argc != 1) { return 64; }
     if (geteuid() != 0U) {
         std::cerr << "NOT EXECUTED: real executable ownership fixtures require root\n";
@@ -315,6 +380,7 @@ int main(const int argc, char** argv)
         (void)runWithDescriptorThree(*api, fixture, true, obsolete);
         identityNegatives(*api, fixture);
         authenticationEvidence(*api, fixture);
+        alternateReadinessRequiresExactChildResponse(*api, fixture);
         expect(api->stopAll(), "real process cleanup failed");
     } catch (const std::exception& error) {
         std::cerr << "[FAIL] " << error.what() << '\n';

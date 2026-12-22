@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxWireGuardRuntime.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,6 +138,16 @@ public:
         return true;
     }
 
+    bool setPeerKeepalive(const std::string&, const std::array<std::uint8_t, WireGuardKeyBytes>& key,
+        const std::uint16_t interval) override
+    {
+        if (!snapshot || snapshot->peerPublicKey != key) return false;
+        keepaliveUpdates.push_back(interval);
+        return true;
+    }
+
+    std::vector<std::uint16_t> keepaliveUpdates;
+
     std::optional<LinuxWireGuardDeviceSnapshot> observe(
         const std::string&) override
     {
@@ -221,6 +232,8 @@ public:
         : events(events), failures(failures)
     {
     }
+
+    bool prepareLink(const LinuxWireGuardNetworkPlan&) override { return true; }
 
     bool apply(const LinuxWireGuardNetworkPlan& value) override
     {
@@ -451,6 +464,63 @@ void uuidV5IdentitySurvivesCommittedJournalRecovery()
            "UUIDv5 recovered stop lost exact identity or retained protection");
     expect(recovered->releaseProtection() && fixture.journal->records.empty() &&
                !fixture.guard->active, "UUIDv5 recovered protection release failed");
+}
+
+void noBlockingConnectAndRecoveryNeverInstallGuard()
+{
+    Fixture fixture;
+    auto runtime = fixture.runtime();
+    auto peer = configuration();
+    peer.peer.persistentKeepaliveSeconds = 0U;
+    {
+        const LinuxConnectProtection protection(false);
+        expect(runtime->prepare(SessionId, peer, "rbwg0", 0x525U, 51820U) &&
+            runtime->commit("rbwg0"), "unprotected WireGuard activation still required a guard");
+    }
+    expect(!fixture.guard->active && !fixture.network->active,
+        "unprotected WireGuard captured host routes before a handshake");
+    expect(fixture.netlink->keepaliveUpdates == std::vector<std::uint16_t>{5U},
+        "WireGuard did not initiate a handshake with a disabled profile keepalive");
+    const auto pending = runtime->health("rbwg0", 1000, std::chrono::seconds(60));
+    expect(!pending.ready && !pending.hardFailure && !fixture.network->active,
+        "WireGuard did not leave the physical path open while waiting");
+    fixture.netlink->snapshot->latestHandshakeUnixSeconds = 999;
+    expect(runtime->health("rbwg0", 1000, std::chrono::seconds(60)).ready && fixture.network->active &&
+        fixture.netlink->keepaliveUpdates == std::vector<std::uint16_t>{5U, 0U},
+        "fresh WireGuard handshake did not admit routing");
+    // Start a replacement runtime from the same sealed record, as after a
+    // daemon crash. It must not synthesize the guard during cleanup.
+    runtime = fixture.runtime();
+    expect(runtime->disconnect("rbwg0") && !fixture.guard->active &&
+        !fixture.network->active && fixture.journal->records.empty() &&
+        std::ranges::find(fixture.events, "guard+") == fixture.events.end(),
+        "unprotected WireGuard recovery installed or retained a blocking table");
+
+    Fixture timedOut;
+    auto expired = timedOut.runtime();
+    const auto admission = std::make_shared<LinuxReadinessAdmission>();
+    const LinuxReadinessAdmission::Scope bindReadiness(admission);
+    const LinuxConnectProtection protection(false);
+    expect(expired->prepare(SessionId, peer, "rbwg0", 0x525U, 51820U) &&
+        expired->commit("rbwg0") && admission->expire(), "pending WireGuard timeout fixture failed");
+    timedOut.netlink->snapshot->latestHandshakeUnixSeconds = 999;
+    expect(expired->health("rbwg0", 1000, std::chrono::seconds(60)).hardFailure && !timedOut.network->active,
+        "a handshake observed after timeout admitted host routes");
+}
+
+void startupDoesNotRearmPreviouslyGuardedWireGuardPlan()
+{
+    Fixture fixture;
+    auto runtime = fixture.runtime();
+    expect(runtime->prepare(SessionId, configuration(), "rbwg0", 0x525U, 51820U) &&
+        runtime->commit("rbwg0"), "guarded predecessor did not connect");
+    fixture.guard->active = false; // The kernel guard did not survive reboot.
+    fixture.events.clear();
+    runtime = fixture.runtime();
+    const LinuxConnectProtection startupGuardPolicy(false);
+    expect(runtime->disconnect("rbwg0") && !fixture.network->active && !fixture.guard->active &&
+        std::ranges::find(fixture.events, "guard+") == fixture.events.end(),
+        "startup reinstalled the predecessor's WireGuard guard");
 }
 
 void malformedSemanticIdentitiesStillRefuseBeforeMutation()
@@ -822,6 +892,8 @@ int main()
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"plan bounded secret free", planIsBoundedAndSecretFree},
         {"prepare commit disconnect ordering", prepareCommitAndDisconnectOrdering},
+        {"no-blocking WireGuard connection and recovery", noBlockingConnectAndRecoveryNeverInstallGuard},
+        {"startup does not rearm the predecessor WireGuard guard", startupDoesNotRearmPreviouslyGuardedWireGuardPlan},
         {"UUIDv5 exact committed journal recovery", uuidV5IdentitySurvivesCommittedJournalRecovery},
         {"malformed semantic identities before mutation", malformedSemanticIdentitiesStillRefuseBeforeMutation},
         {"activation failure rollback", activationFailureRollsBack},

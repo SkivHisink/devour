@@ -5,8 +5,18 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QFile>
+#include <QBuffer>
+#include <QDir>
+#include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <cstring>
 #include <QLockFile>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <atomic>
 #include <fstream>
@@ -432,12 +442,14 @@ ClientUpdateDiscoveryOptions githubOptions(QTemporaryDir& directory, Clock& cloc
     return configuration;
 }
 
-void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion)
+void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion,
+    const std::string& installedVersion = "0.6.2")
 {
     QTemporaryDir directory;
     Clock clock;
     std::atomic<unsigned> requests{0};
     auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.installedVersion = installedVersion;
     configuration.fetch = [&requests, nextVersion](const devour::client::PolicyUpdateFeed& source, std::stop_token) {
         ++requests;
         if (source.url != "https://api.github.com/repos/SkivHisink/devour/releases/latest" ||
@@ -475,6 +487,23 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion
     ClientUpdateDiscoveryController upgraded(configuration);
     upgraded.checkDue();
     expect(requests == 1 && !upgraded.available(), "installed release suppresses the cached offer");
+}
+
+void gitHubDoesNotOfferSupersededReleases()
+{
+    for (const std::string_view tag : {"v0.6.11", "v0.6.12"}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto configuration = githubOptions(directory, clock, requests,
+            R"({"tag_name":")" + std::string(tag) + R"(","draft":false,"prerelease":false})");
+        configuration.installedVersion = "0.7.0";
+        ClientUpdateDiscoveryController controller(configuration);
+        controller.checkDue();
+        settle(controller);
+        expect(requests == 1 && !controller.available() && controller.errorCode() == "none",
+            "a valid stable tag older than 0.7.0 must not offer an update");
+    }
 }
 
 void gitHubRejectsDraftsPreviewsAndNoncanonicalTags()
@@ -556,6 +585,278 @@ void configuredSigningKeysRetainSignedDiscovery()
         "signed policy uses the existing signed release path");
 }
 
+std::string githubSample()
+{
+    QFile file(QStringLiteral(DEVOUR_W1_FIXTURE_DIR "/github-latest-v0.6.11.json"));
+    expect(file.open(QIODevice::ReadOnly), "real GitHub fixture exists");
+    return file.readAll().toStdString();
+}
+
+void githubPlatformAssetsAndCache()
+{
+    for (const auto& [kind, name] : {
+            std::pair{GitHubAssetKind::LinuxDeb, "devour_0.6.11-1_amd64.deb"},
+            std::pair{GitHubAssetKind::AndroidApk, "Devour-0.6.11-Android-arm64.apk"}}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto config = githubOptions(directory, clock, requests, githubSample());
+        config.assetKind = kind;
+        QUrl opened;
+        config.openUrl = [&](const QUrl& url) { opened = url; return true; };
+        {
+            ClientUpdateDiscoveryController controller(config);
+            controller.checkDue();
+            settle(controller);
+            expect(controller.available() && controller.directDownloadName() == QLatin1String(name),
+                "real release selects only exact platform artifact");
+            expect(!controller.canInstallMsi() && opened.isEmpty(), "link opening is explicit and never elevates");
+        }
+        ClientUpdateDiscoveryController cached(config);
+        expect(requests == 1 && cached.openDirectDownload(), "validated artifact survives restart");
+        expect(opened.toString() == QLatin1String("https://github.com/SkivHisink/devour/releases/download/v0.6.11/") +
+            QLatin1String(name), "direct action opens the exact asset");
+        expect(cached.installCommand() == (kind == GitHubAssetKind::LinuxDeb
+            ? QStringLiteral("sudo apt install \"") +
+                QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath(QLatin1String(name)) +
+                QLatin1Char('"') : QString{}),
+            "only DEB offers provide an apt command with an absolute download path");
+    }
+}
+
+void githubInvalidAssetsFallBack()
+{
+    const auto sample = QJsonDocument::fromJson(QByteArray::fromStdString(githubSample())).object();
+    const auto assets = sample.value(QStringLiteral("assets")).toArray();
+    QJsonObject valid;
+    for (const auto& value : assets) {
+        if (value.toObject().value(QStringLiteral("name")) == QStringLiteral("Devour-0.6.11-Windows-AMD64.msi"))
+            valid = value.toObject();
+    }
+    expect(!valid.isEmpty(), "real payload has the MSI");
+    const auto test = [&](QJsonArray variants) {
+        auto release = sample;
+        release.insert(QStringLiteral("assets"), variants);
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto config = githubOptions(directory, clock, requests, QJsonDocument(release).toJson().toStdString());
+        config.assetKind = GitHubAssetKind::WindowsMsi;
+        config.updatesDirectory = directory.path();
+        config.installMsi = [](const auto&, const auto&, auto, auto, auto) { return true; };
+        config.openUrl = [](const QUrl& url) {
+            return url.toString() == QStringLiteral("https://github.com/SkivHisink/devour/releases/tag/v0.6.11");
+        };
+        ClientUpdateDiscoveryController controller(config);
+        controller.checkDue();
+        settle(controller);
+        expect(controller.available() && !controller.canInstallMsi() && !controller.openDirectDownload() &&
+            controller.openReleasePage(), "malformed asset preserves the release page");
+    };
+    test({});
+    test({valid, valid});
+    for (const auto& [key, value] : std::initializer_list<std::pair<QString, QJsonValue>>{
+            {QStringLiteral("digest"), QJsonValue{}},
+            {QStringLiteral("digest"), QStringLiteral("sha256:xyz")},
+            {QStringLiteral("size"), 512LL * 1024 * 1024 + 1},
+            {QStringLiteral("size"), 0},
+            {QStringLiteral("size"), 123.5},
+            {QStringLiteral("browser_download_url"), QStringLiteral("https://release-assets.githubusercontent.com/file")},
+            {QStringLiteral("name"), QStringLiteral("Devour-0.6.11-Windows-AMD64.msi.sha256")}}) {
+        auto invalid = valid;
+        invalid.insert(key, value);
+        test({invalid});
+    }
+}
+
+void githubMsiCancellationAndLaunchSignals()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto config = githubOptions(directory, clock, requests, githubSample());
+    const auto assertInstaller = [](const GitHubReleaseAsset& asset) {
+        expect(asset.name == QStringLiteral("Devour-0.6.11-Windows-AMD64.msi") && asset.sha256.size() == 32,
+            "installer receives the validated MSI identity");
+    };
+    config.updatesDirectory = directory.filePath(QStringLiteral("updates"));
+    config.assetKind = GitHubAssetKind::WindowsMsi;
+    {
+        ClientUpdateDiscoveryController portable(config);
+        portable.checkDue();
+        settle(portable);
+        expect(portable.available() && !portable.canInstallMsi(), "ZIP/dev configuration stays link-only");
+    }
+
+    config.settingsPath = directory.filePath(QStringLiteral("msi.ini"));
+    std::atomic<unsigned> attempts{0};
+    config.installMsi = [&](const QString&, const GitHubReleaseAsset& asset, std::stop_token,
+                            GitHubMsiProgress progress, GitHubMsiHandoff handoff) {
+        assertInstaller(asset);
+        progress(GitHubMsiStatus::Downloading, 42);
+        progress(GitHubMsiStatus::Checking, 100);
+        progress(GitHubMsiStatus::Confirming, 100);
+        if (!handoff([] { return true; })) return false;
+        if (++attempts == 2) return true;
+        progress(GitHubMsiStatus::Cancelled, 0);
+        return false;
+    };
+    ClientUpdateDiscoveryController msi(config);
+    msi.checkDue();
+    settle(msi);
+    expect(msi.canInstallMsi() && attempts == 0, "MSI update needs an explicit action");
+    unsigned launched = 0;
+    QObject::connect(&msi, &ClientUpdateDiscoveryController::msiLaunched, &msi, [&] { ++launched; });
+    QStringList statuses;
+    QObject::connect(&msi, &ClientUpdateDiscoveryController::changed, &msi, [&] { statuses.append(msi.updateStatus()); });
+    msi.startMsiUpdate();
+    settle(msi);
+    expect(msi.updateStatus() == QStringLiteral("cancelled") && launched == 0 && attempts == 1,
+        "UAC cancellation reports status and keeps the GUI open");
+    expect(statuses.contains(QStringLiteral("checking")) && statuses.contains(QStringLiteral("confirming")),
+        "progress phases reach the controller thread");
+    msi.startMsiUpdate();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!launched && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        std::this_thread::sleep_for(1ms);
+    }
+    expect(launched == 1 && attempts == 2, "launch success requests installer handoff exactly once");
+}
+
+void githubQuitCancelsBeforeElevation()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto config = githubOptions(directory, clock, requests, githubSample());
+    config.assetKind = GitHubAssetKind::WindowsMsi;
+    config.updatesDirectory = directory.path();
+    std::atomic_bool downloading{false};
+    std::atomic_bool stopObserved{false};
+    std::atomic_uint launches{0};
+    config.installMsi = [&](const QString&, const GitHubReleaseAsset&, std::stop_token stop,
+                            GitHubMsiProgress, GitHubMsiHandoff handoff) {
+        downloading = true;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        stopObserved = stop.stop_requested();
+        return handoff([&] { ++launches; return true; });
+    };
+    ClientUpdateDiscoveryController controller(config);
+    controller.checkDue();
+    settle(controller);
+    controller.startMsiUpdate();
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!downloading && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    expect(downloading, "fake download entered the worker");
+    controller.cancelForQuit();
+    settle(controller);
+    expect(stopObserved && launches == 0, "Quit stops the update worker and refuses elevation before starting the launcher");
+    controller.startMsiUpdate();
+    expect(!controller.busy(), "pending Quit cannot start another update");
+}
+
+class AssetReply final : public QNetworkReply {
+public:
+    AssetReply(const QNetworkRequest& request, QByteArray body, const QUrl& redirect)
+        : body_(std::move(body))
+    {
+        setRequest(request);
+        setUrl(request.url());
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, redirect.isEmpty() ? 200 : 302);
+        if (!redirect.isEmpty()) setAttribute(QNetworkRequest::RedirectionTargetAttribute, redirect);
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+        QTimer::singleShot(0, this, [this] {
+            emit readyRead();
+            if (!isFinished()) { setFinished(true); emit finished(); }
+        });
+    }
+    void abort() override {
+        if (isFinished()) return;
+        setError(QNetworkReply::OperationCanceledError, QStringLiteral("aborted"));
+        setFinished(true);
+        emit finished();
+    }
+    qint64 bytesAvailable() const override { return body_.size() + QNetworkReply::bytesAvailable(); }
+
+protected:
+    qint64 readData(char* data, qint64 maximum) override {
+        const auto length = qMin(maximum, static_cast<qint64>(body_.size()));
+        if (length == 0) return -1;
+        std::memcpy(data, body_.constData(), static_cast<std::size_t>(length));
+        body_.remove(0, length);
+        return length;
+    }
+
+private:
+    QByteArray body_;
+};
+
+class AssetManager final : public QNetworkAccessManager {
+public:
+    AssetManager(QByteArray body, QUrl redirect, unsigned& requests)
+        : body_(std::move(body)), redirect_(std::move(redirect)), requests_(requests) {}
+
+protected:
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override {
+        ++requests_;
+        const auto next = requests_ == 1 ? redirect_ : QUrl{};
+        return new AssetReply(request, next.isEmpty() ? body_ : QByteArray{}, next);
+    }
+
+private:
+    QByteArray body_;
+    QUrl redirect_;
+    unsigned& requests_;
+};
+
+void githubMsiStreamingAndRedirects()
+{
+    const auto hash = QCryptographicHash::hash("fixture", QCryptographicHash::Sha256);
+    const GitHubReleaseAsset asset{QStringLiteral("Devour-0.6.11-Windows-AMD64.msi"),
+        QUrl(QStringLiteral("https://github.com/SkivHisink/devour/releases/download/v0.6.11/Devour-0.6.11-Windows-AMD64.msi")),
+        7, hash};
+    const QUrl valid(QStringLiteral("https://release-assets.githubusercontent.com/file?ticket=1"));
+    expect(allowGitHubAssetRedirect(valid, 4) && !allowGitHubAssetRedirect(valid, 5), "five hops at most");
+    for (const auto* target : {"http://github.com/file", "https://github.com.attacker.test/file",
+            "https://user@github.com/file", "https://github.com:444/file", "https://github.com/file#test"}) {
+        expect(!allowGitHubAssetRedirect(QUrl(QString::fromLatin1(target)), 0), "unsafe redirects are refused");
+    }
+    QTemporaryDir directory;
+    const auto oldName = directory.filePath(QStringLiteral("Devour-0.6.10-Windows-AMD64.msi"));
+    QFile old(oldName);
+    expect(old.open(QIODevice::WriteOnly), "stale fixture created");
+    old.close();
+    for (const auto& [body, redirect, succeed, count] : {
+            std::tuple<QByteArray, QUrl, bool, unsigned>{"fixture", valid, true, 2},
+            {"fixtures", {}, false, 1}, {"fix", {}, false, 1}, {"damaged", {}, false, 1},
+            {"fixture", QUrl(QStringLiteral("https://wrong.test/file")), false, 1}}) {
+        unsigned requests = 0;
+        const auto path = downloadGitHubMsi(directory.path(), asset, {}, [](auto, int) {},
+            [&] { return std::make_unique<AssetManager>(body, redirect, requests); });
+        expect((!path.isEmpty()) == succeed && requests == count, "size, hash and redirect bound gate completion");
+        expect(!QFileInfo::exists(oldName) &&
+            !QFileInfo::exists(directory.filePath(asset.name + QStringLiteral(".part"))),
+            "stale files and partials are cleaned");
+        if (succeed) {
+            QFile file(path);
+            expect(file.open(QIODevice::ReadOnly) && verifyGitHubAsset(file, asset, {}),
+                "renamed file passes independent verification");
+            file.close();
+            expect(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write("damaged") == 7,
+                "same-size tampering fixture");
+            file.close();
+            expect(file.open(QIODevice::ReadOnly) && !verifyGitHubAsset(file, asset, {}),
+                "prelaunch rehash refuses same-size tampering");
+            file.close();
+            expect(file.remove(), "fixture cleanup");
+        }
+    }
+}
+
 void liveGitHubRelease(const QString& expectedVersion)
 {
     QTemporaryDir directory;
@@ -590,10 +891,17 @@ int main(int argc, char* argv[])
         {"0.6.2 detects a stable 0.6.3 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.3")); }},
         {"0.6.2 detects a stable 0.6.4 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.4")); }},
         {"GitHub compares versions numerically", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.10")); }},
+        {"0.6.11 detects a stable 0.7.0 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.0"), "0.6.11"); }},
+        {"0.7.0 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},
     };
+    tests.emplace_back("GitHub DEB and Android APK assets survive cache reload", githubPlatformAssetsAndCache);
+    tests.emplace_back("GitHub malformed installer assets retain release link", githubInvalidAssetsFallBack);
+    tests.emplace_back("GitHub MSI cancellation and success handoff", githubMsiCancellationAndLaunchSignals);
+    tests.emplace_back("GitHub MSI Quit cancels before elevation", githubQuitCancelsBeforeElevation);
+    tests.emplace_back("GitHub MSI byte verification, redirects and partial cleanup", githubMsiStreamingAndRedirects);
     if (const auto expected = qEnvironmentVariable("DEVOUR_TEST_PUBLIC_GITHUB_STABLE_VERSION"); !expected.isEmpty()) {
         tests.emplace_back("public GitHub stable release transport", [expected] { liveGitHubRelease(expected); });
     }

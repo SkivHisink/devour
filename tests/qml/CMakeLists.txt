@@ -108,6 +108,8 @@ qt_add_executable(devour_qml_language_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/../qt/AppLanguageQuickTest.cpp"
     "${CMAKE_SOURCE_DIR}/app/AppPreferences.cpp"
     "${CMAKE_SOURCE_DIR}/app/AppPreferences.h"
+    "${CMAKE_SOURCE_DIR}/app/SignInIntegration.cpp"
+    "${CMAKE_SOURCE_DIR}/app/SignInIntegration.h"
     "${CMAKE_SOURCE_DIR}/src/client_runtime/RuntimeLanguagePreferences.cpp"
     "${CMAKE_SOURCE_DIR}/src/client_runtime/RuntimeLanguagePreferences.h")
 set_target_properties(devour_qml_language_tests PROPERTIES WIN32_EXECUTABLE FALSE)
@@ -133,6 +135,9 @@ qt_add_resources(devour_qml_language_tests devour_language_test_translations
     PREFIX "/devour/i18n"
     BASE "${CMAKE_SOURCE_DIR}/app/i18n"
     FILES ${DEVOUR_LANGUAGE_TEST_TRANSLATIONS})
+if(WIN32)
+    target_link_libraries(devour_qml_language_tests PRIVATE advapi32 shell32)
+endif()
 if(DEVOUR_WINDOWS_STATIC_QT)
     qt_import_plugins(devour_qml_language_tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
     set_target_properties(devour_qml_language_tests PROPERTIES
@@ -152,6 +157,8 @@ set_tests_properties(qml-xray-entry-options PROPERTIES
     TIMEOUT 45)
 add_test(NAME qml-update-notice COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_UpdateNotice.qml")
+add_test(NAME qml-tray-recovery COMMAND devour_qml_language_tests
+    -input "${CMAKE_CURRENT_SOURCE_DIR}/TrayRecovery.qml")
 add_test(NAME qml-local-network COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_LocalNetworkPage.qml")
 add_test(NAME qml-routing-rules COMMAND devour_qml_language_tests
@@ -178,7 +185,7 @@ set_tests_properties(qml-own-network-import-languages PROPERTIES
 set_tests_properties(qml-local-network PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 60)
-set_tests_properties(qml-update-notice PROPERTIES
+set_tests_properties(qml-update-notice qml-tray-recovery PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 45)
 set_tests_properties(qml-languages PROPERTIES

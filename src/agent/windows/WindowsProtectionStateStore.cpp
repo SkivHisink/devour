@@ -561,6 +561,26 @@ std::shared_ptr<WindowsProtectionStateStore> WindowsProtectionStateStore::shared
     return ioOwner_ ? std::make_shared<WindowsProtectionStateStore>(ioOwner_) : nullptr;
 }
 
+void WindowsProtectionStateStore::setOfflineOwnerStopMailbox(
+    std::function<std::optional<protection::Generation>(const protection::JournalRecord&)> read,
+    std::function<void(const protection::JournalRecord&)> publish)
+{
+    readOfflineStop_ = std::move(read);
+    publishOfflineScope_ = std::move(publish);
+}
+
+std::optional<protection::Generation> WindowsProtectionStateStore::offlineOwnerStop(
+    const protection::JournalRecord& record) const
+{
+    return readOfflineStop_ ? readOfflineStop_(record) : std::nullopt;
+}
+
+void WindowsProtectionStateStore::publishOfflineOwnerScope(const protection::JournalRecord& record) const noexcept
+{
+    try { if (publishOfflineScope_) publishOfflineScope_(record); }
+    catch (...) { }
+}
+
 WindowsProtectionUnknownPublicationDebt::WindowsProtectionUnknownPublicationDebt(
     std::shared_ptr<IWindowsProtectionStateFileIo> io) noexcept : io_(std::move(io))
 {
@@ -751,14 +771,19 @@ bool validReplacementProjection(const protection::JournalRecord& source,
     const WindowsProtectionReplacementSelection& projection)
 {
     const auto& proof = projection.refreshedSelection;
+    const bool completeLan = proof.lanRequested ? proof.lanSelectionPresent && !zeroDigest(proof.lanSelectionDigest)
+        : !proof.lanSelectionPresent && zeroDigest(proof.lanSelectionDigest);
     return source.phase == protection::ProtectionPhase::OnlineProtected && source.resumeSelection &&
         !source.pendingStage && !source.pendingTransition && !source.pause && !source.legacyUnmanagedSession &&
         !windowsProtectionOwnerStopRequested(source) && !protection::protectionHasOrderlyServiceStop(source) &&
         !protection::protectionHasAutomaticRestoreAttempt(source) && !protection::retainsReconnectProtection(source) &&
-        !source.resumeSelection->lanRequested && !zeroDigest(projection.originalLocatorDigest) &&
+        !zeroDigest(projection.originalLocatorDigest) && completeLan &&
+        proof.lanRequested == source.resumeSelection->lanRequested &&
+        proof.lanSelectionPresent == source.resumeSelection->lanSelectionPresent &&
+        proof.lanSelectionDigest == source.resumeSelection->lanSelectionDigest &&
         proof != *source.resumeSelection && proof.stagedSelectionPresent && !zeroDigest(proof.stagedSelectionDigest) &&
         proof.profileValidityAnchorPresent && !zeroDigest(proof.profileValidityAnchorDigest) &&
-        proof.originalValidityProofPreserved && !proof.lanRequested && !proof.lanSelectionPresent && zeroDigest(proof.lanSelectionDigest);
+        proof.originalValidityProofPreserved;
 }
 }
 
@@ -1046,7 +1071,10 @@ WindowsProtectionStateSaveResult WindowsProtectionStateStore::saveRecord(
         io_.publicationControl().unknownPublicationEpoch.load(std::memory_order_acquire) != admissionEpoch))
         return {.stamp = saved.stamp, .error = WindowsProtectionStateStoreError::Unavailable,
             .authorityReadFailed = saved.authorityReadFailed};
-    if (saved.saved()) rememberAuthenticatedFloor(saved.stamp);
+    if (saved.saved()) {
+        rememberAuthenticatedFloor(saved.stamp);
+        publishOfflineOwnerScope(record);
+    }
     return saved;
 }
 
@@ -1067,7 +1095,10 @@ WindowsProtectionStateSaveResult WindowsProtectionStateStore::commitRecovery(
         io_.publicationControl().unknownPublicationEpoch.load(std::memory_order_acquire) != admissionEpoch))
         return {.stamp = saved.stamp, .error = WindowsProtectionStateStoreError::Unavailable,
             .authorityReadFailed = saved.authorityReadFailed};
-    if (saved.saved()) rememberAuthenticatedFloor(saved.stamp);
+    if (saved.saved()) {
+        rememberAuthenticatedFloor(saved.stamp);
+        publishOfflineOwnerScope(recoveredRecord);
+    }
     return saved;
 }
 

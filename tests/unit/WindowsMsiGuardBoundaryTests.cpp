@@ -6,6 +6,56 @@
 #include <fstream>
 #include <stdexcept>
 void expect(bool b,const char* s){if(!b)throw std::runtime_error(s);}
+void pinnedMsiRepinRegressions(){
+ const std::wstring same(64,L'a'), incoming(64,L'b');
+ const auto pins=L"Wintun:"+same+L",WireGuard:"+incoming+L",Xray:"+incoming;
+ std::vector<std::wstring_view> consulted,removed;
+ auto installed=[&](const auto& file)->std::optional<std::string>{
+  consulted.push_back(file.id);
+  if(file.id==L"Xray")return std::nullopt;
+  return std::string(64,'a');
+ };
+ auto remove=[&](const auto& file){removed.push_back(file.id);};
+ const auto required=selectMsiRepinFiles(pins,installed,remove);
+ expect(consulted.size()==3&&removed==std::vector<std::wstring_view>{L"WireGuard"},
+  "same-version repin replaces the changed file only, keeping identical files and leaving missing files to InstallFiles");
+ expect(required==L"WireGuard:"+incoming+L":"+same,"deferred data includes only the selected removal and its pins");
+ for(const auto& [replacement,expected]:std::array<std::pair<std::optional<std::string>,bool>,4>{
+  std::pair{std::optional<std::string>{},false},
+  std::pair{std::optional{std::string(64,'a')},false},
+  std::pair{std::optional{std::string(64,'c')},false},
+  std::pair{std::optional{std::string(64,'b')},true}}){
+  consulted.clear();
+  const bool verified=verifyMsiRepinFiles(required,[&](const auto& file){
+   consulted.push_back(file.id);
+   return replacement;
+  },[](const auto&){return true;});
+  expect(verified==expected&&consulted==std::vector<std::wstring_view>{L"WireGuard"},
+   "a selected removal requires its exact replacement without requiring the missing optional Xray copy");
+ }
+ const auto retainedXray=selectMsiRepinFiles(L"Xray:"+incoming,
+  [](const auto&){return std::optional{std::string(64,'a')};},remove);
+ const auto originalXray=[](const auto&){return std::optional{std::string(64,'a')};};
+ const std::wstring xrayPath=L"C:\\Program Files\\Devour\\bin\\engines\\xray\\xray.exe";
+ constexpr wchar_t foreignDeletion[]=L"\\??\\C:\\Other\\xray.exe\0\0";
+ constexpr wchar_t xrayDeletion[]=L"\\??\\C:\\Program Files\\Devour\\bin\\engines\\Xray\\Xray.exe\0\0";
+ expect(verifyMsiRepinFiles(retainedXray,originalXray,[&](const auto&){
+  return !pendingMsiRepinChange(std::wstring_view(foreignDeletion,std::size(foreignDeletion)),xrayPath);
+ }),
+  "an optional Xray copy failure must not roll back while the exact old file remains");
+ expect(!verifyMsiRepinFiles(retainedXray,originalXray,[&](const auto&){
+  return !pendingMsiRepinChange(std::wstring_view(xrayDeletion,std::size(xrayDeletion)),xrayPath);
+ }),"a scheduled removal cannot count as a retained optional engine");
+ const auto noRemoval=selectMsiRepinFiles(L"Xray:"+incoming,installed,remove);
+ expect(noRemoval.empty()&&verifyMsiRepinFiles(noRemoval,[](const auto&)->std::optional<std::string>{
+  throw std::runtime_error("an optional copy with no removal must not be required");
+ },[](const auto&) { return false; }),"an optional copy failure without a selected removal leaves the transaction eligible to commit");
+ for(const auto& bad:{L"WireGuard:"+incoming+L",WireGuard:"+same,L"Unknown:"+same,std::wstring(L"WireGuard:invalid")}){
+  consulted.clear();removed.clear();bool refused=false;
+  try{selectMsiRepinFiles(bad,installed,remove);}catch(...){refused=true;}
+  expect(refused&&consulted.empty()&&removed.empty(),"malformed repin metadata cannot select a file");
+ }
+}
 bool descriptor(const wchar_t* text,bool parent=false,bool immutable=false){
  PSECURITY_DESCRIPTOR raw{};
  expect(ConvertStringSecurityDescriptorToSecurityDescriptorW(text,SDDL_REVISION_1,&raw,nullptr),"fixture descriptor");
@@ -280,7 +330,7 @@ int main(int argc,char** argv){try{
   std::wcout<<decodeInstallFailureBytes(bytes)<<L'\n';return 0;
  }
 
- nativeOperationDebtRegressions();legacyNativeCensusRegressions();uninstallPolicyAndCandidateRegressions();uninstallMissingImageAndProtectionRegressions();
+ pinnedMsiRepinRegressions();nativeOperationDebtRegressions();legacyNativeCensusRegressions();uninstallPolicyAndCandidateRegressions();uninstallMissingImageAndProtectionRegressions();
  uninstallProcessRetirementRegressions();uninstallCleanupDebtRegressions();
 
  expect(decodeInstallFailureBytes("{\"magic\":\"RBINSTALLRESULT1\",\"code\":\"RB_NOT_A_REAL_REASON\",\"bootstrap_reason\":8}")==L"RB_INSTALL_SCRIPT_FAILED","unknown syntactically valid diagnostic code refused");
@@ -316,6 +366,11 @@ int main(int argc,char** argv){try{
  expect(decodeInstallFailureBytes(terminal)==L"RB_AGENT_ADMISSION/RB_BOOT_SCOPE_RECEIPT","typed terminal pair");
  expect(decodeInstallFailureBytes("{\"magic\":\"RBINSTALLRESULT1\",\"state\":\"TERMINAL\",\"code\":\"RB_CLIENT_REBOOT_REQUIRED\",\"bootstrap_reason\":0}")==L"RB_CLIENT_REBOOT_REQUIRED","pending GUI replacement preserves reboot advice code");
  expect(installFailureAdvice(L"RB_CLIENT_REBOOT_REQUIRED").find(L"Перезагрузите")!=std::wstring::npos,"public reboot advice");
+ const auto desktopWaitAdvice = devour::installer::plainInstallFailure(L"RB_DESKTOP_UPDATE_STOP_PENDING");
+ expect(desktopWaitAdvice.starts_with(L"Devour is still disconnecting.") &&
+  desktopWaitAdvice.find(L"\n\nDevour")!=std::wstring::npos,"desktop handoff timeout has English followed by Russian advice");
+ expect(desktopWaitAdvice.find(L"Дождитесь")!=std::wstring::npos &&
+  desktopWaitAdvice.find(L"Перезагрузите")==std::wstring::npos,"desktop handoff timeout tells the user to wait and retry");
  expect(installFailureAdvice(L"RB_CUTOVER_STOP").find(L"Перезагрузите")!=std::wstring::npos,"blocked native image gets reboot advice");
  expect(installFailureAdvice(L"RB_OWNER_SCOPE")!=installFailureAdvice(L"RB_INSTALL_SCRIPT_FAILED")&&
   installFailureAdvice(L"RB_CUTOVER_RECEIPT")!=installFailureAdvice(L"RB_INSTALL_SCRIPT_FAILED"),"scope, receipt and script failures must have distinct plain advice");
@@ -360,6 +415,9 @@ int main(int argc,char** argv){try{
  expect(classifyRelatedProduct(ours,ours,true,production)==RelatedProduct::Repair,"same ProductCode repair must not enter upgrade lists");
  expect(classifyRelatedProduct(ours,ours,false,UpgradePolicy{false,true})==RelatedProduct::Downgrade,"exclusive immutable policy");
  expect(classifyRelatedProduct(ours,ours,false,UpgradePolicy{false,false})==RelatedProduct::Unmatched,"excluded equality");
+ expect(needsEarlyUpgradeRelocation(version(L"0.3.46"),version(L"0.7.0")),"legacy cached removal still requires early relocation");
+ expect(!needsEarlyUpgradeRelocation(version(L"0.6.11"),version(L"0.7.0")),"forward canonical upgrade must provision once after cached removal");
+ expect(needsEarlyUpgradeRelocation(version(L"0.7.0"),version(L"0.7.0")),"equal-version replacement cannot assume a new service binary");
  expect(std::wstring(secondSequenceLiteral(L""))==L"absent"&&std::wstring(secondSequenceLiteral(L"0"))==L"0"&&std::wstring(secondSequenceLiteral(L"1"))==L"1","fixed valid SECONDSEQUENCE literals");
  for(const auto* raw:{L"01",L"true",L"junk\r\nFORGED_INFO",L" 1"})expect(std::wstring(secondSequenceLiteral(raw))==L"invalid","raw public property reached native INFO");
  std::cout<<"[PASS] production MSI uninstall policy/dispatch/candidate selection, protected descriptors and target-SID predicates; inert fixtures only\n";return 0;

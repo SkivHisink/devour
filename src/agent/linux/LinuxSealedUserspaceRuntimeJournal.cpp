@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxSealedUserspaceRuntimeJournal.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include "agent/linux/LinuxEncryptedJournal.h"
 
@@ -54,7 +55,8 @@ void appendU16(std::vector<std::uint8_t>& output, const std::uint16_t value)
         !appendString(output, record.plan.interfaceName)) {
         return std::nullopt;
     }
-    output.push_back(static_cast<std::uint8_t>(record.phase));
+    output.push_back(static_cast<std::uint8_t>(record.phase) |
+        (record.plan.killSwitchRequested ? 0U : LinuxRuntimeJournalNoKillSwitch));
     output.push_back(static_cast<std::uint8_t>(record.plan.endpoint.address.family));
     output.insert(
         output.end(), record.plan.endpoint.address.bytes.begin(),
@@ -179,7 +181,8 @@ private:
             return std::nullopt;
         }
     }
-    record.phase = static_cast<LinuxUserspaceRuntimePhase>(phase);
+    record.plan.killSwitchRequested = (phase & LinuxRuntimeJournalNoKillSwitch) == 0U;
+    record.phase = static_cast<LinuxUserspaceRuntimePhase>(phase & ~LinuxRuntimeJournalNoKillSwitch);
     record.plan.endpoint.address.family =
         static_cast<WireGuardAddressFamily>(family);
     record.plan.transport =

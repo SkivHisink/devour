@@ -15,6 +15,9 @@ namespace devour::agent {
     const WireGuardEndpoint& resolvedEndpoint,
     std::uint32_t firewallMark);
 
+[[nodiscard]] profile::SecretBytes renderLinuxAmneziaWireGuardUapiKeepalive(
+    const std::array<std::uint8_t, WireGuardKeyBytes>& peerKey, std::uint16_t interval);
+
 // Removes all device and peer key material before the userspace process is
 // stopped. This is also secret-owned so future protocol additions cannot turn
 // a teardown request into an ordinary, copyable string.

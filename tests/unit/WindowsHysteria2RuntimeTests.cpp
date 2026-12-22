@@ -1008,6 +1008,7 @@ public:
 
 class FakeReserveProbe final : public devour::agent::IWindowsUserspaceReserveProbe {
 public:
+    void refresh() noexcept override { ++refreshCalls; }
     bool arm(const devour::agent::WindowsUserspaceReserveProbeRequest& request) override
     {
         expect(request.engine == devour::agent::ProtocolEngineKind::Hysteria2 &&
@@ -1028,7 +1029,8 @@ public:
             .domainPathHealthy = matches && proven, .hardFailure = hardFailure || (realHttpReply && realHttpReply->hardFailure),
             .observedAt = observedAt.value_or(std::chrono::steady_clock::now()),
             .processIdentity = request.process->identity(), .slotEpoch = request.slotEpoch,
-            .sequence = sequence, .consecutiveFailures = consecutiveFailures, .actualExitRegion = actualExitRegion};
+            .sequence = sequence, .consecutiveFailures = consecutiveFailures, .actualExitRegion = actualExitRegion,
+            .sustainedFailure = consecutiveFailures >= 2U};
     }
     void stop() noexcept override { armed.reset(); }
     std::optional<std::chrono::steady_clock::time_point> observedAt;
@@ -1036,6 +1038,7 @@ public:
     bool good{false};
     bool hardFailure{false};
     bool failArm{false};
+    std::size_t refreshCalls{0U};
     std::uint64_t sequence{1U};
     std::size_t consecutiveFailures{0U};
     std::optional<devour::agent::WindowsTunnelProbeHttpsVerdict> realHttpReply;
@@ -1872,14 +1875,79 @@ void activeHy2NativeQuicSurvivesMissingFailedAndBrokenDiagnostics()
         "diagnostic worker arm failure invalidated native QUIC authentication");
     process->connectionUp = false;
     const auto closed = runtime.health(started.handle);
-    expect(!vpnAdapterReady(closed) && closed.entryLiveness == EntryLiveness::Dead &&
+    expect(!vpnAdapterReady(closed) && closed.entryLiveness == EntryLiveness::Unknown &&
         closed.engineHealthy && !closed.nativeAuthenticated,
-        "actual native QUIC closure survived cached public proof");
+        "cached public proof asserted new authentication after a native QUIC closure");
     process->connectionUp = true;
     expect(vpnAdapterReady(runtime.health(started.handle)), "native QUIC reconnect did not restore readiness");
     process->active = false;
     expect(runtime.health(started.handle).hardFailure,
         "actual native process death survived successful public proof");
+}
+
+void activeHy2QuicClosureAllowsOneBoundedReconnectWindow()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    const auto guard = std::make_shared<FakeLeakGuard>();
+    const auto policy = std::make_shared<FakeUserspaceNetworkPolicy>();
+    const auto process = std::make_shared<FakeProcessApi>();
+    auto now = std::chrono::steady_clock::time_point{} + 1h;
+    auto config = managedConfiguration(policy, WindowsUserspaceSlot::Primary);
+    config.monotonicNow = [&] { return now; };
+    WindowsHysteria2Runtime runtime(config, guard, process, std::make_shared<FakeReserveProbe>());
+    const auto started = runtime.startConfigured("hy2-quic-reconnect", managedProfile());
+    expect(started.created() && vpnAdapterReady(runtime.health(started.handle)),
+        "Hysteria2 reconnect fixture could not establish native QUIC");
+    process->connectionUp = false;
+    const auto lost = runtime.health(started.handle);
+    expect(lost.engineHealthy && !lost.hardFailure && !lost.nativeAuthenticated &&
+        lost.entryLiveness == EntryLiveness::Unknown && !lost.peerStatisticsAvailable,
+        "first QUIC closure bypassed bounded reconnect grace");
+    now += 3s;
+    process->connectionUp = true;
+    expect(vpnAdapterReady(runtime.health(started.handle)), "quick QUIC reconnect did not restore readiness");
+    process->connectionUp = false;
+    now += 1s;
+    expect(runtime.health(started.handle).entryLiveness == EntryLiveness::Unknown,
+        "new QUIC closure inherited a previous reconnect deadline");
+    now += 9s;
+    expect(runtime.health(started.handle).entryLiveness == EntryLiveness::Unknown,
+        "persistent QUIC loss expired before its ten-second deadline");
+    now += 1s;
+    expect(runtime.health(started.handle).entryLiveness == EntryLiveness::Dead,
+        "persistent QUIC loss outlived its bounded reconnect window");
+}
+
+void idleHy2QuicClosureWakesItsPrivateProbe()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    const auto guard = std::make_shared<FakeLeakGuard>();
+    const auto policy = std::make_shared<FakeUserspaceNetworkPolicy>();
+    const auto process = std::make_shared<FakeProcessApi>();
+    const auto probe = std::make_shared<FakeReserveProbe>();
+    auto now = std::chrono::steady_clock::time_point{} + 1h;
+    auto config = managedConfiguration(policy, WindowsUserspaceSlot::Primary);
+    config.monotonicNow = [&] { return now; };
+    WindowsHysteria2Runtime runtime(config, guard, process, probe);
+    const auto started = runtime.startConfigured("hy2-idle-reconnect", managedProfile());
+    VpnStandbyProbeContext context;
+    context.selection.candidateId = "hy2-idle-reconnect";
+    probe->good = true;
+    expect(started.created() && runtime.armStandbyReadiness(started.handle, context).succeeded() &&
+        vpnAdapterReady(runtime.health(started.handle)) && probe->refreshCalls == 0U,
+        "idle Hysteria2 reconnect fixture could not establish native QUIC and private proof");
+    process->connectionUp = false;
+    expect(runtime.health(started.handle).entryLiveness == EntryLiveness::Unknown &&
+        probe->refreshCalls == 1U, "idle QUIC closure failed to wake the private probe before the deadline");
+    now += 9s;
+    expect(runtime.health(started.handle).entryLiveness == EntryLiveness::Unknown &&
+        probe->refreshCalls == 1U, "an in-progress reconnect lost or restarted its grace");
+    process->connectionUp = true;
+    now += 2s;
+    expect(vpnAdapterReady(runtime.health(started.handle)),
+        "the first private request could not restore QUIC after an idle closure");
 }
 
 void activeHy2FailedCyclesStayDiagnosticAndFreshSuccessClearsFailure()
@@ -2080,6 +2148,8 @@ int main(const int argc, char* argv[])
     logLinesAreBoundedWhole();
     initializationReasonSurvivesTypedFailureAndExitCode();
     activeHy2NativeQuicSurvivesMissingFailedAndBrokenDiagnostics();
+    activeHy2QuicClosureAllowsOneBoundedReconnectWindow();
+    idleHy2QuicClosureWakesItsPrivateProbe();
     activeHy2FailedCyclesStayDiagnosticAndFreshSuccessClearsFailure();
     hy2PromotionRequiresNativeOwnershipAndKeepsCommittedPathWithoutPublicProof();
     disconnectCompletesHy2RetirementBeforeTheNextStart();

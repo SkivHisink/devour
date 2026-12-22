@@ -892,8 +892,11 @@ bool qtClientApiUdpRequestKnownNotDelivered(const QtClientApiUdpResponse& respon
     // The helper uses Dial (no 0-RTT). Without any sent datagram, or without
     // an accepted datagram while establishing the connection, HTTP delivery
     // is impossible. Round-trip/body errors after handshake stay ambiguous.
+    constexpr std::uint32_t DialFailureStage = 3U;
     return response.diagnosticsAvailable &&
         (response.diagnostics.sentDatagrams == 0U ||
+            (response.helperError == QtClientApiUdpHelperError::TlsVerification &&
+                response.diagnostics.failureStage == DialFailureStage) ||
             (response.diagnostics.acceptedDatagrams == 0U &&
                 response.diagnostics.failureStage >= 1U &&
                 response.diagnostics.failureStage <= 4U));

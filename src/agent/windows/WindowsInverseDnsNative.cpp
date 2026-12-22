@@ -190,10 +190,15 @@ bool updateNrpt(const std::vector<std::string>& domains, const bool forceReload 
         const auto path = std::wstring(LocalNrpt) + L"\\" + key;
         if (RegDeleteKeyTransactedW(HKEY_LOCAL_MACHINE, path.c_str(), KEY_WOW64_64KEY, 0U, transaction.value, nullptr) != ERROR_SUCCESS) return false;
     }
+    // Keep the shared NRPT parent nonvolatile even when we create it on first
+    // use. Only the exact owned rules must disappear on a full shutdown.
+    Key nrptRoot;
+    if (!namespaces.empty() && RegCreateKeyTransactedW(HKEY_LOCAL_MACHINE, LocalNrpt, 0U, nullptr, REG_OPTION_NON_VOLATILE,
+            KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, nullptr, &nrptRoot.value, nullptr, transaction.value, nullptr) != ERROR_SUCCESS) return false;
     for (const auto& name : namespaces) {
         Key key; DWORD disposition = 0U;
-        const auto path = std::wstring(LocalNrpt) + L"\\" + ruleName(name);
-        if (RegCreateKeyTransactedW(HKEY_LOCAL_MACHINE, path.c_str(), 0U, nullptr, REG_OPTION_NON_VOLATILE,
+        const auto keyName = ruleName(name);
+        if (RegCreateKeyTransactedW(nrptRoot.value, keyName.c_str(), 0U, nullptr, REG_OPTION_VOLATILE,
             KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key.value, &disposition, transaction.value, nullptr) != ERROR_SUCCESS ||
             disposition != REG_CREATED_NEW_KEY) return false;
         auto bytes = name; bytes.push_back(0); bytes.push_back(0);

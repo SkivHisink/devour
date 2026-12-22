@@ -3353,6 +3353,53 @@ void verifyProtectedPublicationPrecedesDeferredStandby()
     qInfo("PRIMARY_READY_BEFORE_STANDBY scenarios=6 passed=6 blocked_failure_preserves_active=1 stop_before_queue=1 stop_at_notification=1 stop_during_discovery=1 request_generation_fence=1 core_epoch_fence=1");
 }
 
+void verifyDeferredSplitPolicySurvivesReservePromotion()
+{
+    using namespace devour::agent;
+    using namespace devour::agent::protection;
+    QuickTestMultiTunnelAgent agent;
+    ApplicationController controller(testCandidates(), testPolicy());
+    controller.setPrototypeMultiTunnelAgentForTesting(agent);
+    controller.setForeignVpnSourceForTesting([] { return QString{}; });
+    controller.start();
+    QCoreApplication::processEvents();
+    if (!controller.online() || controller.activeCandidateId() != QStringLiteral("qml-primary") ||
+        controller.standbyState() != QStringLiteral("Ready"))
+        qFatal("deferred split fixture did not prepare a reserve for the original primary");
+
+    controller.configureProtectionController();
+    auto* protection = qobject_cast<devour::app::ProtectionController*>(controller.protectionController());
+    ProtectionSnapshot snapshot{.available = true, .mode = ProtectionMode::Normal,
+        .phase = ProtectionPhase::OnlineProtected, .capabilities = {.status = true, .mode = true},
+        .observed = ProtectionObservation::Protected, .error = ProtectionError::None};
+    snapshot.generation.machineSessionId.fill(1U);
+    snapshot.generation.value = 1U;
+    if (!protection || !protection->applyStatus(snapshot, 0U, 1U))
+        qFatal("deferred split fixture could not publish the protection status");
+    QString deferredNotice;
+    const auto connection = QObject::connect(protection, &devour::app::ProtectionController::changed, &controller, [&] {
+        if (!protection->busy() || !deferredNotice.isEmpty()) return;
+        controller.splitTunnelPolicyUpdated();
+        controller.applySplitTunnelPolicyUpdate();
+        deferredNotice = controller.homeActionError();
+    });
+    if (!protection->requestProtectionMode(QStringLiteral("no_blocking")) || deferredNotice.isEmpty() ||
+        controller.activeCandidateId() != QStringLiteral("qml-primary") ||
+        controller.standbyState() != QStringLiteral("Ready"))
+        qFatal("busy protection did not defer the split policy while preserving both paths");
+    QObject::disconnect(connection);
+    agent.setReserveHealth(HealthSnapshot::online());
+    controller.submitHealthSampleForTesting(HealthSnapshot::hardFailureSample());
+    controller.pollHealthForTesting();
+    QCoreApplication::processEvents();
+    if (!controller.online() || controller.activeCandidateId() != QStringLiteral("qml-backup") ||
+        std::ranges::find(agent.events(), "promote:qml-primary->qml-backup") == agent.events().end())
+        qFatal("deferred split fixture did not promote the already prepared reserve");
+    if (controller.homeActionError() != deferredNotice)
+        qFatal("reserve promotion cleared the unapplied split-policy notice");
+    controller.shutdownForTesting();
+}
+
 void verifyDeferredPromotionKeepsTheCommittedPath()
 {
     QuickTestMultiTunnelAgent agent;
@@ -3439,6 +3486,7 @@ public slots:
 #endif
             verifyDormantLocalPollingBudgetAndImmediateWake();
             verifyProtectedPublicationPrecedesDeferredStandby();
+            verifyDeferredSplitPolicySurvivesReservePromotion();
             verifyDeferredPromotionKeepsTheCommittedPath();
             verifyRouteValidationContextIgnoresCandidateOrder();
         }

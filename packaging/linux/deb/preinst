@@ -4,6 +4,8 @@ export LC_ALL=C
 
 unit='devour-vpn-agent.service'
 fence='/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
+ready_record='/run/devour-network-ownership/startup-ready-v1'
+restore_current=no
 condition='ConditionPathExists=!/run/systemd/system/devour-vpn-agent.service.d/90-devour-058-migration.conf'
 signature=$(printf '[Unit]\n%s\n# Devour preinst dpkg pid=' "$condition")
 expected="$signature$PPID"
@@ -14,9 +16,14 @@ report() {
     code=$1
     reason=$2
     shift 2
+    [ "$restore_current" = no ] || restore_stopped_agent
     printf 'Devour upgrade refused [%s]. %s\n' "$reason" "$*" >&2
     printf 'See %s in the Devour source for recovery instructions.\n' "$guide" >&2
     exit "$code"
+}
+
+stop_failed() {
+    report 51 agent-cleanup-unverified 'Start the installed agent if needed, use Stop in Devour, verify normal connectivity, close Devour clients, stop devour-vpn-agent, then retry.'
 }
 
 inventory_failure() {
@@ -57,12 +64,14 @@ read_agent_inventory() {
     load=not-found
     main_pid=0
     control_pid=0
+    invocation=
     if [ -d /run/systemd/system ]; then
         state=$(timeout 3s systemctl --system show "$unit" --all \
-            --property=ActiveState,MainPID,ControlPID,LoadState) || inventory_failure
+            --property=ActiveState,MainPID,ControlPID,LoadState,InvocationID) || inventory_failure
         active=$(printf '%s\n' "$state" | sed -n 's/^ActiveState=//p')
         load=$(printf '%s\n' "$state" | sed -n 's/^LoadState=//p')
         main_pid=$(printf '%s\n' "$state" | sed -n 's/^MainPID=//p')
+        invocation=$(printf '%s\n' "$state" | sed -n 's/^InvocationID=//p')
         control_pid=$(printf '%s\n' "$state" | sed -n 's/^ControlPID=//p')
         [ -n "$active" ] && [ -n "$load" ] || inventory_failure
         # systemd omits service-specific PID properties for a missing unit.
@@ -77,6 +86,35 @@ read_agent_inventory() {
     for pid in $pids; do
         if [ "$pid" != "$main_pid" ]; then orphan=yes; fi
     done
+}
+
+current_idle_guard() {
+    # This is only an admission check. The new agent rechecks the kernel
+    # objects against the root-owned creation receipts before deleting them.
+    [ "$legacy:$restore_current" = no:no ] &&
+        { [ "$active" = inactive ] || [ "$active" = failed ]; } &&
+        [ "$main_pid:$control_pid:$orphan" = '0:0:no' ] || return 1
+    directory='/run/devour-network-ownership'
+    [ -d "$directory" ] && [ ! -L "$directory" ] &&
+        [ "$(stat -c '%u:%g:%a' -- "$directory")" = '0:0:700' ] || return 1
+    netns=$(stat -Lc '%i' /proc/self/ns/net) || return 1
+    case "$netns" in ''|*[!0-9]*) return 1 ;; esac
+    receipt_prefix="$directory/nft-$netns-"
+    nonce=$(printf '%s\n' "$content" | sed -nE \
+        '/^[[:space:]]*chain[[:space:]]/q; s/^[[:space:]]*comment "devour-vpn:[vu]1:[^"]*:owned:([0-9a-f]{32})"[[:space:]]*$/\1/p')
+    if [ -n "$nonce" ]; then
+        [ "${#nonce}" = 32 ] || return 1
+        receipt="${receipt_prefix}live-$nonce-$table"
+    else
+        handle=$(printf '%s\n' "$content" | awk -v table="$table" \
+            '$1 == "table" && $2 == "inet" && $3 == table {
+                for (i = 4; i < NF; i++) if ($i == "handle") print $(i + 1)
+            }')
+        case "$handle" in ''|0|*[!0-9]*) return 1 ;; esac
+        receipt="$receipt_prefix$handle-$table"
+    fi
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
+        [ "$(stat -c '%u:%g:%a:%h' -- "$receipt")" = '0:0:600:1' ]
 }
 
 read_network_inventory() {
@@ -158,11 +196,14 @@ read_network_inventory() {
         awk '$1 == "table" && $2 == "inet" &&
             $3 ~ /^devour_(rbwg(0|[1-9][0-9]?)|rbaw0|rbxr0|rbov0|u_hy2|u_xray|u_openvpn|journal)$/ {print $3}')
     for table in $reserved_tables; do
-        content=$(timeout 3s nft list table inet "$table") || inventory_failure
-        if [ "$table" = devour_u_hy2 ] &&
-            printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:u1:fail-closed"'; then
+        content=$(timeout 3s nft -a list table inet "$table") || inventory_failure
+        if printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:[vu]1:fail-closed(:owned:[0-9a-f]{32})?"' &&
+            current_idle_guard; then
+            continue
+        elif [ "$table" = devour_u_hy2 ] &&
+            printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:u1:fail-closed(:owned:[0-9a-f]{32})?"'; then
             hysteria=yes
-        elif printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:(v1|u1):fail-closed"'; then
+        elif printf '%s\n' "$content" | grep -Eq 'reject.*comment "devour-vpn:[vu]1:fail-closed(:owned:[0-9a-f]{32})?"'; then
             legacy_shape=yes
         else
             # The unmarked historical journal and an identically named
@@ -213,6 +254,7 @@ recoverable() {
             report 44 old-binary-unavailable 'The installed previous-version agent executable is unavailable. Recover the matching authenticated payload or restore a known-good snapshot with the supervisor.'
         fi
     elif [ "$legacy_shape" = yes ]; then
+        [ "$restore_current" = no ] || stop_failed
         report 44 old-binary-unavailable 'Previous-version network shapes remain without an installed matching old agent. Use supervised console or snapshot recovery.'
     fi
 }
@@ -228,7 +270,7 @@ preflight() {
         if [ "$legacy" = yes ]; then
             report 40 old-agent-running 'Confirm ownership with the supervisor before using the previous version.' "$stop_old"
         fi
-        report 51 agent-running 'The managed agent is active. Stop the session in the installed client, verify baseline connectivity, close all clients, then run `sudo systemctl stop devour-vpn-agent` before retrying.'
+        stop_failed
     fi
     if [ "$legacy_shape" = yes ]; then
         if [ "$load" = masked ]; then
@@ -249,7 +291,15 @@ fresh_invocation=no
 if [ "$1" = install ] && [ "$#" -eq 1 ]; then fresh_invocation=yes; fi
 
 # Inspect every install form, including the first install after a purge.
-preflight
+read_agent_inventory
+stop_current=no
+if [ "$fresh_invocation" = no ] && [ "$legacy" = no ] && [ "$load" = loaded ] &&
+    [ "$orphan" = no ] && [ "$active" = active ] && [ "$main_pid" != 0 ] &&
+    [ -n "$agent_image" ] && [ "$(readlink "/proc/$main_pid/exe")" = "$agent_image" ]; then
+    stop_current=yes
+else
+    preflight
+fi
 [ -d /run/systemd/system ] || exit 0
 
 temporary=
@@ -258,15 +308,51 @@ matches_fence() {
     [ -f "$1" ] && [ ! -L "$1" ] && printf '%s\n' "$expected" | cmp -s - "$1"
 }
 clear_fence() {
-    if [ -n "$temporary" ]; then rm -f -- "$temporary"; fi
+    if [ -n "$temporary" ]; then rm -f -- "$temporary" || return 1; fi
     if [ "$created" = yes ] && matches_fence "$fence"; then
-        rm -- "$fence" && timeout 5s systemctl --system daemon-reload || true
+        rm -- "$fence" || return 1
+        timeout --kill-after=1s 5s systemctl --system daemon-reload || true
+    fi
+}
+ready_matches() {
+    case "$1" in ''|0|*[!0-9]*) return 1 ;; esac
+    case "$2" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#2}" -eq 32 ] && [ -f "$ready_record" ] && [ ! -L "$ready_record" ] &&
+        printf '%s\n%s\n' "$1" "$2" | cmp -s - "$ready_record"
+}
+wait_for_old_agent() {
+    # The systemd unit allows 30s to acquire the bus name. Native startup
+    # recovery then has 20s to retire owned network state and publish readiness.
+    attempt=0
+    while [ "$attempt" -lt 55 ]; do
+        state=$(timeout --kill-after=1s 2s systemctl --system show "$unit" --all \
+            --property=ActiveState,MainPID,InvocationID) || return 1
+        recovery_pid=$(printf '%s\n' "$state" | sed -n 's/^MainPID=//p')
+        recovery_invocation=$(printf '%s\n' "$state" | sed -n 's/^InvocationID=//p')
+        if printf '%s\n' "$state" | grep -Fxq 'ActiveState=active' &&
+            ready_matches "$recovery_pid" "$recovery_invocation" &&
+            [ "$(readlink "/proc/$recovery_pid/exe")" = "$old_agent_image" ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
+}
+restore_stopped_agent() {
+    [ "$restore_current" = yes ] || return 0
+    restore_current=no
+    if clear_fence && [ ! -e "$fence" ] && [ ! -L "$fence" ] &&
+        timeout --kill-after=1s 5s systemctl --system start --no-block "$unit" && wait_for_old_agent; then
+        printf 'The installed Devour agent is ready.\n' >&2
+    else
+        printf 'Could not confirm installed Devour agent recovery. Check systemctl status devour-vpn-agent and journalctl -u devour-vpn-agent.\n' >&2
     fi
 }
 fence_failed() {
     report 49 fence-unavailable 'Could not publish, verify or reload the Devour activation fence.'
 }
-trap 'status=$?; if [ "$status" -ne 0 ]; then clear_fence; fi' EXIT
+trap 'status=$?; if [ "$status" -ne 0 ]; then restore_stopped_agent; clear_fence || true; fi' EXIT
 trap 'exit 49' HUP INT TERM
 
 mkdir -p -- "${fence%/*}" || fence_failed
@@ -290,4 +376,59 @@ mv -T -- "$temporary" "$fence" || fence_failed
 temporary=
 matches_fence "$fence" || fence_failed
 timeout 5s systemctl --system daemon-reload || fence_failed
+
+current_agent_ready() {
+    [ "$main_pid" = "$expected_pid" ] && [ "$invocation" = "$expected_invocation" ] &&
+        [ "$active:$load:$orphan" = active:loaded:no ] &&
+        ready_matches "$main_pid" "$invocation" &&
+        [ "$(readlink "/proc/$main_pid/exe")" = "$old_agent_image" ]
+}
+disconnect_current() (
+    # Keep root's agent authorization even when sudo or pkexec IDs survive.
+    # Qt uses a private temporary profile and the system agent uses D-Bus.
+    cli_home=$(mktemp -d -- /run/.devour-preinst-home.XXXXXXXX) || exit 1
+    trap 'rm -rf -- "$cli_home"' EXIT
+    # LinuxAgentIpcContract.h allows 14s for native Stop and 7s for
+    # Restore activation. Allow another 4s for CLI startup and dispatch.
+    # LinuxNetworkRestore.cpp refuses forced retirement of a fenced live unit.
+    timeout --kill-after=1s 25s env -u DISPLAY -u WAYLAND_DISPLAY \
+        -u SUDO_UID -u SUDO_GID -u PKEXEC_UID -u DBUS_SESSION_BUS_ADDRESS \
+        -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+        HOME="$cli_home" XDG_RUNTIME_DIR="$cli_home" TMPDIR="$cli_home" \
+        QT_QPA_PLATFORM=offscreen /usr/bin/devour-cli disconnect
+)
+network_clear() {
+    [ "$hysteria:$legacy_shape:$foreign" = no:no:no ]
+}
+if [ "$stop_current" = yes ]; then
+    # Current agents also refuse Connect once fenced. Older agents can
+    # accept it until retirement, so still verify the complete inventory.
+    old_agent_image=$agent_image
+    expected_pid=$main_pid
+    expected_invocation=$invocation
+    read_agent_inventory
+    current_agent_ready || stop_failed
+    disconnected=no
+    if disconnect_current; then disconnected=yes; fi
+    read_inventory
+    current_agent_ready || stop_failed
+    if [ "$disconnected" = yes ] && ! network_clear; then
+        disconnect_current || true
+        read_inventory
+        current_agent_ready || stop_failed
+    fi
+    # Verify a clear inventory while the old service still owns its state.
+    # Older agents can retain an idle guard when stopped.
+    network_clear || stop_failed
+    # A timed-out stop command can still leave a stop job queued in systemd.
+    restore_current=yes
+    timeout --kill-after=1s 20s systemctl --system stop "$unit" || stop_failed
+    stopped=$(timeout 3s systemctl --system show "$unit" --all \
+        --property=Result,ExecMainCode,ExecMainStatus) || stop_failed
+    # Clean SIGTERM handling exits normally with zero. systemctl stop alone
+    # can succeed even if systemd had to kill the process or cleanup failed.
+    for field in Result=success ExecMainCode=1 ExecMainStatus=0; do
+        printf '%s\n' "$stopped" | grep -Fxq "$field" || stop_failed
+    done
+fi
 preflight

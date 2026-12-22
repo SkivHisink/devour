@@ -164,6 +164,12 @@ bool ProtectionController::reattachAllowed() const noexcept
 bool ProtectionController::safeMode() const noexcept
 { return externalRecoveryRequired_ || (hasSnapshot_ && snapshot_.phase == Phase::SafeModeProtected); }
 
+bool ProtectionController::recoveryRequired() const noexcept
+{
+    return safeMode() || (hasSnapshot_ && (snapshot_.phase == Phase::RecoveryProtected ||
+        (snapshot_.phase == Phase::DisconnectedProtected && protectedObserved())));
+}
+
 void ProtectionController::setExternalRecoveryRequired(const bool required)
 {
     if (externalRecoveryRequired_ == required) return;
@@ -183,7 +189,8 @@ QString ProtectionController::errorMessage() const
     if (hasSnapshot_ && !fresh()) return QStringLiteral("Состояние защиты устарело");
     if (statusRefreshFailed_) return QStringLiteral("Не удалось получить состояние защиты");
     if (!hasSnapshot_) return QStringLiteral("Нет данных о защите");
-    return errorText(snapshot_.error);
+    return errorText(snapshot_.error == Error::ClockUntrusted && snapshot_.profileExpired
+        ? Error::ProfileExpired : snapshot_.error);
 }
 
 void ProtectionController::retranslate() { emit errorMessageChanged(); }

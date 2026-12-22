@@ -16,7 +16,10 @@ foreach($name in @('Invoke-InstalledStandbyCleanupCommand','Invoke-InstalledProt
     Check ($null -ne $node) ('Missing production function '+$name)
     . ([scriptblock]::Create($node.Extent.Text))
 }
+$deferred=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-DevourDeferredUpgradeMaintenance'},$false)
+if($deferred){. ([scriptblock]::Create($deferred.Extent.Text))}
 $InstallRoot='C:\inert-round9-agent';$AmneziaWireGuardReserveServiceName='inert-round9-reserve'
+$ServiceName='inert-round9-main'
 $script:installed=Join-Path $InstallRoot 'DevourVpnAgent.exe';$script:incoming='C:\inert-round9-package\bin\devour-vpn-agent.exe'
 $Script:DevourAttemptId='';$script:leases=[Collections.Generic.List[IO.MemoryStream]]::new()
 $script:calls=[Collections.Generic.List[string]]::new();$script:oldInstalled=$false;$script:nativeFailure=0;$script:captureFailure=0
@@ -28,12 +31,26 @@ function Assert-DevourPrivilegedExecutable {param($Path,$ExpectedSha256)
     Check (($Path -ceq $script:installed -and $ExpectedSha256 -ceq ('a'*64)) -or ($Path -ceq $script:incoming -and $ExpectedSha256 -ceq ('b'*64))) 'Unpinned maintenance executable'
     $lease=[IO.MemoryStream]::new();$script:leases.Add($lease);return ,$lease
 }
-function Get-Service {param($Name,$ErrorAction) Check ($Name -ceq $AmneziaWireGuardReserveServiceName) 'Service access escaped fixture';return $null}
+function Get-Service {param($Name,$ErrorAction)
+    if($Name -ceq $ServiceName){return [pscustomobject]@{Status='Running'}}
+    Check ($Name -ceq $AmneziaWireGuardReserveServiceName) 'Service access escaped fixture'
+}
 function Test-Path {param($LiteralPath,$PathType)
     if($LiteralPath -ceq (Join-Path $InstallRoot 'identity\awg-reserve')){return $false}
+    if($LiteralPath -ceq $script:installed){return $true}
     Check ($LiteralPath.EndsWith('bin\devour-vpn-agent.exe') -and $PathType -ceq 'Leaf') 'File probe escaped fixture';return $true
 }
-function Get-InstalledAgentVersion {param($Executable) Check ($Executable -ceq $script:installed) 'Version target escaped fixture';return [version]'0.4.37'}
+$script:installedVersion=[version]'0.4.37'
+$script:incomingVersion=[version]'0.7.0'
+function Get-InstalledAgentVersion {param($Executable)
+    if($Executable -ceq $script:installed){return $script:installedVersion}
+    Check ($Executable.EndsWith('bin\devour-vpn-agent.exe')) 'Version target escaped fixture'
+    return $script:incomingVersion
+}
+function Hold-DevourPrivilegedFile {param($Path)
+    Check ($Path -ceq $script:installed) 'Version admission escaped installed image'
+    $lease=[IO.MemoryStream]::new();$script:leases.Add($lease);return ,$lease
+}
 function Invoke-DevourBoundedCommand {param($Executable,$Arguments,$TimeoutSeconds)
     Check ($TimeoutSeconds -eq 60 -and $Arguments.Count -eq 1) 'Maintenance budget/argument shape changed'
     Check ($Executable -cin @($script:installed,$script:incoming)) 'Maintenance execution escaped fixture'
@@ -76,6 +93,7 @@ function Set-DevourFailureCleanupCandidate {param($Executable)
     $Script:FailureCleanupCandidate=[pscustomobject]@{Executable=$script:incoming;Sha256=('b'*64)}
 }
 function Assert-DevourProtectedNamespace {param($Root) Check ($Root -ceq $InstallRoot) 'Prepare-only root escaped fixture'}
+function Assert-DevourOwnedServiceRegistration {param($Root) Check ($Root -ceq $InstallRoot) 'SCM ownership proof escaped fixture'}
 function Get-DevourServiceState {return [pscustomobject]@{AgentExisted=$true}}
 function Stop-DevourServicesAndWait {param($Root) Check ($Root -ceq $InstallRoot -and $script:cachedAdmission -and $null -ne $Script:FailureCleanupCandidate) 'Prepare-only stop preceded pinned incoming admission or escaped fixture';Check ($script:calls.Count -ge 1 -and $script:calls[0] -ceq ($script:incoming+'|--capture-internal-replacement-state')) 'Service stop preceded incoming authenticated session capture';$script:prepareStopped=$true}
 function Restore-AgentServices {param($PreviousServices) throw 'Successful prepare-only unexpectedly restored services'}
@@ -95,6 +113,16 @@ $caughtCapture=$null
 try {& ([scriptblock]::Create($prepareText))}catch {$caughtCapture=$_}
 Check ($null -ne $caughtCapture -and -not $script:prepareStopped -and $script:calls.Count -eq 1) 'Refused incoming capture still stopped installed agent or entered maintenance'
 Write-Host 'PASS refused capture leaves installed agent alive before native mutation'
+Reset-R9
+$script:installedVersion=[version]'0.6.11';$script:prepareStopped=$false
+& ([scriptblock]::Create($prepareText))
+Check ($script:cachedAdmission -and -not $script:prepareStopped -and $script:calls.Count -eq 0) 'Forward upgrade cached action did not defer maintenance to the incoming transaction'
+Write-Host 'PASS forward 0.6.11 to 0.7.0 cached action leaves the service and its baseline alive'
+Reset-R9
+$script:installedVersion=[version]'0.7.1';$script:prepareStopped=$false
+& ([scriptblock]::Create($prepareText))
+Check ($script:prepareStopped -and $script:calls.Count -eq 2) 'Downgrade silently deferred the compatibility maintenance'
+Write-Host 'PASS cached downgrade performs compatibility maintenance'
 Reset-R9
 $cutover=$ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if(-not $Script:NamespacePlan.LegacyPending){') -and $n.Extent.Text.Contains('Backup-DevourProtectionSnapshot')},$true)
 Check ($null -ne $cutover) 'Actual normal installation cutover missing'

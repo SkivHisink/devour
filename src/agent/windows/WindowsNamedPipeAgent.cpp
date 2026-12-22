@@ -1633,13 +1633,10 @@ bool WindowsNamedPipeAgentClient::supportsEgressProof()
     if (!configuration_.enableEgressProof) return false;
     if (const int known = egressProofSupport_.load(); known >= 0) return known == 1;
     const auto context = requestContext({}, LocalAgentCommand::EgressProofCapabilities);
-    auto response = call(encodeEgressProofRequest(context, LocalAgentCommand::EgressProofCapabilities), context);
-    if (!response) {
-        // Older services close unknown extension commands. Retain their
-        // legacy path for this client instead of probing on every health tick.
-        egressProofSupport_.store(0);
-        return false;
-    }
+    const auto response = call(encodeEgressProofRequest(context, LocalAgentCommand::EgressProofCapabilities), context);
+    // Transport loss during any part of the authenticated exchange leaves
+    // support unknown. The next ordinary request can negotiate again.
+    if (!response) return false;
     if (response->error == LocalAgentError::None && response->egressProofCapabilities) {
         egressProofSupport_.store(*response->egressProofCapabilities ? 1 : 0);
         return *response->egressProofCapabilities;
@@ -3424,15 +3421,15 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
         // Rules mode is honoured only by engines that route by destination;
         // another engine would silently carry everything through the entry.
         const auto* descriptor = candidate == stagedProfile_->candidates.end() ? nullptr : findProtocolDescriptor(candidate->protocol);
+        if (descriptor && hasRoutingRules)
+            routingRulesEngine = windowsConnectionRoutingRulesEngine(*descriptor, hasApplications, configuration_.enableHysteria2Capture);
         if (!descriptor || (hasApplications && !applicationProtocolAvailable(candidate->protocol)) ||
-            (hasRoutingRules && (!routingRulesProtocolSupported(candidate->protocol) ||
-                (descriptor->engine == ProtocolEngineKind::Hysteria2 && !configuration_.enableHysteria2Capture))) ||
+            (hasRoutingRules && !routingRulesEngine) ||
             (!hasRoutingRules && !hasApplications && !inverseSplitTunnelProtocolSupported(candidate->protocol))) {
             response.error = LocalAgentError::CapabilityUnavailable;
             recordWindowsSplitPolicyResult(request.command, 103U, response.error);
             return response;
         }
-        if (hasRoutingRules) routingRulesEngine = hasApplications ? ProtocolEngineKind::XrayReality : descriptor->engine;
     }
     const bool nativeRoutingRules = routingRulesEngine == ProtocolEngineKind::WireGuard ||
         routingRulesEngine == ProtocolEngineKind::AmneziaWireGuard;
@@ -3559,6 +3556,14 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
         if (!dispatched) {
             recordWindowsSplitPolicyResult(request.command, 111U, effectiveResponseError(protectedResponse));
             recordStageProfileFailure(request.command, effectiveResponseError(protectedResponse), StageProfileFailure::ProtectionAdmission);
+        }
+        if (request.command == LocalAgentCommand::ConnectOpenVpnLan &&
+            protectedResponse.error != LocalAgentError::None && pendingAcknowledgement_ &&
+            pendingAcknowledgement_->kind == PendingAcknowledgement::Kind::OpenVpnLanOperation) {
+            // The coordinator declined the durable LAN attachment after the
+            // native operation. ACK must never accept that provisional leg.
+            configuration_.openVpnLanSession->abandon(pendingAcknowledgement_->idempotencyKey);
+            pendingAcknowledgement_.reset();
         }
         return protectedResponse;
     }

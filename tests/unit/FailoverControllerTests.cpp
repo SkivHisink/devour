@@ -4491,7 +4491,7 @@ void staleHandshakeStillDetectsRealRxLossAndConfirmedProbeFailure()
             auto reserve = HealthSnapshot::online();
             reserve.probeFresh = true;
             agent.scriptHealth("candidate-standby", reserve);
-            auto failed = onlineTraffic(356U, 356U);
+            auto failed = onlineTraffic(100U, 356U);
             failed.nativeAuthenticated = false;
             failed.handshakeAgeBucket = 3U;
             failed.dnsHealthy = false;
@@ -5864,6 +5864,37 @@ void postOnlineEgressFailureRetainsEntryWithoutReserveProof()
         "server-side recovery reconnected the entry or retained the outage error");
 }
 
+void freshEgressProofClearsAnAlreadyConfirmedEgressOutage()
+{
+    FakeClock clock;
+    FakeVpnAgent agent;
+    SingleTunnelAgentAdapter adapter{agent};
+    const auto plan = candidates();
+    FailoverController controller(plan, fastPolicy(), adapter, clock);
+    controller.connect();
+    controller.onHealthSample(onlineTraffic(256U, 1024U));
+    expectState(controller, ConnectionState::Online);
+    const auto active = adapter.activeTunnel();
+    auto failure = onlineTraffic(256U, 1024U);
+    failure.dnsHealthy = false;
+    failure.egressProbeHealthy = false;
+    failure.egressCheckFailed = true;
+    controller.onHealthSample(failure);
+    clock.advance(2s);
+    auto restored = onlineTraffic(256U, 1024U);
+    restored.probeFresh = true;
+    controller.onHealthSample(restored);
+    for (std::uint64_t sample = 1U; sample <= 10U; ++sample) {
+        clock.advance(2s);
+        auto receive = failure;
+        receive.rxBytes += sample;
+        receive.egressCheckFailed = false;
+        controller.onHealthSample(receive);
+        expect(adapter.activeTunnel() == active && controller.state() == ConnectionState::Online,
+            "a latched egress timeout replaced the tunnel after a fresh end-to-end success");
+    }
+}
+
 void diagnosticOutageWaitsForCurrentIndependentReserveProof()
 {
     for (const bool legacyReply : {false, true})
@@ -6271,7 +6302,7 @@ void liveEntryDropReplayPromotesAndAppliesReturnPolicy()
                 }
                 auto reserve = HealthSnapshot::online();
                 reserve.probeFresh = true;
-                reserve.probeAgeMilliseconds = fault == Fault::StaleProof ? 46000U : 5000U;
+                reserve.probeAgeMilliseconds = fault == Fault::StaleProof || fault == Fault::ClientToEntry ? 46000U : 5000U;
                 if (fault == Fault::FailedProof) {
                     reserve.egressProbeHealthy = false;
                     reserve.probeFresh = false;
@@ -6301,9 +6332,9 @@ void liveEntryDropReplayPromotesAndAppliesReturnPolicy()
                 const auto faultAt = clock.now();
                 const auto observeCycle = [&](const bool failed, const bool confirmed) {
                     if (fault != Fault::BothDirections) active.txBytes += 148U;
-                    // The 0.5.15 INPUT-only drop left inbound traffic growing.
-                    if (fault != Fault::BothDirections && fault != Fault::EntryToClient) active.rxBytes += 92U;
-                    active.dnsHealthy = true;
+                    // This directional case still receives authenticated entry traffic.
+                    if (fault == Fault::ClientToEntry || fault == Fault::Brief) active.rxBytes += 92U;
+                    active.dnsHealthy = fault != Fault::ClientToEntry || !failed;
                     active.egressProbeHealthy = !failed;
                     active.probeFresh = !failed;
                     active.egressCheckFailed = confirmed;
@@ -6330,6 +6361,16 @@ void liveEntryDropReplayPromotesAndAppliesReturnPolicy()
                         controller.standbyTunnelHandle() == reserveHandle && refreshRequests == 0U,
                         "one failed cycle followed by HTTPS success disturbed the working pair");
                     continue;
+                }
+                if (fault == Fault::ClientToEntry) {
+                    expect(agent.activeTunnel() == oldHandle && refreshRequests == 1U,
+                        "the outage did not request fresh proof on the exact reserve");
+                    reserve.probeAgeMilliseconds = 0U;
+                    agent.inner.scriptHealth("candidate-standby", reserve);
+                    clock.advance(1s);
+                    // Bound probe telemetry is briefly unavailable. Entry RX
+                    // continues but supplies no new proof of working egress.
+                    observeCycle(true, false);
                 }
                 if (fault == Fault::StaleProof || fault == Fault::FailedProof) {
                     expect(agent.activeTunnel() == oldHandle && controller.switchSequence() == 0U &&
@@ -6375,9 +6416,9 @@ void liveEntryDropReplayPromotesAndAppliesReturnPolicy()
                     controller.automaticSwitchesInWindow() == 1U && controller.lastHealthSample().egressVerified(),
                     "the confirmed directional failure did not restore HTTPS on the exact reserve within 10 seconds");
                 const auto& inputs = controller.lastSwitchHealthInputs();
-                expect(inputs.nativeAuthenticated && inputs.handshakeAgeBucket == 2U && inputs.probeState == 3U &&
-                    (plan[0].protocol == "hy2_adaptive" || inputs.peerRxDelta == (
-                        fault == Fault::BothDirections || fault == Fault::EntryToClient ? 1U : 2U)),
+                expect(inputs.nativeAuthenticated && inputs.handshakeAgeBucket == 2U &&
+                    inputs.probeState == (fault == Fault::ClientToEntry ? 2U : 3U) &&
+                    (plan[0].protocol == "hy2_adaptive" || inputs.peerRxDelta == (fault == Fault::ClientToEntry ? 2U : 1U)),
                     "switch diagnostics lost the fresh handshake or directional counter evidence");
                 expect(controller.standbyState() == StandbyState::Ready && controller.standbyCandidate() &&
                     controller.standbyCandidate()->id == "candidate-non-wg",
@@ -7454,6 +7495,7 @@ int main()
         {"retry deadline includes preflight before native Connect", retryDeadlineIncludesPreflightBeforeNativeConnect},
         {"one recovery probe when all candidates cool", allCoolingCandidatesStillGetOneBoundedRecoveryProbe},
         {"post-online egress failure retains entry without reserve proof", postOnlineEgressFailureRetainsEntryWithoutReserveProof},
+        {"fresh HTTPS proof clears a latched egress outage", freshEgressProofClearsAnAlreadyConfirmedEgressOutage},
         {"diagnostic outage waits for current independent reserve proof", diagnosticOutageWaitsForCurrentIndependentReserveProof},
         {"diagnostic outage logs periodic holds without route operations", diagnosticOutageLogsPeriodicHoldWithoutRouteOperations},
         {"diagnostic outage replaces dead reserve after backoff", diagnosticOutageReplacesDeadReserveAfterBackoff},

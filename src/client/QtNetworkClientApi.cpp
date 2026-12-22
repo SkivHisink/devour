@@ -45,12 +45,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -70,6 +72,7 @@ constexpr std::size_t MaximumEntityTagSize = 256U;
 constexpr std::size_t MaximumKeyIdSize = 64U;
 constexpr std::size_t MaximumNonceSize = 128U;
 constexpr std::size_t MaximumProblemTitleSize = 128U;
+constexpr std::chrono::milliseconds OriginProbeTcpStartDelay{1500};
 // A full catalog can have 16 exits, each with 16 RTTs and 8 localized
 // descriptions. The descriptions alone can take 72 KiB when non-BMP
 // characters are escaped as UTF-16 surrogate pairs in compact JSON.
@@ -3183,10 +3186,49 @@ private:
         // the existing one-shot UDP-only behavior remains unchanged.
         const bool opaqueProofRequiresTcp = !dpopProof.empty() &&
             !context.freshDpopProof && !tcpSpki.empty();
-        const auto originKey = baseUrl_.toString(QUrl::FullyEncoded).toStdString();
+        const bool originProbe = path == "/healthz";
+        const bool readRequest = method == "GET";
+        const auto originKey = baseUrl_.toString(QUrl::FullyEncoded).toStdString() + '\0' + tcpSpki;
         const auto blocked = udpBlockedUntil_.find(originKey);
-        const bool udpRecentlyBlocked = !tcpSpki.empty() && blocked != udpBlockedUntil_.end() &&
+        const bool udpRecentlyBlocked = !originProbe && !tcpSpki.empty() && blocked != udpBlockedUntil_.end() &&
             std::chrono::steady_clock::now() < blocked->second;
+        bool rememberTcpOnSuccess = false;
+        bool udpDeliveryPossible = false;
+        const auto validateUdpResponse = [&](const QtClientApiUdpResponse& received, HttpResponse& decoded) {
+            if (!validateResponseMetadata(received.headers, context, effectiveResponseLimit, decoded) ||
+                decoded.status < 100 || decoded.status > 599 ||
+                (decoded.status >= 300 && decoded.status <= 399 && decoded.status != 304)) {
+                decoded.error = ClientApiError::InvalidResponse;
+            }
+            for (const auto& [name, value] : received.headers) {
+                if (name.compare("Transfer-Encoding", Qt::CaseInsensitive) == 0 ||
+                    (decoded.status != 304 && name.compare("Content-Length", Qt::CaseInsensitive) == 0 &&
+                        value.toLongLong() != decoded.body.size())) decoded.error = ClientApiError::InvalidResponse;
+            }
+        };
+        const auto usableOriginProbe = [](const HttpResponse& probe) {
+            return probe.error == ClientApiError::None &&
+                (probe.status == 200 || (probe.status >= 400 && probe.status < 500));
+        };
+        std::future<QtClientApiUdpResponse> pendingUdpProbe;
+        std::jthread udpProbeWorker;
+        const auto takeUdpProbe = [&](const bool wait) -> std::optional<HttpResponse> {
+            if (!pendingUdpProbe.valid() || (!wait && pendingUdpProbe.wait_for(std::chrono::milliseconds::zero()) !=
+                    std::future_status::ready)) return std::nullopt;
+            auto received = pendingUdpProbe.get();
+            if (activeTrace_) activeTrace_->udpDiagnostics(received);
+            if (received.error != QtClientApiUdpError::None || control.stopToken.stop_requested()) return std::nullopt;
+            HttpResponse result;
+            result.status = received.status;
+            result.body = std::move(received.body);
+            validateUdpResponse(received, result);
+            if (!usableOriginProbe(result)) return std::nullopt;
+            if (activeTrace_) {
+                activeTrace_->httpStatus(result.status);
+                activeTrace_->route(tunnelRouteRequired_ ? ApiRouteOutcome::UdpBound : ApiRouteOutcome::UdpDirect);
+            }
+            return result;
+        };
         if (configuration_.transportMode == ClientApiTransportMode::Http3Udp &&
             udpSupportedOrigin && !opaqueProofRequiresTcp && !udpRecentlyBlocked) {
             if (tunnelRouteRequired_ && (!tunnelRoute_ || isLoopbackHost(url.host()))) {
@@ -3194,10 +3236,9 @@ private:
                 response.error = ClientApiError::TransportFailure;
                 return response;
             }
-            // The helper bounds the QUIC handshake independently (3 seconds).
-            // Once authenticated, slow provisioning retains the whole original
-            // HTTP budget instead of losing its response at a 5-second cut.
-            const auto udpBudget = path == "/healthz" && !tcpSpki.empty()
+            // The UDP share covers the helper's three-second handshake and IPC reply.
+            // The TCP probe can start before this share expires.
+            const auto udpBudget = originProbe && !tcpSpki.empty()
                 ? (std::min)(remainingBudget(), ClientApiOriginProbeUdpShare)
                 : remainingBudget();
             if (control.stopToken.stop_requested() || udpBudget.count() < 1) {
@@ -3221,93 +3262,106 @@ private:
                 : (std::min)(absoluteDeadline, std::chrono::steady_clock::now() + udpBudget);
             udpRequest.allowLegacySchemaRetry = !(method == "POST" && path == "/v1/diagnostics");
             for (const auto& name : request.rawHeaderList()) udpRequest.headers.emplace_back(name, request.rawHeader(name));
-            auto received = performQtClientApiUdpRequest({configuration_.udpHelperPath, configuration_.udpHelperExpectedSha256}, udpRequest);
-            if (activeTrace_) activeTrace_->udpDiagnostics(received);
-            if (activeTrace_) {
-                const bool ok = received.error == QtClientApiUdpError::None;
-                activeTrace_->route(!ok ? ApiRouteOutcome::UdpUnavailable
-                    : tunnelRouteRequired_ ? ApiRouteOutcome::UdpBound : ApiRouteOutcome::UdpDirect);
-            }
-            response.status = received.status;
-            response.body = std::move(received.body);
-            if (activeTrace_) activeTrace_->httpStatus(response.status);
-            if (control.stopToken.stop_requested() || received.error == QtClientApiUdpError::Cancelled) {
-                response.error = ClientApiError::Cancelled;
-                return response;
-            }
-            if (std::chrono::steady_clock::now() >= absoluteDeadline) {
-                response.error = ClientApiError::RequestTimeout;
-                return response;
-            }
-            if (received.error != QtClientApiUdpError::None) {
-                const bool knownNotDelivered = qtClientApiUdpRequestKnownNotDelivered(received);
-                const bool helperExited = received.localFailure == QtClientApiUdpLocalFailure::HelperExited;
-                // A local abort is a real transport failure even when the
-                // operation still has time left. It does not prove non-delivery.
-                const auto unavailableError = received.helperError == QtClientApiUdpHelperError::TlsVerification
-                    ? ClientApiError::TlsIntercepted : knownNotDelivered || helperExited
-                        ? ClientApiError::TransportFailure : ClientApiError::RequestTimeout;
-                if (received.error == QtClientApiUdpError::InvalidResponse || tcpSpki.empty()) {
-                    response.error = received.error == QtClientApiUdpError::InvalidResponse
-                        ? ClientApiError::InvalidResponse : unavailableError;
+            const QtClientApiUdpConfiguration udpConfiguration{configuration_.udpHelperPath, configuration_.udpHelperExpectedSha256};
+            if (originProbe && readRequest && !tcpSpki.empty()) {
+                // This credential-free GET can overlap an independently pinned TCP GET.
+                // Leave time for TCP without shortening QUIC's authenticated response window.
+                std::promise<QtClientApiUdpResponse> completion;
+                auto result = completion.get_future();
+                try {
+                    udpProbeWorker = std::jthread([udpConfiguration, udpRequest = std::move(udpRequest),
+                            completion = std::move(completion)](const std::stop_token workerStop) mutable {
+                        std::stop_source stop;
+                        std::stop_callback caller(udpRequest.stopToken, [&] { stop.request_stop(); });
+                        std::stop_callback worker(workerStop, [&] { stop.request_stop(); });
+                        udpRequest.stopToken = stop.get_token();
+                        completion.set_value(performQtClientApiUdpRequest(udpConfiguration, udpRequest));
+                    });
+                    pendingUdpProbe = std::move(result);
+                    if (pendingUdpProbe.wait_for((std::min)(remainingBudget(), OriginProbeTcpStartDelay)) ==
+                            std::future_status::ready) {
+                        if (auto probe = takeUdpProbe(false)) return std::move(*probe);
+                    }
+                } catch (const std::system_error&) {
+                    // A local thread launch failure leaves the TCP probe available.
+                }
+            } else {
+                auto received = performQtClientApiUdpRequest(udpConfiguration, udpRequest);
+                if (activeTrace_) activeTrace_->udpDiagnostics(received);
+                if (activeTrace_) {
+                    const bool ok = received.error == QtClientApiUdpError::None;
+                    activeTrace_->route(!ok ? ApiRouteOutcome::UdpUnavailable
+                        : tunnelRouteRequired_ ? ApiRouteOutcome::UdpBound : ApiRouteOutcome::UdpDirect);
+                }
+                response.status = received.status;
+                response.body = std::move(received.body);
+                if (activeTrace_) activeTrace_->httpStatus(response.status);
+                if (control.stopToken.stop_requested() || received.error == QtClientApiUdpError::Cancelled) {
+                    response.error = ClientApiError::Cancelled;
                     return response;
                 }
-                // Retry any unavailable UDP transport only for reads or an
-                // already validated idempotent mutation. Preserve that exact
-                // key/body; delivery evidence remains a separate fact.
-                // Diagnostics keeps one potentially delivered POST per perform,
-                // even though its validated context carries an idempotency key.
-                // Proven local non-delivery still permits its HTTPS fallback.
-                const bool replaySafeRequest = method == "GET" ||
-                    (isMutationContext(context) && !(method == "POST" && path == "/v1/diagnostics"));
-                if (!qtClientApiUdpRequestMayRetryOverHttps(received, replaySafeRequest)) {
-                    response.error = unavailableError;
+                if (std::chrono::steady_clock::now() >= absoluteDeadline) {
+                    response.error = ClientApiError::RequestTimeout;
                     return response;
                 }
-                // A small origin-scoped cache avoids repeating a failed QUIC
-                // handshake for every profile/catalog request on this network.
-                if (received.diagnosticsAvailable) {
-                    const auto now = std::chrono::steady_clock::now();
-                    std::erase_if(udpBlockedUntil_, [now](const auto& entry) { return entry.second <= now; });
-                    if (udpBlockedUntil_.size() >= 16U) udpBlockedUntil_.erase(udpBlockedUntil_.begin());
-                    udpBlockedUntil_[originKey] = now + std::chrono::seconds(120);
-                }
-                // No response was authenticated. A separately supplied SPKI
-                // may authenticate TCP; never learn trust from this peer.
-                // UDP may have delivered the request even when its response
-                // was lost. Reusing the proof's jti would be a server replay.
-                if (!dpopProof.empty()) {
-                    std::optional<std::string> fresh;
-                    try {
-                        if (context.freshDpopProof) {
-                            fresh = context.freshDpopProof(accessToken.empty() ? std::string_view{} :
-                                std::string_view(reinterpret_cast<const char*>(accessToken.data()), accessToken.size()));
-                        }
-                    } catch (...) { fresh.reset(); }
-                    if (!fresh || !isDpopProof(*fresh) || *fresh == dpopProof) {
-                        response.error = ClientApiError::TransportFailure;
+                if (received.error != QtClientApiUdpError::None) {
+                    const bool knownNotDelivered = qtClientApiUdpRequestKnownNotDelivered(received);
+                    udpDeliveryPossible = !knownNotDelivered;
+                    const bool helperExited = received.localFailure == QtClientApiUdpLocalFailure::HelperExited;
+                    // A local abort is a real transport failure even when the
+                    // operation still has time left. It does not prove non-delivery.
+                    const bool tlsRefused = received.helperError == QtClientApiUdpHelperError::TlsVerification;
+                    const auto unavailableError = tlsRefused && (readRequest || knownNotDelivered)
+                        ? ClientApiError::TlsIntercepted : knownNotDelivered || helperExited
+                            ? ClientApiError::TransportFailure : ClientApiError::RequestTimeout;
+                    if (received.error == QtClientApiUdpError::InvalidResponse || tcpSpki.empty()) {
+                        response.error = received.error == QtClientApiUdpError::InvalidResponse
+                            ? ClientApiError::InvalidResponse : unavailableError;
                         return response;
                     }
-                    request.setRawHeader("DPoP", toByteArray(*fresh));
-                }
-                if (control.stopToken.stop_requested() || std::chrono::steady_clock::now() >= absoluteDeadline) {
-                    response.error = control.stopToken.stop_requested()
-                        ? ClientApiError::Cancelled : ClientApiError::RequestTimeout;
+                    // Retry any unavailable UDP transport only for reads or an
+                    // already validated idempotent mutation. Preserve that exact
+                    // key/body; delivery evidence remains a separate fact.
+                    // Diagnostics keeps one potentially delivered POST per perform,
+                    // even though its validated context carries an idempotency key.
+                    // Proven local non-delivery still permits its HTTPS fallback.
+                    const bool replaySafeRequest = readRequest ||
+                        (isMutationContext(context) && !(method == "POST" && path == "/v1/diagnostics"));
+                    if (!qtClientApiUdpRequestMayRetryOverHttps(received, replaySafeRequest)) {
+                        response.error = unavailableError;
+                        return response;
+                    }
+                    // A short probe says little about UDP availability. Regular
+                    // requests may remember TCP after that path proves usable.
+                    rememberTcpOnSuccess = !originProbe && received.diagnosticsAvailable;
+                    // No response was authenticated. A separately supplied SPKI
+                    // may authenticate TCP; never learn trust from this peer.
+                    // UDP may have delivered the request even when its response
+                    // was lost. Reusing the proof's jti would be a server replay.
+                    if (!dpopProof.empty()) {
+                        std::optional<std::string> fresh;
+                        try {
+                            if (context.freshDpopProof) {
+                                fresh = context.freshDpopProof(accessToken.empty() ? std::string_view{} :
+                                    std::string_view(reinterpret_cast<const char*>(accessToken.data()), accessToken.size()));
+                            }
+                        } catch (...) { fresh.reset(); }
+                        if (!fresh || !isDpopProof(*fresh) || *fresh == dpopProof) {
+                            response.error = ClientApiError::TransportFailure;
+                            return response;
+                        }
+                        request.setRawHeader("DPoP", toByteArray(*fresh));
+                    }
+                    if (control.stopToken.stop_requested() || std::chrono::steady_clock::now() >= absoluteDeadline) {
+                        response.error = control.stopToken.stop_requested()
+                            ? ClientApiError::Cancelled : ClientApiError::RequestTimeout;
+                        return response;
+                    }
+                    response = HttpResponse{};
+                } else {
+                    validateUdpResponse(received, response);
                     return response;
                 }
-                response = HttpResponse{};
-            } else {
-                if (!validateResponseMetadata(received.headers, context, effectiveResponseLimit, response) ||
-                    response.status < 100 || response.status > 599 ||
-                    (response.status >= 300 && response.status <= 399 && response.status != 304)) {
-                    response.error = ClientApiError::InvalidResponse;
-                }
-                for (const auto& [name, value] : received.headers) {
-                    if (name.compare("Transfer-Encoding", Qt::CaseInsensitive) == 0 ||
-                        (response.status != 304 && name.compare("Content-Length", Qt::CaseInsensitive) == 0 &&
-                            value.toLongLong() != response.body.size())) response.error = ClientApiError::InvalidResponse;
-                }
-                return response;
             }
         }
 
@@ -3329,6 +3383,7 @@ private:
             tunnelProxy = std::make_unique<QtTunnelBoundProxy>(*tunnelRoute_, url, false, 53, absoluteDeadline);
             if (!tunnelProxy->ready()) {
                 if (activeTrace_) { activeTrace_->route(ApiRouteOutcome::NativeProxyUnavailable); }
+                if (auto probe = takeUdpProbe(true)) return std::move(*probe);
                 response.error = ClientApiError::TransportFailure;
                 return response;
             }
@@ -3400,6 +3455,7 @@ private:
         bool spkiRejected = false;
         bool tlsIdentityRejected = false;
         bool tlsEstablished = false;
+        bool tlsAuthenticated = false;
 
         const auto validateMetadata = [&] {
             if (!validateResponseMetadata(reply->rawHeaderPairs(), context,
@@ -3437,7 +3493,10 @@ private:
 
         QEventLoop loop;
         QObject::connect(reply, &QNetworkReply::encrypted, &loop,
-            [&] { tlsEstablished = true; }, Qt::DirectConnection);
+            [&] {
+                tlsEstablished = true;
+                if (!verifySpki) tlsAuthenticated = true;
+            }, Qt::DirectConnection);
         if (secureTransport_ && !verifySpki) {
             QObject::connect(reply, &QNetworkReply::sslErrors, &loop,
                 [&](const QList<QSslError>& errors) { tlsIdentityRejected = !errors.isEmpty(); }, Qt::DirectConnection);
@@ -3446,6 +3505,7 @@ private:
             QObject::connect(reply, &QNetworkReply::encrypted, &loop, [&] {
                 spkiVerified = certificateMatchesSpki(
                     reply->sslConfiguration().peerCertificate(), tcpSpki);
+                tlsAuthenticated |= spkiVerified;
                 if (!spkiVerified) {
                     spkiRejected = true;
                     reply->abort();
@@ -3470,12 +3530,16 @@ private:
         QTimer deadline;
         deadline.setSingleShot(true);
         deadline.setTimerType(Qt::PreciseTimer);
+        std::optional<HttpResponse> udpProbeResponse;
         QTimer cancellationPoll;
-        if (control.stopToken.stop_possible()) {
+        if (control.stopToken.stop_possible() || pendingUdpProbe.valid()) {
             cancellationPoll.setInterval(25);
             QObject::connect(&cancellationPoll, &QTimer::timeout, &loop, [&] {
                 if (control.stopToken.stop_requested()) {
                     cancelled = true;
+                    reply->abort();
+                } else if (auto probe = takeUdpProbe(false)) {
+                    udpProbeResponse = std::move(probe);
                     reply->abort();
                 }
             });
@@ -3536,7 +3600,10 @@ private:
             response.error = secureTransport_ && !tlsEstablished
                 ? ClientApiError::TransportFailure : ClientApiError::RequestTimeout;
         } else if (tlsIdentityRejected || spkiRejected) {
-            response.error = ClientApiError::TlsIntercepted;
+            // A refused current handshake does not rule out delivery over an
+            // earlier authenticated exchange, including a failed UDP reply.
+            response.error = readRequest || (!udpDeliveryPossible && !tlsAuthenticated)
+                ? ClientApiError::TlsIntercepted : ClientApiError::RequestTimeout;
         } else if (verifySpki && !spkiVerified) {
             response.error = ClientApiError::TransportFailure;
         } else if (invalidMetadata || bodyTooLarge) {
@@ -3569,6 +3636,20 @@ private:
                 timedOut || reply->error() == QNetworkReply::TimeoutError);
         }
         delete reply;
+        if (originProbe && !cancelled && !usableOriginProbe(response)) {
+            if (udpProbeResponse) return std::move(*udpProbeResponse);
+            // TCP can refuse immediately. QUIC keeps its own share of the same deadline.
+            if (auto probe = takeUdpProbe(true)) return std::move(*probe);
+        }
+        if (rememberTcpOnSuccess && spkiVerified && response.error == ClientApiError::None && response.status < 500) {
+            const auto now = std::chrono::steady_clock::now();
+            std::erase_if(udpBlockedUntil_, [now](const auto& entry) { return entry.second <= now; });
+            if (udpBlockedUntil_.size() >= 16U) udpBlockedUntil_.erase(udpBlockedUntil_.begin());
+            udpBlockedUntil_[originKey] = now + std::chrono::seconds(120);
+        } else if (udpRecentlyBlocked && response.error != ClientApiError::Cancelled &&
+            (response.error != ClientApiError::None || response.status >= 500)) {
+            udpBlockedUntil_.erase(originKey);
+        }
         return response;
     }
 

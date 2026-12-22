@@ -1,4 +1,5 @@
 #include "agent/linux/LinuxUserspaceTunnelRuntime.h"
+#include "agent/linux/LinuxConnectProtection.h"
 
 #include <cstdint>
 #include <chrono>
@@ -122,7 +123,7 @@ public:
         return {
             .alive = active && token == 77U && healthy,
             .ready = active && token == 77U && healthy && !quiesced,
-            .authenticated = active && token == 77U && healthy && !quiesced,
+            .authenticated = active && token == 77U && healthy && !quiesced && authenticated,
         };
     }
 
@@ -130,6 +131,7 @@ public:
     bool stopSucceeds{true};
     bool stopAllSucceeds{true};
     bool healthy{true};
+    bool authenticated{true};
     bool active{false};
     bool quiesced{false};
     bool sawSecret{false};
@@ -262,7 +264,8 @@ public:
 
 class BlockingNetwork final : public ILinuxUserspaceNetworkApi {
 public:
-    bool apply(const LinuxUserspaceTunnelPlan&) override { return true; }
+    bool apply(const LinuxUserspaceTunnelPlan&) override { ++applyCalls; return true; }
+    unsigned applyCalls{0U};
 
     bool observe(const LinuxUserspaceTunnelPlan&) override
     {
@@ -567,6 +570,60 @@ void testGuardPrecedesProcessAndFailureCleansJournal()
            "uncertain guard handover lost its recovery record");
 }
 
+void testNoBlockingStartAndFailedHealthCleanup()
+{
+    Fixture fixture;
+    fixture.guard->installSucceeds = false;
+    const auto started = [&] {
+        const LinuxConnectProtection protection(false);
+        return fixture.runtime.start(CandidateId, endpoint(), LinuxUserspaceEndpointTransport::Udp, 1500U,
+            SecretBytes(std::vector<std::uint8_t>{1U}));
+    }();
+    expect(started.created() && fixture.guard->installCalls == 0,
+        "open userspace start installed a guard");
+    fixture.interfaceApi->up = false;
+    expect(fixture.runtime.health(started.handle).hardFailure &&
+        fixture.runtime.stop(started.handle).succeeded() && fixture.journal->clearCalls == 1 &&
+        !fixture.guard->active && fixture.guard->observeCalls == 0 && !fixture.journal->saved,
+        "open userspace recovery installed, required, or retained a blocking table");
+}
+
+void testStartupDoesNotRearmPreviouslyGuardedUserspacePlan()
+{
+    Fixture fixture;
+    const auto started = fixture.runtime.start(CandidateId, endpoint(), LinuxUserspaceEndpointTransport::Udp, 1500U,
+        SecretBytes(std::vector<std::uint8_t>{1U}));
+    expect(started.created() && fixture.journal->saved.has_value(),
+        "guarded userspace predecessor did not save its connected runtime");
+    fixture.journal->loadResult = {.records = {*fixture.journal->saved}};
+    fixture.guard->active = false;
+    LinuxUserspaceTunnelRuntime replacement(planTemplate(), processConfiguration(), fixture.process, fixture.guard,
+        fixture.interfaceApi, fixture.journal);
+    const LinuxConnectProtection startupGuardPolicy(false);
+    expect(replacement.recoveryRequired(), "startup did not load the guarded predecessor runtime");
+    expect(replacement.recover().succeeded() && !replacement.recoveryRequired() &&
+        !fixture.process->active && !fixture.interfaceApi->present && !fixture.guard->active &&
+        fixture.guard->installCalls == 1, "startup reinstalled the predecessor's userspace guard");
+}
+
+void openRoutesRequireUserspaceAuthentication()
+{
+    auto network = std::make_shared<BlockingNetwork>();
+    Fixture fixture(network);
+    fixture.process->authenticated = false;
+    const LinuxConnectProtection protection(false);
+    const auto started = fixture.runtime.start(CandidateId, endpoint(), LinuxUserspaceEndpointTransport::Udp, 1500U,
+        SecretBytes(std::vector<std::uint8_t>{1U}));
+    expect(started.created() && network->applyCalls == 0U,
+        "userspace started but captured host routes before authentication");
+    const auto pending = fixture.runtime.health(started.handle);
+    expect(pending.engineHealthy && !pending.nativeAuthenticated && !pending.hardFailure && network->applyCalls == 0U,
+        "unproven userspace transport changed the open physical path");
+    fixture.process->authenticated = true;
+    expect(fixture.runtime.health(started.handle).nativeAuthenticated && network->applyCalls == 1U,
+        "authenticated userspace transport did not admit routing");
+}
+
 void testGuardFailureAndJournalFailureLocksRuntimeClosed()
 {
     Fixture fixture;
@@ -825,15 +882,22 @@ void testUnconfirmedChildStopPreservesTunnel()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--startup-guard") {
+            testStartupDoesNotRearmPreviouslyGuardedUserspacePlan();
+            return 0;
+        }
         testValidation();
         testAuthenticationLogLine();
         testFailClosedLifecycle();
         testUuidV5IdentitySurvivesJournalReconstructionAndRelease();
         testMalformedSemanticIdentitiesStillRefuseBeforeMutation();
         testGuardPrecedesProcessAndFailureCleansJournal();
+        testNoBlockingStartAndFailedHealthCleanup();
+        openRoutesRequireUserspaceAuthentication();
+        testStartupDoesNotRearmPreviouslyGuardedUserspacePlan();
         testGuardFailureAndJournalFailureLocksRuntimeClosed();
         testObservationFailureReclaimsEverything();
         testRecoveryFromSealedRecord();

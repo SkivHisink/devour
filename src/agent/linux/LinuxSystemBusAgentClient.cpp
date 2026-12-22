@@ -261,23 +261,7 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::connectSession(
     LocalAgentSessionSelection selection,
     std::string idempotencyKey)
 {
-    try {
-        auto context = requestContext(std::move(idempotencyKey));
-        const std::string requestId = context.requestId;
-        auto response = call(
-            encodeConnectSessionRequest(context, selection), requestId,
-            std::chrono::milliseconds::max(), false, true, true);
-        if (!response.has_value()) {
-            return {.error = LocalAgentError::Unavailable};
-        }
-        if (response->error != LocalAgentError::None ||
-            !response->session.has_value()) {
-            return {.error = response->error};
-        }
-        return std::move(*response->session);
-    } catch (...) {
-        return {.error = LocalAgentError::Unavailable};
-    }
+    return connectSession(std::move(selection), std::move(idempotencyKey), {});
 }
 
 LocalAgentSessionResult LinuxSystemBusAgentClient::connectSession(
@@ -288,18 +272,20 @@ LocalAgentSessionResult LinuxSystemBusAgentClient::connectSession(
     if (!isValidSplitTunnelPolicy(policy)) {
         return {.error = LocalAgentError::InvalidRequest};
     }
-    if (!policy.routingRulesEnabled) {
-        if (policy != SplitTunnelPolicy{}) {
-            return {.error = LocalAgentError::CapabilityUnavailable};
-        }
-        return connectSession(std::move(selection), std::move(idempotencyKey));
+    if (!policy.routingRulesEnabled && policy != SplitTunnelPolicy{}) {
+        return {.error = LocalAgentError::CapabilityUnavailable};
     }
     try {
+        if (connectOperation_ != idempotencyKey) {
+            connectOperation_ = idempotencyKey;
+            connectKillSwitch_ = killSwitchRequested_;
+        }
         auto context = requestContext(std::move(idempotencyKey));
         const std::string requestId = context.requestId;
-        auto response = call(
-            encodeConnectSessionRequest(context, selection, policy), requestId,
-            std::chrono::milliseconds::max(), false, true, true);
+        auto frame = connectKillSwitch_ ? encodeLinuxProtectedConnectSessionRequest(context, selection, policy)
+            : policy.routingRulesEnabled ? encodeConnectSessionRequest(context, selection, policy)
+                                         : encodeConnectSessionRequest(context, selection);
+        auto response = call(std::move(frame), requestId, std::chrono::milliseconds::max(), false, true, true);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }

@@ -387,6 +387,8 @@ private:
     std::uint64_t slotEpoch_{0U};
     std::uint64_t lastProbeSequence_{0U};
     std::size_t consecutiveProbeFailures_{0U};
+    bool quicAuthenticated_{false};
+    std::optional<std::chrono::steady_clock::time_point> quicReconnectDeadline_;
     bool retirementPending_{false};
     bool retirementDebt_{false};
     // Destroyed first: no worker may outlive the runtime/network owner.

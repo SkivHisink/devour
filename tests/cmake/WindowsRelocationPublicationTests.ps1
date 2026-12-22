@@ -36,7 +36,7 @@ $names=@('Get-DevourOpenVpnRuntimeNames','Assert-DevourPreparedExistingOpenVpn',
 $definitions=@{}
 $names+=@('Test-DevourOpenVpnRuntimePinPath','Test-DevourPreparedPackageReplacement','Test-DevourPreparedRequiresPackageUpgrade','Get-DevourCorePublicationValues','ConvertTo-DevourCorePrepared','Invoke-DevourOptionalOpenVpnAction')
 $names+=@('Get-DevourInstallerDependencyPath','Get-DevourOptionalEnginePinComponent','Invoke-DevourOptionalEngineAction','Get-DevourWithoutOptionalEngineValues','Get-DevourOptionalEngineUnavailableReason')
-$names+=@('ConvertTo-DevourWithoutOptionalEnginePrepared','Get-DevourBootstrapProtectionContext','Set-DevourOwnedServiceRegistration','Invoke-DevourScCommand','Invoke-DevourTransientIoRetry','Get-DevourIoWin32','Assert-DevourOpenVpnIntentAuthority','Get-DevourOpenVpnIntentIdentity','Assert-DevourRetainedOpenVpnIntentUnchanged')
+$names+=@('ConvertTo-DevourWithoutOptionalEnginePrepared','Get-DevourBootstrapProtectionContext','Set-DevourOwnedServiceRegistration','Invoke-DevourScCommand','Invoke-DevourTransientIoRetry','Get-DevourIoWin32','Assert-DevourOpenVpnIntentAuthority','Get-DevourOpenVpnIntentIdentity','Assert-DevourRetainedOpenVpnIntentUnchanged','Test-DevourPublishedRegistryValue')
 $names+='Invoke-DevourCommittedUninstallCleanup'
 foreach($name in $names){
  $n=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$false);Expect ($null -ne $n) $name
@@ -83,6 +83,16 @@ function Get-ItemProperty {param([string]$LiteralPath,[string]$ErrorAction)
  Expect ($LiteralPath -ceq $RegistryPath) 'Registry escaped fake root';return [pscustomobject]$script:state
 }
 function New-Item {param([string]$Path,[switch]$Force) Expect ($Path -ceq $RegistryPath) 'Registry escaped fake root';Boundary 'registry-create'}
+function New-DevourRestrictedRegistryKey {param($Path) New-Item -Path $Path}
+function Get-RegistrySnapshot {
+ $values=[ordered]@{}
+ foreach($name in $script:state.Keys){
+  $value=$script:state[$name]
+  $kind=if($value -is [int]){'DWord'}elseif($value -is [byte[]]){'Binary'}elseif($value -is [string[]]){'MultiString'}else{'String'}
+  $values[$name]=@{Kind=$kind;Value=$value}
+ }
+ return [pscustomobject]@{Existed=$script:state.Count -gt 0;Values=$values}
+}
 function New-ItemProperty {param([Alias('LiteralPath')][string]$Path,[string]$Name,[string]$PropertyType,$Value,[switch]$Force) Expect ($Path -ceq $RegistryPath) 'Registry escaped fake root';$script:state[$Name]=$Value;Boundary ('registry:'+ $Name)}
 function Remove-ItemProperty {param([string]$Path,[string]$Name,[string]$ErrorAction) Expect ($Path -ceq $RegistryPath) 'Registry escaped fake root';[void]$script:state.Remove($Name);Boundary ('remove:'+ $Name)}
 function Set-Acl {param([string]$LiteralPath,$AclObject) Expect ($LiteralPath -ceq $RegistryPath) 'ACL escaped fake registry';Boundary 'registry-acl'}
@@ -216,6 +226,24 @@ $script:fixtureScenario='prepared replacement captures existing session before s
 Reset-RetainedState;$script:services[$ServiceName]=[pscustomobject]@{Name=$ServiceName;Status='Running'}
 New-Invocation
 Expect ($script:trace.IndexOf('incoming-session-capture') -ge 0 -and $script:trace.IndexOf('incoming-session-capture') -lt $script:trace.IndexOf('fixed-stop-barrier')) 'Existing-agent prepared replacement stopped before incoming session capture'
+$script:fixtureScenario='prepared publication after the canonical restart barrier'
+Reset-RetainedState
+$script:services[$AmneziaWireGuardServiceName]=[pscustomobject]@{
+    Name=$AmneziaWireGuardServiceName;Status='Stopped';ImagePath=('"'+$Agent+'" --amneziawg-tunnel-helper')
+    ObjectName='LocalSystem';StartType='DemandStart';Start=3
+}
+foreach($key in $values.Keys){$script:state[$key]=$values[$key].Value}
+$script:state.ClientUsersPolicyV1=$policy.PolicyText
+$script:state.AllowedClientSha256='b'*64
+$stopped=Start-LiveTransaction -Root $InstallRoot
+$script:trace=@()
+Complete-DevourPreparedRelocation (Read-DevourPreparedReceipt) -RuntimeAlreadyStopped -PreserveCurrentNamespace
+Complete-LiveTransaction
+Expect ($script:trace -notcontains 'fixed-stop-barrier' -and $script:trace -notcontains 'incoming-session-capture' -and
+    $script:trace -notcontains 'exact-owned-wfp-cleanup' -and $script:trace -notcontains ('scm-config:'+$AmneziaWireGuardServiceName)) 'Canonical publication repeated stopped runtime or legacy repair'
+$registryWrites=@($script:trace|Where-Object {$_ -like 'registry:*'})
+Expect (($registryWrites -join ',') -ceq 'registry:AllowedClientSha256' -and $script:services[$ServiceName].Status -ceq 'Running') 'Canonical publication rewrote unchanged registry values or failed to start'
+Write-Host 'PASS canonical publication starts once, preserves unchanged values and skips legacy network cleanup'
 for($fault=1;$fault -le $count;$fault++){
     $script:fixtureScenario='publication fault/retry boundary '+$fault
     Reset-RetainedState;$script:dieAt=$fault;Reject {New-Invocation};$script:dieAt=0;New-Invocation
