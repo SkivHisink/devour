@@ -1110,6 +1110,30 @@
             <source>Could not change launch at sign-in.</source>
             <translation>无法更改登录时启动的设置。</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>检查更新</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>正在检查更新</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>版本 %1 已是最新版本</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>版本 %1 可用</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>无法检查更新。请重试。</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>已安装版本：%1</translation>
+        </message>
 </context>
     <context>
         <name>ProtectionModeChoice</name>

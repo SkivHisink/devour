@@ -796,6 +796,107 @@ void savedRulesOwnStartupPublication()
         "saved final action without explicit rules did not apply on startup");
 }
 
+void unansweredStartupRulesAreRetriedAndPublishedBeforeConnect()
+{
+    const auto store = [] {
+        QSettings settings;
+        settings.clear();
+        settings.setValue(QStringLiteral("RoutingRules/enabled"), true);
+        settings.setValue(QStringLiteral("RoutingRules/final"), QStringLiteral("direct"));
+        settings.sync();
+    };
+    // The service is busy with its own connection when the app starts.
+    for (const bool pressConnect : {false, true}) {
+        store();
+        auto snapshot = std::make_shared<SplitTunnelSettings>();
+        SplitTunnelController split(snapshot);
+        QString answer = QStringLiteral("admission");
+        int admissions = 0;
+        split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy&) { ++admissions; return answer; });
+        bool requested = false;
+        RoutingRulesController rules(&split, {}, [&] { return requested; });
+        expect(admissions == 1 && rules.error() == QStringLiteral("admission") &&
+            !snapshot->validationError().empty(), "refused startup rules fixture");
+        answer.clear();
+        // Pressing Connect records the request before the policy is refreshed,
+        // and a request restored at start waits the same way. No tunnel runs.
+        requested = true;
+        if (pressConnect) {
+            rules.retryPublication();
+        } else {
+            QEventLoop loop;
+            QObject::connect(&rules, &RoutingRulesController::changed, &loop, [&] {
+                if (rules.error().isEmpty()) loop.quit();
+            });
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        expect(admissions == 2 && rules.error().isEmpty() && rules.appliedRevision() == 1U &&
+            snapshot->validationError().empty() && snapshot->policy().routingRulesEnabled,
+            "one early refusal kept every later Connect blocked");
+        rules.retryPublication();
+        expect(admissions == 2, "published rules were sent again");
+    }
+    // A connection requested before the rules were loaded has no session to
+    // change either. The live path says so, and the service is asked directly.
+    {
+        store();
+        auto snapshot = std::make_shared<SplitTunnelSettings>();
+        SplitTunnelController split(snapshot);
+        int admissions = 0;
+        split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy&) { ++admissions; return QString{}; });
+        RulesScript script{.capable = false};
+        RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedRulesClient>(script); },
+            [] { return true; });
+        waitForPublication(rules);
+        expect(admissions == 0 && !snapshot->validationError().empty(), "requested connection fixture");
+        rules.retryPublication();
+        expect(admissions == 1 && rules.error().isEmpty() && !rules.reconnectRequired() &&
+            snapshot->validationError().empty() && snapshot->policy().routingRulesEnabled,
+            "a requested connection kept its own rules out");
+    }
+    // An edit made while the service answers the retry is what Connect binds.
+    {
+        store();
+        auto snapshot = std::make_shared<SplitTunnelSettings>();
+        SplitTunnelController split(snapshot);
+        RoutingRulesController* editor = nullptr;
+        int admissions = 0;
+        bool unanswered = true;
+        split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy&) {
+            if (++admissions == 1) return QStringLiteral("admission");
+            // The first edit is answered with the retry, the second with the first.
+            if (admissions == 2) (void)editor->setFinalAction(QStringLiteral("proxy"));
+            if (admissions == 3) (void)editor->addRule(QStringLiteral("block"), QStringLiteral("ads.example"));
+            // The application admits these changes to a requested connection.
+            unanswered = unanswered && editor->publicationUnanswered();
+            return QString{};
+        });
+        bool requested = false;
+        RoutingRulesController rules(&split, {}, [&] { return requested; });
+        editor = &rules;
+        requested = true;
+        rules.retryPublication();
+        expect(admissions == 4 && unanswered && !rules.publicationUnanswered() &&
+            !rules.applyPending() && rules.error().isEmpty() && snapshot->validationError().empty() &&
+            snapshot->policy().routingFinal == RoutingRuleAction::Proxy && snapshot->policy().routingRules.size() == 1U,
+            "Connect would bind rules the user had already replaced");
+    }
+    // A refusal of the rules themselves is shown once, not repeated.
+    store();
+    auto snapshot = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController split(snapshot);
+    int admissions = 0;
+    split.setRuntimePolicyAdmission([&](const SplitTunnelPolicy&) {
+        ++admissions;
+        return QStringLiteral("routing_rule_network_unsupported");
+    });
+    RoutingRulesController rules(&split, {}, [] { return false; });
+    rules.retryPublication();
+    expect(admissions == 1 && rules.error() == QStringLiteral("routing_rule_network_unsupported"),
+        "an unsupported rule set was retried without an edit");
+}
+
 #ifdef _WIN32
 void overlaysRulesOnApplicationCapture()
 {
@@ -872,6 +973,7 @@ int main(int argc, char** argv)
         foldersCollectJournalTargets();
         compoundImportsPreserveDevourMarksAndRefuseForeignDocuments();
         publishesLiveAndCoalescesEdits();
+        unansweredStartupRulesAreRetriedAndPublishedBeforeConnect();
         oldAgentNeedsReconnect();
         savedRulesOwnStartupPublication();
 #ifdef _WIN32

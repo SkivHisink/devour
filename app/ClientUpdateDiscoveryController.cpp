@@ -18,6 +18,11 @@ namespace devour::app {
 namespace {
 using namespace std::chrono_literals;
 constexpr auto DailyInterval = 24h;
+// GitHub releases: a new version must not stay unnoticed for a day, and one
+// failed request, usual right after boot, must not cost the whole interval.
+constexpr auto GitHubInterval = 6h;
+constexpr auto GitHubRetryInterval = 15min;
+constexpr auto RequestedCheckGap = 10s;
 constexpr auto GitHubOfferLifetime = 48h;
 const client::PolicyUpdateFeed GitHubReleaseSource{
     .url = "https://api.github.com/repos/SkivHisink/devour/releases/latest",
@@ -120,13 +125,47 @@ QString ClientUpdateDiscoveryController::version() const
     return options_.checkGitHubReleases ? githubOffer_->version : QString::fromStdString(release_->version);
 }
 
-bool ClientUpdateDiscoveryController::dailyBudgetAvailable() const
+QString ClientUpdateDiscoveryController::checkState() const
 {
-    return (!lastAttempt_ || wallNow() >= *lastAttempt_ + DailyInterval) &&
-        (!nextAttemptSteady_ || steadyNow() >= *nextAttemptSteady_);
+    if (!options_.checkGitHubReleases) return {};
+    if (checking_) return QStringLiteral("checking");
+    if (available()) return QStringLiteral("available");
+    if (checked_ && lastCheckSucceeded_) return QStringLiteral("current");
+    return checked_ || errorCode_ != QStringLiteral("none") ? QStringLiteral("failed") : QStringLiteral("idle");
+}
+
+std::chrono::seconds ClientUpdateDiscoveryController::attemptInterval() const
+{
+    if (!options_.checkGitHubReleases) return DailyInterval;
+    return lastCheckSucceeded_ ? std::chrono::seconds(GitHubInterval) : std::chrono::seconds(GitHubRetryInterval);
+}
+
+bool ClientUpdateDiscoveryController::attemptBudgetAvailable() const
+{
+    const auto now = wallNow();
+    const auto interval = attemptInterval();
+    // A GitHub check recorded in the future comes from a clock that was set
+    // back since. The steady clock alone paces the next one.
+    return (!lastAttempt_ || now >= *lastAttempt_ + interval ||
+            (options_.checkGitHubReleases && now < *lastAttempt_)) &&
+        (!lastAttemptSteady_ || steadyNow() >= *lastAttemptSteady_ + interval);
 }
 
 bool ClientUpdateDiscoveryController::loadAttempt()
+{
+    if (readAttempt()) return true;
+    if (!options_.checkGitHubReleases) return false;
+    // This file is only a schedule and a cached offer. One damaged by a power
+    // loss is started afresh instead of ending update checks for good.
+    const QFileInfo info(options_.settingsPath);
+    if (options_.settingsPath.isEmpty() || !info.isAbsolute() || info.isSymLink() || !info.isFile() ||
+        !QFile::remove(options_.settingsPath)) return false;
+    githubOffer_.reset();
+    errorCode_ = QStringLiteral("none");
+    return readAttempt();
+}
+
+bool ClientUpdateDiscoveryController::readAttempt()
 {
     const QFileInfo info(options_.settingsPath);
     if (options_.settingsPath.isEmpty() || !info.isAbsolute() || info.isSymLink() ||
@@ -185,11 +224,10 @@ bool ClientUpdateDiscoveryController::loadAttempt()
     const std::chrono::system_clock::time_point recorded{std::chrono::seconds(seconds)};
     if (!lastAttempt_ || recorded > *lastAttempt_) {
         lastAttempt_ = recorded;
-        const auto remaining = std::clamp(recorded + DailyInterval - wallNow(),
-            std::chrono::system_clock::duration::zero(),
+        const auto age = std::clamp(wallNow() - recorded, std::chrono::system_clock::duration::zero(),
             std::chrono::duration_cast<std::chrono::system_clock::duration>(DailyInterval));
-        const auto deadline = steadyNow() + remaining;
-        if (!nextAttemptSteady_ || deadline > *nextAttemptSteady_) nextAttemptSteady_ = deadline;
+        const auto attempted = steadyNow() - age;
+        if (!lastAttemptSteady_ || attempted > *lastAttemptSteady_) lastAttemptSteady_ = attempted;
     }
     return true;
 }
@@ -229,7 +267,7 @@ bool ClientUpdateDiscoveryController::loadGitHubOffer(const QSettings& settings,
     return true;
 }
 
-bool ClientUpdateDiscoveryController::reserveAttempt()
+bool ClientUpdateDiscoveryController::reserveAttempt(const bool requested)
 {
     // The file lock makes two app processes share the same request budget.
     // A missing/unwritable schedule never silently becomes memory-only polling.
@@ -241,7 +279,7 @@ bool ClientUpdateDiscoveryController::reserveAttempt()
         return false;
     }
     settingsHealthy_ = loadAttempt();
-    if (!settingsHealthy_ || !dailyBudgetAvailable()) return false;
+    if (!settingsHealthy_ || (!requested && !attemptBudgetAvailable())) return false;
     const auto now = wallNow();
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
     const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(
@@ -251,10 +289,16 @@ bool ClientUpdateDiscoveryController::reserveAttempt()
         settingsHealthy_ = false;
         return false;
     }
+    const bool clockCorrected = options_.checkGitHubReleases && lastAttempt_ && now < *lastAttempt_;
     lastAttempt_ = now;
-    nextAttemptSteady_ = steadyNow() + DailyInterval;
+    lastAttemptSteady_ = steadyNow();
     QSettings settings(options_.settingsPath, QSettings::IniFormat);
     settings.setAtomicSyncRequired(true);
+    if (clockCorrected) {
+        // Its offer carries the wrong time as well.
+        settings.clear();
+        githubOffer_.reset();
+    }
     settings.setValue(QStringLiteral("schema"), 1U);
     // Round up, so a restart cannot shorten the interval by a fractional second.
     settings.setValue(QStringLiteral("last_attempt_utc"),
@@ -372,16 +416,33 @@ void ClientUpdateDiscoveryController::schedule()
     if (networkAllowed_ && settingsRetryAt_) narrow(*settingsRetryAt_ - steady);
     if (networkAllowed_ && settingsHealthy_ && !busy_) {
         auto cooldown = std::chrono::milliseconds::zero();
-        if (lastAttempt_) cooldown = (std::max)(cooldown,
-            std::chrono::ceil<std::chrono::milliseconds>(*lastAttempt_ + DailyInterval - wall));
-        if (nextAttemptSteady_) cooldown = (std::max)(cooldown,
-            std::chrono::ceil<std::chrono::milliseconds>(*nextAttemptSteady_ - steady));
+        const auto interval = attemptInterval();
+        if (lastAttempt_ && !(options_.checkGitHubReleases && wall < *lastAttempt_)) cooldown = (std::max)(cooldown,
+            std::chrono::ceil<std::chrono::milliseconds>(*lastAttempt_ + interval - wall));
+        if (lastAttemptSteady_) cooldown = (std::max)(cooldown,
+            std::chrono::ceil<std::chrono::milliseconds>(*lastAttemptSteady_ + interval - steady));
         narrow(cooldown);
     }
     timer_.start(static_cast<int>((std::max)(1ms, delay).count()));
 }
 
 void ClientUpdateDiscoveryController::checkDue()
+{ startCheck(false); }
+
+void ClientUpdateDiscoveryController::checkNow()
+{
+    if (!canCheck()) return;
+    // The answer on screen is seconds old: repeated presses reuse it.
+    if (checked_ && lastCheckSucceeded_ && lastAttemptSteady_ && steadyNow() < *lastAttemptSteady_ + RequestedCheckGap)
+        return;
+    settingsRetryAt_.reset();
+    settingsHealthy_ = loadAttempt();
+    checked_ = true;
+    lastCheckSucceeded_ = false;
+    startCheck(true);
+}
+
+void ClientUpdateDiscoveryController::startCheck(const bool requested)
 {
     if (settingsRetryAt_ && steadyNow() >= *settingsRetryAt_) {
         settingsRetryAt_.reset();
@@ -389,13 +450,14 @@ void ClientUpdateDiscoveryController::checkDue()
     }
     if (release_ && (wallNow() >= release_->expiresAt || steadyNow() >= releaseDeadline_)) clearOffer();
     if (!sourceFresh() || !networkAllowed_ || !settingsHealthy_ || busy_ ||
-        !dailyBudgetAvailable() || !reserveAttempt()) {
+        (!requested && !attemptBudgetAvailable()) || !reserveAttempt(requested)) {
         emit changed();
         schedule();
         return;
     }
     if (worker_.joinable()) worker_.join();
     busy_ = true;
+    checking_ = true;
     errorCode_ = QStringLiteral("none");
     const auto source = options_.checkGitHubReleases ? GitHubReleaseSource : *source_;
     const auto generation = generation_;
@@ -421,6 +483,7 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
     const std::chrono::steady_clock::time_point authorityDeadline, UpdateFeedFetchResult result)
 {
     busy_ = false;
+    checking_ = false;
     if (generation != generation_ || !sourceFresh() || !networkAllowed_ ||
         (!options_.checkGitHubReleases && (wallNow() >= authorityExpiresAt || steadyNow() >= authorityDeadline))) {
         emit changed();
@@ -465,6 +528,8 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
             errorCode_ = QStringLiteral("verification_failed");
         }
     }
+    checked_ = true;
+    lastCheckSucceeded_ = errorCode_ == QStringLiteral("none");
     emit changed();
     schedule();
 }

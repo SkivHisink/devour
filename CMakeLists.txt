@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.1
+    VERSION 0.7.2
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -3646,6 +3646,13 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/generated/agent/DevourVpnAgent.rc"
         @ONLY
     )
+    # Kept out of devour_core: only the service starts the desktop application.
+    add_library(devour_windows_sign_in_launch STATIC src/agent/windows/WindowsSignInLaunch.cpp)
+    target_link_libraries(devour_windows_sign_in_launch
+        PUBLIC devour_core PRIVATE advapi32 userenv wtsapi32 shell32 ole32 bcrypt)
+    target_include_directories(devour_windows_sign_in_launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(devour_windows_sign_in_launch PUBLIC cxx_std_20)
+    devour_enable_warnings(devour_windows_sign_in_launch)
     add_executable(
         devour-vpn-agent
         agent/windows/AgentServiceMain.cpp
@@ -3655,6 +3662,7 @@ if(WIN32)
         devour-vpn-agent
         PRIVATE
             devour_core
+            devour_windows_sign_in_launch
             Advapi32
     )
     target_compile_features(
@@ -3687,12 +3695,12 @@ if(WIN32)
     # Not a packaged target and never selected as the production agent pin.
     if(DEVOUR_BUILD_TESTS)
         add_executable(devour_agent_bootstrap_readonly agent/windows/AgentServiceMain.cpp)
-        target_link_libraries(devour_agent_bootstrap_readonly PRIVATE devour_core Advapi32)
+        target_link_libraries(devour_agent_bootstrap_readonly PRIVATE devour_core devour_windows_sign_in_launch Advapi32)
         target_compile_features(devour_agent_bootstrap_readonly PRIVATE cxx_std_20)
         target_include_directories(devour_agent_bootstrap_readonly PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/agent")
         get_target_property(_devour_agent_bootstrap_definitions devour-vpn-agent COMPILE_DEFINITIONS)
         add_executable(devour_windows_maintenance_dispatch_tests tests/unit/WindowsMaintenanceDispatchTests.cpp)
-        target_link_libraries(devour_windows_maintenance_dispatch_tests PRIVATE devour_core Advapi32)
+        target_link_libraries(devour_windows_maintenance_dispatch_tests PRIVATE devour_core devour_windows_sign_in_launch Advapi32)
         target_compile_features(devour_windows_maintenance_dispatch_tests PRIVATE cxx_std_20)
         target_include_directories(devour_windows_maintenance_dispatch_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/agent")
         target_compile_definitions(devour_windows_maintenance_dispatch_tests PRIVATE ${_devour_agent_bootstrap_definitions} DEVOUR_MAINTENANCE_DISPATCH_TEST=1)
@@ -8542,6 +8550,12 @@ if(DEVOUR_BUILD_TESTS)
             NAME windows-wireguard-ip-helper
             COMMAND devour_windows_wireguard_ip_helper_tests
         )
+
+        add_executable(devour_windows_sign_in_launch_tests tests/unit/WindowsSignInLaunchTests.cpp)
+        target_link_libraries(devour_windows_sign_in_launch_tests PRIVATE devour_windows_sign_in_launch)
+        devour_enable_warnings(devour_windows_sign_in_launch_tests)
+        add_test(NAME windows-sign-in-launch COMMAND devour_windows_sign_in_launch_tests)
+        set_tests_properties(windows-sign-in-launch PROPERTIES TIMEOUT 30)
 
         add_executable(
             devour_windows_wireguard_wfp_leak_guard_tests

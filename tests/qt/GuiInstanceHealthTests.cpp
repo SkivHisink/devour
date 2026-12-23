@@ -268,8 +268,24 @@ int main(int argc,char** argv){
                 serveGuiInstanceHealth(peer,[&](GuiInstanceRequest request){++calls;seen=request;return health;});});
             const auto expected=health==GuiInstanceHealth::Ready?GuiInstanceHandoff::Ready:health==GuiInstanceHealth::Starting?GuiInstanceHandoff::Starting:
                 health==GuiInstanceHealth::Recovery?GuiInstanceHandoff::Recovery:GuiInstanceHandoff::Closing;
-            const auto request=health==GuiInstanceHealth::Closing?GuiInstanceRequest::Restart:GuiInstanceRequest::Show;
+            const auto request=health==GuiInstanceHealth::Closing?GuiInstanceRequest::Restart:
+                health==GuiInstanceHealth::Starting?GuiInstanceRequest::Presence:GuiInstanceRequest::Show;
             expect(requestGuiInstanceHealth(endpoint,request,500)==expected&&calls==1U&&seen==request,"real socket carries bounded request and precise versioned health ACK");
+        }
+        {
+            // A sign-in start that meets a closing instance keeps asking for
+            // presence only; a retry must not turn into a request for a window.
+            QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);const auto endpoint=name();
+            expect(server.listen(endpoint),"closing fixture listener creates");
+            unsigned calls=0;bool onlyPresence=true;
+            QObject::connect(&server,&QLocalServer::newConnection,&server,[&]{while(auto* peer=server.nextPendingConnection())
+                serveGuiInstanceHealth(peer,[&](GuiInstanceRequest request){
+                    onlyPresence=onlyPresence&&request==GuiInstanceRequest::Presence;
+                    return ++calls<3U?GuiInstanceHealth::Closing:GuiInstanceHealth::Ready;});});
+            const auto first=requestGuiInstanceHealth(endpoint,GuiInstanceRequest::Presence,500);
+            expect(first==GuiInstanceHandoff::Closing&&
+                awaitGuiInstanceHandoff(endpoint,first,GuiInstanceRequest::Presence)==GuiInstanceHandoff::Ready&&
+                calls>=3U&&onlyPresence,"a repeated sign-in start asked the running instance for its window");
         }
         for(const auto malformed:{false,true}){
             QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);const auto endpoint=name();expect(server.listen(endpoint),"bad-ACK fixture creates");

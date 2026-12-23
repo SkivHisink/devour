@@ -16,6 +16,13 @@
 namespace devour::app {
 namespace {
 constexpr qsizetype MaximumFrame=32;
+QByteArray requestFrame(GuiInstanceRequest request){
+    switch(request){
+    case GuiInstanceRequest::Show:return QByteArrayLiteral("RB_GUI_REQUEST1 show\n");
+    case GuiInstanceRequest::Restart:return QByteArrayLiteral("RB_GUI_REQUEST1 restart\n");
+    case GuiInstanceRequest::Presence:return QByteArrayLiteral("RB_GUI_REQUEST1 presence\n");
+    }return {};
+}
 QByteArray acknowledgement(GuiInstanceHealth health){
     switch(health){
     case GuiInstanceHealth::Ready:return QByteArrayLiteral("RB_GUI_INSTANCE1 ready\n");
@@ -43,7 +50,7 @@ GuiInstanceHandoff requestGuiInstanceHealth(const QString& serverName,GuiInstanc
     const auto finish=[&](GuiInstanceHandoff value){if(!complete){complete=true;result=value;loop.quit();}};
     QObject::connect(&timer,&QTimer::timeout,&loop,[&]{finish(GuiInstanceHandoff::Unresponsive);});
     const auto sendRequest=[&]{
-        const auto frame=request==GuiInstanceRequest::Restart?QByteArrayLiteral("RB_GUI_REQUEST1 restart\n"):QByteArrayLiteral("RB_GUI_REQUEST1 show\n");
+        const auto frame=requestFrame(request);
         if(peer.write(frame)!=frame.size())finish(GuiInstanceHandoff::Unresponsive);
     };
     QObject::connect(&peer,&QLocalSocket::connected,&loop,sendRequest);
@@ -84,7 +91,8 @@ GuiInstanceHandoff requestGuiInstanceHealth(const QString& serverName,GuiInstanc
     peer.abort();return result;
 }
 
-GuiInstanceHandoff awaitGuiInstanceHandoff(const QString& serverName, GuiInstanceHandoff handoff)
+GuiInstanceHandoff awaitGuiInstanceHandoff(const QString& serverName, GuiInstanceHandoff handoff,
+    const GuiInstanceRequest request)
 {
     const auto exiting = [](GuiInstanceHandoff value) {
 #ifdef _WIN32
@@ -100,7 +108,7 @@ GuiInstanceHandoff awaitGuiInstanceHandoff(const QString& serverName, GuiInstanc
         const auto remaining = RetryBudgetMilliseconds - deadline.elapsed();
         if (remaining <= 50) break;
         QThread::msleep(50);
-        handoff = requestGuiInstanceHealth(serverName, GuiInstanceRequest::Show,
+        handoff = requestGuiInstanceHealth(serverName, request,
             static_cast<int>((std::min)(remaining - 50, qint64{100})));
     }
     return handoff;
@@ -122,8 +130,9 @@ void serveGuiInstanceHealth(QLocalSocket* peer,std::function<GuiInstanceHealth(G
         if(!state->bytes.contains('\n'))return;
         state->handled=true;timer->stop();
         GuiInstanceRequest request;
-        if(state->bytes==QByteArrayLiteral("RB_GUI_REQUEST1 show\n"))request=GuiInstanceRequest::Show;
-        else if(state->bytes==QByteArrayLiteral("RB_GUI_REQUEST1 restart\n"))request=GuiInstanceRequest::Restart;
+        if(state->bytes==requestFrame(GuiInstanceRequest::Show))request=GuiInstanceRequest::Show;
+        else if(state->bytes==requestFrame(GuiInstanceRequest::Restart))request=GuiInstanceRequest::Restart;
+        else if(state->bytes==requestFrame(GuiInstanceRequest::Presence))request=GuiInstanceRequest::Presence;
         else{peer->abort();peer->deleteLater();return;}
         if(!handler){peer->abort();peer->deleteLater();return;}
         GuiInstanceHealth health=GuiInstanceHealth::Recovery;

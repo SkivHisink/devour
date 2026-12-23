@@ -89,6 +89,11 @@ public:
     [[nodiscard]] std::optional<agent::SplitTunnelPolicy> policy() const;
     void setProtocol(const QString& protocol);
     void connectionChanged();
+    // Rules the service has not answered for yet hold back every Connect.
+    // Retried by a timer and right before a Connect is issued.
+    void retryPublication();
+    // The service has not answered for the saved rules: no connection uses them.
+    [[nodiscard]] bool publicationUnanswered() const { return publicationUnanswered_; }
 
     // Every mutator returns "" or a stable error code for the UI.
     Q_INVOKABLE QString setEnabled(bool enabled);
@@ -148,6 +153,7 @@ private:
     [[nodiscard]] QString settlePublication();
     [[nodiscard]] QString publish(const std::optional<agent::SplitTunnelPolicy>& next);
     void applyQueuedPublication();
+    [[nodiscard]] bool liveSession() const;
     void load();
     void save();
     void initializeJournalTimers();
@@ -185,6 +191,9 @@ private:
     bool publicationUncertain_{false};
     qulonglong appliedRevision_{0U};
     QTimer publicationTimer_;
+    QTimer publicationRetryTimer_;
+    int publicationRetryDelay_{0};
+    bool publicationUnanswered_{false};
     bool nativeTunnel_{false};
     bool applicationCapture_{false};
     bool journalEnabled_{false};

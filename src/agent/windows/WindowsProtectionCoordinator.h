@@ -114,6 +114,9 @@ struct WindowsProtectionCoordinatorConfig {
     // authorizes only that exact connection after its durable reservation.
     std::function<std::uint64_t()> captureConnectionDnsAuthorizationEpoch;
     std::function<bool(const protection::JournalRecord&, std::uint64_t)> restoreConnectionPolicy;
+    // Identity of the machine's current default routes, zero when it has none.
+    // The startup worker waits for a network and retries as soon as it changes.
+    std::function<std::uint64_t()> networkIdentity;
 };
 
 struct WindowsProtectionCoordinatorSnapshot {
@@ -123,6 +126,9 @@ struct WindowsProtectionCoordinatorSnapshot {
     std::optional<WindowsProtectionStateStamp> stamp;
     WindowsProtectionStateStoreError storageError{WindowsProtectionStateStoreError::None};
     protection::ProtectionError error{protection::ProtectionError::Unavailable};
+    // The command's own result. `error` may instead carry the retained failure
+    // of an earlier automatic connection, which says nothing about a command.
+    protection::ProtectionError commandError{protection::ProtectionError::Unavailable};
     WindowsProtectionObservation observation{};
     bool automaticRestoreAdmissionPending{false};
     OwnerStopCleanup ownerStopCleanup{OwnerStopCleanup::None};
@@ -390,6 +396,9 @@ private:
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot failConnectionRestoreLocked(protection::ProtectionError,
         WindowsProtectionStateStoreError = WindowsProtectionStateStoreError::None,
         std::uint64_t subreason = 0U);
+    [[nodiscard]] std::optional<protection::JournalRecord> startupRestoreRequestLocked() const;
+    void adoptStartupRestoreLocked(const std::optional<protection::JournalRecord>& request);
+    void followStartupRestoreNetworkLocked(std::chrono::steady_clock::time_point now);
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot retireUnusableStartupSelectionLocked(
         protection::ProtectionError reason, std::optional<protection::ClockSample> cleanIdleClock = std::nullopt);
     [[nodiscard]] protection::JournalRecord initialRecordLocked(
@@ -601,6 +610,12 @@ private:
     std::uint8_t startupRecoveryAttempts_{0U};
     bool startupRecoveryComplete_{false};
     std::optional<protection::Generation> startupRestoreGeneration_;
+    // A sign-in the journal accepted before its receipt became durable.
+    struct StartupRestoreHandover {
+        protection::JournalRecord request;
+        protection::Generation generation;
+    };
+    std::optional<StartupRestoreHandover> startupRestoreHandover_;
     protection::ClockSample startupRestoreBoot_{};
     std::optional<protection::Generation> onlineOutageGeneration_;
     struct RetiredOutage {
@@ -613,6 +628,8 @@ private:
     std::chrono::steady_clock::time_point nextStartupRestore_{};
     std::optional<std::chrono::steady_clock::time_point> startupRestoreReadinessDeadline_;
     std::chrono::seconds startupRestoreBackoff_{3};
+    std::optional<std::uint64_t> startupRestoreNetwork_;
+    std::chrono::steady_clock::time_point lastStartupRestoreAttempt_{};
     std::chrono::steady_clock::time_point nextSafeModeAttempt_{};
     std::optional<std::chrono::steady_clock::time_point> normalUnreadyDeadline_;
     std::optional<protection::JournalRecord> normalLeaseAuthority_;

@@ -125,6 +125,49 @@ TestCase {
         verify(!/S-1-5-|Windows users|Пользователи Windows|C:\\Users\\/i.test(text))
     }
 
+    Component {
+        id: updatesComponent
+        QtObject {
+            property string checkState: "idle"
+            property bool canCheck: true
+            property string installedVersion: "0.7.2"
+            property string version: ""
+            property int checks: 0
+            function checkNow() { ++checks }
+        }
+    }
+
+    function test_updateCheckShowsItsStateAndRunsOnRequest() {
+        testCase.currentPage = 2
+        const row = findChild(application, "checkForUpdatesRow")
+        verify(row !== null)
+        const original = row.updates
+        const updates = createTemporaryObject(updatesComponent, testCase)
+        row.updates = updates
+        verify(row.visible && row.enabled)
+        compare(row.value, "Installed version: 0.7.2")
+        row.clicked()
+        compare(updates.checks, 1)
+        updates.checkState = "checking"
+        updates.canCheck = false
+        verify(!row.enabled)
+        compare(row.value, "Checking for updates")
+        updates.canCheck = true
+        updates.checkState = "current"
+        compare(row.value, "Version 0.7.2 is the latest")
+        updates.version = "0.7.3"
+        updates.checkState = "available"
+        compare(row.value, "Version 0.7.3 is available")
+        updates.checkState = "failed"
+        verify(row.enabled)
+        compare(row.value, "Could not check for updates. Try again.")
+        // The signed update feed has no check of its own to run.
+        updates.checkState = ""
+        verify(!row.visible)
+        row.updates = original
+        testCase.currentPage = 0
+    }
+
     function test_serversTabOwnsProviderSections() {
         const shell = createTemporaryObject(shellComponent, testCase)
         verify(shell !== null)

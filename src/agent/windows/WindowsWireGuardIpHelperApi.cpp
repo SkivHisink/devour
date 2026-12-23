@@ -1344,6 +1344,38 @@ std::optional<WindowsLanUnderlayRoute> WindowsSystemIpHelperNativeApi::selectByp
     } catch (...) { return std::nullopt; }
 }
 
+std::uint64_t windowsDefaultRouteIdentity() noexcept
+{
+    PMIB_IPFORWARD_TABLE2 raw = nullptr;
+    const auto read = GetIpForwardTable2(AF_UNSPEC, &raw);
+    if (read == ERROR_NOT_FOUND) return 0U;
+    if (read != NO_ERROR || !raw) return 1U;
+    const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
+    bool found = false;
+    std::uint64_t identity = 0U;
+    for (ULONG index = 0U; index < table->NumEntries; ++index) {
+        const auto& row = table->Table[index];
+        if (row.DestinationPrefix.PrefixLength != 0U || row.Loopback) continue;
+        MIB_IPINTERFACE_ROW ip{};
+        InitializeIpInterfaceEntry(&ip);
+        ip.Family = row.DestinationPrefix.Prefix.si_family;
+        ip.InterfaceLuid = row.InterfaceLuid;
+        // A static gateway stays listed on an unplugged adapter.
+        if (GetIpInterfaceEntry(&ip) != NO_ERROR || !ip.Connected) continue;
+        found = true;
+        std::uint64_t hash = 1469598103934665603U;
+        const auto mix = [&hash](const auto& value) {
+            for (const auto byte : std::as_bytes(std::span{&value, 1U}))
+                hash = (hash ^ std::to_integer<std::uint64_t>(byte)) * 1099511628211U;
+        };
+        mix(row.InterfaceLuid.Value);
+        if (ip.Family == AF_INET) mix(row.NextHop.Ipv4.sin_addr);
+        else mix(row.NextHop.Ipv6.sin6_addr);
+        identity += hash; // The table has no stable order.
+    }
+    return found ? std::max<std::uint64_t>(identity, 1U) : 0U;
+}
+
 void WindowsSystemIpHelperNativeApi::sweepRoutesWithMetric(const std::uint32_t metric) noexcept
 {
     // A public metric is not an ownership record. Exact journaled route undo

@@ -47,6 +47,9 @@ class ClientUpdateDiscoveryController final : public QObject {
     Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY changed)
     Q_PROPERTY(int updatePercent READ updatePercent NOTIFY changed)
     Q_PROPERTY(QString errorCode READ errorCode NOTIFY changed)
+    Q_PROPERTY(bool canCheck READ canCheck NOTIFY changed)
+    Q_PROPERTY(QString checkState READ checkState NOTIFY changed)
+    Q_PROPERTY(QString installedVersion READ installedVersion CONSTANT)
 public:
     explicit ClientUpdateDiscoveryController(ClientUpdateDiscoveryOptions options = {},
         QObject* parent = nullptr);
@@ -56,6 +59,11 @@ public:
     [[nodiscard]] QString version() const;
     [[nodiscard]] bool busy() const noexcept { return busy_; }
     [[nodiscard]] QString errorCode() const { return errorCode_; }
+    [[nodiscard]] bool canCheck() const { return options_.checkGitHubReleases && !busy_ && !quitting_; }
+    // Empty when this build has no user-visible check; otherwise "idle",
+    // "checking", "current", "available" or "failed".
+    [[nodiscard]] QString checkState() const;
+    [[nodiscard]] QString installedVersion() const { return QString::fromStdString(options_.installedVersion); }
 
     // C++ lifecycle bridge only: callers pass fresh authenticated operator
     // policy, never QML text or a user-entered URL. Repeated policy projection
@@ -76,6 +84,8 @@ public:
     Q_INVOKABLE bool openReleasePage();
     Q_INVOKABLE bool openDirectDownload();
     Q_INVOKABLE void startMsiUpdate();
+    // The user's own request is not held back by the automatic schedule.
+    Q_INVOKABLE void checkNow();
 
 signals:
     void changed();
@@ -85,9 +95,12 @@ private:
     [[nodiscard]] std::chrono::system_clock::time_point wallNow() const;
     [[nodiscard]] std::chrono::steady_clock::time_point steadyNow() const;
     [[nodiscard]] bool sourceFresh() const;
-    [[nodiscard]] bool dailyBudgetAvailable() const;
+    [[nodiscard]] std::chrono::seconds attemptInterval() const;
+    [[nodiscard]] bool attemptBudgetAvailable() const;
     bool loadAttempt();
-    bool reserveAttempt();
+    bool readAttempt();
+    bool reserveAttempt(bool requested);
+    void startCheck(bool requested);
     bool rememberRelease(const client::UpdateReleaseManifest& release);
     bool loadGitHubOffer(const QSettings& settings, qlonglong attempt);
     bool rememberGitHubOffer(const QString& version, const std::optional<GitHubReleaseAsset>& asset);
@@ -105,7 +118,7 @@ private:
     std::chrono::system_clock::time_point policyExpiresAt_{};
     std::chrono::steady_clock::time_point policyDeadline_{};
     std::optional<std::chrono::system_clock::time_point> lastAttempt_;
-    std::optional<std::chrono::steady_clock::time_point> nextAttemptSteady_;
+    std::optional<std::chrono::steady_clock::time_point> lastAttemptSteady_;
     std::optional<std::chrono::steady_clock::time_point> settingsRetryAt_;
     struct ObservedRelease { quint64 sequence{0}; QString digest; };
     // Bounded per-feed high-water marks prevent replay after restart/account
@@ -126,6 +139,10 @@ private:
     bool networkAllowed_{false};
     bool settingsHealthy_{false};
     bool busy_{false};
+    bool checking_{false};
+    // Results of the checks this process made, not of a cached schedule.
+    bool checked_{false};
+    bool lastCheckSucceeded_{false};
     quint64 generation_{0};
     QTimer timer_;
     std::mutex handoffMutex_;

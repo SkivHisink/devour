@@ -491,7 +491,7 @@ private:
 {
     return QtNetworkClientApi({
         .baseUrl = server.baseUrl(),
-        .appVersion = "0.7.1",
+        .appVersion = "0.7.2",
         .profileBootId = std::string(64U, 'a'),
         .profileBootElapsedMilliseconds = 100000U,
         .requestDeadline = deadline,
@@ -766,7 +766,7 @@ void allOperationsUseTheWireContract()
                 request.headers.at("dpop") == dpop &&
                 request.headers.at("if-none-match") ==
                     "\"profile-old\"" &&
-                request.headers.at("x-devour-client-version") == "0.7.1",
+                request.headers.at("x-devour-client-version") == "0.7.2",
             "profile request headers drifted");
 #ifdef _WIN32
         expect(request.headers.contains("x-rb-lan-capabilities") &&
@@ -3124,7 +3124,7 @@ void exactExitProtocolsRequireSchemaFour()
 {
     LoopbackHttpServer server;
     QtNetworkClientApi client({
-        .baseUrl = server.baseUrl(), .appVersion = "0.7.1", .allowInsecureLoopbackForTests = true,
+        .baseUrl = server.baseUrl(), .appVersion = "0.7.2", .allowInsecureLoopbackForTests = true,
     });
     const auto token = bytes(AccessToken);
     const ClientRequestContext read{.requestId = std::string(RequestId)};

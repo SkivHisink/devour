@@ -415,9 +415,9 @@ int main(int argc,char** argv){try{
  expect(classifyRelatedProduct(ours,ours,true,production)==RelatedProduct::Repair,"same ProductCode repair must not enter upgrade lists");
  expect(classifyRelatedProduct(ours,ours,false,UpgradePolicy{false,true})==RelatedProduct::Downgrade,"exclusive immutable policy");
  expect(classifyRelatedProduct(ours,ours,false,UpgradePolicy{false,false})==RelatedProduct::Unmatched,"excluded equality");
- expect(needsEarlyUpgradeRelocation(version(L"0.3.46"),version(L"0.7.1")),"legacy cached removal still requires early relocation");
- for(const auto* previous:{L"0.6.11",L"0.7.0"})expect(!needsEarlyUpgradeRelocation(version(previous),version(L"0.7.1")),"forward canonical upgrade must provision once after cached removal");
- expect(needsEarlyUpgradeRelocation(version(L"0.7.1"),version(L"0.7.1")),"equal-version replacement cannot assume a new service binary");
+ expect(needsEarlyUpgradeRelocation(version(L"0.3.46"),version(L"0.7.2")),"legacy cached removal still requires early relocation");
+ for(const auto* previous:{L"0.6.11",L"0.7.0",L"0.7.1"})expect(!needsEarlyUpgradeRelocation(version(previous),version(L"0.7.2")),"forward canonical upgrade must provision once after cached removal");
+ expect(needsEarlyUpgradeRelocation(version(L"0.7.2"),version(L"0.7.2")),"equal-version replacement cannot assume a new service binary");
  expect(std::wstring(secondSequenceLiteral(L""))==L"absent"&&std::wstring(secondSequenceLiteral(L"0"))==L"0"&&std::wstring(secondSequenceLiteral(L"1"))==L"1","fixed valid SECONDSEQUENCE literals");
  for(const auto* raw:{L"01",L"true",L"junk\r\nFORGED_INFO",L" 1"})expect(std::wstring(secondSequenceLiteral(raw))==L"invalid","raw public property reached native INFO");
  std::cout<<"[PASS] production MSI uninstall policy/dispatch/candidate selection, protected descriptors and target-SID predicates; inert fixtures only\n";return 0;

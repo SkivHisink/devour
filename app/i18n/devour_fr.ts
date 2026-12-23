@@ -1110,6 +1110,30 @@
             <source>Could not change launch at sign-in.</source>
             <translation>Impossible de modifier le lancement à l’ouverture de session.</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Rechercher des mises à jour</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Recherche de mises à jour</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>La version %1 est la plus récente</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>La version %1 est disponible</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Impossible de rechercher des mises à jour. Réessayez.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Version installée : %1</translation>
+        </message>
 </context>
     <context>
         <name>ProtectionModeChoice</name>

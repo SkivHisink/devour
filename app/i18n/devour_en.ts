@@ -1110,6 +1110,30 @@
             <source>Could not change launch at sign-in.</source>
             <translation>Could not change launch at sign-in.</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Check for updates</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Checking for updates</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>Version %1 is the latest</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>Version %1 is available</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Could not check for updates. Try again.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Installed version: %1</translation>
+        </message>
 </context>
     <context>
         <name>ProtectionModeChoice</name>

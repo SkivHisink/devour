@@ -513,6 +513,7 @@ struct Fixture {
     std::function<bool()> connectionDnsCleanupComplete;
     std::function<std::uint64_t()> captureConnectionDnsAuthorizationEpoch;
     std::function<bool(const JournalRecord&, std::uint64_t)> restoreConnectionPolicy;
+    std::function<std::uint64_t()> networkIdentity;
     // Most existing cases exercise the explicitly selected Normal contract.
     // Fresh-install and migration cases request NoBlocking separately.
     explicit Fixture(const ProtectionMode mode = ProtectionMode::Normal, std::function<void()> wakeCleanup = {})
@@ -550,7 +551,8 @@ struct Fixture {
               },
               .restoreConnectionPolicy = [this](const auto& record, const std::uint64_t epoch) {
                   return !restoreConnectionPolicy || restoreConnectionPolicy(record, epoch);
-              }}) {}
+              },
+              .networkIdentity = [this] { return networkIdentity ? networkIdentity() : 1U; }}) {}
     WindowsProtectionCoordinator coordinator;
     std::optional<JournalRecord> seededRecord;
 };
@@ -11833,6 +11835,172 @@ void terminalRestoreFailureAndConsumedReceiptKeepRetrying()
     }
 }
 
+void signInDuringFailedBootRestoreKeepsTheRequestAndAcceptsPolicy()
+{
+    // The machine starts without a network, the service retries the saved
+    // connection, and the owner signs in between two attempts.
+    for (const auto mode : {ProtectionMode::NoBlocking, ProtectionMode::Normal, ProtectionMode::Strict}) {
+        for (const bool stopAfterSignIn : {false, true}) {
+            Fixture fixture(mode); seed(fixture, ownedRecord(mode));
+            fixture.native.cleanHandoffProof = true;
+            fixture.native.now = clock(4'000U, 2U);
+            expect(fixture.coordinator.initialize().error == ProtectionError::None, "sign-in boot init");
+            fixture.native.resumeError = ProtectionError::CleanupRequired;
+            int attempts = 0;
+            for (const auto backoff : {3s, 6s}) {
+                const auto failed = fixture.coordinator.retryStartupConnectionRestore();
+                expect(failed.automaticRestoreAdmissionPending && fixture.native.resumes == ++attempts,
+                    "offline boot did not keep retrying" + describeCoordinator(failed));
+                fixture.retryNow += backoff;
+                fixture.native.now.bootElapsedMs += static_cast<std::uint64_t>(backoff.count()) * 1'000U;
+            }
+            const auto before = fixture.coordinator.snapshot().record;
+            const auto signedIn = actor(41U, 10U, 22U);
+            LocalAgentWireRequest set;
+            set.command = LocalAgentCommand::SetSplitTunnelPolicy;
+            set.context = context("sign-in-policy", "");
+            set.applicationPolicyUpdate = true;
+            set.splitTunnelPolicy = SplitTunnelPolicy{.mode = SplitTunnelMode::Exclude,
+                .applicationsMode = SplitTunnelMode::Exclude, .executables = {"C:\\Apps\\Selected.exe"}};
+            unsigned applied = 0U;
+            const auto admitted = fixture.coordinator.handle(signedIn, set, fixture.coordinator.captureGeneration(),
+                [&] { ++applied; return LocalAgentWireResponse{}; });
+            const auto after = fixture.coordinator.snapshot();
+            expect(admitted.error == LocalAgentError::None && !admitted.protection && applied == 1U,
+                "a failed boot attempt made the owner's first policy request look refused" + describeCoordinator(after));
+            expect(after.record.owner.logonDigest == signedIn.logonKey() &&
+                after.record.generation.value > before.generation.value && after.record.resumeSelection == before.resumeSelection,
+                "sign-in did not adopt the saved request" + describeCoordinator(after));
+            if (stopAfterSignIn) {
+                LocalAgentWireRequest stop; stop.command = LocalAgentCommand::ReleaseOwnedProtection;
+                stop.context = context("sign-in-stop", "sign-in-stop-key");
+                stop.protectionMutation = ProtectionMutation{.expected = fixture.coordinator.captureGeneration()};
+                expect(ownerStopAccepted(fixture.coordinator.handle(signedIn, stop, fixture.coordinator.captureGeneration(),
+                    [] { return legacySession(); })), "sign-in Stop was not accepted");
+            }
+            fixture.native.resumeError = ProtectionError::None;
+            fixture.retryNow += 6s; fixture.native.now.bootElapsedMs += 6'000U;
+            const auto resumes = fixture.native.resumes;
+            const auto restored = fixture.coordinator.retryStartupConnectionRestore();
+            if (stopAfterSignIn) {
+                expect(fixture.native.resumes == resumes && !restored.automaticRestoreAdmissionPending,
+                    "boot restore crossed the owner's Stop after sign-in" + describeCoordinator(restored));
+            } else {
+                expect(restored.error == ProtectionError::None && fixture.native.resumes == resumes + 1 &&
+                    restored.record.phase == ProtectionPhase::ConnectingProtected,
+                    "signing in ended the automatic connection" + describeCoordinator(restored) +
+                        " decision=" + std::to_string(restored.automaticRestoreDecision));
+            }
+        }
+    }
+}
+
+void unconfirmedSignInDoesNotHandOverTheBootRestore()
+{
+    // The first command of a new sign-in takes the owner along; an explicit one
+    // does the same. Either may leave its receipt to a later write.
+    for (const bool explicitReattach : {false, true}) {
+        Fixture fixture(ProtectionMode::NoBlocking); seed(fixture, ownedRecord(ProtectionMode::NoBlocking));
+        fixture.native.cleanHandoffProof = true;
+        fixture.native.now = clock(4'000U, 2U);
+        expect(fixture.coordinator.initialize().error == ProtectionError::None, "unconfirmed sign-in boot init");
+        fixture.native.resumeError = ProtectionError::CleanupRequired;
+        expect(fixture.coordinator.retryStartupConnectionRestore().automaticRestoreAdmissionPending, "offline boot fixture");
+        // The journal accepts the sign-in, its receipt does not become durable.
+        fixture.native.completeReattachOk = false;
+        fixture.native.onValidateReattach = [&](const JournalRecord&) { return fixture.native.completeReattachOk; };
+        LocalAgentWireRequest set;
+        set.command = LocalAgentCommand::SetSplitTunnelPolicy;
+        set.context = context("unconfirmed-policy", "");
+        set.applicationPolicyUpdate = true;
+        set.splitTunnelPolicy = SplitTunnelPolicy{.mode = SplitTunnelMode::Exclude,
+            .applicationsMode = SplitTunnelMode::Exclude, .executables = {"C:\\Apps\\Selected.exe"}};
+        if (explicitReattach) {
+            set.command = LocalAgentCommand::ReattachProtectionOwner;
+            set.context = context("unconfirmed-reattach", "unconfirmed-reattach-key");
+            set.applicationPolicyUpdate = false;
+            set.splitTunnelPolicy.reset();
+            set.protectionMutation = ProtectionMutation{.expected = fixture.coordinator.captureGeneration()};
+        }
+        unsigned applied = 0U;
+        const auto refused = fixture.coordinator.handle(actor(41U, 10U, 22U), set, fixture.coordinator.captureGeneration(),
+            [&] { ++applied; return LocalAgentWireResponse{}; });
+        expect(applied == 0U && (refused.error != LocalAgentError::None || refused.protection),
+            "a sign-in without a receipt admitted the policy");
+        fixture.native.resumeError = ProtectionError::None;
+        fixture.retryNow += 30s; fixture.native.now.bootElapsedMs += 30'000U;
+        const auto resumes = fixture.native.resumes;
+        (void)fixture.coordinator.retryStartupConnectionRestore();
+        expect(fixture.native.resumes == resumes, "boot restore continued under an unconfirmed sign-in" +
+            describeCoordinator(fixture.coordinator.snapshot()));
+        // The next journal reload completes the receipt: the request goes on.
+        fixture.native.completeReattachOk = true;
+        fixture.retryNow += 6s; fixture.native.now.bootElapsedMs += 6'000U;
+        const auto restored = fixture.coordinator.retryStartupConnectionRestore();
+        expect(fixture.native.resumes == resumes + 1 && restored.record.phase == ProtectionPhase::ConnectingProtected,
+            "a late receipt ended the automatic connection" + describeCoordinator(restored));
+    }
+}
+
+void bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears()
+{
+    std::uint64_t network = 0U;
+    unsigned probes = 0U;
+    const auto start = [&](Fixture& fixture) {
+        seed(fixture, ownedRecord(ProtectionMode::NoBlocking));
+        fixture.native.now = clock(4'000U, 2U);
+        fixture.networkIdentity = [&] { ++probes; return network; };
+        expect(fixture.coordinator.initialize().error == ProtectionError::None, "network boot init");
+    };
+    const auto second = [](Fixture& fixture) {
+        fixture.retryNow += 1s; fixture.native.now.bootElapsedMs += 1'000U;
+        return fixture.coordinator.retryStartupConnectionRestore();
+    };
+
+    // The first attempt is made at once: only the system knows for certain that
+    // a peer is out of reach. After it fails, nothing is tried until a network.
+    Fixture offline(ProtectionMode::NoBlocking); start(offline);
+    offline.native.resumeError = ProtectionError::CleanupRequired;
+    for (unsigned tick = 0U; tick < 20U; ++tick)
+        expect(second(offline).automaticRestoreAdmissionPending && offline.native.resumes == 1,
+            "boot restore repeated an attempt without a network");
+    offline.native.resumeError = ProtectionError::None;
+    network = 7U;
+    const auto connected = second(offline);
+    expect(connected.error == ProtectionError::None && offline.native.resumes == 2 &&
+        connected.record.phase == ProtectionPhase::ConnectingProtected,
+        "boot restore slept through the new network" + describeCoordinator(connected));
+
+    // The probe may miss an unusual route. It can only delay an attempt.
+    network = 0U;
+    Fixture unseen(ProtectionMode::NoBlocking); start(unseen);
+    unseen.native.resumeError = ProtectionError::CleanupRequired;
+    for (unsigned tick = 0U; tick < 31U && unseen.native.resumes < 2; ++tick) (void)second(unseen);
+    expect(unseen.native.resumes == 2, "an unrecognised network ended the automatic connection");
+
+    // Another default route is present first; the real one follows it.
+    network = 3U;
+    Fixture late(ProtectionMode::NoBlocking); start(late);
+    late.native.resumeError = ProtectionError::CleanupRequired;
+    for (unsigned tick = 0U; tick < 25U; ++tick) (void)second(late);
+    const auto attempts = late.native.resumes;
+    expect(attempts == 4, "failed attempts lost their backoff");
+    late.native.resumeError = ProtectionError::None;
+    network = 4U;
+    for (unsigned tick = 0U; tick < 3U && late.native.resumes == attempts; ++tick) (void)second(late);
+    expect(late.native.resumes == attempts + 1 &&
+        late.coordinator.snapshot().record.phase == ProtectionPhase::ConnectingProtected,
+        "a changed network did not end the backoff" + describeCoordinator(late.coordinator.snapshot()));
+
+    // Nothing waits for a connection: the network is not polled.
+    Fixture idle(ProtectionMode::NoBlocking);
+    idle.networkIdentity = [&] { ++probes; return network; };
+    expect(idle.coordinator.initialize().error == ProtectionError::None, "idle network init");
+    probes = 0U;
+    for (unsigned tick = 0U; tick < 5U; ++tick) (void)second(idle);
+    expect(probes == 0U, "an idle service polled the network");
+}
+
 void startupRestoreRecapturesAuthorityAfterTransientJournalRead()
 {
     for (const bool stopWhileUnreadable : {false, true}) {
@@ -13073,6 +13241,9 @@ int main(int argc, char** argv)
         run("independentStopAfterAuthorityCheckFencesTheConnectReservation", independentStopAfterAuthorityCheckFencesTheConnectReservation);
         run("automaticAgentRestartRestoresOnceAndPublishesOnlineInEveryMode", automaticAgentRestartRestoresOnceAndPublishesOnlineInEveryMode);
         run("terminalRestoreFailureAndConsumedReceiptKeepRetrying", terminalRestoreFailureAndConsumedReceiptKeepRetrying);
+        run("signInDuringFailedBootRestoreKeepsTheRequestAndAcceptsPolicy", signInDuringFailedBootRestoreKeepsTheRequestAndAcceptsPolicy);
+        run("unconfirmedSignInDoesNotHandOverTheBootRestore", unconfirmedSignInDoesNotHandOverTheBootRestore);
+        run("bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears", bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears);
         run("selectorlessStartupHistorySettlesAndAdmitsConnect", selectorlessStartupHistorySettlesAndAdmitsConnect);
         run("selectorlessStartupHistoryDoesNotReattachIntent", selectorlessStartupHistoryDoesNotReattachIntent);
         run("bootRestoreUsesSuccessorAndOnlyRetriesNetwork", bootRestoreUsesSuccessorAndOnlyRetriesNetwork);

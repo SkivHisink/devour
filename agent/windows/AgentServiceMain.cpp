@@ -32,6 +32,7 @@
 #include "agent/windows/WindowsOfflineOwnerStop.h"
 #include "agent/windows/WindowsOwnerCleanupWake.h"
 #include "agent/windows/WindowsRestoredConnectionPolicy.h"
+#include "agent/windows/WindowsSignInLaunch.h"
 #include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsClientUserScopeRouter.h"
 #include "agent/windows/WindowsProcessIdentity.h"
@@ -177,6 +178,7 @@ std::atomic<bool> SystemShutdown{false};
 // the durable orderly-stop receipt; a crash/failure must remain recoverable.
 std::atomic<bool> ServiceStopControlReceived{false};
 std::atomic<std::weak_ptr<devour::agent::WindowsWireGuardSession>> ServicePrimarySession;
+std::atomic<std::weak_ptr<devour::agent::SignInQueue>> ServiceSignIns;
 SERVICE_STATUS_HANDLE ServiceStatusHandle = nullptr;
 devour::agent::WindowsBootstrapReason BootstrapReason = devour::agent::WindowsBootstrapReason::Configuration;
 const devour::agent::WindowsPreparedBootstrap* PreparedConfiguration = nullptr;
@@ -1565,7 +1567,7 @@ bool publishServiceStatus(
         .dwCurrentState = state,
         .dwControlsAccepted =
             state == SERVICE_RUNNING
-                ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+                ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
                 : 0U,
         .dwWin32ExitCode = state==SERVICE_STOPPED && win32ExitCode!=NO_ERROR ? ERROR_SERVICE_SPECIFIC_ERROR : win32ExitCode,
         .dwServiceSpecificExitCode = state==SERVICE_STOPPED && win32ExitCode!=NO_ERROR ? devour::agent::windowsBootstrapServiceExit(BootstrapReason) : 0U,
@@ -1612,8 +1614,15 @@ bool publishServiceStatus(
 }
 
 DWORD WINAPI serviceControlHandler(
-    const DWORD control, const DWORD, void*, void*)
+    const DWORD control, const DWORD eventType, void* const eventData, void*)
 {
+    if (control == SERVICE_CONTROL_SESSIONCHANGE) {
+        if (eventType == WTS_SESSION_LOGON && eventData != nullptr) {
+            if (const auto signIns = ServiceSignIns.load().lock())
+                signIns->signedIn(static_cast<const WTSSESSION_NOTIFICATION*>(eventData)->dwSessionId);
+        }
+        return NO_ERROR;
+    }
     if (control == SERVICE_CONTROL_STOP ||
         control == SERVICE_CONTROL_SHUTDOWN) {
         ServiceStopControlReceived.store(true);
@@ -3464,6 +3473,7 @@ void serviceWorker()
                     record.owner.authorizationEpoch, capturedEpoch, *inverseService, *inverseDns,
                     *inverseDnsSuppressed, [leakGuard] { return leakGuard->connectionProtectionStopped(); });
             };
+            protectionConfig.networkIdentity = [] { return devour::agent::windowsDefaultRouteIdentity(); };
             protectionConfig.cancelUnreadyConnect = [session] { session->requestConnectCancellation(); };
             protectionConfig.ownerReleaseCleanupRequested = [ownerCleanupWake] {
                 // Opening has already completed on the independent lane. Wake
@@ -3632,6 +3642,12 @@ void serviceWorker()
             {devour::diagnostics::Field::Success, 1U},
             {devour::diagnostics::Field::Ready, 1U},
         });
+        std::optional<devour::agent::SignInLauncher> signInLauncher;
+        try {
+            signInLauncher.emplace(devour::agent::nativeSignInLaunchApi());
+            ServiceSignIns.store(signInLauncher->queue());
+            signInLauncher->start();
+        } catch (...) {} // Explorer still starts the application at sign-in.
         auto nextTransportDiagnostic = std::chrono::steady_clock::time_point::min();
         auto nextRecovery = std::chrono::steady_clock::time_point::min();
         devour::agent::WindowsProtectionAutomaticRecoveryBudget automaticSessionRecovery;

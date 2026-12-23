@@ -476,12 +476,12 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion
         bind(controller, clock, false);
         expect(controller.openReleasePage() && opens == 1, "GitHub page is fixed and only opened on explicit action");
     }
-    clock.advance(23h);
+    clock.advance(14min);
     {
         ClientUpdateDiscoveryController restarted(configuration);
         restarted.checkDue();
         expect(requests == 1 && restarted.available() && restarted.version() == nextVersion,
-            "restart restores the offer and retains the daily request interval");
+            "a quick restart restores the offer without another request");
     }
     configuration.installedVersion = nextVersion.toStdString();
     ClientUpdateDiscoveryController upgraded(configuration);
@@ -489,20 +489,153 @@ void gitHubAutomaticallyChecksAndRestoresNewerRelease(const QString& nextVersion
     expect(requests == 1 && !upgraded.available(), "installed release suppresses the cached offer");
 }
 
+void gitHubNoticesANewReleaseSoonAfterStartAndWhileRunning()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    std::atomic<bool> offline{false};
+    std::atomic<bool> released{false};
+    auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.installedVersion = "0.7.1";
+    configuration.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+        ++requests;
+        if (offline) return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+        return UpdateFeedFetchResult{released
+            ? R"({"tag_name":"v0.7.2","draft":false,"prerelease":false})"
+            : R"({"tag_name":"v0.7.1","draft":false,"prerelease":false})"};
+    };
+    const auto due = [&](ClientUpdateDiscoveryController& controller) {
+        controller.checkDue();
+        settle(controller);
+        return requests.load();
+    };
+    {
+        ClientUpdateDiscoveryController controller(configuration);
+        expect(controller.checkState() == "idle" && due(controller) == 1 && controller.checkState() == "current",
+            "the first start checks for a release");
+        clock.advance(5h + 59min);
+        expect(due(controller) == 1, "a running app repeated the check too early");
+        clock.advance(1min);
+        expect(due(controller) == 2 && !controller.available(), "a running app did not repeat the check");
+    }
+    // A release published right after that check is offered at the next start.
+    released = true;
+    clock.advance(20min);
+    {
+        ClientUpdateDiscoveryController controller(configuration);
+        expect(due(controller) == 3 && controller.available() && controller.checkState() == "available",
+            "a new release stayed hidden after a restart");
+    }
+    // The network is usually missing when the app starts with Windows.
+    QTemporaryDir second;
+    configuration.settingsPath = second.filePath(QStringLiteral("updates.ini"));
+    offline = true;
+    requests = 0;
+    ClientUpdateDiscoveryController controller(configuration);
+    expect(due(controller) == 1 && controller.checkState() == "failed", "offline start fixture");
+    offline = false;
+    clock.advance(14min);
+    expect(due(controller) == 1, "a failed check was repeated too early");
+    clock.advance(1min);
+    expect(due(controller) == 2 && controller.available(), "one failed check cost the whole interval");
+}
+
+void gitHubRequestedCheckIgnoresTheScheduleOnly()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    std::atomic<bool> offline{false};
+    auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.installedVersion = "0.7.2";
+    configuration.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+        ++requests;
+        return offline ? UpdateFeedFetchResult{{}, QStringLiteral("network_error")}
+            : UpdateFeedFetchResult{R"({"tag_name":"v0.7.2","draft":false,"prerelease":false})"};
+    };
+    ClientUpdateDiscoveryController controller(configuration);
+    controller.checkDue();
+    settle(controller);
+    controller.checkNow();
+    expect(!controller.busy() && requests == 1 && controller.checkState() == "current",
+        "a fresh answer was requested again");
+    clock.advance(1min);
+    controller.checkNow();
+    expect(controller.checkState() == "checking" && !controller.canCheck(), "the requested check is not visible");
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 2 && controller.checkState() == "current" && controller.canCheck(),
+        "the user's request waited for the schedule");
+    clock.advance(1min);
+    offline = true;
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 3 && controller.checkState() == "failed", "a failed request looks successful");
+    offline = false;
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 4 && controller.checkState() == "current", "a failed request cannot be repeated at once");
+
+    // The signed feed keeps its own schedule and offers no manual check.
+    QTemporaryDir signedDirectory;
+    std::atomic<unsigned> signedRequests{0};
+    ClientUpdateDiscoveryController signedFeed(options(signedDirectory, clock, signedRequests));
+    signedFeed.checkNow();
+    expect(signedRequests == 0 && !signedFeed.canCheck() && signedFeed.checkState().isEmpty(),
+        "a manual check reached the signed feed");
+}
+
+void gitHubScheduleSurvivesDamageAndClockCorrection()
+{
+    for (const auto& contents : {QByteArray(512, '\0'), QByteArray("[General]\nschema=1\nlast_attempt_utc=bad\n")}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        const auto configuration = githubOptions(directory, clock, requests,
+            R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})");
+        QFile file(configuration.settingsPath);
+        expect(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size(), "damaged schedule fixture");
+        file.close();
+        ClientUpdateDiscoveryController controller(configuration);
+        controller.checkDue();
+        settle(controller);
+        expect(requests == 1 && controller.available(), "a damaged schedule ended update checks");
+    }
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    const auto configuration = githubOptions(directory, clock, requests,
+        R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})");
+    clock.wall += 24h * 365;
+    {
+        ClientUpdateDiscoveryController wrongClock(configuration);
+        wrongClock.checkDue();
+        settle(wrongClock);
+    }
+    clock.wall -= 24h * 365;
+    ClientUpdateDiscoveryController controller(configuration);
+    clock.advance(15min);
+    controller.checkDue();
+    settle(controller);
+    expect(requests == 2 && controller.available() && controller.errorCode() == "none",
+        "a corrected clock stopped update checks");
+}
+
 void gitHubDoesNotOfferSupersededReleases()
 {
-    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0"}) {
+    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0", "v0.7.1"}) {
         QTemporaryDir directory;
         Clock clock;
         std::atomic<unsigned> requests{0};
         auto configuration = githubOptions(directory, clock, requests,
             R"({"tag_name":")" + std::string(tag) + R"(","draft":false,"prerelease":false})");
-        configuration.installedVersion = "0.7.1";
+        configuration.installedVersion = "0.7.2";
         ClientUpdateDiscoveryController controller(configuration);
         controller.checkDue();
         settle(controller);
         expect(requests == 1 && !controller.available() && controller.errorCode() == "none",
-            "a valid stable tag older than 0.7.1 must not offer an update");
+            "a valid stable tag older than 0.7.2 must not offer an update");
     }
 }
 
@@ -893,7 +1026,11 @@ int main(int argc, char* argv[])
         {"GitHub compares versions numerically", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.6.10")); }},
         {"0.6.11 detects a stable 0.7.0 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.0"), "0.6.11"); }},
         {"0.7.0 detects a stable 0.7.1 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.1"), "0.7.0"); }},
-        {"0.7.1 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
+        {"0.7.1 detects a stable 0.7.2 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.2"), "0.7.1"); }},
+        {"GitHub release is noticed after start and while running", gitHubNoticesANewReleaseSoonAfterStartAndWhileRunning},
+        {"GitHub requested check ignores only the schedule", gitHubRequestedCheckIgnoresTheScheduleOnly},
+        {"GitHub schedule survives damage and clock correction", gitHubScheduleSurvivesDamageAndClockCorrection},
+        {"0.7.2 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},

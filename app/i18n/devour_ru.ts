@@ -1110,6 +1110,30 @@
             <source>Could not change launch at sign-in.</source>
             <translation>Не удалось изменить запуск при входе.</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Проверить обновления</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Проверяем обновления</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>Версия %1 — последняя</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>Доступна версия %1</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Не удалось проверить обновления. Попробуйте ещё раз.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Установлена версия %1</translation>
+        </message>
 </context>
     <context>
         <name>ProtectionModeChoice</name>

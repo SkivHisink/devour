@@ -30,6 +30,8 @@ namespace {
 
 constexpr int JournalPollMilliseconds = 2000;
 constexpr int RulePublicationMilliseconds = 150;
+constexpr int PublicationRetryMilliseconds = 2000;
+constexpr int MaximumPublicationRetryMilliseconds = 30000;
 constexpr qsizetype MaximumJournalRows = 1000;
 constexpr qsizetype MaximumRuleNameLength = 64;
 
@@ -179,6 +181,8 @@ RoutingRulesController::RoutingRulesController(SplitTunnelController* split, Cli
     publicationTimer_.setSingleShot(true);
     publicationTimer_.setInterval(RulePublicationMilliseconds);
     connect(&publicationTimer_, &QTimer::timeout, this, &RoutingRulesController::applyQueuedPublication);
+    publicationRetryTimer_.setSingleShot(true);
+    connect(&publicationRetryTimer_, &QTimer::timeout, this, &RoutingRulesController::retryPublication);
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
     if (split_) {
         applicationCapture_ = split_->applicationsEnabled();
@@ -331,6 +335,27 @@ void RoutingRulesController::connectionChanged()
     }
 }
 
+bool RoutingRulesController::liveSession() const
+{
+    // A requested connection already counts as connected here. Until the
+    // service has answered for the rules no Connect can start with them, so
+    // they are not a live change: the service itself knows what it is running.
+    return !publicationUnanswered_ && connected_ && connected_();
+}
+
+void RoutingRulesController::retryPublication()
+{
+    if (applyPending() || !publicationUnanswered_) return;
+    (void)requestPublication();
+    // Connect binds what is published: an edit made while the service was
+    // answering has to be part of it, and so does one made during that answer.
+    for (int round = 0; publicationQueued_ && round < 3; ++round) {
+        publicationTimer_.stop();
+        applyQueuedPublication();
+    }
+    emit changed();
+}
+
 std::optional<agent::RoutingRuleAction> RoutingRulesController::actionFromString(const QString& action)
 {
     if (action == QStringLiteral("direct")) return agent::RoutingRuleAction::Direct;
@@ -455,7 +480,7 @@ QString RoutingRulesController::requestPublication()
     if (split_ && !applyPending() && !publicationUncertain_ && published_ && *published_ == policy())
         return settlePublication();
     if (split_ && (applyPending() || split_->mutationPending() ||
-        agentCallInFlight() || (connected_ && connected_()))) {
+        agentCallInFlight() || liveSession())) {
         publicationQueued_ = true;
         error_.clear();
         reconnectRequired_ = false;
@@ -482,6 +507,7 @@ void RoutingRulesController::applyQueuedPublication()
 QString RoutingRulesController::settlePublication()
 {
     const auto next = policy();
+    const bool live = liveSession();
     publishing_ = true;
     const auto result = publish(next);
     publishing_ = false;
@@ -492,6 +518,20 @@ QString RoutingRulesController::settlePublication()
     }
     reconnectRequired_ = result == QStringLiteral("disconnect");
     error_ = reconnectRequired_ ? QString{} : result;
+    // A refused rule set waits for an edit, and a live change keeps the outcome
+    // it was shown with. Only a missing answer is worth repeating. Saved rules
+    // that found no session to change are in the same place: nothing holds them.
+    publicationUnanswered_ = split_ && (!live || !published_) &&
+        (result == QStringLiteral("admission") || result == QStringLiteral("busy") ||
+            (live && result == QStringLiteral("disconnect")));
+    if (publicationUnanswered_) {
+        publicationRetryDelay_ = std::clamp(publicationRetryDelay_ * 2,
+            PublicationRetryMilliseconds, MaximumPublicationRetryMilliseconds);
+        publicationRetryTimer_.start(publicationRetryDelay_);
+    } else {
+        publicationRetryTimer_.stop();
+        publicationRetryDelay_ = 0;
+    }
     return error_;
 }
 
@@ -500,7 +540,7 @@ QString RoutingRulesController::publish(const std::optional<agent::SplitTunnelPo
     if (!publicationUncertain_ && published_ && *published_ == next) return {};
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
     if (split_) {
-        const bool connected = connected_ && connected_();
+        const bool connected = liveSession();
         try {
             if ((connected || split_->applicationsEnabled()) && !liveClient_ && journalFactory_)
                 liveClient_ = journalFactory_();

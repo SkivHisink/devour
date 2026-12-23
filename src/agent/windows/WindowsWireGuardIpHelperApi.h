@@ -339,6 +339,10 @@ private:
 [[nodiscard]] bool windowsIpv6FamilyAbsent(std::uint64_t interfaceLuid,
     const std::array<std::uint8_t, 16U>& expectedGuid, bool requireAbsence = false) noexcept;
 
+// Identity of the current default routes: zero when the machine has none, one
+// when they cannot be read. Used only to notice that the network changed.
+[[nodiscard]] std::uint64_t windowsDefaultRouteIdentity() noexcept;
+
 class WindowsWireGuardIpHelperApi final
     : public IWindowsWireGuardNetworkApi {
 public:

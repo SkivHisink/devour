@@ -79,6 +79,9 @@ struct RetryPublicationQueueRelease final {
     { if (queued && (!posted || !*posted)) queued->store(false, std::memory_order_release); }
 };
 
+constexpr std::chrono::seconds InitialStartupRestoreBackoff{3};
+constexpr std::chrono::seconds MaximumStartupRestoreBackoff{29};
+
 [[nodiscard]] bool sameGeneration(const Generation& left, const Generation& right) noexcept
 { return left.machineSessionId == right.machineSessionId && left.value == right.value; }
 
@@ -557,15 +560,26 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retryStartupC
             startupRestoreReadinessDeadline_.reset();
             if (repeatedOutage) {
                 nextStartupRestore_ = now + startupRestoreBackoff_;
-                startupRestoreBackoff_ = std::min(std::chrono::seconds(29), startupRestoreBackoff_ * 2);
+                startupRestoreBackoff_ = std::min(MaximumStartupRestoreBackoff, startupRestoreBackoff_ * 2);
             } else {
                 nextStartupRestore_ = {};
                 startupRestoreBackoff_ = std::chrono::seconds(3);
             }
         }
     }
+    followStartupRestoreNetworkLocked(now);
     if (now < nextStartupRestore_) return pending();
     if (journalReloadPending_) (void)initializeLocked();
+    if (startupRestoreHandover_) {
+        // Validation completes a receipt whose first write failed.
+        const auto handedOver = startupRestoreRequestLocked();
+        if (journalReloadPending_ || authorityReadPending_.load(std::memory_order_acquire) ||
+            (handedOver && !native_.validateUserReattach(record_))) {
+            nextStartupRestore_ = now + InitialStartupRestoreBackoff;
+            return pending();
+        }
+        adoptStartupRestoreLocked(handedOver);
+    }
     if (!startupRestoreGeneration_) return pending();
     if (startupRestoreReadinessDeadline_) {
         if (!sameGeneration(record_.generation, *startupRestoreGeneration_)) {
@@ -606,11 +620,58 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::retryStartupC
         // Only the generation advanced by this exact recovery attempt can
         // be retried. User mutations between attempts still fence the worker.
         startupRestoreGeneration_ = record_.generation;
-        nextStartupRestore_ = now + startupRestoreBackoff_;
-        startupRestoreBackoff_ = std::min(std::chrono::seconds(29), startupRestoreBackoff_ * 2);
+        lastStartupRestoreAttempt_ = now;
+        nextStartupRestore_ = now + (startupRestoreNetwork_ == 0U ? MaximumStartupRestoreBackoff : startupRestoreBackoff_);
+        startupRestoreBackoff_ = std::min(MaximumStartupRestoreBackoff, startupRestoreBackoff_ * 2);
         result.automaticRestoreAdmissionPending = true;
     }
     return result;
+}
+
+std::optional<JournalRecord> WindowsProtectionCoordinator::startupRestoreRequestLocked() const
+{
+    if (startupRestoreGeneration_ == record_.generation) return record_;
+    if (startupRestoreHandover_ && startupRestoreHandover_->generation == record_.generation)
+        return startupRestoreHandover_->request;
+    return std::nullopt;
+}
+
+void WindowsProtectionCoordinator::adoptStartupRestoreLocked(const std::optional<JournalRecord>& request)
+{
+    // The owner signing in again takes over the saved request without changing
+    // it, so the service keeps connecting it once the receipt is durable. Every
+    // other mutation leaves the generation behind and fences the worker.
+    if (request && record_.owner.principalDigest == request->owner.principalDigest &&
+        record_.resumeSelection == request->resumeSelection)
+        startupRestoreGeneration_ = record_.generation;
+    startupRestoreHandover_.reset();
+}
+
+void WindowsProtectionCoordinator::followStartupRestoreNetworkLocked(const std::chrono::steady_clock::time_point now)
+{
+    const bool awaitsConnection = startupRestoreGeneration_ && !startupRestoreReadinessDeadline_ &&
+        sameGeneration(record_.generation, *startupRestoreGeneration_) && record_.resumeSelection &&
+        (record_.phase == ProtectionPhase::IdleOpen || record_.phase == ProtectionPhase::DisconnectedProtected ||
+            record_.phase == ProtectionPhase::RecoveryProtected) &&
+        !windowsProtectionOwnerStopRequested(record_) && !windowsBootstrapProtectionHasNoConnectionRequest(record_);
+    if (!config_.networkIdentity || !awaitsConnection) {
+        startupRestoreNetwork_.reset();
+        return;
+    }
+    const auto network = config_.networkIdentity();
+    if (startupRestoreNetwork_ == network) return;
+    const bool first = !startupRestoreNetwork_;
+    startupRestoreNetwork_ = network;
+    if (network == 0U) {
+        // Another attempt without a network can only fail. The first one is
+        // never postponed and the wait stays bounded: a route this probe cannot
+        // see must not end the automatic connection.
+        if (lastStartupRestoreAttempt_ == std::chrono::steady_clock::time_point{}) return;
+        nextStartupRestore_ = std::max(nextStartupRestore_, now + MaximumStartupRestoreBackoff);
+    } else if (!first) {
+        startupRestoreBackoff_ = InitialStartupRestoreBackoff;
+        nextStartupRestore_ = std::min(nextStartupRestore_, lastStartupRestoreAttempt_ + InitialStartupRestoreBackoff);
+    }
 }
 
 WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnectionAfterRestartLocked(
@@ -2771,8 +2832,11 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
             reattach.releaseReason = ProtectionReleaseReason::AdministrativeRecovery;
             if (startupMetadataRebound) reattach.expected = record_.generation;
         }
+        const auto restoring = startupRestoreRequestLocked();
         const auto applied = applyLocked(reattach, request.command);
-        if (applied.error != ProtectionError::None || !native_.completeUserReattach(record_) ||
+        if (restoring && applied.commandError == ProtectionError::None)
+            startupRestoreHandover_ = {.request = *restoring, .generation = record_.generation};
+        if (applied.commandError != ProtectionError::None || !native_.completeUserReattach(record_) ||
             !native_.validateUserReattach(record_) || native_.userReattachRetryIntent() ||
             native_.userReattachAuthorityUncertain() || !stamp_ || stamp_->recordDigest != digestJournalRecord(record_)) {
             splitFailure(request, 295U, ProtectionError::RecoveryRequired);
@@ -2785,9 +2849,14 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
         journalAuthorityValid_ = true;
         lastStorageError_ = WindowsProtectionStateStoreError::None;
         verifiedMetadata = true;
+        adoptStartupRestoreLocked(restoring);
         captured = record_.generation;
         ownerReattached = true;
-        if (explicitMetadataRetry) return splitSnapshotResponse(210U, request, snapshotLocked(ProtectionError::None));
+        if (explicitMetadataRetry) {
+            auto reattached = snapshotLocked(ProtectionError::None);
+            reattached.error = ProtectionError::None;
+            return splitSnapshotResponse(210U, request, reattached);
+        }
     }
     if (metadataRetryOnly && !ownerReattached)
         return request.command == LocalAgentCommand::ConnectSession
@@ -3021,6 +3090,7 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
             (!sameGeneration(command.expected, record_.generation) ||
              !native_.beginUserReattach(actor, record_)))
             return splitSnapshotResponse(238U, request, snapshotLocked(ProtectionError::RecoveryRequired));
+        const auto restoring = startupRestoreRequestLocked();
         auto applied = applyLocked(command, request.command);
         if (immediateNoBlocking && pendingModeDecision_ && pendingModeDecision_->record.mode == ProtectionMode::NoBlocking) {
             const auto& pending = pendingModeDecision_->record;
@@ -3037,10 +3107,15 @@ LocalAgentWireResponse WindowsProtectionCoordinator::handle(
             applied.error == ProtectionError::None && applied.record.mode == ProtectionMode::NoBlocking &&
             applied.stamp && applied.stamp->recordDigest == digestJournalRecord(applied.record))
             retirePendingNoBlockingRequest(command.idempotency);
-        if (operation == ProtectionOperation::Reattach && applied.error == ProtectionError::None &&
-            !native_.completeUserReattach(record_)) {
-            lastError_ = ProtectionError::RecoveryRequired;
-            applied = snapshotLocked(lastError_);
+        if (operation == ProtectionOperation::Reattach && applied.commandError == ProtectionError::None) {
+            if (restoring) startupRestoreHandover_ = {.request = *restoring, .generation = record_.generation};
+            if (native_.completeUserReattach(record_)) {
+                adoptStartupRestoreLocked(restoring);
+                applied.error = ProtectionError::None;
+            } else {
+                lastError_ = ProtectionError::RecoveryRequired;
+                applied = snapshotLocked(lastError_);
+            }
         }
         auto response = splitSnapshotResponse(239U, request, applied);
         if (operation == ProtectionOperation::DisconnectProtected && response.protection && response.protection->available) {
@@ -3447,6 +3522,7 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::snapshotLocke
     snapshot.reconnectEpoch = reconnectEpoch_;
     snapshot.stamp = stamp_;
     snapshot.storageError = storageError == WindowsProtectionStateStoreError::None ? lastStorageError_ : storageError;
+    snapshot.commandError = error;
     snapshot.error = error == ProtectionError::None && automaticRestoreFailure_ != ProtectionError::None &&
         !windowsProtectionOwnerStopRequested(record_) && record_.phase != ProtectionPhase::OnlineProtected
         ? automaticRestoreFailure_ : error;

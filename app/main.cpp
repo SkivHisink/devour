@@ -462,10 +462,30 @@ int main(int argc, char* argv[])
     std::optional<devour::app::AppPreferences> desktopPreferences;
     if (guiLaunch) {
         desktopPreferences.emplace(request.atSignIn && !instanceScope.requiresVisibleWindow());
-        desktopPreferences->reconcileLaunchAtSignIn();
     }
+#ifdef _WIN32
+    // The atom lives as long as the Windows session: Explorer's late start does
+    // not bring back an application the user has quit since signing in.
+    constexpr auto QuitSinceSignIn = L"Devour.QuitSinceSignIn";
+    const auto quitSinceSignIn = [&] { return request.atSignIn && GlobalFindAtomW(QuitSinceSignIn) != 0; };
+    if (guiLaunch && quitSinceSignIn()) return EXIT_SUCCESS;
+#endif
     QLocalServer instanceServer;
     if (instanceScope.enabled()) {
+#ifdef _WIN32
+        // Windows lets two processes listen on one pipe name. Look for the
+        // first instance and take its place one process at a time.
+        const auto claimName = QStringLiteral("Local\\") + instanceScope.serverName + QStringLiteral(".claim");
+        const std::unique_ptr<void, decltype(&CloseHandle)> claim(
+            CreateMutexW(nullptr, FALSE, reinterpret_cast<const wchar_t*>(claimName.utf16())), &CloseHandle);
+        const auto claimed = claim ? WaitForSingleObject(claim.get(), 10'000U) : WAIT_FAILED;
+        const auto releaseClaim = std::shared_ptr<void>(nullptr, [&](void*) {
+            if (claimed == WAIT_OBJECT_0 || claimed == WAIT_ABANDONED) ReleaseMutex(claim.get());
+        });
+        // Another start is still taking the place on a slow sign-in. Only a
+        // start the user asked for goes on without its turn.
+        if (claimed == WAIT_TIMEOUT && request.atSignIn) return EXIT_SUCCESS;
+#endif
         // Windows includes the account SID and interactive SessionId, so a
         // shortcut launch shows a tray window only in its own session.
 #ifdef _WIN32
@@ -473,9 +493,17 @@ int main(int argc, char* argv[])
 #endif
         using Handoff = devour::app::GuiInstanceHandoff;
         using Request = devour::app::GuiInstanceRequest;
-        const auto handoffToPrimary = [&instanceScope] {
+        const auto handoffToPrimary = [&instanceScope, atSignIn = request.atSignIn] {
             using devour::app::awaitGuiInstanceHandoff;
             using devour::app::requestGuiInstanceHealth;
+            // On Windows the service starts the application at sign-in and
+            // Explorer follows with the same entry. Nobody asked for a window,
+            // so the second start only checks that the first one is there.
+            if (atSignIn) {
+                const auto present = awaitGuiInstanceHandoff(instanceScope.serverName,
+                    requestGuiInstanceHealth(instanceScope.serverName, Request::Presence), Request::Presence);
+                return present == Handoff::Recovery ? Handoff::Ready : present;
+            }
             auto result = awaitGuiInstanceHandoff(instanceScope.serverName,
                 requestGuiInstanceHealth(instanceScope.serverName));
             if (result == Handoff::Recovery) {
@@ -503,10 +531,17 @@ int main(int argc, char* argv[])
                 return EXIT_FAILURE;
             }
         }
+#ifdef _WIN32
+        // The user may have quit the first instance while this one was asking.
+        if (quitSinceSignIn()) return EXIT_SUCCESS;
+#endif
     } else if (guiLaunch) {
         // Fixed, bounded diagnostic: no account, SID or endpoint is logged.
         qWarning("single-instance identity unavailable; opening local GUI without handoff");
     }
+    // Only the instance that stays writes the entry: a second start could undo
+    // the choice the first one is storing.
+    if (desktopPreferences) desktopPreferences->reconcileLaunchAtSignIn();
     const auto startingInstanceHandler = QObject::connect(&instanceServer, &QLocalServer::newConnection,
         &instanceServer, [&instanceServer] {
             while (auto* peer = instanceServer.nextPendingConnection()) {
@@ -756,11 +791,16 @@ int main(int argc, char* argv[])
         QObject::connect(splitTunnel.get(), &devour::app::SplitTunnelController::liveApplicationPolicyContextChanged,
             splitTunnel.get(), refreshApplicationCapabilities);
         auto splitPolicyAdmission =
-            [&applicationController, splitTunnelSettings,
+            [&applicationController, &routingRules, splitTunnelSettings,
              admit = devour::app::makeSplitTunnelPolicyAdmission()](
                 const devour::agent::SplitTunnelPolicy& policy) mutable {
                 const auto& current = splitTunnelSettings->policy();
-                if ((policy.mode != current.mode || policy.applicationsMode != current.applicationsMode ||
+                // Stored rules the service has not answered for are not in use
+                // by any connection yet, so a requested one cannot veto them.
+                const bool unanswered = policy.routingRulesEnabled &&
+                    (splitTunnelSettings->validationError() == "admission" ||
+                        (routingRules && routingRules->publicationUnanswered()));
+                if (!unanswered && (policy.mode != current.mode || policy.applicationsMode != current.applicationsMode ||
                      policy.executables != current.executables ||
                      policy.routingRulesEnabled != current.routingRulesEnabled ||
                      policy.routingFinal != current.routingFinal || policy.routingRules != current.routingRules) &&
@@ -809,8 +849,10 @@ int main(int argc, char* argv[])
             routingRules.get(), updateRulesProtocol);
 #endif
 #endif
-        applicationController.setSplitTunnelRefreshCallback([controller=QPointer(splitTunnel.get())] {
+        applicationController.setSplitTunnelRefreshCallback([controller=QPointer(splitTunnel.get()),
+            rules=QPointer(routingRules.get())] {
             if (controller) controller->refresh();
+            if (rules) rules->retryPublication();
         });
         QObject::connect(splitTunnel.get(), &devour::app::SplitTunnelController::policyUpdated,
             &applicationController, &devour::app::ApplicationController::splitTunnelPolicyUpdated);
@@ -847,7 +889,8 @@ int main(int argc, char* argv[])
     // session shutdown and installer handoff preserve the service request.
     QObject::disconnect(&engine, &QQmlEngine::quit, &app, nullptr);
     devour::app::WindowsDesktopQuit explicitQuit(
-        [&applicationController, updates] {
+        [&applicationController, updates, QuitSinceSignIn] {
+            GlobalAddAtomW(QuitSinceSignIn);
             applicationController.quitDevour();
             if (!applicationController.desktopInstallerExitReady()) {
                 if (const auto identity = devour::app::currentWindowsGuiIdentity())
@@ -956,6 +999,7 @@ int main(int argc, char* argv[])
                     [peer, &engine, &applicationController, &app, guiInstanceClosing](devour::app::GuiInstanceRequest request) {
                         using Health = devour::app::GuiInstanceHealth;
                         if (guiInstanceClosing()) return Health::Closing;
+                        if (request == devour::app::GuiInstanceRequest::Presence) return Health::Ready;
                         const bool recovering = !applicationController.clientProfileReady() &&
                             (applicationController.canResetLocalKeys() ||
                              applicationController.clientLifecycleState() == QStringLiteral("recovery_required"));

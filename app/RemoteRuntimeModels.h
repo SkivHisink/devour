@@ -458,18 +458,24 @@ class RemoteUpdateDiscoveryModel final : public RemoteObjectModel {
     Q_PROPERTY(QString installCommand READ installCommand NOTIFY changed)
     Q_PROPERTY(QString updateStatus READ updateStatus NOTIFY changed)
     Q_PROPERTY(int updatePercent READ updatePercent NOTIFY changed)
+    Q_PROPERTY(bool canCheck READ canCheck NOTIFY changed)
+    Q_PROPERTY(QString checkState READ checkState NOTIFY changed)
+    Q_PROPERTY(QString installedVersion READ installedVersion CONSTANT)
 public:
     explicit RemoteUpdateDiscoveryModel(QObject* parent = nullptr);
     [[nodiscard]] bool available() const { return value("available").toBool(); }
     [[nodiscard]] QString version() const { return textValue("version", {}); }
     [[nodiscard]] bool busy() const { return value("busy").toBool(); }
     [[nodiscard]] QString errorCode() const { return textValue("errorCode", QStringLiteral("runtime_unavailable")); }
-    // The local GUI owns release downloads. Remote presentation offers the page link.
+    // The local GUI owns release checks and downloads. Remote presentation offers the page link.
     [[nodiscard]] bool canInstallMsi() const { return false; }
     [[nodiscard]] QString directDownloadName() const { return {}; }
     [[nodiscard]] QString installCommand() const { return {}; }
     [[nodiscard]] QString updateStatus() const { return {}; }
     [[nodiscard]] int updatePercent() const { return 0; }
+    [[nodiscard]] bool canCheck() const { return false; }
+    [[nodiscard]] QString checkState() const { return {}; }
+    [[nodiscard]] QString installedVersion() const { return {}; }
     Q_INVOKABLE bool openReleasePage();
 signals:
     void changed();

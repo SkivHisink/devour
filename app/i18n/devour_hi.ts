@@ -1110,6 +1110,30 @@
             <source>Could not change launch at sign-in.</source>
             <translation>साइन इन पर ऐप शुरू करने की सेटिंग नहीं बदली जा सकी।</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>अपडेट जाँचें</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>अपडेट की जाँच हो रही है</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>संस्करण %1 नवीनतम है</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>संस्करण %1 उपलब्ध है</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>अपडेट की जाँच नहीं हो सकी। फिर से कोशिश करें।</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>इंस्टॉल किया गया संस्करण: %1</translation>
+        </message>
 </context>
     <context>
         <name>ProtectionModeChoice</name>

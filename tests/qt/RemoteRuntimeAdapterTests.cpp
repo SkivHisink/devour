@@ -157,7 +157,7 @@ void propertyParity() {
     check(f.remote->localNetworkController(),"LocalNetworkController.h");check(f.remote->subscriptionController(),"ClientSubscriptionController.h");
     check(f.remote->diagnosticsController(),"DiagnosticsController.h");check(f.remote->protectionController(),"ProtectionController.h");
     check(f.remote->updateController(),"ClientUpdateController.h");check(f.remote->updateDiscoveryController(),"ClientUpdateDiscoveryController.h");
-    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==136U,"child property count differs");
+    check(f.remote->windowsUsersController(),"WindowsUsersController.h");expect(children==139U,"child property count differs");
     f.open();compareValues(f);
     expect(f.remote->submit("connect",{},"parity-start"),"property parity Start refused");f.pump();compareValues(f);
     f.remote->stop();f.pump();compareValues(f);
