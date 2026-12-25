@@ -20,6 +20,7 @@
 #include <QTemporaryDir>
 #include <atomic>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -541,6 +542,66 @@ void gitHubNoticesANewReleaseSoonAfterStartAndWhileRunning()
     expect(due(controller) == 2 && controller.available(), "one failed check cost the whole interval");
 }
 
+void gitHubAnnouncedVersionIsFoundWithinMinutes()
+{
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto latest = std::make_shared<std::atomic<int>>(2);
+    auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.installedVersion = "0.7.2";
+    configuration.fetch = [&requests, latest](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+        ++requests;
+        return UpdateFeedFetchResult{R"({"tag_name":"v0.7.)" + std::to_string(latest->load()) +
+            R"(","draft":false,"prerelease":false})"};
+    };
+    ClientUpdateDiscoveryController controller(configuration);
+    const auto due = [&] {
+        controller.checkDue();
+        settle(controller);
+        return requests.load();
+    };
+    const auto announce = [&](const char* version) {
+        controller.setAnnouncedVersion(QString::fromLatin1(version));
+        settle(controller);
+        return requests.load();
+    };
+    expect(due() == 1 && !controller.available(), "announcement fixture");
+    clock.advance(1h);
+    for (const auto* other : {"0.7.2", "0.7.1", "", "0.8", "v0.7.3", "0.7.3-beta"})
+        expect(announce(other) == 1, "a version that is not newer or not valid caused a check");
+    // Published an hour after the last check and announced by the operator.
+    latest->store(3);
+    expect(announce("0.7.3") == 2 && controller.available() && controller.version() == "0.7.3",
+        "an announced release waited for the regular check");
+    clock.advance(5h);
+    expect(announce("0.7.3") == 2 && due() == 2, "a found release was asked for again");
+    // Announced before the release service shows it, minutes after a check.
+    clock.advance(1h);
+    expect(due() == 3, "regular check fixture");
+    clock.advance(5min);
+    expect(announce("0.7.4") == 3, "an announcement overrode the minimum pause between checks");
+    clock.advance(10min);
+    expect(due() == 4 && controller.version() == "0.7.3", "an announced release was not looked for");
+    clock.advance(14min);
+    expect(due() == 4, "a missing announced release was asked for too often");
+    latest->store(4);
+    clock.advance(1min);
+    expect(due() == 5 && controller.version() == "0.7.4", "an announced release was not found on the next try");
+    clock.advance(1h);
+    expect(due() == 5, "the regular schedule did not come back");
+    // A withdrawn recommendation stops the search.
+    clock.advance(5h);
+    expect(due() == 6 && announce("0.7.5") == 6, "withdrawal fixture");
+    clock.advance(15min);
+    expect(due() == 7, "an announced release was not looked for");
+    expect(announce("") == 7, "a withdrawal caused a check");
+    clock.advance(5h);
+    expect(due() == 7, "a withdrawn release was still looked for every 15 minutes");
+    clock.advance(1h);
+    expect(due() == 8, "the regular schedule did not come back after a withdrawal");
+}
+
 void gitHubRequestedCheckIgnoresTheScheduleOnly()
 {
     QTemporaryDir directory;
@@ -624,18 +685,18 @@ void gitHubScheduleSurvivesDamageAndClockCorrection()
 
 void gitHubDoesNotOfferSupersededReleases()
 {
-    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0", "v0.7.1"}) {
+    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0", "v0.7.1", "v0.7.2"}) {
         QTemporaryDir directory;
         Clock clock;
         std::atomic<unsigned> requests{0};
         auto configuration = githubOptions(directory, clock, requests,
             R"({"tag_name":")" + std::string(tag) + R"(","draft":false,"prerelease":false})");
-        configuration.installedVersion = "0.7.2";
+        configuration.installedVersion = "0.7.3";
         ClientUpdateDiscoveryController controller(configuration);
         controller.checkDue();
         settle(controller);
         expect(requests == 1 && !controller.available() && controller.errorCode() == "none",
-            "a valid stable tag older than 0.7.2 must not offer an update");
+            "a valid stable tag older than 0.7.3 must not offer an update");
     }
 }
 
@@ -882,14 +943,103 @@ void githubQuitCancelsBeforeElevation()
     settle(controller);
     controller.startMsiUpdate();
     const auto deadline = std::chrono::steady_clock::now() + 1s;
-    while (!downloading && std::chrono::steady_clock::now() < deadline)
+    while (!downloading && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
         std::this_thread::sleep_for(1ms);
+    }
     expect(downloading, "fake download entered the worker");
     controller.cancelForQuit();
     settle(controller);
     expect(stopObserved && launches == 0, "Quit stops the update worker and refuses elevation before starting the launcher");
     controller.startMsiUpdate();
     expect(!controller.busy(), "pending Quit cannot start another update");
+}
+
+// An offer found before a newer release came out: Update installs the newer one.
+void githubUpdateInstallsTheLatestRelease()
+{
+    const auto sample = githubSample();
+    auto newer = QString::fromStdString(sample).replace(QStringLiteral("0.6.11"), QStringLiteral("0.6.12")).toStdString();
+    auto withoutInstaller = QJsonDocument::fromJson(QByteArray::fromStdString(newer)).object();
+    withoutInstaller.insert(QStringLiteral("assets"), QJsonArray{});
+    struct Case {
+        const char* name;
+        UpdateFeedFetchResult answer;
+        QString installed;
+        QString offered;
+    };
+    const std::vector<Case> cases{
+        {"newer release", {newer}, QStringLiteral("Devour-0.6.12-Windows-AMD64.msi"), QStringLiteral("0.6.12")},
+        {"same release", {sample}, QStringLiteral("Devour-0.6.11-Windows-AMD64.msi"), QStringLiteral("0.6.11")},
+        {"no answer", {{}, QStringLiteral("network_error")}, QStringLiteral("Devour-0.6.11-Windows-AMD64.msi"),
+            QStringLiteral("0.6.11")},
+        {"damaged answer", {"{}"}, QStringLiteral("Devour-0.6.11-Windows-AMD64.msi"), QStringLiteral("0.6.11")},
+        {"no installer yet", {QJsonDocument(withoutInstaller).toJson().toStdString()}, {}, QStringLiteral("0.6.12")},
+        {"withdrawn", {R"({"tag_name":"v0.6.2","draft":false,"prerelease":false})"}, {}, {}},
+    };
+    for (const auto& item : cases) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto config = githubOptions(directory, clock, requests, {});
+        config.assetKind = GitHubAssetKind::WindowsMsi;
+        config.updatesDirectory = directory.path();
+        std::jthread neighbour;
+        config.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+            if (++requests == 1) return UpdateFeedFetchResult{sample};
+            // Another Devour process writes its schedule at this very moment.
+            const auto held = std::make_shared<std::promise<void>>();
+            neighbour = std::jthread([held, path = config.settingsPath] {
+                QLockFile lock(path + ".discovery-lock");
+                (void)lock.tryLock(0);
+                held->set_value();
+                std::this_thread::sleep_for(30ms);
+            });
+            held->get_future().wait();
+            return item.answer;
+        };
+        QStringList installed;
+        config.installMsi = [&](const QString&, const GitHubReleaseAsset& asset, std::stop_token,
+                                GitHubMsiProgress progress, GitHubMsiHandoff) {
+            installed.append(asset.name);
+            progress(GitHubMsiStatus::Cancelled, 0);
+            return false;
+        };
+        ClientUpdateDiscoveryController controller(config);
+        controller.checkDue();
+        settle(controller);
+        clock.advance(1h);
+        expect(requests == 1 && controller.version() == QStringLiteral("0.6.11"), item.name);
+        controller.startMsiUpdate();
+        expect(controller.busy() && controller.updateStatus() == QStringLiteral("downloading"), item.name);
+        settle(controller);
+        expect(requests == 2 && controller.version() == item.offered, item.name);
+        expect(installed == (item.installed.isEmpty() ? QStringList{} : QStringList{item.installed}), item.name);
+        expect(!item.installed.isEmpty() || controller.updateStatus().isEmpty(), item.name);
+    }
+    // Quit while GitHub is still being asked: nothing is downloaded.
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    std::atomic_uint installs{0};
+    auto config = githubOptions(directory, clock, requests, {});
+    config.assetKind = GitHubAssetKind::WindowsMsi;
+    config.updatesDirectory = directory.path();
+    config.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token stop) {
+        if (++requests == 1) return UpdateFeedFetchResult{sample};
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        return UpdateFeedFetchResult{newer};
+    };
+    config.installMsi = [&](const auto&, const auto&, auto, auto, auto) { ++installs; return true; };
+    ClientUpdateDiscoveryController controller(config);
+    controller.checkDue();
+    settle(controller);
+    controller.startMsiUpdate();
+    controller.cancelForQuit();
+    settle(controller);
+    expect(requests == 2 && installs == 0, "Quit during the last look at GitHub downloads nothing");
 }
 
 class AssetReply final : public QNetworkReply {
@@ -1027,10 +1177,12 @@ int main(int argc, char* argv[])
         {"0.6.11 detects a stable 0.7.0 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.0"), "0.6.11"); }},
         {"0.7.0 detects a stable 0.7.1 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.1"), "0.7.0"); }},
         {"0.7.1 detects a stable 0.7.2 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.2"), "0.7.1"); }},
+        {"0.7.2 detects a stable 0.7.3 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.3"), "0.7.2"); }},
         {"GitHub release is noticed after start and while running", gitHubNoticesANewReleaseSoonAfterStartAndWhileRunning},
+        {"announced GitHub release is found within minutes", gitHubAnnouncedVersionIsFoundWithinMinutes},
         {"GitHub requested check ignores only the schedule", gitHubRequestedCheckIgnoresTheScheduleOnly},
         {"GitHub schedule survives damage and clock correction", gitHubScheduleSurvivesDamageAndClockCorrection},
-        {"0.7.2 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
+        {"0.7.3 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},
@@ -1039,6 +1191,7 @@ int main(int argc, char* argv[])
     tests.emplace_back("GitHub malformed installer assets retain release link", githubInvalidAssetsFallBack);
     tests.emplace_back("GitHub MSI cancellation and success handoff", githubMsiCancellationAndLaunchSignals);
     tests.emplace_back("GitHub MSI Quit cancels before elevation", githubQuitCancelsBeforeElevation);
+    tests.emplace_back("GitHub MSI update installs the latest release", githubUpdateInstallsTheLatestRelease);
     tests.emplace_back("GitHub MSI byte verification, redirects and partial cleanup", githubMsiStreamingAndRedirects);
     if (const auto expected = qEnvironmentVariable("DEVOUR_TEST_PUBLIC_GITHUB_STABLE_VERSION"); !expected.isEmpty()) {
         tests.emplace_back("public GitHub stable release transport", [expected] { liveGitHubRelease(expected); });

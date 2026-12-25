@@ -62,6 +62,14 @@
             <source>Diagnostic log is turned off (Settings &gt; Application)</source>
             <translation>निदान लॉग बंद है (सेटिंग्स &gt; ऐप)</translation>
         </message>
+        <message>
+            <source>Privacy policy</source>
+            <translation>गोपनीयता नीति</translation>
+        </message>
+        <message>
+            <source>What data the app handles and who receives it</source>
+            <translation>ऐप कौन-सा डेटा इस्तेमाल करता है और वह किसे मिलता है</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -955,8 +963,12 @@
             <translation>डिवाइस को साइन आउट करके डिफ़ॉल्ट सेटिंग्स बहाल करता है</translation>
         </message>
         <message>
-            <source>Reset? This device is signed out of its key and every setting returns to its default.</source>
-            <translation>रीसेट करें? डिवाइस अपनी कुंजी से साइन आउट होगा और सभी सेटिंग्स डिफ़ॉल्ट हो जाएँगी।</translation>
+            <source>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</source>
+            <translation>रीसेट करें? डिवाइस अपनी कुंजी से साइन आउट होगा, सभी सेटिंग्स डिफ़ॉल्ट हो जाएँगी और लॉग हटा दिए जाएँगे।</translation>
+        </message>
+        <message>
+            <source>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</source>
+            <translation>सेटिंग्स रीसेट हो गईं, लेकिन कुछ लॉग हटाए नहीं जा सके। Devour के दूसरे प्रोग्राम बंद करें और फिर से कोशिश करें।</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -1109,30 +1121,6 @@
         <message>
             <source>Could not change launch at sign-in.</source>
             <translation>साइन इन पर ऐप शुरू करने की सेटिंग नहीं बदली जा सकी।</translation>
-        </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>अपडेट जाँचें</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>अपडेट की जाँच हो रही है</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>संस्करण %1 नवीनतम है</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>संस्करण %1 उपलब्ध है</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>अपडेट की जाँच नहीं हो सकी। फिर से कोशिश करें।</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>इंस्टॉल किया गया संस्करण: %1</translation>
         </message>
 </context>
     <context>
@@ -4809,6 +4797,30 @@
             <source>Mods</source>
             <translation>मॉड</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>अपडेट जाँचें</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>अपडेट की जाँच हो रही है</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>संस्करण %1 नवीनतम है</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>संस्करण %1 उपलब्ध है</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>अपडेट की जाँच नहीं हो सकी। फिर से कोशिश करें।</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>इंस्टॉल किया गया संस्करण: %1</translation>
+        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5872,6 +5884,18 @@
             <source>The VPN service could not finish emergency cleanup.</source>
             <translation>VPN सेवा आपात सफ़ाई पूरी नहीं कर सकी।</translation>
         </message>
+        <message>
+            <source>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>VPN सेवा पिछले कनेक्शन की DNS सेटिंग्स नहीं हटा सकी। सफ़ाई दोहराने के लिए फिर से कनेक्ट करें।</translation>
+        </message>
+        <message>
+            <source>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>VPN सेवा पिछले कनेक्शन की फ़ायरवॉल सुरक्षा नहीं हटा सकी। सफ़ाई दोहराने के लिए फिर से कनेक्ट करें।</translation>
+        </message>
+        <message>
+            <source>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</source>
+            <translation>VPN सेवा पिछली टनल नहीं हटा सकी। सफ़ाई दोहराने के लिए फिर से कनेक्ट करें।</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6380,6 +6404,18 @@
         <message>
             <source>Could not open the update link. Please try again.</source>
             <translation>अपडेट लिंक नहीं खुल सका। फिर से कोशिश करें।</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>डाउनलोड करें</translation>
+        </message>
+        <message>
+            <source>The VPN reconnects after the update.</source>
+            <translation>अपडेट के बाद VPN फिर से कनेक्ट होगा।</translation>
+        </message>
+        <message>
+            <source>The install command is in Settings.</source>
+            <translation>इंस्टॉल कमांड सेटिंग्स में है।</translation>
         </message>
     </context>
     <context>
@@ -7846,7 +7882,7 @@
         <name>RoutingRulesPage</name>
         <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
-            <translation type="unfinished"></translation>
+            <translation>Devour साइट और IP पते दोनों को जोड़ने वाले नियम ठीक-ठीक लागू नहीं कर सकता। कुछ भी आयात नहीं किया गया।</translation>
         </message>
         <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
@@ -8392,12 +8428,48 @@
             <source>Save</source>
             <translation>सहेजें</translation>
         </message>
+        <message>
+            <source>%1–%2 of %3</source>
+            <translation>%3 में से %1–%2</translation>
+        </message>
+        <message>
+            <source>Previous page</source>
+            <translation>पिछला पेज</translation>
+        </message>
+        <message>
+            <source>Next page</source>
+            <translation>अगला पेज</translation>
+        </message>
+        <message>
+            <source>Rules shown</source>
+            <translation>दिखाए गए नियम</translation>
+        </message>
+        <message>
+            <source>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</source>
+            <translation>केवल एक साइट या पते वाले नियम: %1। इन्हें फ़ोल्डरों में इकट्ठा किया जा सकता है; ट्रैफ़िक पहले की तरह ही जाएगा।</translation>
+        </message>
+        <message>
+            <source>Collect</source>
+            <translation>इकट्ठा करें</translation>
+        </message>
+        <message>
+            <source>Collect single rules into folders</source>
+            <translation>अकेले नियमों को फ़ोल्डरों में इकट्ठा करें</translation>
+        </message>
+        <message>
+            <source>Collected rules: %1, folders: %2.</source>
+            <translation>इकट्ठा किए गए नियम: %1, फ़ोल्डर: %2।</translation>
+        </message>
+        <message>
+            <source>Left as they are: %1. Moving them could change where some traffic goes.</source>
+            <translation>जैसे थे वैसे ही रहे: %1। इन्हें हटाने-बढ़ाने से कुछ ट्रैफ़िक का रास्ता बदल सकता है।</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
         <message>
             <source>Rule saved. It will take effect when you turn on routing rules.</source>
-            <translation type="unfinished"></translation>
+            <translation>नियम सहेजा गया। रूटिंग नियम चालू करने पर यह लागू होगा।</translation>
         </message>
         <message>
             <source>Direct</source>
@@ -8438,10 +8510,6 @@
         <message>
             <source>Record the journal</source>
             <translation>जर्नल रिकॉर्ड करें</translation>
-        </message>
-        <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
-            <translation>केवल इस डिवाइस की मेमोरी में 15 मिनट रहता है और बंद करने पर मिट जाता है। हर प्रोटोकॉल के साथ काम करता है।</translation>
         </message>
         <message>
             <source>All</source>
@@ -8674,6 +8742,26 @@
         <message>
             <source>Add</source>
             <translation>जोड़ें</translation>
+        </message>
+        <message>
+            <source>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</source>
+            <translation>Devour चलते समय रिकॉर्डिंग जारी रहती है, यह पेज बंद होने पर भी। पिछले 15 मिनट के नवीनतम 1000 कनेक्शन दिखाता है; वे केवल इस डिवाइस की मेमोरी में रहते हैं। बंद करने पर वे मिट जाते हैं। हर प्रोटोकॉल के साथ काम करता है।</translation>
+        </message>
+        <message>
+            <source>Copied: %1</source>
+            <translation>कॉपी किया गया: %1</translation>
+        </message>
+        <message>
+            <source>Copy the address</source>
+            <translation>पता कॉपी करें</translation>
+        </message>
+        <message>
+            <source>Copy the site name</source>
+            <translation>साइट का नाम कॉपी करें</translation>
+        </message>
+        <message>
+            <source>Copy the address %1</source>
+            <translation>पता %1 कॉपी करें</translation>
         </message>
     </context>
     <context>
@@ -8984,6 +9072,68 @@
         <message>
             <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
             <translation>मौजूदा प्रवेश बिंदुओं और प्रोटोकॉल के साथ यह निकास बिंदु अनिवार्य नहीं हो सकता। उन्हें स्वचालित करें या दूसरा निकास बिंदु चुनें।</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyPage</name>
+        <message>
+            <source>Privacy policy</source>
+            <translation>गोपनीयता नीति</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyNotice</name>
+        <message>
+            <source>Your data in Devour</source>
+            <translation>Devour में आपका डेटा</translation>
+        </message>
+        <message>
+            <source>Read the privacy policy</source>
+            <translation>गोपनीयता नीति पढ़ें</translation>
+        </message>
+        <message>
+            <source>Understood, continue</source>
+            <translation>समझ गया, जारी रखें</translation>
+        </message>
+        <message>
+            <source>We collect nothing</source>
+            <translation>हम कुछ भी एकत्र नहीं करते</translation>
+        </message>
+        <message>
+            <source>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</source>
+            <translation>Devour में न एनालिटिक्स है, न विज्ञापन और न ही अपने आप भेजी जाने वाली क्रैश रिपोर्ट। हम कोई भी डेटा न बेचते हैं, न इस्तेमाल करते हैं और न ही तीसरे पक्ष को बताते हैं।</translation>
+        </message>
+        <message>
+            <source>Stays on this device</source>
+            <translation>इसी डिवाइस पर रहता है</translation>
+        </message>
+        <message>
+            <source>Your keys and settings. Keys are kept in the protected storage of the system.</source>
+            <translation>आपकी कुंजियाँ और सेटिंग्स। कुंजियाँ सिस्टम के सुरक्षित स्टोरेज में रखी जाती हैं।</translation>
+        </message>
+        <message>
+            <source>Goes to your provider</source>
+            <translation>आपके प्रदाता को मिलता है</translation>
+        </message>
+        <message>
+            <source>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</source>
+            <translation>सर्वर या कुंजी आप ख़ुद जोड़ते हैं। उसे चलाने वाले को आपका IP पता, ऐप का संस्करण और इस डिवाइस के पहचानकर्ता मिलते हैं, और आपका VPN ट्रैफ़िक उसी से होकर जाता है। वह क्या सहेजता है, यह उसकी अपनी नीति तय करती है।</translation>
+        </message>
+        <message>
+            <source>Goes to Cloudflare</source>
+            <translation>Cloudflare को मिलता है</translation>
+        </message>
+        <message>
+            <source>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</source>
+            <translation>VLESS और Hysteria2 के साथ, आप जो साइटें खोलते हैं उनके नाम VPN के अंदर Cloudflare DNS से खोजे जाते हैं। Cloudflare को आपका नहीं, सर्वर का पता दिखता है।</translation>
+        </message>
+        <message>
+            <source>Problem reports</source>
+            <translation>समस्या की रिपोर्ट</translation>
+        </message>
+        <message>
+            <source>A report is sent to your provider only after you see its contents and agree.</source>
+            <translation>रिपोर्ट आपके प्रदाता को तभी भेजी जाती है जब आप उसकी सामग्री देखकर सहमति दे दें।</translation>
         </message>
     </context>
 </TS>

@@ -134,10 +134,18 @@ QString ClientUpdateDiscoveryController::checkState() const
     return checked_ || errorCode_ != QStringLiteral("none") ? QStringLiteral("failed") : QStringLiteral("idle");
 }
 
+bool ClientUpdateDiscoveryController::announcementPending() const
+{
+    const auto announced = stableVersion(announcedVersion_);
+    return options_.checkGitHubReleases && announced && *announced > *stableVersion(options_.installedVersion) &&
+        (!available() || *stableVersion(githubOffer_->version.toStdString()) < *announced);
+}
+
 std::chrono::seconds ClientUpdateDiscoveryController::attemptInterval() const
 {
     if (!options_.checkGitHubReleases) return DailyInterval;
-    return lastCheckSucceeded_ ? std::chrono::seconds(GitHubInterval) : std::chrono::seconds(GitHubRetryInterval);
+    return lastCheckSucceeded_ && !announcementPending() ? std::chrono::seconds(GitHubInterval)
+                                                         : std::chrono::seconds(GitHubRetryInterval);
 }
 
 bool ClientUpdateDiscoveryController::attemptBudgetAvailable() const
@@ -271,8 +279,9 @@ bool ClientUpdateDiscoveryController::reserveAttempt(const bool requested)
 {
     // The file lock makes two app processes share the same request budget.
     // A missing/unwritable schedule never silently becomes memory-only polling.
+    // Another process holds it for milliseconds: a person's own request waits.
     QLockFile lock(options_.settingsPath + QStringLiteral(".discovery-lock"));
-    if (!lock.tryLock(0)) {
+    if (!lock.tryLock(requested ? 250 : 0)) {
         errorCode_ = QStringLiteral("settings_error");
         settingsHealthy_ = false;
         settingsRetryAt_ = steadyNow() + 1h;
@@ -388,6 +397,14 @@ void ClientUpdateDiscoveryController::setSource(std::optional<client::PolicyUpda
     policyDeadline_ = freshnessDeadline;
     networkAllowed_ = networkAllowed;
     checkDue();
+}
+
+void ClientUpdateDiscoveryController::setAnnouncedVersion(const QString& version)
+{
+    const auto announced = version.toStdString();
+    if (announced == announcedVersion_) return;
+    announcedVersion_ = announced;
+    if (announcementPending()) checkDue();
 }
 
 void ClientUpdateDiscoveryController::schedule()
@@ -538,7 +555,7 @@ bool ClientUpdateDiscoveryController::rememberGitHubOffer(
     const QString& version, const std::optional<GitHubReleaseAsset>& asset)
 {
     QLockFile lock(options_.settingsPath + QStringLiteral(".discovery-lock"));
-    if (!lock.tryLock(0) || !loadAttempt()) return false;
+    if (!lock.tryLock(250) || !loadAttempt()) return false;
     QSettings settings(options_.settingsPath, QSettings::IniFormat);
     settings.setAtomicSyncRequired(true);
     const auto checked = settings.value(QStringLiteral("last_attempt_utc"));
@@ -675,13 +692,46 @@ void ClientUpdateDiscoveryController::cancelForQuit()
 void ClientUpdateDiscoveryController::startMsiUpdate()
 {
     if (quitting_ || busy_ || !canInstallMsi()) return;
-    const auto* offeredAsset = githubAsset();
-    if (!offeredAsset) return;
-    const auto asset = *offeredAsset;
     busy_ = true;
     msiStatus_ = GitHubMsiStatus::Downloading;
     updatePercent_ = 0;
-    worker_ = std::jthread([this, asset](std::stop_token stop) {
+    // The offer can be hours old. Install the release that is the latest now,
+    // not one that was superseded since.
+    const auto fetch = options_.fetch;
+    worker_ = std::jthread([this, fetch](std::stop_token stop) {
+        UpdateFeedFetchResult result;
+        try { result = fetch(GitHubReleaseSource, stop); }
+        catch (...) { result.errorCode = QStringLiteral("network_error"); }
+        QMetaObject::invokeMethod(this, [this, result = std::move(result)] { finishUpdateRefresh(result); },
+            Qt::QueuedConnection);
+    });
+    emit changed();
+}
+
+void ClientUpdateDiscoveryController::finishUpdateRefresh(const UpdateFeedFetchResult& result)
+{
+    // Without an answer the verified offer on screen is still good. It keeps
+    // its own check time, so this request does not extend its lifetime.
+    if (!quitting_ && result.errorCode == QStringLiteral("none") && reserveAttempt(true)) {
+        errorCode_ = QStringLiteral("none");
+        finishGitHubCheck(result.document);
+        checked_ = true;
+        lastCheckSucceeded_ = errorCode_ == QStringLiteral("none");
+    }
+    if (!quitting_ && canInstallMsi()) {
+        installOffer(*githubAsset());
+        return;
+    }
+    // Withdrawn, or the latest release has no installer: nothing to download.
+    busy_ = false;
+    msiStatus_ = GitHubMsiStatus::Idle;
+    emit changed();
+    schedule();
+}
+
+void ClientUpdateDiscoveryController::installOffer(const GitHubReleaseAsset& offered)
+{
+    worker_ = std::jthread([this, asset = offered](std::stop_token stop) {
         int lastPercent = -1;
         GitHubMsiStatus lastStatus = GitHubMsiStatus::Idle;
         const auto report = [this, &lastPercent, &lastStatus](GitHubMsiStatus state, int percent) {

@@ -62,6 +62,14 @@
             <source>Diagnostic log is turned off (Settings &gt; Application)</source>
             <translation>El registro de diagnóstico está desactivado (Ajustes &gt; Aplicación)</translation>
         </message>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Política de privacidad</translation>
+        </message>
+        <message>
+            <source>What data the app handles and who receives it</source>
+            <translation>Qué datos trata la aplicación y quién los recibe</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -955,8 +963,12 @@
             <translation>Cierra la sesión de este dispositivo y restaura los valores predeterminados</translation>
         </message>
         <message>
-            <source>Reset? This device is signed out of its key and every setting returns to its default.</source>
-            <translation>¿Restablecer? Se cerrará la sesión de la clave en este dispositivo y todos los ajustes volverán a sus valores predeterminados.</translation>
+            <source>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</source>
+            <translation>¿Restablecer? Se cerrará la sesión de la clave en este dispositivo, todos los ajustes volverán a sus valores predeterminados y se eliminarán los registros.</translation>
+        </message>
+        <message>
+            <source>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</source>
+            <translation>Los ajustes se restablecieron, pero no se pudieron eliminar algunos registros. Cierre los demás programas de Devour e inténtelo de nuevo.</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -1109,30 +1121,6 @@
         <message>
             <source>Could not change launch at sign-in.</source>
             <translation>No se pudo cambiar el inicio al iniciar sesión.</translation>
-        </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>Buscar actualizaciones</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>Buscando actualizaciones</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>La versión %1 es la más reciente</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>La versión %1 está disponible</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>No se pudieron buscar actualizaciones. Inténtalo de nuevo.</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>Versión instalada: %1</translation>
         </message>
 </context>
     <context>
@@ -4809,6 +4797,30 @@
             <source>Mods</source>
             <translation>Mods</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Buscar actualizaciones</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Buscando actualizaciones</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>La versión %1 es la más reciente</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>La versión %1 está disponible</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>No se pudieron buscar actualizaciones. Inténtalo de nuevo.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Versión instalada: %1</translation>
+        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5872,6 +5884,18 @@
             <source>The VPN service could not finish emergency cleanup.</source>
             <translation>El servicio VPN no pudo terminar la limpieza de emergencia.</translation>
         </message>
+        <message>
+            <source>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>El servicio VPN no pudo borrar los ajustes de DNS de la conexión anterior. Vuelva a conectarse para repetir la limpieza.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>El servicio VPN no pudo quitar la protección del cortafuegos de la conexión anterior. Vuelva a conectarse para repetir la limpieza.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</source>
+            <translation>El servicio VPN no pudo eliminar el túnel anterior. Vuelva a conectarse para repetir la limpieza.</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6380,6 +6404,18 @@
         <message>
             <source>Could not open the update link. Please try again.</source>
             <translation>No se pudo abrir el enlace de actualización. Inténtalo de nuevo.</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>Descargar</translation>
+        </message>
+        <message>
+            <source>The VPN reconnects after the update.</source>
+            <translation>La VPN se reconecta tras la actualización.</translation>
+        </message>
+        <message>
+            <source>The install command is in Settings.</source>
+            <translation>El comando de instalación está en Ajustes.</translation>
         </message>
     </context>
     <context>
@@ -7846,7 +7882,7 @@
         <name>RoutingRulesPage</name>
         <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
-            <translation type="unfinished"></translation>
+            <translation>Devour no puede aplicar con exactitud reglas que combinan sitios y direcciones IP. No se ha importado nada.</translation>
         </message>
         <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
@@ -8392,12 +8428,48 @@
             <source>Save</source>
             <translation>Guardar</translation>
         </message>
+        <message>
+            <source>%1–%2 of %3</source>
+            <translation>%1–%2 de %3</translation>
+        </message>
+        <message>
+            <source>Previous page</source>
+            <translation>Página anterior</translation>
+        </message>
+        <message>
+            <source>Next page</source>
+            <translation>Página siguiente</translation>
+        </message>
+        <message>
+            <source>Rules shown</source>
+            <translation>Reglas mostradas</translation>
+        </message>
+        <message>
+            <source>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</source>
+            <translation>Reglas con un solo sitio o dirección: %1. Se pueden reunir en carpetas; el tráfico seguirá el mismo camino.</translation>
+        </message>
+        <message>
+            <source>Collect</source>
+            <translation>Reunir</translation>
+        </message>
+        <message>
+            <source>Collect single rules into folders</source>
+            <translation>Reunir las reglas sueltas en carpetas</translation>
+        </message>
+        <message>
+            <source>Collected rules: %1, folders: %2.</source>
+            <translation>Reglas reunidas: %1, carpetas: %2.</translation>
+        </message>
+        <message>
+            <source>Left as they are: %1. Moving them could change where some traffic goes.</source>
+            <translation>Sin cambios: %1. Moverlas podría cambiar el camino de parte del tráfico.</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
         <message>
             <source>Rule saved. It will take effect when you turn on routing rules.</source>
-            <translation type="unfinished"></translation>
+            <translation>Regla guardada. Se aplicará cuando active las reglas de enrutamiento.</translation>
         </message>
         <message>
             <source>Direct</source>
@@ -8438,10 +8510,6 @@
         <message>
             <source>Record the journal</source>
             <translation>Registrar el tráfico</translation>
-        </message>
-        <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
-            <translation>Se guarda solo en la memoria de este dispositivo durante 15 minutos y se borra al desactivarlo. Funciona con cualquier protocolo.</translation>
         </message>
         <message>
             <source>All</source>
@@ -8674,6 +8742,26 @@
         <message>
             <source>Add</source>
             <translation>Añadir</translation>
+        </message>
+        <message>
+            <source>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</source>
+            <translation>Registra mientras Devour está en marcha, incluso con esta página cerrada. Muestra las últimas 1000 conexiones de los últimos 15 minutos; permanecen solo en la memoria de este dispositivo. Al desactivarlo se borran. Funciona con todos los protocolos.</translation>
+        </message>
+        <message>
+            <source>Copied: %1</source>
+            <translation>Copiado: %1</translation>
+        </message>
+        <message>
+            <source>Copy the address</source>
+            <translation>Copiar la dirección</translation>
+        </message>
+        <message>
+            <source>Copy the site name</source>
+            <translation>Copiar el nombre del sitio</translation>
+        </message>
+        <message>
+            <source>Copy the address %1</source>
+            <translation>Copiar la dirección %1</translation>
         </message>
     </context>
     <context>
@@ -8984,6 +9072,68 @@
         <message>
             <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
             <translation>Este punto de salida no puede ser obligatorio con los puntos de entrada y el protocolo actuales. Ponlos en automático o elige otro punto de salida.</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyPage</name>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Política de privacidad</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyNotice</name>
+        <message>
+            <source>Your data in Devour</source>
+            <translation>Sus datos en Devour</translation>
+        </message>
+        <message>
+            <source>Read the privacy policy</source>
+            <translation>Leer la política de privacidad</translation>
+        </message>
+        <message>
+            <source>Understood, continue</source>
+            <translation>Entendido, continuar</translation>
+        </message>
+        <message>
+            <source>We collect nothing</source>
+            <translation>No recopilamos nada</translation>
+        </message>
+        <message>
+            <source>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</source>
+            <translation>Devour no incluye analítica, publicidad ni informes automáticos de fallos. No vendemos, usamos ni revelamos ningún dato a terceros.</translation>
+        </message>
+        <message>
+            <source>Stays on this device</source>
+            <translation>Se queda en este dispositivo</translation>
+        </message>
+        <message>
+            <source>Your keys and settings. Keys are kept in the protected storage of the system.</source>
+            <translation>Sus claves y ajustes. Las claves se guardan en el almacenamiento protegido del sistema.</translation>
+        </message>
+        <message>
+            <source>Goes to your provider</source>
+            <translation>Lo recibe su proveedor</translation>
+        </message>
+        <message>
+            <source>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</source>
+            <translation>Usted añade el servidor o la clave. Quien lo gestiona recibe su dirección IP, la versión de la aplicación y los identificadores de este dispositivo, y transporta su tráfico VPN. Lo que conserva depende de su propia política.</translation>
+        </message>
+        <message>
+            <source>Goes to Cloudflare</source>
+            <translation>Lo recibe Cloudflare</translation>
+        </message>
+        <message>
+            <source>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</source>
+            <translation>Con VLESS y Hysteria2, los nombres de los sitios que abre se consultan en el DNS de Cloudflare dentro de la VPN. Cloudflare ve la dirección del servidor, no la suya.</translation>
+        </message>
+        <message>
+            <source>Problem reports</source>
+            <translation>Informes de problemas</translation>
+        </message>
+        <message>
+            <source>A report is sent to your provider only after you see its contents and agree.</source>
+            <translation>Un informe se envía a su proveedor solo después de que usted vea su contenido y lo acepte.</translation>
         </message>
     </context>
 </TS>

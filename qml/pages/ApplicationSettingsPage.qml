@@ -21,9 +21,9 @@ Page {
     readonly property string resetError: applicationController.applicationResetError || ""
 
     readonly property bool hasPreferences: preferences !== null
-    // The language alone also exists on Android (androidLanguagePreference).
+    // The language alone also exists on phones (mobileLanguagePreference).
     property var languagePreference: preferences !== null ? preferences
-        : (typeof androidLanguagePreference !== "undefined" ? androidLanguagePreference : null)
+        : (typeof mobileLanguagePreference !== "undefined" ? mobileLanguagePreference : null)
     readonly property bool hasLanguagePreference: languagePreference !== null
     readonly property bool desktopPlatform:
         Qt.platform.os !== "android" && Qt.platform.os !== "ios"
@@ -440,35 +440,6 @@ Page {
                 }
             }
 
-            NavigationRow {
-                objectName: "checkForUpdatesRow"
-
-                property var updates: page.applicationController.updateDiscoveryController ?? null
-
-                Layout.fillWidth: true
-                visible: (updates?.checkState ?? "").length > 0
-                iconName: "refresh"
-                text: qsTr("Check for updates")
-                value: {
-                    switch (updates?.checkState ?? "") {
-                    case "checking": return qsTr("Checking for updates")
-                    case "current": return qsTr("Version %1 is the latest").arg(updates.installedVersion)
-                    case "available": return qsTr("Version %1 is available").arg(updates.version)
-                    case "failed": return qsTr("Could not check for updates. Try again.")
-                    }
-                    return qsTr("Installed version: %1").arg(updates?.installedVersion ?? "")
-                }
-                enabled: updates?.canCheck === true
-                showChevron: false
-                onClicked: updates.checkNow()
-            }
-
-            UpdateNotice {
-                Layout.fillWidth: true
-                Layout.margins: Theme.spacingLarge
-                controller: page.applicationController.updateDiscoveryController ?? null
-            }
-
             UpdatePanel {
                 objectName: "updatePanel"
                 Layout.fillWidth: true
@@ -507,8 +478,8 @@ Page {
 
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("Reset? This device is signed out of its key "
-                               + "and every setting returns to its default.")
+                    text: qsTr("Reset? This device is signed out of its key, "
+                               + "every setting returns to its default and the logs are deleted.")
                     color: Theme.textSecondary
                     font.pixelSize: Theme.fontCaption
                     wrapMode: Text.WordWrap
@@ -555,6 +526,7 @@ Page {
                     case "key_catalog": return qsTr("Saved keys could not be removed. Reset is incomplete. Try again.")
                     case "operator_signout": return qsTr("This device could not be signed out. Reset is incomplete. Try again.")
                     case "disconnect_failed": return qsTr("The connection could not be stopped. Reset is incomplete. Try again.")
+                    case "diagnostics": return qsTr("The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.")
                     case "work_pending": return qsTr("An operation is still finishing. Reset is incomplete. Wait and try again.")
                     default: return qsTr("Settings could not be removed. Reset is incomplete. Try again.")
                     }

@@ -388,6 +388,62 @@ void userSwitchHoldsAcrossRestartsAndLeavesTheDiskAlone()
     expect(!status().active && !log->setEnabled(true), "the log reopened after the agent stopped");
 }
 
+void eraseDeletesEveryLogFileAndNothingElse()
+{
+    Fixture fixture;
+    const Options agent{fixture.directory, Role::Agent, 2U * 1024U * 1024U};
+    expect(erase(agent) && !std::filesystem::exists(fixture.directory), "erasing without a log created its directory");
+    expect(start(agent), "the log did not start");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    stop();
+    // Every generation, the decision series and the other client slots.
+    const auto copyLog = [&](const char* name) {
+        std::filesystem::copy_file(fixture.directory / "diagnostic-current.jsonl", fixture.directory / name);
+    };
+    for (const auto* name : {"diagnostic-3.jsonl", "diagnostic-client-1-current.jsonl", "diagnostic-client-3-2.jsonl"})
+        copyLog(name);
+#ifdef _WIN32
+    copyLog("diagnostic-decisions-current.jsonl");
+    copyLog("diagnostic-client-2-decisions-1.jsonl");
+#endif
+    copyLog("notes.jsonl");
+    const auto logs = [&] {
+        std::size_t count = 0U;
+        for (const auto& entry : std::filesystem::directory_iterator(fixture.directory))
+            if (entry.path().filename().string().starts_with("diagnostic-")) ++count;
+        return count;
+    };
+    expect(erase(agent) && std::filesystem::exists(fixture.directory / "diagnostic-client-1-current.jsonl") &&
+        !std::filesystem::exists(fixture.directory / "diagnostic-3.jsonl"), "the agent erased the wrong files");
+    const Options client{fixture.directory, Role::Client, 2U * 1024U * 1024U};
+    expect(erase(client) && logs() == 0U && std::filesystem::exists(fixture.directory / "notes.jsonl"),
+        "log files were left or another file was deleted");
+
+    expect(start(client), "the log did not start after erasing");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(!erase(client) && std::filesystem::exists(fixture.directory / "diagnostic-current.jsonl"),
+        "a log that is still being written was reported as erased");
+    stop();
+    expect(erase(client) && logs() == 0U, "the closed log was not erased");
+}
+
+void eraseKeepsTheUserSwitch()
+{
+    Fixture fixture;
+    bool off = false;
+    DiagnosticLogSwitch log([&off] { return off; }, [&off](const bool value) { off = value; return true; });
+    expect(!log.erase(), "the agent erased before it had its log directory");
+    expect(log.start({fixture.directory, Role::Agent, 2U * 1024U * 1024U}, 1U), "the log did not start");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(log.erase() && status().active && !off, "erasing turned the log off");
+    record(Event::ConnectPhase, {{Field::Ready, 1U}});
+    expect(log.setEnabled(false), "turning the log off failed");
+    // Start, one event and stop: nothing from before the erase.
+    expect(records(fixture.directory).size() == 3U, "old entries survived the erase");
+    expect(log.erase() && !status().active && off &&
+        !std::filesystem::exists(fixture.directory / "diagnostic-current.jsonl"), "a log that is off was not erased");
+}
+
 void steadyPollsCoalesceOnlyPhaseDetail()
 {
     Fixture fixture;
@@ -1378,6 +1434,8 @@ int main(int argc, char* argv[])
         {"connect subspans keep ordinals and worker correlation", connectSubspansPreserveOrdinalsAndWorkerCorrelation},
         {"steady poll summaries preserve changed spans and safety events", steadyPollsCoalesceOnlyPhaseDetail},
         {"user log switch holds across restarts", userSwitchHoldsAcrossRestartsAndLeavesTheDiskAlone},
+        {"erase deletes every log file and nothing else", eraseDeletesEveryLogFileAndNothingElse},
+        {"erase keeps the user switch", eraseKeepsTheUserSwitch},
         {"stable LAN DNS polls produce a periodic summary", stableLanDnsPollsProduceOneMinuteSummary},
         {"crash flush drains without stopping", crashFlushDrainsWithoutStopping},
 #ifdef _WIN32

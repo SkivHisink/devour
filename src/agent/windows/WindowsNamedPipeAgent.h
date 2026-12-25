@@ -163,6 +163,7 @@ private:
         LocalAgentCapabilities* capabilities = nullptr);
     [[nodiscard]] std::optional<TrafficJournalSnapshot> trafficJournal(const TrafficJournalQuery& query) override;
     [[nodiscard]] LocalAgentError setDiagnosticsLogging(bool enabled) override;
+    [[nodiscard]] LocalAgentError eraseDiagnosticLog() override;
     std::atomic<int> egressProofSupport_{-1};
     std::atomic<std::chrono::steady_clock::time_point> retryStandbyProofExtensionAt_{};
     std::atomic<LocalAgentStandbyProofDetails> standbyProofDetails_{LocalAgentStandbyProofDetails::Kind};
@@ -300,6 +301,8 @@ struct WindowsNamedPipeServerConfiguration {
     std::shared_ptr<WindowsTrafficJournalObserver> trafficJournal;
     // Applies and stores the user's diagnostic log switch.
     std::function<bool(bool enabled)> setDiagnosticsLogging;
+    // Deletes the agent's log files without changing that choice.
+    std::function<bool()> eraseDiagnosticLog;
     // Read-only publication for the current active path.
     std::function<LocalAgentNameRulesDnsState()> nameRulesDnsState;
 };

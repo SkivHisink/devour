@@ -334,6 +334,20 @@ LocalAgentError LinuxSystemBusAgentClient::setDiagnosticsLogging(const bool enab
     }
 }
 
+LocalAgentError LinuxSystemBusAgentClient::eraseDiagnosticLog()
+{
+    try {
+        const auto context = requestContext({});
+        const auto response = call(encodeEraseDiagnosticLogRequest(context), context.requestId,
+            std::chrono::seconds(3));
+        if (!response) return LocalAgentError::Unavailable;
+        if (response->error != LocalAgentError::None) return response->error;
+        return response->diagnosticsLogging ? LocalAgentError::None : LocalAgentError::InvalidRequest;
+    } catch (...) {
+        return LocalAgentError::Unavailable;
+    }
+}
+
 ProtectionSnapshot LinuxSystemBusAgentClient::protectionStatusForOwnerRelease()
 {
     ownerReleaseStatusCapabilityRefused_ = false;

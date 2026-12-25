@@ -2114,6 +2114,14 @@ LocalAgentWireBytes encodeSetDiagnosticsLoggingRequest(const LocalAgentRequestCo
         static_cast<std::uint64_t>(LocalAgentCommand::SetDiagnosticsLogging), encodeContext(context), enabled}));
 }
 
+LocalAgentWireBytes encodeEraseDiagnosticLogRequest(const LocalAgentRequestContext& context)
+{
+    if (!context.idempotencyKey.empty()) throw std::invalid_argument("diagnostics switch takes no operation key");
+    return toCbor(Json::array({LocalAgentProtocolVersion, WireMessageRequest,
+        static_cast<std::uint64_t>(LocalAgentCommand::SetDiagnosticsLogging), encodeContext(context),
+        Json::array({"erase_v1"})}));
+}
+
 LocalAgentWireBytes encodeGetTunnelRouteRequest(
     const LocalAgentRequestContext& context)
 {
@@ -2505,8 +2513,10 @@ decodeLocalAgentRequest(const LocalAgentWireBytes& frame, const bool allowLinuxP
         else if (!value[4][1].is_null()) return {};
         request.trafficJournalQuery = query;
     } else if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
-        if (!request.context.idempotencyKey.empty() || !value[4].is_boolean()) return {};
-        request.diagnosticsLogging = value[4].get<bool>();
+        if (!request.context.idempotencyKey.empty()) return {};
+        if (value[4].is_boolean()) request.diagnosticsLogging = value[4].get<bool>();
+        else if (isExactArray(value[4], 1U) && value[4][0] == "erase_v1") request.eraseDiagnosticLog = true;
+        else return {};
     } else if (request.command == LocalAgentCommand::ReconnectProtectionStatus) {
         protection::Generation epoch;
         if (!request.context.idempotencyKey.empty() || !decodeProtectionGeneration(value[4], epoch) ||

@@ -62,6 +62,14 @@
             <source>Diagnostic log is turned off (Settings &gt; Application)</source>
             <translation>Diagnostic log is turned off (Settings &gt; Application)</translation>
         </message>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Privacy policy</translation>
+        </message>
+        <message>
+            <source>What data the app handles and who receives it</source>
+            <translation>What data the app handles and who receives it</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -955,8 +963,12 @@
             <translation>Signs this device out and restores the defaults</translation>
         </message>
         <message>
-            <source>Reset? This device is signed out of its key and every setting returns to its default.</source>
-            <translation>Reset? This device is signed out of its key and every setting returns to its default.</translation>
+            <source>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</source>
+            <translation>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</translation>
+        </message>
+        <message>
+            <source>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</source>
+            <translation>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -1109,30 +1121,6 @@
         <message>
             <source>Could not change launch at sign-in.</source>
             <translation>Could not change launch at sign-in.</translation>
-        </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>Check for updates</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>Checking for updates</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>Version %1 is the latest</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>Version %1 is available</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>Could not check for updates. Try again.</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>Installed version: %1</translation>
         </message>
 </context>
     <context>
@@ -4809,6 +4797,30 @@
             <source>Mods</source>
             <translation>Mods</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Check for updates</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Checking for updates</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>Version %1 is the latest</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>Version %1 is available</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Could not check for updates. Try again.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Installed version: %1</translation>
+        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5872,6 +5884,18 @@
             <source>The VPN service could not finish emergency cleanup.</source>
             <translation>The VPN service could not finish emergency cleanup.</translation>
         </message>
+        <message>
+            <source>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</source>
+            <translation>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6380,6 +6404,18 @@
         <message>
             <source>Could not open the update link. Please try again.</source>
             <translation>Could not open the update link. Please try again.</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>Download</translation>
+        </message>
+        <message>
+            <source>The VPN reconnects after the update.</source>
+            <translation>The VPN reconnects after the update.</translation>
+        </message>
+        <message>
+            <source>The install command is in Settings.</source>
+            <translation>The install command is in Settings.</translation>
         </message>
     </context>
     <context>
@@ -8392,6 +8428,42 @@
             <source>Save</source>
             <translation>Save</translation>
         </message>
+        <message>
+            <source>%1–%2 of %3</source>
+            <translation>%1–%2 of %3</translation>
+        </message>
+        <message>
+            <source>Previous page</source>
+            <translation>Previous page</translation>
+        </message>
+        <message>
+            <source>Next page</source>
+            <translation>Next page</translation>
+        </message>
+        <message>
+            <source>Rules shown</source>
+            <translation>Rules shown</translation>
+        </message>
+        <message>
+            <source>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</source>
+            <translation>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</translation>
+        </message>
+        <message>
+            <source>Collect</source>
+            <translation>Collect</translation>
+        </message>
+        <message>
+            <source>Collect single rules into folders</source>
+            <translation>Collect single rules into folders</translation>
+        </message>
+        <message>
+            <source>Collected rules: %1, folders: %2.</source>
+            <translation>Collected rules: %1, folders: %2.</translation>
+        </message>
+        <message>
+            <source>Left as they are: %1. Moving them could change where some traffic goes.</source>
+            <translation>Left as they are: %1. Moving them could change where some traffic goes.</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -8446,10 +8518,6 @@
         <message>
             <source>Record the journal</source>
             <translation>Record the journal</translation>
-        </message>
-        <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
-            <translation>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</translation>
         </message>
         <message>
             <source>All</source>
@@ -8674,6 +8742,26 @@
         <message>
             <source>Add</source>
             <translation>Add</translation>
+        </message>
+        <message>
+            <source>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</source>
+            <translation>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</translation>
+        </message>
+        <message>
+            <source>Copied: %1</source>
+            <translation>Copied: %1</translation>
+        </message>
+        <message>
+            <source>Copy the address</source>
+            <translation>Copy the address</translation>
+        </message>
+        <message>
+            <source>Copy the site name</source>
+            <translation>Copy the site name</translation>
+        </message>
+        <message>
+            <source>Copy the address %1</source>
+            <translation>Copy the address %1</translation>
         </message>
     </context>
     <context>
@@ -8984,6 +9072,68 @@
         <message>
             <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
             <translation>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyPage</name>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Privacy policy</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyNotice</name>
+        <message>
+            <source>Your data in Devour</source>
+            <translation>Your data in Devour</translation>
+        </message>
+        <message>
+            <source>Read the privacy policy</source>
+            <translation>Read the privacy policy</translation>
+        </message>
+        <message>
+            <source>Understood, continue</source>
+            <translation>Understood, continue</translation>
+        </message>
+        <message>
+            <source>We collect nothing</source>
+            <translation>We collect nothing</translation>
+        </message>
+        <message>
+            <source>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</source>
+            <translation>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</translation>
+        </message>
+        <message>
+            <source>Stays on this device</source>
+            <translation>Stays on this device</translation>
+        </message>
+        <message>
+            <source>Your keys and settings. Keys are kept in the protected storage of the system.</source>
+            <translation>Your keys and settings. Keys are kept in the protected storage of the system.</translation>
+        </message>
+        <message>
+            <source>Goes to your provider</source>
+            <translation>Goes to your provider</translation>
+        </message>
+        <message>
+            <source>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</source>
+            <translation>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</translation>
+        </message>
+        <message>
+            <source>Goes to Cloudflare</source>
+            <translation>Goes to Cloudflare</translation>
+        </message>
+        <message>
+            <source>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</source>
+            <translation>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</translation>
+        </message>
+        <message>
+            <source>Problem reports</source>
+            <translation>Problem reports</translation>
+        </message>
+        <message>
+            <source>A report is sent to your provider only after you see its contents and agree.</source>
+            <translation>A report is sent to your provider only after you see its contents and agree.</translation>
         </message>
     </context>
 </TS>

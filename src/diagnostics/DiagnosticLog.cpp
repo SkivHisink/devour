@@ -241,7 +241,7 @@ class NativeSink final {
     };
 public:
     explicit NativeSink(std::atomic<std::uint64_t>& nativeFlushes) noexcept : nativeFlushes_(nativeFlushes) {}
-    bool open(const Options& options)
+    bool openDirectory(const Options& options)
     {
         directory_ = options.directory;
         if (GetDriveTypeW(directory_.root_path().c_str()) != DRIVE_FIXED) return false;
@@ -288,6 +288,11 @@ public:
             if (leaf && !CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
             if (!holdDirectory(path, leaf)) return false;
         }
+        return true;
+    }
+    bool open(const Options& options)
+    {
+        if (!openDirectory(options)) return false;
         const auto slots = options.role == Role::Client ? ClientDiagnosticFileSets : 1U;
         for (std::size_t slot = 0U; slot < slots; ++slot) {
             names_.select(slot);
@@ -302,6 +307,25 @@ public:
         return openSeries(trace_, std::move(names_.files), options.maximumFileBytes) &&
             (options.decisionFileBytes == 0U || openSeries(decisions_,
                 FileSet::seriesNames(names_.prefix + "-decisions"), options.decisionFileBytes));
+    }
+    bool erase(const Options& options)
+    {
+        if (!openDirectory(options)) return false;
+        bool erased = true;
+        const auto slots = options.role == Role::Client ? ClientDiagnosticFileSets : 1U;
+        for (std::size_t slot = 0U; slot < slots; ++slot) {
+            FileSet names;
+            names.select(slot);
+            const auto lock = openFile(names.lock, true, 0U);
+            if (!lock.valid()) { erased = false; continue; }
+            for (const auto& series : {names.files, FileSet::seriesNames(names.prefix + "-decisions")}) {
+                for (const auto& name : series) {
+                    if (!DeleteFileW((directory_ / name).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                        erased = false;
+                }
+            }
+        }
+        return erased;
     }
 
     AppendResult append(const std::string& line, Event event)
@@ -517,7 +541,7 @@ profile::storage::posix_policy::NodeMetadata metadata(const struct stat& value) 
 class NativeSink final {
 public:
     explicit NativeSink(std::atomic<std::uint64_t>&) noexcept {}
-    bool open(const Options& options)
+    bool openDirectory(const Options& options)
     {
         namespace policy = profile::storage::posix_policy;
         maximum_ = options.maximumFileBytes;
@@ -539,7 +563,11 @@ public:
             current = std::move(next);
         }
         directory_ = std::move(current);
-        if (!localFilesystem(directory_.get())) return false;
+        return localFilesystem(directory_.get());
+    }
+    bool open(const Options& options)
+    {
+        if (!openDirectory(options)) return false;
         const auto slots = options.role == Role::Client ? ClientDiagnosticFileSets : 1U;
         for (std::size_t slot = 0U; slot < slots; ++slot) {
             names_.select(slot);
@@ -557,6 +585,22 @@ public:
         if (!current_.valid() || !privateFile(current_.get(), info)) return false;
         size_ = static_cast<std::uint64_t>(info.st_size);
         return size_ <= maximum_;
+    }
+    bool erase(const Options& options)
+    {
+        if (!openDirectory(options)) return false;
+        bool erased = true;
+        const auto slots = options.role == Role::Client ? ClientDiagnosticFileSets : 1U;
+        for (std::size_t slot = 0U; slot < slots; ++slot) {
+            FileSet names;
+            names.select(slot);
+            const auto lock = openFile(names.lock, true);
+            if (!lock.valid() || flock(lock.get(), LOCK_EX | LOCK_NB) != 0) { erased = false; continue; }
+            for (const auto& name : names.files) {
+                if (unlinkat(directory_.get(), name.c_str(), 0) != 0 && errno != ENOENT) erased = false;
+            }
+        }
+        return fsync(directory_.get()) == 0 && erased;
     }
     AppendResult append(const std::string& line, Event)
     {
@@ -1067,6 +1111,16 @@ std::string_view fieldName(Field field) noexcept
 }
 bool start(const Options& options) noexcept { return logger().start(options); }
 void stop() noexcept { logger().stop(); }
+bool erase(const Options& options) noexcept
+{
+    try {
+        if (!path_policy::safeDirectorySyntax(options.directory)) return false;
+        std::error_code error;
+        if (!std::filesystem::exists(options.directory, error)) return !error;
+        std::atomic<std::uint64_t> flushes{0U};
+        return NativeSink(flushes).erase(options);
+    } catch (...) { return false; }
+}
 namespace {
 
 void publishPhaseBatch(const bool timings = true) noexcept

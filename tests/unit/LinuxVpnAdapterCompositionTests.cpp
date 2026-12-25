@@ -483,14 +483,16 @@ struct BackendFixture {
 
     std::unique_ptr<LinuxVpnAgentBackend> backend(
         std::unique_ptr<LinuxJournalObserver> journal = {},
-        LinuxVpnAgentBackend::ObserveJournalSession journalBinding = {})
+        LinuxVpnAgentBackend::ObserveJournalSession journalBinding = {},
+        const std::chrono::milliseconds journalConsumerGrace = TrafficJournalConsumerGrace)
     {
         auto registry = std::make_shared<VpnAdapterRegistry>(
             std::vector<VpnAdapterRegistration>{
                 {ProtocolEngineKind::WireGuard, adapter},
             });
         auto result = std::make_unique<LinuxVpnAgentBackend>(identity, registry, clock, validityStore,
-            tunnelRouteApi, std::move(journal), std::move(journalBinding));
+            tunnelRouteApi, std::move(journal), std::move(journalBinding),
+            LinuxVpnAgentBackend::StartupRecovery::Immediate, LinuxStartupRecoveryBudget, journalConsumerGrace);
         startupReleaseCount = adapter->releaseCount;
         adapter->releaseCount = 0U;
         return result;
@@ -2360,6 +2362,47 @@ void deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped()
            "ProtectionStatus was not an explicit Linux capability refusal");
 }
 
+void journalRecordingEndsWithoutRequests()
+{
+    using namespace std::chrono_literals;
+    std::atomic_bool tableInstalled{false};
+    auto& journal = TrafficJournal::instance();
+    auto observer = std::make_unique<LinuxJournalObserver>(journal, [&](const std::optional<LinuxJournalCapture> capture) {
+        tableInstalled.store(capture.has_value());
+        return std::string{};
+    }, std::make_unique<EmptySource>());
+    BackendFixture fixture;
+    auto backend = fixture.backend(std::move(observer),
+        [](const ProtocolEngineKind engine, const std::uint64_t generation, const std::uint32_t index, VpnInstanceHandle) {
+            return LinuxJournalSession{engine, generation, index, 1U, 120U, 0U,
+                LinuxJournalUnderlay{.endpoint = {WireGuardIpAddress{.bytes = {198U, 51U, 100U, 1U}}, 51820U}}};
+        }, 1500ms);
+    const auto ask = [&](const std::optional<bool> enabled) {
+        auto request = commandRequest(LocalAgentCommand::TrafficJournal);
+        auto decoded = decodeLocalAgentRequest(encodeTrafficJournalRequest(request.context,
+            TrafficJournalQuery{.since = 0U, .setEnabled = enabled}));
+        const auto answer = backend->handle(Sender, std::move(*decoded.value));
+        expect(answer.trafficJournal && backend->acknowledge(Sender, answer.requestId), "journal request failed");
+        return answer.trafficJournal->state;
+    };
+    auto stage = stageWireRequest(fixture.identity->identity);
+    const auto stageId = stage.context.requestId;
+    expect(backend->handle(Sender, std::move(stage)).error == LocalAgentError::None &&
+               backend->acknowledge(Sender, stageId), "journal lease fixture stage failed");
+    const auto connected = backend->connect(Sender, connectWireRequest(), [] { return std::optional{1001U}; });
+    expect(connected.session && connected.session->succeeded() && backend->acknowledge(Sender, connected.requestId),
+        "journal lease fixture connect failed");
+    expect(ask(true) == TrafficJournalState::Recording && tableInstalled.load(), "the journal did not start");
+    // The window went away without turning the journal off.
+    const auto started = std::chrono::steady_clock::now();
+    while (tableInstalled.load() && std::chrono::steady_clock::now() - started < 10s) std::this_thread::sleep_for(20ms);
+    expect(!tableInstalled.load() && std::chrono::steady_clock::now() - started >= 1s && journal.enabled(),
+        "recording did not end with its last reader");
+    expect(ask(std::nullopt) == TrafficJournalState::Recording && tableInstalled.load(),
+        "the next request did not start the journal again");
+    journal.setEnabled(false);
+}
+
 void ownerFenceRetiresForeignStageAndRequiresJournalAbsenceAtAck()
 {
     using namespace std::chrono_literals;
@@ -2507,6 +2550,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         {"native readiness survives deadline before health returns", nativeReadinessSurvivesDeadlineBeforeHealthReturns},
         {"private diagnostics independent expiry", diagnosticsCaptureIndependentExpiryWithoutProfileData},
         {"device routing rules and session-scoped journal", deviceRoutingRulesRefuseOtherEnginesAndJournalStaysSessionScoped},
+        {"journal recording ends without requests", journalRecordingEndsWithoutRequests},
         {"owner fence retires foreign Stage and proves journal absence at ACK", ownerFenceRetiresForeignStageAndRequiresJournalAbsenceAtAck},
     };
     std::size_t passed = 0U;

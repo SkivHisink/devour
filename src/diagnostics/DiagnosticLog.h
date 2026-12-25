@@ -222,6 +222,10 @@ struct RecentLogPage {
 // failure disable diagnostics, never VPN safety enforcement.
 [[nodiscard]] bool start(const Options& options) noexcept;
 void stop() noexcept;
+// Deletes the log files of this role, whoever wrote them; only the empty lock
+// files stay. Stop this process's log first. False if a file is left, e.g.
+// because another Devour process is still writing it.
+[[nodiscard]] bool erase(const Options& options) noexcept;
 // Fixed-capacity enqueue only: no filesystem I/O, waiting for disk, or blocking
 // lock acquisition on the caller (including expiry/cleanup threads).
 void record(Event event, std::initializer_list<Value> values = {}) noexcept;

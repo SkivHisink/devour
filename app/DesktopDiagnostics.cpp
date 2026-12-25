@@ -15,24 +15,28 @@ namespace devour::app {
 
 namespace {
 
+constexpr auto AgentLogErasePendingKey = "app/agentLogErasePending";
+
+[[nodiscard]] diagnostics::Options clientLogOptions()
+{
+    const auto path = diagnosticsDirectoryPath();
+#ifdef _WIN32
+    const auto nativePath = path.toStdWString();
+#else
+    const auto nativePath = path.toStdString();
+#endif
+    return {.directory = nativePath, .role = diagnostics::Role::Client,
+#ifdef _WIN32
+        .maximumFileBytes = diagnostics::WindowsClientDiagnosticFileBytes,
+        .decisionFileBytes = diagnostics::WindowsDecisionFileBytes,
+#endif
+    };
+}
+
 [[nodiscard]] bool startClientDiagnostics()
 {
     const auto base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    bool started = false;
-    if (!base.isEmpty() && QDir().mkpath(base)) {
-        const auto path = diagnosticsDirectoryPath();
-#ifdef _WIN32
-        const auto nativePath = path.toStdWString();
-#else
-        const auto nativePath = path.toStdString();
-#endif
-        started = diagnostics::start({.directory = nativePath, .role = diagnostics::Role::Client,
-#ifdef _WIN32
-            .maximumFileBytes = diagnostics::WindowsClientDiagnosticFileBytes,
-            .decisionFileBytes = diagnostics::WindowsDecisionFileBytes,
-#endif
-        });
-    }
+    const bool started = !base.isEmpty() && QDir().mkpath(base) && diagnostics::start(clientLogOptions());
     if (!started) {
         // Never forward native errors, paths or arbitrary Qt messages to logs.
         qWarning("devour_diagnostics_unavailable");
@@ -89,6 +93,27 @@ void setClientDiagnosticsRunning(const bool running)
     } else {
         stopClientDiagnostics();
     }
+}
+
+bool eraseClientDiagnostics()
+{
+    diagnostics::stop();
+    const bool erased = diagnosticsDirectoryPath().isEmpty() || diagnostics::erase(clientLogOptions());
+    setClientDiagnosticsRunning(diagnosticsEnabledByUser());
+    return erased;
+}
+
+bool agentLogErasePending()
+{
+    return QSettings().value(QString::fromLatin1(AgentLogErasePendingKey)).toBool();
+}
+
+void setAgentLogErasePending(const bool pending)
+{
+    QSettings settings;
+    if (pending) settings.setValue(QString::fromLatin1(AgentLogErasePendingKey), true);
+    else settings.remove(QString::fromLatin1(AgentLogErasePendingKey));
+    settings.sync();
 }
 
 DesktopDiagnostics::DesktopDiagnostics()

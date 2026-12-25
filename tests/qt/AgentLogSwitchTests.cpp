@@ -25,6 +25,8 @@ struct Service {
     std::mutex mutex;
     std::vector<bool> requests;
     std::vector<LocalAgentError> replies;
+    std::vector<LocalAgentError> eraseReplies;
+    unsigned erased{};
     std::function<void()> beforeReply;
 
     std::vector<bool> seen()
@@ -47,6 +49,15 @@ public:
         if (service_.replies.empty()) return LocalAgentError::None;
         const auto reply = service_.replies.front();
         service_.replies.erase(service_.replies.begin());
+        return reply;
+    }
+    LocalAgentError eraseDiagnosticLog() override
+    {
+        const std::lock_guard lock(service_.mutex);
+        ++service_.erased;
+        if (service_.eraseReplies.empty()) return LocalAgentError::None;
+        const auto reply = service_.eraseReplies.front();
+        service_.eraseReplies.erase(service_.eraseReplies.begin());
         return reply;
     }
 
@@ -154,6 +165,41 @@ void aRefusalDoesNotDisableTheSwitch()
     expect(waitForRequests(service, 2U) && service.seen().back(), "a refusal ignored the next change");
 }
 
+void erasesOnceEvenIfTheServiceAnswersLater()
+{
+    Service service;
+    service.eraseReplies = {LocalAgentError::Unavailable, LocalAgentError::Unavailable};
+    std::atomic<bool> pending{false};
+    unsigned done = 0U;
+    AgentLogSwitch logSwitch(clientFor(service), [] { return std::optional<bool>{}; });
+    logSwitch.setErase([&pending] { return pending.load(); }, [&] { pending = false; ++done; });
+    logSwitch.setRetryMilliseconds(5);
+    logSwitch.synchronize();
+    settle();
+    expect(service.erased == 0U, "the log was erased without an order");
+    pending = true;
+    logSwitch.synchronize();
+    settle();
+    expect(service.erased == 3U && done == 1U && !pending, "the order to erase was lost or repeated");
+    logSwitch.synchronize();
+    settle();
+    expect(service.erased == 3U && service.seen().empty(), "a finished order was sent again or touched the switch");
+}
+
+void erasesAfterTheChoice()
+{
+    // The reset turns the log back on and then empties it.
+    Service service;
+    std::atomic<bool> pending{true};
+    AgentLogSwitch logSwitch(clientFor(service), [] { return true; });
+    logSwitch.setErase([&pending] { return pending.load(); }, [&pending] { pending = false; });
+    service.beforeReply = [&service] { expect(service.erased == 0U, "the log was erased before the choice"); };
+    logSwitch.synchronize();
+    settle();
+    expect(service.seen() == std::vector<bool>{true} && service.erased == 1U && !pending,
+        "the choice and the erase did not both reach the service");
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -165,6 +211,8 @@ int main(int argc, char* argv[])
         retriesUntilTheServiceAnswers();
         anUntouchedSwitchSendsNothing();
         aRefusalDoesNotDisableTheSwitch();
+        erasesOnceEvenIfTheServiceAnswersLater();
+        erasesAfterTheChoice();
         // No transport on this platform: nothing to do and nothing to crash.
         AgentLogSwitch(AgentLogSwitch::ClientFactory{}, [] { return false; }).synchronize();
     } catch (const std::exception& error) {

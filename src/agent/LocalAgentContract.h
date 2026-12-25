@@ -599,6 +599,12 @@ public:
         return LocalAgentError::CapabilityUnavailable;
     }
 
+    // Deletes the agent's own log files; the switch above stays as it is.
+    [[nodiscard]] virtual LocalAgentError eraseDiagnosticLog()
+    {
+        return LocalAgentError::CapabilityUnavailable;
+    }
+
     [[nodiscard]] virtual AgentEncryptionIdentityResult
     encryptionIdentity();
 

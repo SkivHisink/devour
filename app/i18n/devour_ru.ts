@@ -62,6 +62,14 @@
             <source>Diagnostic log is turned off (Settings &gt; Application)</source>
             <translation>Журнал диагностики выключен (Настройки &gt; Приложение)</translation>
         </message>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Политика конфиденциальности</translation>
+        </message>
+        <message>
+            <source>What data the app handles and who receives it</source>
+            <translation>Какие данные обрабатывает приложение и кто их получает</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -955,8 +963,12 @@
             <translation>Отвязывает это устройство и восстанавливает настройки по умолчанию</translation>
         </message>
         <message>
-            <source>Reset? This device is signed out of its key and every setting returns to its default.</source>
-            <translation>Сбросить? Устройство будет отвязано от ключа, а все настройки вернутся к значениям по умолчанию.</translation>
+            <source>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</source>
+            <translation>Сбросить? Устройство будет отвязано от ключа, все настройки вернутся к значениям по умолчанию, а журналы удалятся.</translation>
+        </message>
+        <message>
+            <source>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</source>
+            <translation>Настройки сброшены, но часть журналов удалить не удалось. Закройте другие программы Devour и повторите.</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -1109,30 +1121,6 @@
         <message>
             <source>Could not change launch at sign-in.</source>
             <translation>Не удалось изменить запуск при входе.</translation>
-        </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>Проверить обновления</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>Проверяем обновления</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>Версия %1 — последняя</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>Доступна версия %1</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>Не удалось проверить обновления. Попробуйте ещё раз.</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>Установлена версия %1</translation>
         </message>
 </context>
     <context>
@@ -4809,6 +4797,30 @@
             <source>Mods</source>
             <translation>Моды</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Проверить обновления</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Проверяем обновления</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>Версия %1 — последняя</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>Доступна версия %1</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Не удалось проверить обновления. Попробуйте ещё раз.</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>Установлена версия %1</translation>
+        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5872,6 +5884,18 @@
             <source>The VPN service could not finish emergency cleanup.</source>
             <translation>Службе VPN не удалось завершить аварийную очистку.</translation>
         </message>
+        <message>
+            <source>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>Служба VPN не смогла убрать настройки DNS от прошлого подключения. Подключитесь ещё раз, и она повторит очистку.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>Служба VPN не смогла снять защиту брандмауэра от прошлого подключения. Подключитесь ещё раз, и она повторит очистку.</translation>
+        </message>
+        <message>
+            <source>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</source>
+            <translation>Служба VPN не смогла удалить прошлый туннель. Подключитесь ещё раз, и она повторит очистку.</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6380,6 +6404,18 @@
         <message>
             <source>Could not open the update link. Please try again.</source>
             <translation>Не удалось открыть ссылку на обновление. Попробуйте ещё раз.</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>Скачать</translation>
+        </message>
+        <message>
+            <source>The VPN reconnects after the update.</source>
+            <translation>VPN переподключится после обновления.</translation>
+        </message>
+        <message>
+            <source>The install command is in Settings.</source>
+            <translation>Команда установки находится в «Настройках».</translation>
         </message>
     </context>
     <context>
@@ -8392,6 +8428,42 @@
             <source>Save</source>
             <translation>Сохранить</translation>
         </message>
+        <message>
+            <source>%1–%2 of %3</source>
+            <translation>%1–%2 из %3</translation>
+        </message>
+        <message>
+            <source>Previous page</source>
+            <translation>Предыдущая страница</translation>
+        </message>
+        <message>
+            <source>Next page</source>
+            <translation>Следующая страница</translation>
+        </message>
+        <message>
+            <source>Rules shown</source>
+            <translation>Показанные правила</translation>
+        </message>
+        <message>
+            <source>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</source>
+            <translation>Правил с одним сайтом или адресом: %1. Их можно собрать в папки, трафик пойдёт так же, как сейчас.</translation>
+        </message>
+        <message>
+            <source>Collect</source>
+            <translation>Собрать</translation>
+        </message>
+        <message>
+            <source>Collect single rules into folders</source>
+            <translation>Собрать одиночные правила в папки</translation>
+        </message>
+        <message>
+            <source>Collected rules: %1, folders: %2.</source>
+            <translation>Собрано правил: %1, папок: %2.</translation>
+        </message>
+        <message>
+            <source>Left as they are: %1. Moving them could change where some traffic goes.</source>
+            <translation>Осталось как есть: %1. Если их переставить, часть трафика может пойти другим путём.</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
@@ -8438,10 +8510,6 @@
         <message>
             <source>Record the journal</source>
             <translation>Вести журнал</translation>
-        </message>
-        <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
-            <translation>Хранится только в памяти этого устройства 15 минут и стирается при выключении. Работает с любым протоколом.</translation>
         </message>
         <message>
             <source>All</source>
@@ -8674,6 +8742,26 @@
         <message>
             <source>Add</source>
             <translation>Добавить</translation>
+        </message>
+        <message>
+            <source>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</source>
+            <translation>Запись идёт, пока работает Devour, даже если эта страница закрыта. Показаны последние 1000 соединений за 15 минут, они хранятся только в памяти этого устройства. При выключении они стираются. Работает со всеми протоколами.</translation>
+        </message>
+        <message>
+            <source>Copied: %1</source>
+            <translation>Скопировано: %1</translation>
+        </message>
+        <message>
+            <source>Copy the address</source>
+            <translation>Скопировать адрес</translation>
+        </message>
+        <message>
+            <source>Copy the site name</source>
+            <translation>Скопировать имя сайта</translation>
+        </message>
+        <message>
+            <source>Copy the address %1</source>
+            <translation>Скопировать адрес %1</translation>
         </message>
     </context>
     <context>
@@ -8984,6 +9072,68 @@
         <message>
             <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
             <translation>С текущими точками входа и протоколом эту точку выхода нельзя сделать обязательной. Верните автоматический выбор или возьмите другую точку выхода.</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyPage</name>
+        <message>
+            <source>Privacy policy</source>
+            <translation>Политика конфиденциальности</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyNotice</name>
+        <message>
+            <source>Your data in Devour</source>
+            <translation>Ваши данные в Devour</translation>
+        </message>
+        <message>
+            <source>Read the privacy policy</source>
+            <translation>Прочитать политику</translation>
+        </message>
+        <message>
+            <source>Understood, continue</source>
+            <translation>Понятно, продолжить</translation>
+        </message>
+        <message>
+            <source>We collect nothing</source>
+            <translation>Мы ничего не собираем</translation>
+        </message>
+        <message>
+            <source>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</source>
+            <translation>В Devour нет сбора статистики, рекламы и автоматических отчётов о сбоях. Мы не продаём, не используем и не раскрываем третьим лицам никакие данные.</translation>
+        </message>
+        <message>
+            <source>Stays on this device</source>
+            <translation>Остаётся на этом устройстве</translation>
+        </message>
+        <message>
+            <source>Your keys and settings. Keys are kept in the protected storage of the system.</source>
+            <translation>Ваши ключи и настройки. Ключи лежат в защищённом хранилище системы.</translation>
+        </message>
+        <message>
+            <source>Goes to your provider</source>
+            <translation>Получает ваш провайдер</translation>
+        </message>
+        <message>
+            <source>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</source>
+            <translation>Сервер или ключ вы добавляете сами. Его владелец получает ваш IP-адрес, версию приложения и идентификаторы этого устройства, через него идёт ваш VPN-трафик. Что он хранит, определяет его собственная политика.</translation>
+        </message>
+        <message>
+            <source>Goes to Cloudflare</source>
+            <translation>Получает Cloudflare</translation>
+        </message>
+        <message>
+            <source>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</source>
+            <translation>С протоколами VLESS и Hysteria2 имена открываемых сайтов проверяются через DNS Cloudflare внутри VPN. Cloudflare видит адрес сервера, а не ваш.</translation>
+        </message>
+        <message>
+            <source>Problem reports</source>
+            <translation>Отчёты о проблемах</translation>
+        </message>
+        <message>
+            <source>A report is sent to your provider only after you see its contents and agree.</source>
+            <translation>Отчёт уходит вашему провайдеру, только когда вы увидите его содержимое и согласитесь.</translation>
         </message>
     </context>
 </TS>

@@ -27,9 +27,6 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto PollInterval = 50ms;
-// The journal page reads every two seconds. Allow a missed poll, then stop
-// collecting until that owner asks for another snapshot.
-constexpr auto ConsumerGrace = 5s;
 constexpr auto AddressRefresh = 1s;
 constexpr auto RetryInterval = 5s;
 constexpr std::size_t QueueSlots = 1025U;
@@ -139,9 +136,11 @@ private:
 
 struct WindowsTrafficJournalObserver::State {
     State(TrafficJournal& journal, std::unique_ptr<IWindowsTrafficJournalEtw> etw,
-          ObserveBinding binding, ObserveAccess access, ReadAddresses addresses, ReadEndpoint endpoint)
+          ObserveBinding binding, ObserveAccess access, ReadAddresses addresses, ReadEndpoint endpoint,
+          const std::chrono::milliseconds consumerGrace)
         : journal(journal), etw(std::move(etw)), binding(std::move(binding)), access(std::move(access)),
-          addresses(addresses ? std::move(addresses) : readAddresses), endpoint(std::move(endpoint))
+          addresses(addresses ? std::move(addresses) : readAddresses), endpoint(std::move(endpoint)),
+          consumerGrace(consumerGrace)
     {
         // Run even when the journal is off, once per service lifetime. An ETW
         // logger is never created until an opted-in primary has a native binding.
@@ -161,7 +160,7 @@ struct WindowsTrafficJournalObserver::State {
     void touchConsumer()
     {
         std::scoped_lock lock(consumerMutex);
-        consumerUntil = std::chrono::steady_clock::now() + ConsumerGrace;
+        consumerUntil = std::chrono::steady_clock::now() + consumerGrace;
         ++consumerGeneration;
         wake.notify_one();
     }
@@ -322,6 +321,7 @@ struct WindowsTrafficJournalObserver::State {
     std::mutex commandMutex;
     std::mutex consumerMutex;
     std::condition_variable_any wake;
+    const std::chrono::milliseconds consumerGrace;
     std::chrono::steady_clock::time_point consumerUntil{};
     std::uint64_t consumerGeneration{};
     std::optional<WindowsTrafficJournalOwner> owner;
@@ -332,9 +332,9 @@ struct WindowsTrafficJournalObserver::State {
 
 WindowsTrafficJournalObserver::WindowsTrafficJournalObserver(TrafficJournal& journal,
     std::unique_ptr<IWindowsTrafficJournalEtw> etw, ObserveBinding binding, ObserveAccess access,
-    ReadAddresses addresses, ReadEndpoint endpoint)
+    ReadAddresses addresses, ReadEndpoint endpoint, const std::chrono::milliseconds consumerGrace)
     : state_(std::make_unique<State>(journal, std::move(etw), std::move(binding), std::move(access),
-          std::move(addresses), std::move(endpoint)))
+          std::move(addresses), std::move(endpoint), consumerGrace))
 {
 }
 

@@ -6,9 +6,9 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import Devour
 
-// Device routing rules. The list scrolls on its own, so the page stays the
-// same size however many rules there are; rules are edited in a dialog and
-// changed from their right-click menu.
+// Device routing rules. The list shows one page of rules at a time, so it stays
+// quick and easy to find a place in however many rules there are; rules are
+// edited in a dialog and changed from their right-click menu.
 Page {
     id: page
     required property var applicationController
@@ -86,6 +86,48 @@ Page {
             result.push({index: index, rule: rule})
         }
         return result
+    }
+    // The search and the filters see every rule; the list shows one page of the result.
+    readonly property int rulesPerPage: 50
+    property int wantedPage: 0
+    readonly property int pageCount: Math.max(1, Math.ceil(shownRules.length / rulesPerPage))
+    readonly property int currentPage: Math.max(0, Math.min(wantedPage, pageCount - 1))
+    readonly property var pageRules: shownRules.slice(currentPage * rulesPerPage, (currentPage + 1) * rulesPerPage)
+    readonly property string filterKey: [search, actionFilter, kindFilter, stateFilter].join("\n")
+    onFilterKeyChanged: wantedPage = 0
+    function pageRange(number) {
+        return qsTr("%1–%2 of %3").arg(number * rulesPerPage + 1)
+            .arg(Math.min((number + 1) * rulesPerPage, shownRules.length)).arg(shownRules.length)
+    }
+    function goToPage(number) {
+        wantedPage = Math.max(0, Math.min(number, pageCount - 1))
+        rulesList.forceLayout()
+        rulesList.positionViewAtIndex(0, ListView.Beginning)
+    }
+    // A rule that moved to another page takes the list along.
+    function followRule(index) {
+        const position = shownRules.findIndex(entry => entry.index === index)
+        if (position < 0 || Math.floor(position / rulesPerPage) === currentPage) return
+        wantedPage = Math.floor(position / rulesPerPage)
+        rulesList.forceLayout()
+        rulesList.positionViewAtIndex(position % rulesPerPage, ListView.Contain)
+    }
+    // Single rules the journal made before it had folders. The folders are the
+    // ones the journal's own actions use, so their names come from its page.
+    readonly property var journalFolders: ({
+        direct: qsTranslate("TrafficJournalPage", "From the journal: direct"),
+        proxy: qsTranslate("TrafficJournalPage", "From the journal: via VPN"),
+        block: qsTranslate("TrafficJournalPage", "From the journal: blocked")
+    })
+    readonly property int gatherable: allRules.length > 2 && typeof routingRules.gatherSingleRules === "function"
+        ? routingRules.gatherSingleRules(journalFolders, false).gathered : 0
+    function gatherSingleRules() {
+        const result = routingRules.gatherSingleRules(journalFolders, true)
+        act(result.error)
+        if (result.error.length > 0) return
+        notice = qsTr("Collected rules: %1, folders: %2.").arg(result.gathered).arg(result.folders)
+        if (result.left > 0)
+            notice += " " + qsTr("Left as they are: %1. Moving them could change where some traffic goes.").arg(result.left)
     }
     // Rules opened to show each entry, by index: how many entries are shown.
     // A rule added or removed shifts the indexes, so every rule closes then.
@@ -217,7 +259,7 @@ Page {
             clip: true
             spacing: Theme.spacingTiny
             boundsBehavior: Flickable.StopAtBounds
-            model: page.shownRules
+            model: page.pageRules
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             // Any scroll by the user (drag, wheel, scroll bar) moves contentY; a header
             // that grows moves only originY, so this tracks the user alone.
@@ -529,6 +571,27 @@ Page {
                         font.pixelSize: Theme.fontCaption
                         wrapMode: Text.WordWrap
                     }
+                    RowLayout {
+                        objectName: "routingRulesGather"
+                        Layout.fillWidth: true
+                        Layout.leftMargin: Theme.spacingLarge
+                        Layout.rightMargin: Theme.spacingLarge
+                        visible: page.available && page.gatherable > 2
+                        spacing: Theme.spacingSmall
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.").arg(page.gatherable)
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontCaption
+                            wrapMode: Text.WordWrap
+                        }
+                        AppButton {
+                            objectName: "routingRulesGatherButton"
+                            text: qsTr("Collect")
+                            Accessible.name: qsTr("Collect single rules into folders")
+                            onClicked: page.gatherSingleRules()
+                        }
+                    }
                     Item { Layout.preferredHeight: Theme.spacingTiny }
                 }
             }
@@ -805,6 +868,60 @@ Page {
                 }
             }
         }
+        // Under the list, not in it: always in sight, so turning a page needs no scrolling.
+        RowLayout {
+            objectName: "routingRulesPager"
+            Layout.alignment: Qt.AlignHCenter
+            Layout.margins: Theme.spacingSmall
+            visible: page.available && page.pageCount > 1
+            spacing: Theme.spacingSmall
+            component PageButton: AppButton {
+                id: pageButton
+                property bool back: false
+                implicitWidth: Theme.controlHeight
+                leftPadding: 0
+                rightPadding: 0
+                text: ""
+                contentItem: Item {
+                    AppIcon {
+                        anchors.centerIn: parent
+                        width: 18
+                        height: 18
+                        name: "chevron"
+                        rotation: pageButton.back ? 180 : 0
+                        color: Theme.textPrimary
+                        opacity: pageButton.enabled ? 1 : 0.5
+                    }
+                }
+            }
+            PageButton {
+                objectName: "routingRulesPreviousPage"
+                back: true
+                enabled: page.currentPage > 0
+                Accessible.name: qsTr("Previous page")
+                onClicked: page.goToPage(page.currentPage - 1)
+            }
+            AppComboBox {
+                id: pageBox
+                objectName: "routingRulesPageChoice"
+                Layout.preferredWidth: 190
+                Accessible.name: qsTr("Rules shown")
+                model: Array.from({length: page.pageCount}, (unused, number) => page.pageRange(number))
+                // The box forgets its choice whenever the number of rules changes.
+                displayText: page.pageRange(page.currentPage)
+                popup.onAboutToShow: pageBox.currentIndex = page.currentPage
+                Keys.onPressed: event => { pageBox.currentIndex = page.currentPage; event.accepted = false }
+                onActivated: index => page.goToPage(index)
+                // The list opens upwards: below there is no room.
+                popup.y: -popup.height - 4
+            }
+            PageButton {
+                objectName: "routingRulesNextPage"
+                enabled: page.currentPage < page.pageCount - 1
+                Accessible.name: qsTr("Next page")
+                onClicked: page.goToPage(page.currentPage + 1)
+            }
+        }
     }
 
     // One menu per rule, opened by right click or the ••• button.
@@ -818,7 +935,9 @@ Page {
         function move(to) {
             // Opened entry lists stay with their index, not their rule.
             page.openRules = ({})
-            page.act(page.routingRules.moveRule(ruleMenu.ruleIndex, to))
+            const error = page.routingRules.moveRule(ruleMenu.ruleIndex, to)
+            page.act(error)
+            if (error.length === 0) page.followRule(to)
         }
 
         Item {
@@ -1108,6 +1227,10 @@ Page {
                             page.act("")
                             page.notice = ruleDialog.editingIndex >= 0 ? qsTr("Rule %1 saved.").arg(ruleDialog.editingIndex + 1)
                                 : qsTr("Rule added at the end of the list. Move it up if it should be checked earlier.")
+                            // Its page, without scrolling the message above out of sight.
+                            if (ruleDialog.editingIndex < 0 && page.shownRules.length > 0
+                                    && page.shownRules[page.shownRules.length - 1].index === page.allRules.length - 1)
+                                page.wantedPage = page.pageCount - 1
                             ruleDialog.close()
                         }
                     }

@@ -22,6 +22,12 @@ QJniObject applicationContext()
 {
     return QNativeInterface::QAndroidApplication::context();
 }
+
+diagnostics::Options logOptions(const QString& directory)
+{
+    return {.directory = std::filesystem::path(directory.toStdString()), .role = diagnostics::Role::Client,
+        .maximumFileBytes = 512U * 1024U};
+}
 } // namespace
 
 AndroidDiagnostics::AndroidDiagnostics(QObject* parent) : QObject(parent)
@@ -38,11 +44,7 @@ AndroidDiagnostics::AndroidDiagnostics(QObject* parent) : QObject(parent)
         if (profile::storage::configureAndroidPrivateStorageRoot(root) ==
                 profile::storage::PrivateDirectoryError::None) {
             directory_ = QDir(canonical.toString()).filePath(QStringLiteral("diagnostics"));
-            started = diagnostics::status().active || diagnostics::start({
-                .directory = std::filesystem::path(directory_.toStdString()),
-                .role = diagnostics::Role::Client,
-                .maximumFileBytes = 512U * 1024U,
-            });
+            started = diagnostics::status().active || startNative();
         }
     }
     const bool javaStarted = context.isValid() && QJniObject::callStaticMethod<jboolean>(
@@ -55,6 +57,11 @@ AndroidDiagnostics::AndroidDiagnostics(QObject* parent) : QObject(parent)
         {diagnostics::Field::VersionMinor, version::Minor},
         {diagnostics::Field::VersionPatch, version::Patch},
     });
+}
+
+bool AndroidDiagnostics::startNative() const
+{
+    return diagnostics::start(logOptions(directory_));
 }
 
 QString AndroidDiagnostics::state() const
@@ -119,5 +126,23 @@ bool AndroidDiagnostics::share()
         "(Landroid/content/Context;Ljava/lang/String;)Z", context.object<jobject>(), native.object<jstring>());
     const bool exception = environment.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent);
     return accepted && !exception;
+}
+
+bool AndroidDiagnostics::erase()
+{
+    bool erased = true;
+    if (!directory_.isEmpty()) {
+        diagnostics::stop();
+        erased = diagnostics::erase(logOptions(directory_));
+        (void)startNative();
+    }
+    QJniEnvironment environment;
+    const auto context = applicationContext();
+    const bool service = context.isValid() && QJniObject::callStaticMethod<jboolean>(
+        JavaClass, "erase", "(Landroid/content/Context;)Z", context.object<jobject>());
+    const bool exception = environment.checkAndClearExceptions(QJniEnvironment::OutputMode::Silent);
+    snapshot_.clear();
+    emit changed();
+    return erased && service && !exception;
 }
 } // namespace devour::app

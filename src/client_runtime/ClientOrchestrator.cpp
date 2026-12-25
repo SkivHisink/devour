@@ -2140,6 +2140,8 @@ void ClientOrchestrator::configureUpdateDiscovery(ClientUpdateDiscoveryOptions o
         updateDiscovery_->setSource(policy.updateFeed, policy.updateDeviceId,
             policy.expiresAt, policy.freshnessDeadline.value_or(std::chrono::steady_clock::time_point{}),
             policy.available && policy.fresh);
+        updateDiscovery_->setAnnouncedVersion(clientLifecycle_->policyUpdateRecommended()
+            ? clientLifecycle_->policyRecommendedVersion() : QString{});
     };
     connect(clientLifecycle_.get(), &ClientLifecycleController::changed,
         updateDiscovery_.get(), synchronize);
@@ -6067,7 +6069,7 @@ void ClientOrchestrator::continueApplicationReset()
     managedProtocolPin_.clear();
     entryPool_.clear();
     routePreferenceError_.clear();
-    finishApplicationReset();
+    finishApplicationReset(diagnosticsEraser_ && !diagnosticsEraser_() ? QStringLiteral("diagnostics") : QString{});
 }
 
 void ClientOrchestrator::finishApplicationReset(QString error)

@@ -134,7 +134,8 @@ LinuxVpnAgentBackend::LinuxVpnAgentBackend(
     std::shared_ptr<ILinuxTunnelRouteApi> tunnelRouteApi,
     std::unique_ptr<LinuxJournalObserver> journalObserver,
     ObserveJournalSession observeJournalSession,
-    const StartupRecovery startupRecovery, const std::chrono::milliseconds startupRecoveryBudget)
+    const StartupRecovery startupRecovery, const std::chrono::milliseconds startupRecoveryBudget,
+    const std::chrono::milliseconds journalConsumerGrace)
     : identity_(std::move(identity))
     , adapters_(std::move(adapters))
     , clock_(profileClock(std::move(clock), identity_))
@@ -142,6 +143,7 @@ LinuxVpnAgentBackend::LinuxVpnAgentBackend(
     , tunnelRouteApi_(std::move(tunnelRouteApi))
     , journalObserver_(std::move(journalObserver))
     , observeJournalSession_(std::move(observeJournalSession))
+    , journalConsumerGrace_(journalConsumerGrace)
     , startupRecoveryBudget_(startupRecoveryBudget)
 {
     if (!identity_ || !isValidAgentEncryptionIdentityMaterial(*identity_) ||
@@ -817,6 +819,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleTrafficJournal(
     if (request.trafficJournalQuery->setEnabled.has_value()) {
         journal.setEnabled(*request.trafficJournalQuery->setEnabled);
     }
+    journalRequestedAt_ = LinuxAgentClock::now();
     refreshTrafficJournalUnlocked();
     response.trafficJournal = journal.snapshot(
         request.trafficJournalQuery->since, trafficJournalNowMilliseconds());
@@ -827,7 +830,10 @@ void LinuxVpnAgentBackend::refreshTrafficJournalUnlocked() noexcept
 {
     auto& journal = TrafficJournal::instance();
     try {
-        if (!journal.enabled() || !active_ || active_->readinessExpired || recoveryRequired() || stopped_) {
+        // Nobody reads the journal any more: the next request starts it again.
+        const bool wanted = journal.enabled() &&
+            (!journalRequestedAt_ || LinuxAgentClock::now() - *journalRequestedAt_ < journalConsumerGrace_);
+        if (!wanted || !active_ || active_->readinessExpired || recoveryRequired() || stopped_) {
             if (journalObserver_) journalObserver_->refresh(std::nullopt);
             else journal.setState(TrafficJournalState::NotConnected);
             return;

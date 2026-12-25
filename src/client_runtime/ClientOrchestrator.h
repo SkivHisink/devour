@@ -103,6 +103,8 @@ public:
     [[nodiscard]] bool applicationResetBusy() const noexcept { return applicationResetBusy_; }
     [[nodiscard]] QString applicationResetError() const { return applicationResetError_; }
     Q_INVOKABLE bool resetApplicationData(QObject* splitDrafts = nullptr, QObject* preferences = nullptr);
+    // Deletes the platform's log files as the last step of the reset.
+    void setDiagnosticsEraser(std::function<bool()> eraser) { diagnosticsEraser_ = std::move(eraser); }
     void setKeyPool(ClientKeyPool* pool);
     Q_INVOKABLE bool connectPoolKey(const QString& keyId);
     Q_INVOKABLE bool useOperatorProfile();
@@ -810,6 +812,7 @@ protected:
     QString applicationResetError_;
     QPointer<QObject> applicationResetDrafts_;
     QPointer<QObject> applicationResetPreferences_;
+    std::function<bool()> diagnosticsEraser_;
     std::chrono::steady_clock::time_point applicationResetDeadline_{};
     std::unique_ptr<OwnLocalNetworkController> ownLocalNetworks_;
     QTimer ownLocalNetworkRestageTimer_;

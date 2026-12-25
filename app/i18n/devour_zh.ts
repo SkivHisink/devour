@@ -62,6 +62,14 @@
             <source>Diagnostic log is turned off (Settings &gt; Application)</source>
             <translation>诊断日志已关闭（设置 &gt; 应用）</translation>
         </message>
+        <message>
+            <source>Privacy policy</source>
+            <translation>隐私政策</translation>
+        </message>
+        <message>
+            <source>What data the app handles and who receives it</source>
+            <translation>应用处理哪些数据，以及谁会收到这些数据</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -955,8 +963,12 @@
             <translation>退出此设备并恢复默认设置</translation>
         </message>
         <message>
-            <source>Reset? This device is signed out of its key and every setting returns to its default.</source>
-            <translation>重置？此设备将退出密钥，所有设置将恢复默认值。</translation>
+            <source>Reset? This device is signed out of its key, every setting returns to its default and the logs are deleted.</source>
+            <translation>重置？此设备将退出密钥，所有设置将恢复默认值，日志将被删除。</translation>
+        </message>
+        <message>
+            <source>The settings were reset, but some logs could not be deleted. Close other Devour programs and try again.</source>
+            <translation>设置已重置，但部分日志无法删除。请关闭其他 Devour 程序，然后重试。</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -1109,30 +1121,6 @@
         <message>
             <source>Could not change launch at sign-in.</source>
             <translation>无法更改登录时启动的设置。</translation>
-        </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>检查更新</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>正在检查更新</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>版本 %1 已是最新版本</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>版本 %1 可用</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>无法检查更新。请重试。</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>已安装版本：%1</translation>
         </message>
 </context>
     <context>
@@ -4809,6 +4797,30 @@
             <source>Mods</source>
             <translation>模组</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>检查更新</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>正在检查更新</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>版本 %1 已是最新版本</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>版本 %1 可用</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>无法检查更新。请重试。</translation>
+        </message>
+        <message>
+            <source>Installed version: %1</source>
+            <translation>已安装版本：%1</translation>
+        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5872,6 +5884,18 @@
             <source>The VPN service could not finish emergency cleanup.</source>
             <translation>VPN 服务未能完成紧急清理。</translation>
         </message>
+        <message>
+            <source>The VPN service could not clear DNS settings from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>VPN 服务无法清除上次连接的 DNS 设置。请重新连接以再次清理。</translation>
+        </message>
+        <message>
+            <source>The VPN service could not clear firewall protection from the previous connection. Try connecting again to retry cleanup.</source>
+            <translation>VPN 服务无法清除上次连接的防火墙保护。请重新连接以再次清理。</translation>
+        </message>
+        <message>
+            <source>The VPN service could not remove the previous tunnel. Try connecting again to retry cleanup.</source>
+            <translation>VPN 服务无法移除上一个隧道。请重新连接以再次清理。</translation>
+        </message>
     </context>
     <context>
         <name>devour::qt::ApplicationController</name>
@@ -6380,6 +6404,18 @@
         <message>
             <source>Could not open the update link. Please try again.</source>
             <translation>无法打开更新链接。请重试。</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>下载</translation>
+        </message>
+        <message>
+            <source>The VPN reconnects after the update.</source>
+            <translation>更新后 VPN 会重新连接。</translation>
+        </message>
+        <message>
+            <source>The install command is in Settings.</source>
+            <translation>安装命令位于“设置”中。</translation>
         </message>
     </context>
     <context>
@@ -7846,7 +7882,7 @@
         <name>RoutingRulesPage</name>
         <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
-            <translation type="unfinished"></translation>
+            <translation>Devour 无法准确应用同时包含网站和 IP 地址的规则。未导入任何内容。</translation>
         </message>
         <message>
             <source>Not a rule: %1. Use a site (example.com), geosite:category, an IP or network, or geoip:country.</source>
@@ -8392,12 +8428,48 @@
             <source>Save</source>
             <translation>保存</translation>
         </message>
+        <message>
+            <source>%1–%2 of %3</source>
+            <translation>第 %1–%2 条，共 %3 条</translation>
+        </message>
+        <message>
+            <source>Previous page</source>
+            <translation>上一页</translation>
+        </message>
+        <message>
+            <source>Next page</source>
+            <translation>下一页</translation>
+        </message>
+        <message>
+            <source>Rules shown</source>
+            <translation>显示的规则</translation>
+        </message>
+        <message>
+            <source>Rules with a single site or address: %1. They can be collected into folders; traffic keeps going the same way.</source>
+            <translation>仅含一个网站或地址的规则：%1。可以将它们归入文件夹，流量走向保持不变。</translation>
+        </message>
+        <message>
+            <source>Collect</source>
+            <translation>归类</translation>
+        </message>
+        <message>
+            <source>Collect single rules into folders</source>
+            <translation>将单条规则归入文件夹</translation>
+        </message>
+        <message>
+            <source>Collected rules: %1, folders: %2.</source>
+            <translation>已归类规则：%1，文件夹：%2。</translation>
+        </message>
+        <message>
+            <source>Left as they are: %1. Moving them could change where some traffic goes.</source>
+            <translation>保持不变：%1。移动它们可能会改变部分流量的走向。</translation>
+        </message>
     </context>
     <context>
         <name>TrafficJournalPage</name>
         <message>
             <source>Rule saved. It will take effect when you turn on routing rules.</source>
-            <translation type="unfinished"></translation>
+            <translation>规则已保存。开启路由规则后生效。</translation>
         </message>
         <message>
             <source>Direct</source>
@@ -8438,10 +8510,6 @@
         <message>
             <source>Record the journal</source>
             <translation>记录日志</translation>
-        </message>
-        <message>
-            <source>Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.</source>
-            <translation>仅在本设备内存中保存 15 分钟，关闭后即清除。适用于所有协议。</translation>
         </message>
         <message>
             <source>All</source>
@@ -8674,6 +8742,26 @@
         <message>
             <source>Add</source>
             <translation>添加</translation>
+        </message>
+        <message>
+            <source>Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.</source>
+            <translation>只要 Devour 在运行就会记录，即使此页面已关闭。显示最近 15 分钟内的最新 1000 个连接，仅保存在本设备内存中。关闭后即清除。适用于所有协议。</translation>
+        </message>
+        <message>
+            <source>Copied: %1</source>
+            <translation>已复制：%1</translation>
+        </message>
+        <message>
+            <source>Copy the address</source>
+            <translation>复制地址</translation>
+        </message>
+        <message>
+            <source>Copy the site name</source>
+            <translation>复制网站名称</translation>
+        </message>
+        <message>
+            <source>Copy the address %1</source>
+            <translation>复制地址 %1</translation>
         </message>
     </context>
     <context>
@@ -8984,6 +9072,68 @@
         <message>
             <source>This exit point cannot be required with the current entry points and protocol. Set them to automatic or choose another exit point.</source>
             <translation>使用当前的入口节点和协议时，无法将此出口节点设为必须。请将它们设为自动，或选择其他出口节点。</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyPage</name>
+        <message>
+            <source>Privacy policy</source>
+            <translation>隐私政策</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrivacyNotice</name>
+        <message>
+            <source>Your data in Devour</source>
+            <translation>Devour 中的您的数据</translation>
+        </message>
+        <message>
+            <source>Read the privacy policy</source>
+            <translation>阅读隐私政策</translation>
+        </message>
+        <message>
+            <source>Understood, continue</source>
+            <translation>已了解，继续</translation>
+        </message>
+        <message>
+            <source>We collect nothing</source>
+            <translation>我们不收集任何数据</translation>
+        </message>
+        <message>
+            <source>Devour has no analytics, no advertising and no automatic crash reports. We do not sell, use or disclose any data to third parties.</source>
+            <translation>Devour 没有统计分析、广告，也不会自动发送崩溃报告。我们不会出售、使用任何数据，也不会向第三方披露。</translation>
+        </message>
+        <message>
+            <source>Stays on this device</source>
+            <translation>保留在此设备上</translation>
+        </message>
+        <message>
+            <source>Your keys and settings. Keys are kept in the protected storage of the system.</source>
+            <translation>您的密钥和设置。密钥保存在系统的受保护存储中。</translation>
+        </message>
+        <message>
+            <source>Goes to your provider</source>
+            <translation>发送给您的服务提供商</translation>
+        </message>
+        <message>
+            <source>You add the server or key yourself. Whoever runs it receives your IP address, the version of the app and the identifiers of this device, and carries your VPN traffic. What they keep is set by their own policy.</source>
+            <translation>服务器或密钥由您自行添加。其运营者会收到您的 IP 地址、应用版本和此设备的标识符，并传输您的 VPN 流量。运营者保存哪些数据由其自己的政策决定。</translation>
+        </message>
+        <message>
+            <source>Goes to Cloudflare</source>
+            <translation>发送给 Cloudflare</translation>
+        </message>
+        <message>
+            <source>With VLESS and Hysteria2, the names of the sites you open are looked up through Cloudflare DNS inside the VPN. Cloudflare sees the server's address instead of yours.</source>
+            <translation>使用 VLESS 和 Hysteria2 时，您打开的网站名称会在 VPN 内通过 Cloudflare DNS 查询。Cloudflare 看到的是服务器地址，而不是您的地址。</translation>
+        </message>
+        <message>
+            <source>Problem reports</source>
+            <translation>问题报告</translation>
+        </message>
+        <message>
+            <source>A report is sent to your provider only after you see its contents and agree.</source>
+            <translation>只有在您查看内容并同意之后，报告才会发送给您的服务提供商。</translation>
         </message>
     </context>
 </TS>

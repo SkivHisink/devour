@@ -25,6 +25,7 @@ Page {
     }
 
     signal backRequested()
+    signal privacyRequested()
 
     background: Rectangle {
         color: Theme.background
@@ -120,6 +121,16 @@ Page {
                 objectName: "aboutDiagnostics"
                 label: qsTr("DIAGNOSTICS")
                 value: page.diagnosticsText
+            }
+
+            NavigationRow {
+                objectName: "privacyPolicyRow"
+                Layout.fillWidth: true
+                leftPadding: 0
+                rightPadding: 0
+                text: qsTr("Privacy policy")
+                value: qsTr("What data the app handles and who receives it")
+                onClicked: page.privacyRequested()
             }
 
             AppButton {

@@ -172,6 +172,69 @@ void expiredPolicyRenewalRetainsVerifiedOffer()
     expect(!lifecycle->updateDiscoveryPolicy().updateFeed && !discovery->openReleasePage(),
         "explicit signed removal revokes retained offer");
 }
+
+void announcedVersionReachesTheReleaseCheck()
+{
+    QTemporaryDir temp;
+    expect(temp.isValid(), "temporary directory");
+    auto state = std::make_shared<State>();
+    state->policy = freshPolicy();
+    state->policy.updateFeed.reset(); // The live operator policy has no feed.
+    state->policy.recommendedVersion = "0.2.0";
+    std::atomic<int> requests{0};
+    auto elapsed = std::make_shared<std::atomic<int>>(0);
+    const auto wall = std::chrono::system_clock::now();
+    const auto steady = std::chrono::steady_clock::now();
+    app::ApplicationController controller([state] { return std::make_unique<Runtime>(state); });
+    app::ClientUpdateDiscoveryOptions options;
+    options.settingsPath = temp.filePath("attempt.ini");
+    options.installedVersion = "0.7.2";
+    options.checkGitHubReleases = true;
+    options.wallNow = [wall, elapsed] { return wall + std::chrono::minutes(elapsed->load()); };
+    options.steadyNow = [steady, elapsed] { return steady + std::chrono::minutes(elapsed->load()); };
+    options.fetch = [&requests](const client::PolicyUpdateFeed&, std::stop_token) {
+        return app::UpdateFeedFetchResult{++requests == 1
+            ? R"({"tag_name":"v0.7.2","draft":false,"prerelease":false})"
+            : R"({"tag_name":"v0.7.3","draft":false,"prerelease":false})", QStringLiteral("none")};
+    };
+    controller.configureUpdateDiscovery(std::move(options));
+    auto* discovery = qobject_cast<app::ClientUpdateDiscoveryController*>(controller.updateDiscoveryController());
+    auto* lifecycle = controller.findChild<app::ClientLifecycleController*>();
+    expect(discovery && lifecycle, "production child controllers");
+    controller.startClientLifecycle();
+    waitFor([&] { return requests.load() == 1 && !discovery->busy() && state->policyReads.load() > 0 &&
+        !controller.clientPolicyBusy(); });
+    *elapsed = 20;
+    lifecycle->refreshPolicy();
+    waitFor([&] { return !controller.clientPolicyBusy(); });
+    expect(requests == 1 && !discovery->available(), "an old recommended version caused a check");
+    {
+        const std::lock_guard lock(state->mutex);
+        state->policy.recommendedVersion = "0.7.3";
+        state->policy.updateRecommended = true;
+    }
+    lifecycle->refreshPolicy();
+    waitFor([&] { return discovery->available() && !discovery->busy(); });
+    expect(requests == 2 && discovery->version() == QStringLiteral("0.7.3"),
+        "the operator's recommended version did not bring the update offer");
+    const auto recommend = [&](const char* version, const bool recommended) {
+        {
+            const std::lock_guard lock(state->mutex);
+            state->policy.recommendedVersion = version;
+            state->policy.updateRecommended = recommended;
+        }
+        lifecycle->refreshPolicy();
+        waitFor([&] { return !controller.clientPolicyBusy() && !discovery->busy(); });
+    };
+    *elapsed = 40;
+    recommend("0.7.4", true);
+    waitFor([&] { return requests.load() == 3 && !discovery->busy(); });
+    recommend("0.7.3", false);
+    *elapsed = 60;
+    discovery->checkDue();
+    waitFor([&] { return !discovery->busy(); });
+    expect(requests == 3, "a withdrawn recommendation was still looked for");
+}
 }
 
 int main(int argc, char** argv)
@@ -189,7 +252,8 @@ int main(int argc, char** argv)
         policy = freshPolicy(); policy.freshnessDeadline = std::chrono::steady_clock::now() - 1s; runCase(policy, false);
         runCase(freshPolicy(), false, true);
         expiredPolicyRenewalRetainsVerifiedOffer();
-        std::cout << "10/10 update discovery bridge cases passed\n";
+        announcedVersionReachesTheReleaseCheck();
+        std::cout << "11/11 update discovery bridge cases passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

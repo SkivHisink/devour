@@ -7,7 +7,6 @@
 #include "app/AndroidRoutingRules.h"
 #include "app/RoutingRulesController.h"
 #include "app/AndroidProfileRenewal.h"
-#include <QQmlContext>
 #endif
 #include "app/WindowsUsersRuntime.h"
 #include "app/ClientLifecycleComposition.h"
@@ -43,6 +42,7 @@
 #include <QPalette>
 #include <QLocale>
 #include <QQmlApplicationEngine>
+#include <QQmlContext>
 #include <QScreen>
 #include <QTimer>
 #include <QTranslator>
@@ -948,6 +948,7 @@ int main(int argc, char* argv[])
 #endif
 #if defined(__ANDROID__)
     engine.rootContext()->setContextProperty(QStringLiteral("androidDiagnostics"), &androidDiagnostics);
+    applicationController.setDiagnosticsEraser([&androidDiagnostics] { return androidDiagnostics.erase(); });
 #endif
 #ifdef DEVOUR_DESKTOP_CLI
     auto& preferences = *desktopPreferences;
@@ -971,13 +972,29 @@ int main(int argc, char* argv[])
         &applicationController, synchronizeMetadataLocale);
     QObject::connect(&preferences, &devour::app::AppPreferences::languageChanged,
         &applicationController, &devour::app::ApplicationController::retranslate);
+    const auto eraseWindowLogs = [] {
+        const bool erased = devour::app::eraseClientDiagnostics();
+#ifdef _WIN32
+        return devour::app::eraseCrashFiles() && erased;
+#else
+        return erased;
+#endif
+    };
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
     // The same switch covers the window's own log and the VPN service's.
     devour::app::AgentLogSwitch agentLogSwitch(
         devour::app::makeTrafficJournalClientFactory(), &devour::app::diagnosticsChoiceByUser);
     QObject::connect(&preferences, &devour::app::AppPreferences::changed,
         &agentLogSwitch, [&agentLogSwitch] { agentLogSwitch.synchronize(); });
+    agentLogSwitch.setErase(&devour::app::agentLogErasePending, [] { devour::app::setAgentLogErasePending(false); });
+    applicationController.setDiagnosticsEraser([&agentLogSwitch, eraseWindowLogs] {
+        devour::app::setAgentLogErasePending(true);
+        agentLogSwitch.synchronize();
+        return eraseWindowLogs();
+    });
     QTimer::singleShot(0, &agentLogSwitch, [&agentLogSwitch] { agentLogSwitch.synchronize(); });
+#else
+    applicationController.setDiagnosticsEraser(eraseWindowLogs);
 #endif
     devour::app::OpenVpnComponentReport openVpnComponent;
     QObject::disconnect(startingInstanceHandler);
@@ -1018,82 +1035,94 @@ int main(int argc, char* argv[])
             }
         });
 #endif
-    // Android has no desktop preferences object, only the language choice:
+    // Phones have no desktop preferences object, only the language choice:
     // empty follows the system display language. The same bundled catalogs
     // are installed before the first QML window and again on every change,
     // rather than translating only metadata returned by the API.
-#ifdef Q_OS_ANDROID
-    QTranslator androidTranslator;
-    bool androidTranslationInstalled = false;
-    QSettings androidSettings;
-    const auto androidSupportedLanguage = [](const QString& language) {
+#if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
+    QTranslator mobileTranslator;
+    bool mobileTranslationInstalled = false;
+    QSettings mobileSettings;
+    const auto mobileSupportedLanguage = [](const QString& language) {
         return language.isEmpty() || language == QStringLiteral("en")
             || language == QStringLiteral("ru") || language == QStringLiteral("de")
             || language == QStringLiteral("fr") || language == QStringLiteral("hi")
             || language == QStringLiteral("zh") || language == QStringLiteral("es");
     };
-    QString androidStoredLanguage = androidSettings.value(QStringLiteral("app/language")).toString();
-    if (!androidSupportedLanguage(androidStoredLanguage)) androidStoredLanguage.clear();
-    QQmlPropertyMap androidLanguagePreference;
-    androidLanguagePreference.insert(QStringLiteral("language"), androidStoredLanguage);
-    const auto applyAndroidLanguage = [&](const QString& selected) {
-        QString androidUiLanguage = selected;
-        if (androidUiLanguage.isEmpty()) {
-            const QStringList androidDisplayLanguages = QLocale::system().uiLanguages();
-            const QLocale androidDisplayLocale(androidDisplayLanguages.isEmpty()
-                ? QStringLiteral("ru") : androidDisplayLanguages.constFirst());
-            switch (androidDisplayLocale.language()) {
-            case QLocale::English: androidUiLanguage = QStringLiteral("en"); break;
-            case QLocale::German: androidUiLanguage = QStringLiteral("de"); break;
-            case QLocale::French: androidUiLanguage = QStringLiteral("fr"); break;
-            case QLocale::Hindi: androidUiLanguage = QStringLiteral("hi"); break;
-            case QLocale::Chinese: androidUiLanguage = QStringLiteral("zh"); break;
-            case QLocale::Spanish: androidUiLanguage = QStringLiteral("es"); break;
-            default: androidUiLanguage = QStringLiteral("ru"); break;
+    QString mobileStoredLanguage = mobileSettings.value(QStringLiteral("app/language")).toString();
+    if (!mobileSupportedLanguage(mobileStoredLanguage)) mobileStoredLanguage.clear();
+    QQmlPropertyMap mobileLanguagePreference;
+    mobileLanguagePreference.insert(QStringLiteral("language"), mobileStoredLanguage);
+    const auto applyMobileLanguage = [&](const QString& selected) {
+        QString mobileUiLanguage = selected;
+        if (mobileUiLanguage.isEmpty()) {
+            const QStringList mobileDisplayLanguages = QLocale::system().uiLanguages();
+            const QLocale mobileDisplayLocale(mobileDisplayLanguages.isEmpty()
+                ? QStringLiteral("ru") : mobileDisplayLanguages.constFirst());
+            switch (mobileDisplayLocale.language()) {
+            case QLocale::English: mobileUiLanguage = QStringLiteral("en"); break;
+            case QLocale::German: mobileUiLanguage = QStringLiteral("de"); break;
+            case QLocale::French: mobileUiLanguage = QStringLiteral("fr"); break;
+            case QLocale::Hindi: mobileUiLanguage = QStringLiteral("hi"); break;
+            case QLocale::Chinese: mobileUiLanguage = QStringLiteral("zh"); break;
+            case QLocale::Spanish: mobileUiLanguage = QStringLiteral("es"); break;
+            default: mobileUiLanguage = QStringLiteral("ru"); break;
             }
         }
-        if (androidTranslationInstalled) {
-            QCoreApplication::removeTranslator(&androidTranslator);
-            androidTranslationInstalled = false;
+        if (mobileTranslationInstalled) {
+            QCoreApplication::removeTranslator(&mobileTranslator);
+            mobileTranslationInstalled = false;
         }
-        QLocale::setDefault(QLocale(androidUiLanguage));
-        androidTranslationInstalled = androidTranslator.load(
-                QStringLiteral(":/devour/i18n/devour_%1.qm").arg(androidUiLanguage))
-            && QCoreApplication::installTranslator(&androidTranslator);
+        QLocale::setDefault(QLocale(mobileUiLanguage));
+        mobileTranslationInstalled = mobileTranslator.load(
+                QStringLiteral(":/devour/i18n/devour_%1.qm").arg(mobileUiLanguage))
+            && QCoreApplication::installTranslator(&mobileTranslator);
         applicationController.retranslate();
         engine.retranslate();
         qInfo("DevourUi code=110 language=%s catalog=%d chosen=%d",
-            qPrintable(androidUiLanguage), androidTranslationInstalled ? 1 : 0,
+            qPrintable(mobileUiLanguage), mobileTranslationInstalled ? 1 : 0,
             selected.isEmpty() ? 0 : 1);
-        const QString androidMetadataLanguage = androidUiLanguage == QStringLiteral("hi")
-                || androidUiLanguage == QStringLiteral("es")
-            ? QStringLiteral("en") : androidUiLanguage;
-        qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(androidMetadataLanguage);
-        qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(androidMetadataLanguage);
+        const QString mobileMetadataLanguage = mobileUiLanguage == QStringLiteral("hi")
+                || mobileUiLanguage == QStringLiteral("es")
+            ? QStringLiteral("en") : mobileUiLanguage;
+        qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(mobileMetadataLanguage);
+        qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(mobileMetadataLanguage);
     };
-    applyAndroidLanguage(androidStoredLanguage);
+    applyMobileLanguage(mobileStoredLanguage);
     // QML writes the property; unsupported values snap back to the stored one.
-    QObject::connect(&androidLanguagePreference, &QQmlPropertyMap::valueChanged, &app,
+    QObject::connect(&mobileLanguagePreference, &QQmlPropertyMap::valueChanged, &app,
         [&](const QString& key, const QVariant& value) {
             if (key != QStringLiteral("language")) return;
             const QString selected = value.toString();
-            if (!androidSupportedLanguage(selected)) {
-                androidLanguagePreference.insert(QStringLiteral("language"),
-                    androidSettings.value(QStringLiteral("app/language")).toString());
+            if (!mobileSupportedLanguage(selected)) {
+                mobileLanguagePreference.insert(QStringLiteral("language"),
+                    mobileSettings.value(QStringLiteral("app/language")).toString());
                 return;
             }
-            androidSettings.setValue(QStringLiteral("app/language"), selected);
-            androidSettings.sync();
-            applyAndroidLanguage(selected);
+            mobileSettings.setValue(QStringLiteral("app/language"), selected);
+            mobileSettings.sync();
+            applyMobileLanguage(selected);
         });
     engine.rootContext()->setContextProperty(
-        QStringLiteral("androidLanguagePreference"), &androidLanguagePreference);
+        QStringLiteral("mobileLanguagePreference"), &mobileLanguagePreference);
 #elif !defined(DEVOUR_DESKTOP_CLI)
     // Other platforms without desktop preferences retain their metadata policy.
     qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(
         QLocale::system().language() == QLocale::Russian ? QStringLiteral("ru") : QStringLiteral("en"));
     qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(
         QLocale::system().language() == QLocale::Russian ? QStringLiteral("ru") : QStringLiteral("en"));
+#endif
+#if defined(Q_OS_IOS)
+    // Raise the number when the notice changes in substance: it is then shown again.
+    static constexpr int PrivacyNoticeVersion = 1;
+    QQmlPropertyMap privacyNotice;
+    privacyNotice.insert(QStringLiteral("accepted"),
+        QSettings().value(QStringLiteral("privacy/noticeVersion")).toInt() >= PrivacyNoticeVersion);
+    QObject::connect(&privacyNotice, &QQmlPropertyMap::valueChanged, &app,
+        [](const QString& key, const QVariant& value) {
+            if (key != QStringLiteral("accepted") || !value.toBool()) return;
+            QSettings().setValue(QStringLiteral("privacy/noticeVersion"), PrivacyNoticeVersion);
+        });
 #endif
     engine.setInitialProperties({
         {QStringLiteral("restoreLinuxDesktopInTray"),
@@ -1140,6 +1169,12 @@ int main(int argc, char* argv[])
         {
             QStringLiteral("routingRules"),
             QVariant::fromValue(static_cast<QObject*>(androidRoutingRules.get())),
+        },
+#endif
+#if defined(Q_OS_IOS)
+        {
+            QStringLiteral("privacyNotice"),
+            QVariant::fromValue(static_cast<QObject*>(&privacyNotice)),
         },
 #endif
     });

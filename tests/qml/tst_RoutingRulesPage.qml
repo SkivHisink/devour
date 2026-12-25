@@ -36,7 +36,8 @@ TestCase {
         property string lastImport: ""
         property string lastName: ""
         property string quickActionError: ""
-        function setJournalActive(active) {}
+        property bool journalActive: false
+        function setJournalActive(active) { journalActive = active }
         function setJournalEnabled(value) { journalEnabled = value; journalState = value ? "recording" : "off" }
         function clearJournal() { lastAction = "clear"; journal = [] }
         // A new folder goes first, like the controller places it.
@@ -59,6 +60,20 @@ TestCase {
         }
         function renameRule(index, name) { lastAction = "rename:" + index + ":" + name; return "" }
         function removeMatcher(index, matcher) { lastAction = "removeMatcher:" + index + ":" + matcher; return "" }
+        property int gatherableCount: 0
+        property int gatherLeft: 0
+        property var gatherNames: ({})
+        function gatherSingleRules(names, apply) {
+            const result = {error: "", gathered: gatherableCount, folders: gatherableCount > 0 ? 1 : 0, left: gatherLeft}
+            if (apply) {
+                lastAction = "gather"
+                gatherNames = names
+                gatherableCount = 0
+                rules = [{action: "direct", name: names.direct, text: "a.example, 192.0.2.7", matchers: ["domain:a.example", "192.0.2.7"],
+                          count: 2, kinds: ["site", "address"], network: "any", enabled: true}]
+            }
+            return result
+        }
         function setEnabled(value) { enabled = value; return "" }
         function applyPreset(id) { preset = id; return "" }
         function moveRule(from, to) { lastAction = "move:" + from + ":" + to; return "" }
@@ -102,6 +117,13 @@ TestCase {
         anchors.fill: parent
         applicationController: fakeController
         routingRules: fakeRules
+    }
+
+    TextEdit { id: pasteBox; visible: false }
+    function pasted() {
+        pasteBox.text = ""
+        pasteBox.paste()
+        return pasteBox.text
     }
 
     Component {
@@ -533,24 +555,151 @@ TestCase {
     function test_manyRulesScrollInsideTheList() {
         const list = findChild(page, "routingRulesList")
         const rules = []
-        for (let i = 0; i < 64; ++i)
+        for (let i = 0; i < 50; ++i)
             rules.push({action: i % 3 === 0 ? "block" : "proxy", text: "site" + i + ".example", kinds: ["site"],
                         network: "any", enabled: true})
         fakeRules.rules = rules
-        tryCompare(list, "count", 64)
+        tryCompare(list, "count", 50)
+        verify(!findChild(page, "routingRulesPager").visible, "one page of rules needs no pager")
         waitForRendering(page)
-        verify(list.contentHeight > list.height * 2, "64 rules fit without scrolling?")
+        verify(list.contentHeight > list.height * 2, "50 rules fit without scrolling?")
         const listRect = rectIn(list, page)
         verify(listRect.y + listRect.height <= page.height + 0.5, "the list grows past the page")
         // The controls below the list stay on the screen.
         const finalBox = findChild(page, "routingRulesFinal")
         verify(rectIn(finalBox, page).y + finalBox.height <= page.height + 0.5, "the final action left the screen")
         // Only the visible rules are created.
-        verify(findChild(page, "routingRuleRow63") === null || !findChild(page, "routingRuleRow63").visible
+        verify(findChild(page, "routingRuleRow49") === null || !findChild(page, "routingRuleRow49").visible
             || list.contentY > 0)
         list.positionViewAtEnd()
-        tryVerify(() => findChild(page, "routingRuleRow63") !== null)
-        compare(part(63, "routingRuleNumber").text, "64.")
+        tryVerify(() => findChild(page, "routingRuleRow49") !== null)
+        compare(part(49, "routingRuleNumber").text, "50.")
+    }
+
+    function manyRules(count) {
+        const rules = []
+        for (let i = 0; i < count; ++i)
+            rules.push({action: i % 3 === 0 ? "block" : "proxy", text: "site" + i + ".example", kinds: ["site"],
+                        network: "any", enabled: true})
+        return rules
+    }
+
+    function test_rulesAreShownByPages() {
+        const list = findChild(page, "routingRulesList")
+        const pager = findChild(page, "routingRulesPager")
+        const previous = findChild(pager, "routingRulesPreviousPage")
+        const next = findChild(pager, "routingRulesNextPage")
+        const choice = findChild(pager, "routingRulesPageChoice")
+        const started = Date.now()
+        fakeRules.rules = manyRules(1024)
+        tryCompare(list, "count", 50)
+        tryVerify(() => pager.visible && pager.height > 0)
+        verify(Date.now() - started < 3000, "the largest list opened slowly")
+        const bar = rectIn(pager, page)
+        verify(bar.y + bar.height <= page.height + 0.5 && bar.x >= 0 && bar.x + bar.width <= page.width + 0.5,
+            "the pager is off the screen")
+        compare(choice.displayText, "1–50 of 1024")
+        verify(!previous.enabled && next.enabled)
+        verify(previous.background.border.width > 0 && next.background.border.width > 0)
+
+        mouseClick(next)
+        tryCompare(choice, "displayText", "51–100 of 1024")
+        tryVerify(() => findChild(page, "routingRuleRow50") !== null)
+        compare(part(50, "routingRuleNumber").text, "51.")
+        const first = rectIn(findChild(page, "routingRuleRow50"), list)
+        verify(first.y >= -0.5 && first.y < 20, "a new page does not start at its first rule: " + first.y)
+        // Any page is one choice away, and the last one is short.
+        choice.popup.open()
+        tryVerify(() => choice.popup.opened)
+        verify(choice.popup.contentItem.mapToItem(page, 0, choice.popup.height).y <= page.height + 0.5, "the page list opens off the screen")
+        choice.popup.close()
+        choice.activated(20)
+        tryCompare(choice, "displayText", "1001–1024 of 1024")
+        compare(list.count, 24)
+        verify(previous.enabled && !next.enabled)
+        // Real numbers and rules on every page.
+        list.positionViewAtEnd()
+        tryVerify(() => findChild(page, "routingRuleRow1023") !== null)
+        compare(part(1023, "routingRuleNumber").text, "1024.")
+        page.openRuleMenu(page, page.pageRules[23], 0, 0)
+        const menu = findChild(page, "routingRuleMenu")
+        tryVerify(() => menu.opened)
+        // The rule takes the list along when it goes to another page.
+        menu.move(0)
+        compare(fakeRules.lastAction, "move:1023:0")
+        compare(page.currentPage, 0)
+        menu.close()
+        tryVerify(() => !menu.visible)
+
+        // From the keyboard the page box goes on from the page on screen.
+        page.goToPage(3)
+        choice.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        tryCompare(choice, "displayText", "201–250 of 1024")
+
+        // The search covers every page and starts from its first one.
+        page.goToPage(5)
+        page.search = "site10"
+        compare(page.currentPage, 0)
+        compare(page.shownRules.length, 35)
+        tryVerify(() => !pager.visible)
+        page.search = ""
+        // Rules that go away do not leave an empty page behind.
+        page.goToPage(20)
+        fakeRules.rules = manyRules(60)
+        tryCompare(choice, "displayText", "51–60 of 60")
+        compare(list.count, 10)
+        fakeRules.rules = manyRules(3)
+        tryVerify(() => !pager.visible && list.count === 3)
+    }
+
+    function test_newRuleShowsItsPage() {
+        const dialog = popup("routingRuleDialog")
+        const add = () => {
+            mouseClick(findChild(page, "routingRuleAdd"))
+            tryVerify(() => dialog.opened)
+            findChild(dialog, "routingRuleMatchers").text = "example.net"
+            mouseClick(findChild(dialog, "routingRuleSave"))
+            tryVerify(() => !dialog.visible)
+        }
+        fakeRules.rules = manyRules(91)
+        add()
+        compare(page.currentPage, 1)
+        // The filter hides the last rule: stay where the user is.
+        page.actionFilter = "proxy"
+        try {
+            compare(page.pageCount, 2)
+            compare(page.currentPage, 0)
+            add()
+            compare(page.currentPage, 0)
+        } finally {
+            page.actionFilter = "all"
+        }
+    }
+
+    function test_singleRulesAreCollectedOnRequest() {
+        const offer = () => findChild(page, "routingRulesGather")
+        fakeRules.gatherableCount = 2
+        fakeRules.rules = manyRules(6)
+        tryVerify(() => offer() !== null)
+        verify(!offer().visible, "two single rules are not worth an offer")
+        fakeRules.gatherableCount = 64
+        fakeRules.gatherLeft = 1
+        fakeRules.rules = manyRules(65)
+        tryVerify(() => offer().visible)
+        const button = findChild(offer(), "routingRulesGatherButton")
+        verify(button.background.border.width > 0)
+        mouseClick(button)
+        compare(fakeRules.lastAction, "gather")
+        // The same folders the journal's own actions fill.
+        compare(fakeRules.gatherNames.direct, journalPage.journalFolderName("direct"))
+        compare(fakeRules.gatherNames.proxy, journalPage.journalFolderName("proxy"))
+        compare(fakeRules.gatherNames.block, journalPage.journalFolderName("block"))
+        compare(page.actionError, "")
+        compare(page.notice, "Collected rules: 64, folders: 1. Left as they are: 1. Moving them could change where some traffic goes.")
+        tryVerify(() => !offer().visible)
+        fakeRules.gatherLeft = 0
+        page.notice = ""
     }
 
     function test_freshPageOpensAtTheTop() {
@@ -893,6 +1042,22 @@ TestCase {
             verify(lines[2].indexOf("10:00:03") === 0 && lines[2].indexOf("curl.exe") > 0, lines[2])
             verify(lines.every(line => line.indexOf("104.26.13.205:443") > 0), lines.join(" / "))
             compare(findChild(run, "trafficJournalRowMember3"), null)
+            // The menu of an opened run is about the record under the pointer.
+            const older = conn(4, "api.ipify.org", "chrome.exe")
+            older.destination = "104.26.14.205:443"
+            fakeRules.journal = fakeRules.journal.map(row => row.sequence === 4 ? older : row)
+            journalPage.shownJournal = fakeRules.journal.slice()
+            const memberLine = index => findChild(findChild(journalPage, "trafficJournalRow0"), "trafficJournalRowMember" + index)
+            tryVerify(() => memberLine(1) && memberLine(1).text.indexOf("104.26.14.205") > 0)
+            const rowMenu = findChild(journalPage, "trafficJournalRowMenu")
+            for (const [index, address] of [[1, "104.26.14.205"], [0, "104.26.13.205"]]) {
+                const line = memberLine(index)
+                mouseClick(line, 40, line.height / 2, Qt.RightButton)
+                tryVerify(() => rowMenu.opened)
+                compare(findChild(rowMenu, "trafficJournalAction_copyAddress").text, "Copy the address " + address)
+                rowMenu.close()
+                tryVerify(() => !rowMenu.visible)
+            }
             // A single record does not open.
             mouseClick(findChild(journalPage, "trafficJournalRow1"), 40, 10)
             verify(!journalPage.isExpanded(journalPage.rows[1]))
@@ -956,6 +1121,15 @@ TestCase {
         }
     }
 
+    function test_hiddenJournalIsNotWatchedClosely() {
+        // Another tab hides the page; recording goes on without it.
+        verify(!fakeRules.journalActive)
+        journalPage.visible = true
+        verify(fakeRules.journalActive)
+        journalPage.visible = false
+        verify(!fakeRules.journalActive)
+    }
+
     function journalRows(first, last) {
         const rows = []
         for (let sequence = last; sequence >= first; --sequence)
@@ -988,7 +1162,21 @@ TestCase {
 
             mouseClick(address, 40, address.height / 2, Qt.RightButton)
             tryVerify(() => menu.opened)
-            compare(findChild(menu, "trafficJournalMenuTarget").text, "172.30.159.255")
+            const target = findChild(menu, "trafficJournalMenuTarget")
+            compare(target.text, "172.30.159.255")
+            // The address can be marked with the mouse and copied by hand.
+            mouseDoubleClickSequence(target, 4, target.height / 2)
+            verify(target.selectedText.length > 0, "the address cannot be selected")
+            verify(menu.opened, "selecting closed the menu")
+            verify(!findChild(menu, "trafficJournalAction_copyAddress").visible)
+            compare(findChild(menu, "trafficJournalAction_copy").text, "Copy the address")
+            mouseClick(findChild(menu, "trafficJournalAction_copy"))
+            tryVerify(() => !menu.visible)
+            compare(pasted(), "172.30.159.255")
+            compare(findChild(journalPage, "trafficJournalActionNotice").text, "Copied: 172.30.159.255")
+            compare(fakeRules.lastAction, "")
+            mouseClick(address, 40, address.height / 2, Qt.RightButton)
+            tryVerify(() => menu.opened)
             verify(findChild(menu, "trafficJournalMenuScope").text.indexOf("any port, every app") >= 0)
             mouseClick(findChild(menu, "trafficJournalAction_block"))
             tryVerify(() => !menu.visible)
@@ -1007,6 +1195,15 @@ TestCase {
             site.pressAndHold()
             tryVerify(() => menu.opened)
             compare(findChild(menu, "trafficJournalMenuTarget").text, "example.com")
+            compare(findChild(menu, "trafficJournalAction_copy").text, "Copy the site name")
+            const copyAddress = findChild(menu, "trafficJournalAction_copyAddress")
+            verify(copyAddress.visible && copyAddress.height > 0)
+            compare(copyAddress.text, "Copy the address 93.184.216.34")
+            mouseClick(copyAddress)
+            tryVerify(() => !menu.visible)
+            compare(pasted(), "93.184.216.34")
+            site.pressAndHold()
+            tryVerify(() => menu.opened)
             compare(findChild(menu, "trafficJournalMenuScope").text, "Rule for this hostname: any port, every app")
             fakeRules.quickActionError = "limits"
             mouseClick(findChild(menu, "trafficJournalAction_proxy"))
@@ -1252,6 +1449,62 @@ TestCase {
             journalPage.stopSelecting()
             journalPage.groupRepeats = true
             fakeRules.activeRuleNames = []
+            fakeRules.journal = []
+            setJournal(false, "off", "")
+            journalPage.visible = false
+            page.visible = true
+            testCase.width = 636
+            testCase.height = 900
+            languageTestDriver.resetFixture()
+        }
+    }
+
+    function test_optionalPagingScreenshots() {
+        if (typeof languageTestDriver === "undefined" || !languageTestDriver.screenshotsEnabled())
+            skip("Set DEVOUR_LANGUAGE_SCREENSHOT_DIR for isolated UI previews")
+        const menu = findChild(journalPage, "trafficJournalRowMenu")
+        try {
+            languageTestDriver.preferences.language = "ru"
+            const rules = [{action: "direct", name: "Из журнала: напрямую", text: "198.51.100.4, 198.51.100.188, 198.51.100.94",
+                matchers: ["198.51.100.4", "198.51.100.188", "198.51.100.94"], count: 3, kinds: ["address"], network: "any", enabled: true}]
+            for (let index = 1; index < 215; ++index)
+                rules.push({action: "direct", name: "", text: "203.0." + (113 + index % 5) + "." + index, count: 1,
+                    matchers: ["203.0.113." + index], kinds: ["address"], network: "any", enabled: true})
+            fakeRules.gatherableCount = 214
+            fakeRules.rules = rules
+            const list = findChild(page, "routingRulesList")
+            for (const size of [[636, 900], [360, 740]]) {
+                testCase.width = size[0]
+                testCase.height = size[1]
+                page.goToPage(0)
+                page.openAtTop()
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "rules-pages-top-ru-" + size[0] + ".png"))
+                page.goToPage(1)
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "rules-pages-next-ru-" + size[0] + ".png"))
+            }
+            page.visible = false
+            journalPage.visible = true
+            setJournal(true, "recording", "")
+            fakeRules.journal = folderRows()
+            for (const size of [[636, 900], [360, 740]]) {
+                testCase.width = size[0]
+                testCase.height = size[1]
+                tryVerify(() => findChild(journalPage, "trafficJournalRow1") !== null)
+                const row = findChild(journalPage, "trafficJournalRow0")
+                mouseClick(row, 60, row.height / 2, Qt.RightButton)
+                tryVerify(() => menu.opened)
+                findChild(menu, "trafficJournalMenuTarget").select(0, 6)
+                wait(300)
+                verify(languageTestDriver.saveScreenshot(testCase, "journal-menu-copy-ru-" + size[0] + ".png"))
+                menu.close()
+                tryVerify(() => !menu.visible)
+            }
+        } finally {
+            menu.close()
+            fakeRules.gatherableCount = 0
+            fakeRules.rules = []
             fakeRules.journal = []
             setJournal(false, "off", "")
             journalPage.visible = false

@@ -1497,6 +1497,14 @@ void diagnosticsSwitchCarriesOneExplicitChoice()
         expect(response.decoded() && response.value->diagnosticsLogging == enabled,
             "log switch response did not round trip");
     }
+    const auto erase = decodeLocalAgentRequest(encodeEraseDiagnosticLogRequest(context));
+    expect(erase.decoded() && erase.value->command == LocalAgentCommand::SetDiagnosticsLogging &&
+        erase.value->eraseDiagnosticLog && !erase.value->diagnosticsLogging, "erase request did not round trip");
+    const auto choice = decodeLocalAgentRequest(encodeSetDiagnosticsLoggingRequest(context, false));
+    expect(choice.decoded() && !choice.value->eraseDiagnosticLog, "a switch request also ordered an erase");
+    auto malformed = nlohmann::json::from_cbor(encodeEraseDiagnosticLogRequest(context));
+    malformed[4][0] = "erase_v2";
+    expect(!decodeLocalAgentRequest(nlohmann::json::to_cbor(malformed)).decoded(), "an unknown order was accepted");
     bool refused = false;
     try {
         (void)encodeLocalAgentResponse({.requestId = context.requestId, .error = LocalAgentError::Unavailable,

@@ -1,19 +1,27 @@
 #include "app/RoutingRulesController.h"
 #include "app/ApplicationSplitDraft.h"
 #include "app/SplitTunnelController.h"
+#ifdef _WIN32
+#include "agent/windows/WindowsWireGuardRoutingRules.h"
+#endif
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QEventLoop>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QTemporaryDir>
+#include <QThread>
+#include <QTimer>
 
 #include <algorithm>
 #include <deque>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -131,6 +139,44 @@ void stateAndRows()
     expect(!controller.journalEnabled() && controller.journalState() == QStringLiteral("off") &&
         controller.journalError().isEmpty() && controller.journal().isEmpty() &&
         script.requests.back().setEnabled == false, "disabling did not clear the journal and notify the source");
+}
+
+// Leaving the page must not end the recording the user left switched on.
+void closedPageKeepsRecording()
+{
+    JournalScript script;
+    RoutingRulesController controller(RoutingRulesController::Publisher{},
+        [&script] { return std::make_unique<ScriptedJournalClient>(script); }, [] { return true; });
+    auto* timer = controller.findChild<QTimer*>(QStringLiteral("journalTimer"));
+    expect(timer && !timer->isActive(), "journal polled before anyone asked for it");
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    controller.setJournalActive(true);
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 2U, {tunnelRow(1U, now)}));
+    controller.setJournalEnabled(true);
+    const auto closely = timer->interval();
+    expect(timer->isActive() && controller.journal().size() == 1, "an open page did not follow the journal");
+
+    controller.setJournalActive(false);
+    expect(timer->isActive() && timer->interval() > closely &&
+        timer->interval() * 3 < TrafficJournalConsumerGrace.count(),
+        "closing the page let the service stop recording");
+    script.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 3U, {tunnelRow(2U, now)}));
+    const auto asked = script.requests.size();
+    timer->start(1);
+    for (int turn = 0; turn < 200 && script.requests.size() == asked; ++turn) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    expect(script.requests.size() > asked && script.requests[asked].setEnabled == true && script.requests[asked].since == 1U &&
+        controller.journal().size() == 2, "rows recorded behind a closed page were not kept");
+    controller.setJournalActive(true);
+    expect(timer->interval() == closely && controller.journal().size() == 2, "reopening the page lost the rows");
+
+    controller.setJournalActive(false);
+    script.replies.push_back(journalReply(TrafficJournalState::Off, 13U, 3U));
+    controller.setJournalEnabled(false);
+    expect(!timer->isActive() && controller.journal().isEmpty() && script.requests.back().setEnabled == false,
+        "a journal switched off was still being read");
 }
 
 void restartsFromTheBeginning()
@@ -604,6 +650,268 @@ void foldersCollectJournalTargets()
         "a skipped rule shifted the surviving name or disabled mark");
 }
 
+QVariantMap journalFolderNames()
+{
+    return {{QStringLiteral("direct"), QStringLiteral("Journal direct")}, {QStringLiteral("proxy"), QStringLiteral("Journal VPN")},
+        {QStringLiteral("block"), QStringLiteral("Journal blocked")}};
+}
+
+// ::ffff:a.b.c.d is the IPv4 address itself.
+QPair<QHostAddress, int> subnetOf(const QString& matcher)
+{
+    const auto subnet = QHostAddress::parseSubnet(matcher);
+    return matcher.startsWith(QStringLiteral("::ffff:"))
+        ? QPair<QHostAddress, int>{QHostAddress(subnet.first.toIPv4Address()), subnet.second - 96} : subnet;
+}
+
+#ifdef _WIN32
+// Everything the Windows WireGuard engine decides for these names and addresses,
+// or nothing if it does not support such a list.
+std::vector<std::vector<int>> windowsDecisions(const RoutingRulesController& controller, const QStringList& hosts,
+    const QStringList& addresses)
+{
+    const auto policy = controller.policy();
+    expect(policy.has_value(), "rules are off");
+    const auto engine = WindowsWireGuardRoutingRules::compile(*policy, {});
+    if (!engine) return {};
+    std::vector<std::vector<int>> result;
+    const auto code = [](const std::optional<RoutingRuleAction>& action) { return action ? static_cast<int>(*action) : -1; };
+    for (const auto& text : addresses) {
+        const QHostAddress host(text);
+        WireGuardIpAddress address;
+        if (host.protocol() == QAbstractSocket::IPv4Protocol) {
+            const auto value = host.toIPv4Address();
+            for (unsigned index = 0U; index < 4U; ++index)
+                address.bytes[index] = static_cast<std::uint8_t>(value >> (24U - 8U * index));
+        } else {
+            const auto value = host.toIPv6Address();
+            address.family = WireGuardAddressFamily::Ipv6;
+            for (unsigned index = 0U; index < 16U; ++index) address.bytes[index] = value[static_cast<int>(index)];
+        }
+        result.push_back({static_cast<int>(engine->addressAction(address, RoutingRuleNetwork::Tcp)),
+            static_cast<int>(engine->addressAction(address, RoutingRuleNetwork::Udp))});
+        for (const auto& name : hosts) {
+            const auto matches = engine->matchName(name.toStdString());
+            const auto decided = engine->resolvedDecision(matches, address);
+            // Where TCP goes, where UDP goes, whether the name gets no answer.
+            const auto blocked = code(RoutingRuleAction::Block);
+            result.push_back({decided.blockTcp ? blocked : code(decided.action), decided.blockUdp ? blocked : code(decided.action),
+                decided.nameBlocked, engine->blocksNameWithoutAddress(matches)});
+        }
+    }
+    return result;
+}
+#endif
+
+// The action of the first rule that matches, as the engine decides it.
+QString decision(const QVariantList& rules, const QString& host, const QString& address, const QString& network,
+    const bool turnedOffToo)
+{
+    for (const auto& value : rules) {
+        const auto rule = value.toMap();
+        if (!turnedOffToo && !rule[QStringLiteral("enabled")].toBool()) continue;
+        const auto limit = rule[QStringLiteral("network")].toString();
+        if (limit != QStringLiteral("any") && limit != network) continue;
+        for (const auto& matcher : rule[QStringLiteral("matchers")].toStringList()) {
+            const auto text = matcher.section(QLatin1Char(':'), 1);
+            const bool matches = matcher.startsWith(QStringLiteral("full:")) ? host == text
+                : matcher.startsWith(QStringLiteral("domain:")) ? host == text || host.endsWith(QLatin1Char('.') + text)
+                : matcher.startsWith(QStringLiteral("keyword:")) ? host.contains(text)
+                : QHostAddress(address).isInSubnet(subnetOf(matcher));
+            if (matches) return rule[QStringLiteral("action")].toString();
+        }
+    }
+    return QStringLiteral("final");
+}
+
+void singleJournalRulesGatherIntoFolders()
+{
+    const auto direct = QStringLiteral("direct"), proxy = QStringLiteral("proxy"), block = QStringLiteral("block");
+    const auto any = QStringLiteral("any");
+    const auto names = journalFolderNames();
+    const auto field = [](const QVariantMap& result, const char* key) { return result.value(QLatin1String(key)).toInt(); };
+    const auto text = [](const RoutingRulesController& controller, const int index, const char* key) {
+        return controller.rules().at(index).toMap().value(QLatin1String(key)).toString();
+    };
+    {
+        // The list from the report: one folder made by 0.6.10 and the single
+        // rules older versions left below it.
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.addRule(direct, QStringLiteral("198.51.100.1\n198.51.100.2"), any, QStringLiteral("Journal direct")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("198.51.100.201")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("shop.example")).isEmpty() &&
+            controller.addRule(block, QStringLiteral("ads.example")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("game.example")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("203.0.113.179"), QStringLiteral("tcp")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("cafe.example"), any, QStringLiteral("My own")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("10.0.0.0/8")).isEmpty() &&
+            controller.addRule(direct, QStringLiteral("off.example")).isEmpty() && controller.setRuleEnabled(8, false).isEmpty(),
+            "could not prepare single journal rules");
+        const auto before = controller.rules();
+        const auto counted = controller.gatherSingleRules(names, false);
+        expect(field(counted, "gathered") == 3 && controller.rules() == before, "counting changed the rules");
+        const auto result = controller.gatherSingleRules(names);
+        expect(result[QStringLiteral("error")].toString().isEmpty() && field(result, "gathered") == 3 &&
+            field(result, "folders") == 1 && field(result, "left") == 1 && controller.rules().size() == 6 &&
+            controller.rules().front().toMap()[QStringLiteral("count")].toInt() == 5 &&
+            text(controller, 1, "action") == block && text(controller, 2, "network") == QStringLiteral("tcp") &&
+            text(controller, 3, "name") == QStringLiteral("My own") && !controller.rules().at(5).toMap()[QStringLiteral("enabled")].toBool(),
+            "old single rules did not join the journal folder, or a rule of the user's own did");
+        expect(field(controller.gatherSingleRules(names, false), "gathered") == 0, "gathering again was offered");
+        RoutingRulesController reloaded{[](const auto&) { return true; }, {}, {}};
+        expect(reloaded.rules() == controller.rules(), "gathered rules did not survive a restart");
+    }
+    {
+        // A VPN name between two addresses may be the name of either one, so
+        // neither address passes it: a second folder is made instead.
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        for (const auto& [action, target] : {std::pair{direct, "192.0.2.1"}, {direct, "192.0.2.2"}, {proxy, "vpn.example"},
+                 {direct, "192.0.2.3"}, {direct, "192.0.2.4"}, {direct, "vpn.example"}, {direct, "free.example"}})
+            expect(controller.addRule(action, QLatin1String(target)).isEmpty(), "could not prepare a barrier");
+        const auto result = controller.gatherSingleRules(names);
+        expect(field(result, "gathered") == 6 && field(result, "folders") == 2 && field(result, "left") == 1 &&
+            controller.rules().size() == 3 && text(controller, 0, "name") == QStringLiteral("Journal direct") &&
+            text(controller, 1, "action") == proxy && text(controller, 2, "name") == QStringLiteral("Journal direct 2") &&
+            controller.rules().at(0).toMap()[QStringLiteral("matchers")].toStringList() ==
+                QStringList({QStringLiteral("domain:free.example"), QStringLiteral("192.0.2.1"), QStringLiteral("192.0.2.2")}),
+            "rules passed a rule that may decide for the same connection");
+    }
+    {
+        // The same address in its two notations: the block stays above.
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        for (const auto& [action, target] : {std::pair{direct, "203.0.113.8"}, {block, "::ffff:cb00:7107"},
+                 {direct, "203.0.113.7"}, {direct, "203.0.113.9"}})
+            expect(controller.addRule(action, QLatin1String(target)).isEmpty(), "could not prepare a mapped address");
+        (void)controller.gatherSingleRules(names);
+        expect(decision(controller.rules(), {}, QStringLiteral("203.0.113.7"), QStringLiteral("tcp"), false) == block,
+            "an address passed the block of its other notation");
+    }
+    {
+        // An address blocked for one transport keeps its site in the VPN on
+        // Windows, so sites and addresses are gathered apart, in their order.
+        QSettings().clear();
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        expect(controller.addRule(block, QStringLiteral("203.0.113.7"), QStringLiteral("udp")).isEmpty(), "transport block");
+        for (const auto* target : {"203.0.113.8", "foo.example", "other.example", "203.0.113.7", "203.0.113.9"})
+            expect(controller.addRule(direct, QLatin1String(target)).isEmpty(), "could not prepare a transport block");
+        const auto result = controller.gatherSingleRules(names);
+        expect(field(result, "gathered") == 4 && field(result, "folders") == 2 && field(result, "left") == 1 &&
+            controller.rules().at(1).toMap()[QStringLiteral("matchers")].toStringList() == QStringList{QStringLiteral("203.0.113.8")} &&
+            controller.rules().at(2).toMap()[QStringLiteral("matchers")].toStringList() ==
+                QStringList({QStringLiteral("domain:foo.example"), QStringLiteral("domain:other.example")}),
+            "an address passed or joined a site in a list with a transport block");
+    }
+    // Whatever the list, every connection keeps its path.
+    std::mt19937 random(20261224U);
+    const auto pick = [&random](const QStringList& from) { return from.at(static_cast<qsizetype>(random() % from.size())); };
+    const QStringList hosts{QStringLiteral("a.example"), QStringLiteral("x.a.example"), QStringLiteral("b.example"),
+        QStringLiteral("y.x.a.example"), QStringLiteral("ba.example"), QStringLiteral("c.test")};
+    const QStringList addresses{QStringLiteral("192.0.2.1"), QStringLiteral("192.0.2.2"), QStringLiteral("198.51.100.7"),
+        QStringLiteral("2001:db8::1")};
+    // The same addresses as rules may write them.
+    const QStringList written = addresses + QStringList{QStringLiteral("::ffff:c000:201"), QStringLiteral("::ffff:c633:6407")};
+    int gathered = 0;
+    int compared = 0;
+    QSettings().clear();
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+    expect(controller.setEnabled(true).isEmpty(), "could not turn the rules on");
+    for (int round = 0; round < 100; ++round) {
+        QJsonArray list;
+        const int size = 4 + static_cast<int>(random() % 11U);
+        for (int index = 0; index < size; ++index) {
+            const auto kind = random() % 12U;
+            const bool transport = random() % 5U == 0U;
+            const auto action = transport && round % 4 != 0 ? block : pick({direct, direct, proxy, block});
+            const auto matcher = kind < 5U ? pick(hosts) : kind < 7U ? QStringLiteral("full:") + pick(hosts)
+                : kind < 10U ? pick(written) : kind == 10U ? QStringLiteral("192.0.2.0/24") : QStringLiteral("keyword:exam");
+            QJsonObject rule{{QStringLiteral("type"), QStringLiteral("field")}, {QStringLiteral("outboundTag"), action},
+                {kind < 7U || kind == 11U ? QStringLiteral("domain") : QStringLiteral("ip"),
+                    QJsonArray{kind < 5U ? QStringLiteral("domain:") + matcher : matcher}}};
+            if (transport) rule.insert(QStringLiteral("network"), pick({QStringLiteral("tcp"), QStringLiteral("udp")}));
+            if (random() % 6U == 0U) rule.insert(QStringLiteral("ruleTag"), names[action].toString());
+            if (random() % 7U == 0U) rule.insert(QStringLiteral("enabled"), false);
+            list.append(rule);
+        }
+        const auto imported = controller.importJson(QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact)));
+        expect(imported[QStringLiteral("error")].toString().isEmpty() && controller.rules().size() == size,
+            "could not prepare random rules");
+        const auto before = controller.rules();
+#ifdef _WIN32
+        const auto engineBefore = windowsDecisions(controller, hosts, addresses);
+#endif
+        const auto result = controller.gatherSingleRules(names);
+        expect(result[QStringLiteral("error")].toString().isEmpty(), "random rules were not gathered");
+#ifdef _WIN32
+        const auto engineAfter = windowsDecisions(controller, hosts, addresses);
+        if (engineAfter != engineBefore) {
+            const auto show = [](const char* title, const QVariantList& rules) {
+                std::cerr << title << '\n';
+                for (const auto& value : rules) {
+                    const auto rule = value.toMap();
+                    std::cerr << "  " << rule[QStringLiteral("action")].toString().toStdString() << ' '
+                              << rule[QStringLiteral("network")].toString().toStdString() << ' '
+                              << (rule[QStringLiteral("enabled")].toBool() ? "on " : "off ")
+                              << rule[QStringLiteral("matchers")].toStringList().join(QStringLiteral(", ")).toStdString() << '\n';
+                }
+            };
+            show("before:", before);
+            show("after:", controller.rules());
+            for (std::size_t row = 0U; row < engineBefore.size() && row < engineAfter.size(); ++row) {
+                if (engineBefore[row] == engineAfter[row]) continue;
+                const auto perAddress = static_cast<std::size_t>(hosts.size()) + 1U;
+                std::cerr << addresses.at(static_cast<qsizetype>(row / perAddress)).toStdString() << ' '
+                          << (row % perAddress == 0U ? std::string("address") : hosts.at(static_cast<qsizetype>(row % perAddress - 1U)).toStdString());
+                for (const auto part : engineBefore[row]) std::cerr << ' ' << part;
+                std::cerr << " ->";
+                for (const auto part : engineAfter[row]) std::cerr << ' ' << part;
+                std::cerr << '\n';
+            }
+        }
+        expect(engineAfter == engineBefore, "gathering changed a decision of the Windows engine");
+        if (!engineBefore.empty() && field(result, "gathered") > 0) ++compared;
+#endif
+        gathered += field(result, "gathered");
+        const auto after = controller.rules();
+        for (const auto& host : hosts + QStringList{QString{}})
+            for (const auto& address : addresses)
+                for (const auto& network : {QStringLiteral("tcp"), QStringLiteral("udp")})
+                    for (const bool turnedOffToo : {false, true})
+                        expect(decision(before, host, address, network, turnedOffToo) ==
+                            decision(after, host, address, network, turnedOffToo), "gathering changed where a connection goes");
+    }
+    std::cout << "random lists: " << gathered << " rules gathered, " << compared << " lists compared by the engine\n";
+    expect(gathered > 150, "random lists hardly gathered anything");
+#ifdef _WIN32
+    expect(compared > 30, "the Windows engine hardly compared anything");
+#endif
+
+    // The largest list stays quick.
+    QSettings().clear();
+    RoutingRulesController large{[](const auto&) { return true; }, {}, {}};
+    RoutingRulesDocument document;
+    for (std::size_t index = 0U; index < MaximumRoutingRules; ++index) {
+        RoutingRule rule{.action = index % 300U == 299U ? RoutingRuleAction::Proxy : RoutingRuleAction::Direct};
+        if (index % 300U == 299U) {
+            for (unsigned entry = 0U; entry < 4000U; ++entry)
+                rule.ips.push_back("10." + std::to_string(index / 300U) + "." + std::to_string(entry / 250U) + "." + std::to_string(entry % 250U));
+        } else {
+            rule.ips.push_back("172.16." + std::to_string(index / 250U) + "." + std::to_string(index % 250U));
+        }
+        document.rules.push_back(std::move(rule));
+    }
+    expect(large.importJson(QString::fromStdString(exportRoutingRulesJson(document)))[QStringLiteral("error")].toString().isEmpty(),
+        "could not prepare the largest list");
+    QElapsedTimer clock;
+    clock.start();
+    const auto counted = large.gatherSingleRules(names, false);
+    std::cout << "gathering " << field(counted, "gathered") << " of " << MaximumRoutingRules << " rules took "
+              << clock.elapsed() << " ms\n";
+    expect(field(counted, "gathered") == 1021 && field(counted, "folders") == 1, "the largest list was not gathered");
+}
+
 void compoundImportsPreserveDevourMarksAndRefuseForeignDocuments()
 {
     QSettings settings;
@@ -961,6 +1269,7 @@ int main(int argc, char** argv)
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings.path());
         stateAndRows();
+        closedPageKeepsRecording();
         restartsFromTheBeginning();
         legacyAndReentrantDisable();
         quickReenableClearsTheSource();
@@ -971,6 +1280,7 @@ int main(int argc, char** argv)
         quickActionsReuseFoldersAndConsiderObservedDestination();
         quickActionsTreatUnknownDestinationAsPossibleSingleAddressShadow();
         foldersCollectJournalTargets();
+        singleJournalRulesGatherIntoFolders();
         compoundImportsPreserveDevourMarksAndRefuseForeignDocuments();
         publishesLiveAndCoalescesEdits();
         unansweredStartupRulesAreRetriedAndPublishedBeforeConnect();

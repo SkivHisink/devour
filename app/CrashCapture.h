@@ -7,4 +7,7 @@ namespace devour::app {
 // Qt messages still reach the previous handler before a qFatal is captured.
 void installCrashCapture() noexcept;
 
+// Deletes the saved crash files. False if one of them is left.
+[[nodiscard]] bool eraseCrashFiles() noexcept;
+
 } // namespace devour::app

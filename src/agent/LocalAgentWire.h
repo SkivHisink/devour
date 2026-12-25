@@ -107,7 +107,9 @@ struct LocalAgentWireRequest {
     std::optional<UpdatePrepareRequest> updatePrepare;
     std::optional<protection::Generation> reconnectEpoch;
     std::optional<TrafficJournalQuery> trafficJournalQuery;
+    // SetDiagnosticsLogging carries either the choice or the order to erase.
     std::optional<bool> diagnosticsLogging;
+    bool eraseDiagnosticLog{false};
     std::optional<protection::Generation> connectAuthority;
     // A legacy null-payload status request must retain the old reply shape.
     bool includeConnectAuthority{false};
@@ -249,6 +251,7 @@ encodeDisconnectSessionRequest(
     const LocalAgentRequestContext& context, bool includeProtocols);
 [[nodiscard]] LocalAgentWireBytes encodeTrafficJournalRequest(
     const LocalAgentRequestContext& context, const TrafficJournalQuery& query);
+[[nodiscard]] LocalAgentWireBytes encodeEraseDiagnosticLogRequest(const LocalAgentRequestContext& context);
 [[nodiscard]] LocalAgentWireBytes encodeSetDiagnosticsLoggingRequest(
     const LocalAgentRequestContext& context, bool enabled);
 

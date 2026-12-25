@@ -24,7 +24,9 @@ constexpr std::size_t MaximumBindingSize = 512U;
 template <typename T>
 class OwnedCf final {
 public:
-    explicit OwnedCf(T value = nullptr) noexcept
+    OwnedCf() noexcept = default;
+
+    explicit OwnedCf(T value) noexcept
         : value_(value)
     {
     }
@@ -70,7 +72,7 @@ private:
         }
     }
 
-    T value_;
+    T value_{nullptr};
 };
 
 [[nodiscard]] bool isValidConfigurationValue(

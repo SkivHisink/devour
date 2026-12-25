@@ -264,7 +264,7 @@ TestCase {
         log.close()
     }
     function test_androidLanguageChoice() {
-        // main.cpp exposes androidLanguagePreference; the page also takes one directly.
+        // main.cpp exposes mobileLanguagePreference; the page also takes one directly.
         const language = { "language": "" }
         const page = show(application)
         page.languagePreference = language

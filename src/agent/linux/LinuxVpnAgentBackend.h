@@ -53,7 +53,8 @@ public:
         std::unique_ptr<LinuxJournalObserver> journalObserver = {},
         ObserveJournalSession observeJournalSession = {},
         StartupRecovery startupRecovery = StartupRecovery::Immediate,
-        std::chrono::milliseconds startupRecoveryBudget = LinuxStartupRecoveryBudget);
+        std::chrono::milliseconds startupRecoveryBudget = LinuxStartupRecoveryBudget,
+        std::chrono::milliseconds journalConsumerGrace = TrafficJournalConsumerGrace);
     ~LinuxVpnAgentBackend() override;
 
     // Production starts the recovery worker only after acquiring the bus name.
@@ -147,6 +148,8 @@ private:
     std::shared_ptr<ILinuxTunnelRouteApi> tunnelRouteApi_;
     std::unique_ptr<LinuxJournalObserver> journalObserver_;
     ObserveJournalSession observeJournalSession_;
+    const std::chrono::milliseconds journalConsumerGrace_;
+    std::optional<LinuxAgentClock::time_point> journalRequestedAt_;
     mutable std::mutex mutex_;
     std::optional<StageProfileRequest> stagedProfile_;
     std::optional<ActiveInstance> active_;

@@ -234,6 +234,7 @@ The Home page (`qml/pages/HomePage.qml`) works like this:
 | `pages/SplitTunnelingPage.qml` | Site and application split tunnelling |
 | `pages/RoutingRulesPage.qml` / `TrafficJournalPage.qml` | Device routing rules / "where does my traffic go" journal |
 | `pages/LocalNetworkPage.qml`, `AboutPage.qml` | Local networks; version and problem report |
+| `pages/PrivacyPage.qml`, `components/PrivacyNotice.qml` | Privacy policy from `docs/PRIVACY*.md`; data notice before first use on iOS |
 | `components/ConnectionButton.qml` | Power button; its accessible name tracks the state |
 | `components/TrayIcon.qml` | Tray: Open, Disconnect, Lift blocking, Quit |
 | `components/ProtectionPanel.qml`, `ProtectionModeChoice.qml` | Protection, pause, mode |

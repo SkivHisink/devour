@@ -21,8 +21,8 @@ Page {
     // Runs the user opened to see each record, by the key of their oldest
     // record: new records join a run at its newest end, so the key holds.
     property var expandedGroups: ({})
-    // "" | "added" | "already" | "error": the last addition to the rules,
-    // with the folder it went to and the controller's error code.
+    // "" | "added" | "already" | "copied" | "error": the last row action, with
+    // the folder or the copied text and the controller's error code.
     property string actionError: ""
     property string actionFolder: ""
     property string actionCode: ""
@@ -157,6 +157,14 @@ Page {
         actionFolder = rule && rule.name ? rule.name : qsTr("rule %1").arg(result.folder + 1)
         actionError = quickAction && !routingRules.enabled ? "savedOff" : result.added > 0 || result.moved > 0 ? "added" : "already"
         return ""
+    }
+    function copyText(value) {
+        if (value.length === 0) return
+        clipboardHelper.text = value
+        clipboardHelper.selectAll()
+        clipboardHelper.copy()
+        actionFolder = value
+        actionError = "copied"
     }
     function openFolderDialog(targets) {
         if (!available || targets.length === 0) return
@@ -314,11 +322,19 @@ Page {
         return qsTr("Recording. New connections appear here within a few seconds.")
     }
 
+    // Another tab hides the page without closing it.
+    property bool watching: false
+    function watch(on) {
+        if (!available || watching === on) return
+        watching = on
+        routingRules.setJournalActive(on)
+    }
+    onVisibleChanged: watch(visible)
     Component.onCompleted: {
         shownJournal = liveJournal.slice()
-        if (available) routingRules.setJournalActive(true)
+        watch(visible)
     }
-    Component.onDestruction: if (available) routingRules.setJournalActive(false)
+    Component.onDestruction: watch(false)
 
     background: Rectangle { color: Theme.background }
     header: PageHeader {
@@ -348,7 +364,7 @@ Page {
             Layout.fillWidth: true
             visible: page.available
             text: qsTr("Record the journal")
-            description: qsTr("Stored only in this device's memory for 15 minutes and erased when you turn it off. Works with every protocol.")
+            description: qsTr("Records while Devour is running, even with this page closed. Shows the latest 1000 connections of the last 15 minutes; they stay only in this device's memory. Turning it off erases them. Works with every protocol.")
             checked: page.available && page.routingRules.journalEnabled
             onClicked: {
                 page.routingRules.setJournalEnabled(journalToggle.checked)
@@ -428,6 +444,7 @@ Page {
                     ? qsTr("Added to “%1”. It takes effect immediately.").arg(page.actionFolder)
                     : qsTr("Added to “%1”. It applies to VLESS, VMess, Trojan and Shadowsocks after you reconnect. Hysteria 2 is unsupported.").arg(page.actionFolder))
                 : page.actionError === "already" ? qsTr("Already in “%1”.").arg(page.actionFolder)
+                : page.actionError === "copied" ? qsTr("Copied: %1").arg(page.actionFolder)
                 : page.actionCode === "limits" ? qsTr("Too many rules or entries. Remove some first.")
                 : page.actionCode === "conflict" ? qsTr("Turn off the other split tunneling mode first.")
                 : qsTr("Could not add the rule.")
@@ -467,6 +484,14 @@ Page {
                 // A left click (or Enter/Space) opens a run to show each record,
                 // or marks the row while choosing rows for a folder.
                 onClicked: page.selecting ? page.toggleSelected(modelData) : page.toggleGroup(modelData)
+                // In an opened run, the record under the pointer.
+                function recordAt(x, y) {
+                    for (let index = 0; index < memberRows.count; ++index) {
+                        const line = memberRows.itemAt(index)
+                        if (line && line.contains(line.mapFromItem(rowDelegate, x, y))) return line.modelData
+                    }
+                    return modelData
+                }
                 Keys.enabled: rowDelegate.grouped || page.selecting
                 Keys.onReturnPressed: event => { if (!event.isAutoRepeat) rowDelegate.click() }
                 Keys.onEnterPressed: event => { if (!event.isAutoRepeat) rowDelegate.click() }
@@ -560,6 +585,7 @@ Page {
                             visible: rowDelegate.expanded
                             spacing: 2
                             Repeater {
+                                id: memberRows
                                 model: rowDelegate.expanded ? rowDelegate.modelData.members : []
                                 delegate: Label {
                                     required property var modelData
@@ -578,10 +604,11 @@ Page {
                 // Right click on desktop, long press on touch screens.
                 TapHandler {
                     acceptedButtons: Qt.RightButton
-                    onTapped: eventPoint => page.openRowMenu(rowDelegate, rowDelegate.modelData,
+                    onTapped: eventPoint => page.openRowMenu(rowDelegate,
+                        rowDelegate.recordAt(eventPoint.position.x, eventPoint.position.y),
                         eventPoint.position.x, eventPoint.position.y)
                 }
-                onPressAndHold: page.openRowMenu(rowDelegate, rowDelegate.modelData,
+                onPressAndHold: page.openRowMenu(rowDelegate, rowDelegate.recordAt(rowDelegate.pressX, rowDelegate.pressY),
                     rowDelegate.width / 2, rowDelegate.height / 2)
             }
             AppButton {
@@ -678,12 +705,17 @@ Page {
         }
     }
 
+    // Clipboard writes go through a text control.
+    TextEdit { id: clipboardHelper; visible: false; textFormat: TextEdit.PlainText }
+
     // One menu for every row: says what the rule will match before it is added.
     AppMenu {
         id: rowMenu
         objectName: "trafficJournalRowMenu"
         property var row: null
         readonly property string target: row ? page.ruleTarget(row.target) : ""
+        // The address behind a site's name; a row without a name has only the target.
+        readonly property string address: row && row.domain ? page.ruleTarget(row.destination) : ""
 
         // The controller gives each quick action priority over earlier conflicts.
         function add(action) {
@@ -704,16 +736,22 @@ Page {
                 anchors.topMargin: Theme.spacingSmall
                 anchors.bottomMargin: Theme.spacingSmall
                 spacing: 2
-                Label {
+                // A text field, so that part of the address can be selected and copied.
+                TextEdit {
                     objectName: "trafficJournalMenuTarget"
                     Layout.fillWidth: true
                     text: rowMenu.target
+                    textFormat: TextEdit.PlainText
+                    readOnly: true
+                    selectByMouse: true
+                    activeFocusOnTab: false
                     color: Theme.textPrimary
+                    selectionColor: Theme.primary
+                    selectedTextColor: Theme.background
                     font.pixelSize: Theme.fontLabel
                     font.bold: true
-                    wrapMode: Text.WrapAnywhere
-                    maximumLineCount: 2
-                    elide: Text.ElideRight
+                    wrapMode: TextEdit.WrapAnywhere
+                    HoverHandler { cursorShape: Qt.IBeamCursor }
                 }
                 Label {
                     objectName: "trafficJournalMenuScope"
@@ -726,6 +764,24 @@ Page {
                     wrapMode: Text.WordWrap
                 }
             }
+        }
+        MenuSeparator {
+            contentItem: Rectangle {
+                implicitHeight: 1
+                color: Theme.outline
+            }
+        }
+        AppMenuItem {
+            objectName: "trafficJournalAction_copy"
+            text: page.isAddressTarget(rowMenu.target) ? qsTr("Copy the address") : qsTr("Copy the site name")
+            onTriggered: page.copyText(rowMenu.target)
+        }
+        AppMenuItem {
+            objectName: "trafficJournalAction_copyAddress"
+            visible: rowMenu.address.length > 0 && rowMenu.address !== rowMenu.target
+            height: visible ? implicitHeight : 0
+            text: qsTr("Copy the address %1").arg(rowMenu.address)
+            onTriggered: page.copyText(rowMenu.address)
         }
         MenuSeparator {
             contentItem: Rectangle {

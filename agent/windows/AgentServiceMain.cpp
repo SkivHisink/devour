@@ -297,6 +297,7 @@ public:
     }
 
     [[nodiscard]] bool setEnabled(const bool enabled) noexcept { return log_.setEnabled(enabled); }
+    [[nodiscard]] bool erase() noexcept { return log_.erase(); }
 
     void observeFailure() noexcept
     {
@@ -3621,6 +3622,7 @@ void serviceWorker()
         configuration->server.setDiagnosticsLogging = [&diagnosticsLifetime](const bool enabled) {
             return diagnosticsLifetime.setEnabled(enabled);
         };
+        configuration->server.eraseDiagnosticLog = [&diagnosticsLifetime] { return diagnosticsLifetime.erase(); };
         devour::agent::WindowsNamedPipeAgentServer server(
             std::move(configuration->server));
         requirePipeListener(server, 0U);

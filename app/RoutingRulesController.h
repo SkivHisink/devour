@@ -122,6 +122,13 @@ public:
     // Returns the same fields as addTargetsToFolder.
     Q_INVOKABLE QVariantMap applyJournalQuickAction(const QString& target, const QString& name, const QString& action,
         const QString& destination = {});
+    // Rules the journal added before folders existed: turned on, without a name,
+    // one site or address for TCP and UDP. Each joins the folder `folderNames`
+    // gives for its action, but never passes a rule with another action that may
+    // match the same connection, so every connection keeps its path; a second
+    // folder is made where that blocks the first. apply = false only counts.
+    // Returns {error, gathered, folders, left}.
+    Q_INVOKABLE QVariantMap gatherSingleRules(const QVariantMap& folderNames, bool apply = true);
     // A rule that is turned off stays in the list (and in exports, marked
     // "enabled": false) but never reaches the connection policy.
     Q_INVOKABLE QString setRuleEnabled(int index, bool enabled);
@@ -133,7 +140,8 @@ public:
     Q_INVOKABLE QString validateMatchers(const QString& matchers) const;
 
     Q_INVOKABLE void setJournalEnabled(bool enabled);
-    // Poll the service while the journal page is visible.
+    // Follow the service closely while the journal page is visible. With the
+    // page closed a recording journal is still read, only less often.
     Q_INVOKABLE void setJournalActive(bool active);
     Q_INVOKABLE void clearJournal();
     Q_INVOKABLE void refreshJournal();
@@ -157,6 +165,7 @@ private:
     void load();
     void save();
     void initializeJournalTimers();
+    void updateJournalTimer();
     void pollJournal();
     bool expireJournalRows();
     [[nodiscard]] static std::optional<agent::RoutingRuleAction> actionFromString(const QString& action);

@@ -116,7 +116,7 @@ int main()
     }, [](std::uint64_t luid) {
         require(luid == 50U, "address lookup used a non-owned LUID");
         return std::vector<WireGuardIpAddress>{{.family = WireGuardAddressFamily::Ipv4, .bytes = {10U, 42U, 0U, 2U}}};
-    });
+    }, {}, 3s);
     const auto state = [&](TrafficJournalState expected) {
         const auto snapshot = observer.query({}, first);
         return snapshot && snapshot->state == expected;

@@ -150,6 +150,53 @@ TestCase {
         compare(f.controller.primaryCalls, 2)
     }
 
+    function test_compactNoticeIsOneRowWithOneAction() {
+        const f = fixture({available: true, canInstallMsi: true})
+        const button = findChild(f.notice, "updateNoticeCompactButton")
+        const text = findChild(f.notice, "updateNoticeCompactText")
+        compare(button.visible, false)
+        f.notice.compact = true
+        verify(waitForPolish(f.notice))
+        verify(button.visible && text.visible)
+        for (const name of ["updateNoticeTitle", "updateNoticeDescription", "updateNoticePrimaryButton",
+                            "updateNoticeInstallStatus", "updateNoticeInstallCommand", "updateNoticeCopyButton",
+                            "updateNoticeOpenButton", "updateNoticeError"])
+            compare(findChild(f.notice, name).visible, false, name)
+        compare(button.text, "Update")
+        mouseClick(button)
+        compare(f.controller.primaryCalls, 1)
+        f.controller.busy = true
+        f.controller.updatePercent = 42
+        f.controller.updateStatus = "downloading"
+        tryVerify(() => text.text.includes("42"))
+        compare(button.enabled, false)
+        f.controller.busy = false
+        f.controller.updateStatus = "download_failed"
+        compare(text.color, Theme.danger)
+        compare(button.enabled, true)
+
+        // Linux: the link here, the command to copy in Settings.
+        f.controller.updateStatus = ""
+        f.controller.canInstallMsi = false
+        f.controller.directDownloadName = "devour_0.6.11-1_amd64.deb"
+        f.controller.installCommand = "sudo apt install ./devour_0.6.11-1_amd64.deb"
+        compare(button.text, "Download")
+        verify(text.visible && !text.text.includes("apt"))
+        mouseClick(button)
+        compare(f.controller.primaryCalls, 2)
+        f.controller.installCommand = ""
+        compare(text.visible, false)
+
+        // No package for this platform: only the page, and its failure.
+        f.controller.directDownloadName = ""
+        compare(button.text, "Open release page")
+        f.controller.openResult = false
+        mouseClick(button)
+        compare(f.controller.openCalls, 1)
+        verify(text.visible && text.text.includes("release page"))
+        compare(text.color, Theme.danger)
+    }
+
     function test_untrustedVersionIsPlainTextAtNarrowWidths_data() {
         return [{tag: "440px window", contentWidth: 408},
                 {tag: "360px window", contentWidth: 328}]
@@ -232,5 +279,34 @@ TestCase {
             }
         }
         compare(f.controller.openCalls, 0)
+
+        // Home gives the compact notice 384 px and two lines of text beside the button.
+        f.notice.compact = true
+        f.notice.width = 384
+        const compactTitle = findChild(f.notice, "updateNoticeCompactTitle")
+        const compactText = findChild(f.notice, "updateNoticeCompactText")
+        const compactButton = findChild(f.notice, "updateNoticeCompactButton")
+        const states = [
+            ["", "", "", false],
+            ["Update", "The VPN reconnects after the update.", "", true],
+            ["Download", "The install command is in Settings.", "devour_0.6.11-1_amd64.deb", false]]
+        for (const [label, caption, download, msi] of states) {
+            f.controller.canInstallMsi = msi
+            f.controller.directDownloadName = download
+            f.controller.installCommand = download.length > 0 ? "sudo apt install " + download : ""
+            if (label.length > 0) {
+                compare(compactButton.text, languageDriver.expectedTranslation(data.code, "UpdateNotice", label))
+                compare(compactText.text, languageDriver.expectedTranslation(data.code, "UpdateNotice", caption))
+            }
+            verify(waitForPolish(f.notice))
+            verify(!compactTitle.truncated && !compactButton.contentItem.truncated, compactButton.text)
+            verify(compactButton.mapToItem(f.notice, compactButton.width, 0).x <= f.notice.width)
+            verify(compactTitle.lineCount + (compactText.visible ? compactText.lineCount : 0) <= 3,
+                compactTitle.text + " / " + compactText.text)
+            if (msi && languageDriver.screenshotsEnabled()) {
+                wait(250)
+                verify(languageDriver.saveScreenshot(testCase, "update-notice-compact-" + data.code + ".png"))
+            }
+        }
     }
 }

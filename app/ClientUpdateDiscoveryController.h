@@ -73,6 +73,9 @@ public:
         std::chrono::system_clock::time_point policyExpiresAt,
         std::chrono::steady_clock::time_point freshnessDeadline,
         bool networkAllowed);
+    // The operator's signed policy names a newer version: look for it within
+    // minutes. The offer itself still comes only from the published release.
+    void setAnnouncedVersion(const QString& version);
     void checkDue();
     void cancelForQuit();
 
@@ -95,6 +98,7 @@ private:
     [[nodiscard]] std::chrono::system_clock::time_point wallNow() const;
     [[nodiscard]] std::chrono::steady_clock::time_point steadyNow() const;
     [[nodiscard]] bool sourceFresh() const;
+    [[nodiscard]] bool announcementPending() const;
     [[nodiscard]] std::chrono::seconds attemptInterval() const;
     [[nodiscard]] bool attemptBudgetAvailable() const;
     bool loadAttempt();
@@ -106,6 +110,8 @@ private:
     bool rememberGitHubOffer(const QString& version, const std::optional<GitHubReleaseAsset>& asset);
     [[nodiscard]] const GitHubReleaseAsset* githubAsset() const;
     void finishGitHubCheck(const std::string& document);
+    void finishUpdateRefresh(const UpdateFeedFetchResult& result);
+    void installOffer(const GitHubReleaseAsset& asset);
     [[nodiscard]] QString releaseScope() const;
     void schedule();
     void clearOffer();
@@ -133,6 +139,7 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     std::optional<GitHubOffer> githubOffer_;
+    std::string announcedVersion_;
     QString errorCode_{QStringLiteral("none")};
     GitHubMsiStatus msiStatus_{GitHubMsiStatus::Idle};
     int updatePercent_{0};

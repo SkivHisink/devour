@@ -240,7 +240,7 @@ public:
                 response.trafficJournal = devour::agent::TrafficJournalSnapshot{.enabled = true, .nextSequence = 1U,
                     .state = devour::agent::TrafficJournalState::Recording, .generation = 1U};
             } else if (command == LocalAgentCommand::SetDiagnosticsLogging) {
-                response.diagnosticsLogging = requests.back().diagnosticsLogging;
+                response.diagnosticsLogging = requests.back().eraseDiagnosticLog || *requests.back().diagnosticsLogging;
             } else if (command == LocalAgentCommand::GetTunnelRoute) {
                 response.error = routeError;
                 if (!omitRoute && routeError == LocalAgentError::None) {
@@ -425,6 +425,9 @@ void deviceRoutingRulesRideConnectAndOtherModesStayLocal()
                 transport->requests.front().diagnosticsLogging == false &&
                 transport->methods == std::vector<std::string>{"Exchange"},
             "log switch did not use one stateless request");
+        expect(client.eraseDiagnosticLog() == LocalAgentError::None && transport->requests.size() == 2U &&
+                transport->requests.back().eraseDiagnosticLog && !transport->requests.back().diagnosticsLogging,
+            "erase did not use one stateless request");
     }
 }
 

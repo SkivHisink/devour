@@ -26,14 +26,21 @@ public:
 
     void synchronize();
 
+    // The reset deletes the service's log files as well. The order is kept by
+    // its owner until the service has carried it out: pending() is asked on
+    // each synchronize(), done() is called once.
+    void setErase(std::function<bool()> pending, std::function<void()> done);
+
     // Test seam: the first retry delay; it doubles up to five minutes.
     void setRetryMilliseconds(int milliseconds);
 
 private:
-    void finished(bool enabled, agent::LocalAgentError error);
+    void finished(std::optional<bool> choice, bool erase, agent::LocalAgentError error);
 
     ClientFactory factory_;
     std::function<std::optional<bool>()> choice_;
+    std::function<bool()> erasePending_;
+    std::function<void()> eraseDone_;
     std::optional<bool> stored_;
     bool busy_{false};
     int firstRetryMilliseconds_{5000};

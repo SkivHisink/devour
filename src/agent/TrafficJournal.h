@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -27,6 +28,9 @@ struct TrafficJournalEntry {
 
     [[nodiscard]] bool operator==(const TrafficJournalEntry&) const noexcept = default;
 };
+
+// Recording lasts this long after the last request, so it ends with the app.
+inline constexpr std::chrono::milliseconds TrafficJournalConsumerGrace{60'000};
 
 enum class TrafficJournalState { Off, NotConnected, Recording, Unavailable };
 

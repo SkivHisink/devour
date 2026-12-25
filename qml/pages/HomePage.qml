@@ -313,7 +313,9 @@ Page {
         }
 
         UpdateNotice {
+            id: updateNotice
             Layout.fillWidth: true
+            compact: true
             controller: page.applicationController.updateDiscoveryController ?? null
         }
 
@@ -328,11 +330,14 @@ Page {
 
             ColumnLayout {
                 id: centreColumn
+                objectName: "homeCentreColumn"
 
                 width: centreArea.width
                 anchors.centerIn: parent
                 scale: Math.min(1, centreArea.height / Math.max(1, implicitHeight))
-                spacing: Theme.spacingMedium
+                // The update notice takes its height from the gaps here, so
+                // that it does not scale the block down.
+                spacing: updateNotice.visible ? Theme.spacingSmall : Theme.spacingMedium
 
                 Label {
                     Layout.fillWidth: true
@@ -362,8 +367,8 @@ Page {
                     objectName: "connectionButton"
 
                     Layout.alignment: Qt.AlignHCenter
-                    Layout.topMargin: Theme.spacingMedium
-                    Layout.bottomMargin: Theme.spacingMedium
+                    Layout.topMargin: updateNotice.visible ? Theme.spacingSmall : Theme.spacingMedium
+                    Layout.bottomMargin: Layout.topMargin
                     protectedConnection: page.protectedConnection || page.stopRetryAvailable
                     busy: !page.serviceStopCleanupPending && (page.connecting || page.reconnecting || page.serviceStarting
                         || (!page.activationPending && !page.stopRetryAvailable

@@ -104,6 +104,7 @@ public:
         observeFailure();
     }
     [[nodiscard]] bool setEnabled(const bool enabled) noexcept { return log_.setEnabled(enabled); }
+    [[nodiscard]] bool erase() noexcept { return log_.erase(); }
     // Called only by the main-thread timer and main-thread teardown. The
     // logger status is atomic; no filesystem work enters the expiry thread.
     void observeFailure() noexcept
@@ -362,8 +363,9 @@ openVpnHostNetworkConfiguration()
 class RestoreGatedBackend final : public devour::agent::ILinuxPrivilegedAgentBackend {
 public:
     RestoreGatedBackend(std::shared_ptr<devour::agent::LinuxVpnAgentBackend> backend,
-        std::function<bool(bool)> setDiagnosticsLogging)
-        : backend_(std::move(backend)), setDiagnosticsLogging_(std::move(setDiagnosticsLogging)) {}
+        std::function<bool(bool)> setDiagnosticsLogging, std::function<bool()> eraseDiagnosticLog)
+        : backend_(std::move(backend)), setDiagnosticsLogging_(std::move(setDiagnosticsLogging)),
+          eraseDiagnosticLog_(std::move(eraseDiagnosticLog)) {}
 
     devour::agent::LocalAgentWireResponse handle(const std::string& sender,
         devour::agent::LocalAgentWireRequest request) override
@@ -372,6 +374,12 @@ public:
         if (request.command == LocalAgentCommand::ConnectSession)
             return connect(sender, std::move(request), {});
         if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
+            if (request.eraseDiagnosticLog) {
+                if (!eraseDiagnosticLog_())
+                    return {.requestId = request.context.requestId, .error = LocalAgentError::Unavailable};
+                return {.requestId = request.context.requestId,
+                    .diagnosticsLogging = devour::diagnostics::status().active};
+            }
             if (!request.diagnosticsLogging)
                 return {.requestId = request.context.requestId, .error = LocalAgentError::InvalidRequest};
             if (!setDiagnosticsLogging_(*request.diagnosticsLogging))
@@ -430,6 +438,7 @@ public:
 private:
     std::shared_ptr<devour::agent::LinuxVpnAgentBackend> backend_;
     std::function<bool(bool)> setDiagnosticsLogging_;
+    std::function<bool()> eraseDiagnosticLog_;
 };
 
 } // namespace
@@ -763,7 +772,8 @@ int main(int argc, char* argv[])
     auto service = std::make_shared<LinuxPrivilegedAgentService>(
         std::move(serviceConfiguration),
         std::move(authorizer), std::make_shared<RestoreGatedBackend>(backend,
-            [&diagnostics](const bool enabled) { return diagnostics.setEnabled(enabled); }));
+            [&diagnostics](const bool enabled) { return diagnostics.setEnabled(enabled); },
+            [&diagnostics] { return diagnostics.erase(); }));
     QtLinuxPrivilegedAgentHost host(std::move(service), [backend] {
         return backend->startupRecoveryPhase();
     }, instanceLock.previousStartupRecoveryFailure());

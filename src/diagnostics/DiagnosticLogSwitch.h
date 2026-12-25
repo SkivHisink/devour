@@ -45,6 +45,19 @@ public:
         } catch (...) { return false; }
     }
 
+    // Deletes what was logged so far, also while the log is off. A log that is
+    // on starts again empty.
+    bool erase() noexcept
+    {
+        try {
+            const std::lock_guard lock(mutex_);
+            if (!ready_) return false;
+            diagnostics::stop();
+            const bool erased = diagnostics::erase(options_);
+            return (readOff_() || open()) && erased;
+        } catch (...) { return false; }
+    }
+
     void stop() noexcept
     {
         try {

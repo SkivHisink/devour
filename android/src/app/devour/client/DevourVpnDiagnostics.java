@@ -110,6 +110,18 @@ public final class DevourVpnDiagnostics {
         }
     }
 
+    /** The reset: deletes the log files of the UI and the VPN process and the shared copy. */
+    public static synchronized boolean erase(Context context) {
+        if (context == null) return false;
+        try {
+            File shared = DevourDiagnosticProvider.exportFile(context);
+            boolean erased = !shared.exists() || shared.delete();
+            return (store == null || store.erase()) && erased;
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     /** Shares only the generated numeric log through a read-only URI grant. */
     public static boolean share(Context context, String nativeSnapshot) {
         if (context == null || nativeSnapshot == null || nativeSnapshot.length() > 512 * 1024) return false;

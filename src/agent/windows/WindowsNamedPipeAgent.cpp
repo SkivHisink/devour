@@ -1726,6 +1726,19 @@ LocalAgentError WindowsNamedPipeAgentClient::setDiagnosticsLogging(const bool en
     } catch (...) { return LocalAgentError::Unavailable; }
 }
 
+LocalAgentError WindowsNamedPipeAgentClient::eraseDiagnosticLog()
+{
+    try {
+        const auto context = requestContext({}, LocalAgentCommand::SetDiagnosticsLogging);
+        LocalAgentError cause = LocalAgentError::Unavailable;
+        const auto response = call(encodeEraseDiagnosticLogRequest(context), context,
+            std::nullopt, false, false, &cause);
+        if (!response) return cause;
+        if (response->error != LocalAgentError::None) return response->error;
+        return response->diagnosticsLogging ? LocalAgentError::None : LocalAgentError::InvalidRequest;
+    } catch (...) { return LocalAgentError::Unavailable; }
+}
+
 AgentEncryptionIdentityResult
 WindowsNamedPipeAgentClient::encryptionIdentity()
 {
@@ -3318,8 +3331,13 @@ LocalAgentWireResponse WindowsNamedPipeAgentServer::handle(
     if (request.command == LocalAgentCommand::SetDiagnosticsLogging) {
         // The switch touches the agent's own log only: no session or tunnel
         // ownership is involved, but the caller must be an admitted user.
-        if (!request.diagnosticsLogging || !actor.authenticated() || !actor.alive()) {
+        if ((!request.diagnosticsLogging && !request.eraseDiagnosticLog) ||
+            !actor.authenticated() || !actor.alive()) {
             response.error = LocalAgentError::AuthenticationRequired;
+        } else if (request.eraseDiagnosticLog) {
+            if (!configuration_.eraseDiagnosticLog) response.error = LocalAgentError::CapabilityUnavailable;
+            else if (!configuration_.eraseDiagnosticLog()) response.error = LocalAgentError::Unavailable;
+            else response.diagnosticsLogging = diagnostics::status().active;
         } else if (!configuration_.setDiagnosticsLogging) {
             response.error = LocalAgentError::CapabilityUnavailable;
         } else if (!configuration_.setDiagnosticsLogging(*request.diagnosticsLogging)) {

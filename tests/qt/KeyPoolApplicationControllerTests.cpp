@@ -4635,6 +4635,30 @@ private slots:
         QCOMPARE(data.resets, 1);
     }
 
+    void resetDeletesTheLogsLast_data()
+    {
+        QTest::addColumn<bool>("deleted");
+        QTest::newRow("deleted") << true;
+        QTest::newRow("left") << false;
+    }
+
+    void resetDeletesTheLogsLast()
+    {
+        QFETCH(bool, deleted);
+        Fixture fixture;
+        ResetData data;
+        int erased = 0;
+        fixture.controller.setDiagnosticsEraser([&] {
+            ++erased;
+            return data.resets == 1 && fixture.state->deactivations.load() == 1 && deleted;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
+        QVERIFY(fixture.controller.resetApplicationData(&data, &data));
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
+        QCOMPARE(erased, 1);
+        QCOMPARE(fixture.controller.applicationResetError(), deleted ? QString{} : QStringLiteral("diagnostics"));
+    }
+
     void preferencesResetReturnsPersistedWriteStatus()
     {
         QTemporaryDir temporary(QDir::tempPath() + QStringLiteral("/devour-reset-XXXXXX"));

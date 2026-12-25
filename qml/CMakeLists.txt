@@ -135,6 +135,8 @@ if(DEVOUR_BUILD_TESTS)
             "${CMAKE_BINARY_DIR}/test-qml/Devour"
         QML_FILES
             ${DEVOUR_QML_FILES}
+        RESOURCES
+            ${DEVOUR_PRIVACY_FILES}
         SOURCES
             "${CMAKE_SOURCE_DIR}/app/ServerPing.cpp"
             "${CMAKE_SOURCE_DIR}/app/ServerPing.h"

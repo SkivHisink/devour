@@ -76,6 +76,10 @@ TestCase {
             suppressAutoConnect: true
         }
     }
+    Component {
+        id: privacyNoticeComponent
+        QtObject { property bool accepted: false }
+    }
 
     function init() {
         // Activation/exit publications replace arrays reactively. A stale
@@ -138,13 +142,15 @@ TestCase {
     }
 
     function test_updateCheckShowsItsStateAndRunsOnRequest() {
-        testCase.currentPage = 2
-        const row = findChild(application, "checkForUpdatesRow")
+        const row = findChild(settings, "checkForUpdatesRow")
         verify(row !== null)
+        compare(findChild(application, "checkForUpdatesRow"), null)
         const original = row.updates
         const updates = createTemporaryObject(updatesComponent, testCase)
         row.updates = updates
         verify(row.visible && row.enabled)
+        // Found without scrolling as soon as Settings opens.
+        tryVerify(() => row.height > 0 && row.mapToItem(settings, 0, row.height).y <= settings.height)
         compare(row.value, "Installed version: 0.7.2")
         row.clicked()
         compare(updates.checks, 1)
@@ -165,7 +171,43 @@ TestCase {
         updates.checkState = ""
         verify(!row.visible)
         row.updates = original
-        testCase.currentPage = 0
+    }
+
+    function test_privacyPolicyOpensFromAbout() {
+        const shell = createTemporaryObject(shellComponent, testCase)
+        verify(shell !== null)
+        // Without a notice to accept, nothing covers the app.
+        compare(findChild(shell.contentItem, "privacyNotice"), null)
+        shell.showTab(shell.settingsTabIndex)
+        const settingsStack = findChild(shell.contentItem, "settingsStack")
+        verify(settingsStack !== null)
+        settingsStack.currentItem.aboutRequested()
+        tryCompare(settingsStack, "depth", 2)
+        tryCompare(settingsStack, "busy", false)
+        const row = findChild(settingsStack.currentItem, "privacyPolicyRow")
+        verify(row !== null && row.visible && row.enabled)
+        row.clicked()
+        tryCompare(settingsStack, "depth", 3)
+        tryCompare(settingsStack, "busy", false)
+        const text = findChild(settingsStack.currentItem, "privacyPolicyText")
+        verify(text !== null)
+        tryVerify(() => text.text.length > 5000)
+        settingsStack.currentItem.backRequested()
+        tryCompare(settingsStack, "depth", 2)
+    }
+
+    function test_privacyNoticeBlocksTheAppUntilAccepted() {
+        const state = createTemporaryObject(privacyNoticeComponent, testCase)
+        const shell = createTemporaryObject(shellComponent, testCase, { privacyNotice: state })
+        verify(shell !== null)
+        const notice = findChild(shell.contentItem, "privacyNotice")
+        verify(notice !== null)
+        const settingsStack = findChild(shell.contentItem, "settingsStack")
+        verify(settingsStack !== null && !settingsStack.enabled)
+        findChild(notice, "privacyNoticeAcceptButton").clicked()
+        compare(state.accepted, true)
+        tryVerify(() => findChild(shell.contentItem, "privacyNotice") === null)
+        verify(settingsStack.enabled)
     }
 
     function test_serversTabOwnsProviderSections() {

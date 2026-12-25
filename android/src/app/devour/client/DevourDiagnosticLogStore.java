@@ -109,6 +109,19 @@ final class DevourDiagnosticLogStore {
         }
     }
 
+    /** Deletes the files of both processes; each process appends to a new file. */
+    boolean erase() {
+        synchronized (fileLock) {
+            pending.clear();
+            boolean erased = true;
+            for (int index = 0; index < FILE_COUNT * 2; ++index) {
+                File file = file(index / 2, index % 2 == 0);
+                if (file.exists() && !file.delete()) erased = false;
+            }
+            return erased;
+        }
+    }
+
     /** A bounded tail, oldest file first, skipping a partial first record. */
     String snapshot(int maximumBytes) throws IOException {
         int remaining = Math.max(0, Math.min(maximumBytes, MAXIMUM_BYTES));

@@ -66,6 +66,12 @@ public final class DevourDiagnosticLogStoreTests {
         check(new File(rotationDirectory, "service-1.jsonl").isFile(), "current rotates at 512 KiB");
         check(new File(rotationDirectory, "service-current.jsonl").length() <= 512 * 1024,
                 "current remains bounded after rotation");
-        System.out.println("RESULT " + passed + "/9 PASS");
+        check(reopened.erase() && !new File(directory, "service-current.jsonl").exists()
+                && !new File(directory, "android-ui-current.jsonl").exists() && rotationDirectory.isDirectory(),
+                "reset deletes the logs of both processes and nothing else");
+        reopened.record(101, 0, 0, 3, 5, 0, 0, 0, 0, 5000, 6000);
+        text = await(reopened, "\"code\":101");
+        check(!text.contains("\"code\":571"), "logging goes on in a new file");
+        System.out.println("RESULT " + passed + "/11 PASS");
     }
 }

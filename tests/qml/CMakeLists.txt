@@ -157,6 +157,8 @@ set_tests_properties(qml-xray-entry-options PROPERTIES
     TIMEOUT 45)
 add_test(NAME qml-update-notice COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_UpdateNotice.qml")
+add_test(NAME qml-privacy COMMAND devour_qml_language_tests
+    -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_PrivacyPage.qml")
 add_test(NAME qml-tray-recovery COMMAND devour_qml_language_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/TrayRecovery.qml")
 add_test(NAME qml-local-network COMMAND devour_qml_language_tests
@@ -185,7 +187,7 @@ set_tests_properties(qml-own-network-import-languages PROPERTIES
 set_tests_properties(qml-local-network PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 60)
-set_tests_properties(qml-update-notice qml-tray-recovery PROPERTIES
+set_tests_properties(qml-update-notice qml-privacy qml-tray-recovery PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1"
     TIMEOUT 45)
 set_tests_properties(qml-languages PROPERTIES
@@ -264,10 +266,14 @@ add_test(NAME qml-home-main COMMAND devour_qml_tests
     HomePageApplicationController::test_releaseTravelsWhileSerialConnectIsInFlight
     HomePageApplicationController::test_mainUnavailableExplainsRequiredUpdate
     HomePageApplicationController::test_cachedProfileServiceStartupKeepsRouteAndShowsNeutralState
+    HomePageApplicationController::test_updateNoticeDoesNotShrinkHome
     HomePageApplicationController::test_stoppedVpnShowsCleanupAndEnablesConnectWhenItFinishes
     HomePageApplicationController::test_unadoptedSessionDuringPendingDiscoveryKeepsStop)
 add_test(NAME qml-settings-simple COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SettingsPages.qml"
+    SimpleSettingsPages::test_updateCheckShowsItsStateAndRunsOnRequest
+    SimpleSettingsPages::test_privacyPolicyOpensFromAbout
+    SimpleSettingsPages::test_privacyNoticeBlocksTheAppUntilAccepted
     SimpleSettingsPages::test_serversTabOwnsProviderSections
     SimpleSettingsPages::test_settingsAndKeysStaySimpleBeforeActivation
     SimpleSettingsPages::test_connectionBeforeAndAfterActivation

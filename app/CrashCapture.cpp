@@ -76,6 +76,8 @@ bool privateDirectory(HANDLE handle, PSID user) noexcept
     return valid;
 }
 
+constexpr std::array<const wchar_t*, 3> CrashFileNames{L"crash-current.dmp", L"crash-1.dmp", L"crash-2.dmp"};
+
 bool prepareStorage()
 {
     const auto location = diagnosticsDirectoryPath();
@@ -127,9 +129,8 @@ bool prepareStorage()
         if (leaf && !CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
         if (!hold(path, leaf)) return false;
     }
-    constexpr std::array<const wchar_t*, 3> names{L"crash-current.dmp", L"crash-1.dmp", L"crash-2.dmp"};
-    for (std::size_t index = 0U; index < names.size(); ++index) {
-        const auto name = (directory / names[index]).native();
+    for (std::size_t index = 0U; index < CrashFileNames.size(); ++index) {
+        const auto name = (directory / CrashFileNames[index]).native();
         if (name.size() >= storage.paths[index].size()) return false;
         std::copy(name.begin(), name.end(), storage.paths[index].begin());
     }
@@ -238,6 +239,21 @@ void installCrashCapture() noexcept
     _set_purecall_handler(pureCall);
     _set_invalid_parameter_handler(invalidParameter);
     previousMessageHandler = qInstallMessageHandler(qtMessage);
+}
+
+bool eraseCrashFiles() noexcept
+{
+    try {
+        const std::filesystem::path directory(diagnosticsDirectoryPath().toStdWString());
+        if (directory.empty()) return true;
+        bool erased = true;
+        for (const auto* name : CrashFileNames) {
+            if (DeleteFileW((directory / name).c_str())) continue;
+            const auto error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) erased = false;
+        }
+        return erased;
+    } catch (...) { return false; }
 }
 
 } // namespace devour::app

@@ -47,7 +47,8 @@ public:
     using ReadEndpoint = std::function<std::optional<WireGuardEndpoint>(const WindowsTrafficJournalBinding&)>;
 
     WindowsTrafficJournalObserver(TrafficJournal&, std::unique_ptr<IWindowsTrafficJournalEtw>,
-                                  ObserveBinding, ObserveAccess, ReadAddresses = {}, ReadEndpoint = {});
+                                  ObserveBinding, ObserveAccess, ReadAddresses = {}, ReadEndpoint = {},
+                                  std::chrono::milliseconds consumerGrace = TrafficJournalConsumerGrace);
     ~WindowsTrafficJournalObserver();
 
     [[nodiscard]] std::optional<TrafficJournalSnapshot> query(

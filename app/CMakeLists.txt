@@ -18,6 +18,10 @@ foreach(
         PROPERTIES QT_RESOURCE_ALIAS "${DEVOUR_QML_FILE_PAIR_1}"
     )
 endforeach()
+# The privacy policy is shown inside the app, also without a connection.
+set(DEVOUR_PRIVACY_FILES "${CMAKE_SOURCE_DIR}/docs/PRIVACY.md" "${CMAKE_SOURCE_DIR}/docs/PRIVACY.ru.md")
+set_source_files_properties("${CMAKE_SOURCE_DIR}/docs/PRIVACY.md" PROPERTIES QT_RESOURCE_ALIAS "privacy/en.md")
+set_source_files_properties("${CMAKE_SOURCE_DIR}/docs/PRIVACY.ru.md" PROPERTIES QT_RESOURCE_ALIAS "privacy/ru.md")
 set_source_files_properties(
     "${CMAKE_SOURCE_DIR}/qml/theme/Theme.qml"
     "${CMAKE_SOURCE_DIR}/qml/theme/Diagnostics.qml"
@@ -33,6 +37,8 @@ qt_add_qml_module(
         "${CMAKE_BINARY_DIR}"
     QML_FILES
         ${DEVOUR_QML_FILES}
+    RESOURCES
+        ${DEVOUR_PRIVACY_FILES}
     SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/ServerPing.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/ServerPing.h"

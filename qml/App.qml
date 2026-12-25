@@ -18,6 +18,9 @@ ApplicationWindow {
     // failed and which OpenVPN is on the machine; null elsewhere.
     property var openVpnComponent: null
     property var mods: null
+    // iOS: whether the data notice was accepted on this device. Null where
+    // the notice is not shown.
+    property var privacyNotice: null
     property bool suppressAutoConnect: false
     property bool restoreLinuxDesktopInTray: false
     readonly property int homeTabIndex: 0
@@ -603,6 +606,15 @@ ApplicationWindow {
         AboutPage {
             applicationController: window.applicationController
             onBackRequested: StackView.view.pop()
+            onPrivacyRequested: StackView.view.push(privacyPageComponent)
+        }
+    }
+
+    Component {
+        id: privacyPageComponent
+
+        PrivacyPage {
+            onBackRequested: StackView.view.pop()
         }
     }
 
@@ -623,6 +635,7 @@ ApplicationWindow {
     Item {
         id: shell
 
+        enabled: !privacyNoticeLoader.active
         anchors.top: window.customChrome ? chrome.bottom : parent.top
         anchors.left: parent.left
         anchors.right: parent.right
@@ -689,6 +702,17 @@ ApplicationWindow {
                     tabBar.currentIndex = index
                 }
             }
+        }
+    }
+
+    Loader {
+        id: privacyNoticeLoader
+
+        anchors.fill: shell
+        active: window.privacyNotice !== null && window.privacyNotice.accepted !== true
+        sourceComponent: PrivacyNotice {
+            objectName: "privacyNotice"
+            onAccepted: window.privacyNotice.accepted = true
         }
     }
 

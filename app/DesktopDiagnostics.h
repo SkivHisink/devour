@@ -16,6 +16,14 @@ inline constexpr auto DiagnosticsEnabledKey = "app/diagnosticsEnabled";
 [[nodiscard]] bool diagnosticsEnabledByUser();
 // Starts or stops this process's diagnostic log right away.
 void setClientDiagnosticsRunning(bool running);
+// Part of the reset: deletes this user's log files, then starts the log again
+// if it is on. False if a file is left.
+[[nodiscard]] bool eraseClientDiagnostics();
+
+// The VPN service's log still has to be deleted. Kept in the settings, so the
+// order also survives closing the window while the service is not reachable.
+[[nodiscard]] bool agentLogErasePending();
+void setAgentLogErasePending(bool pending);
 
 // Construct before controllers, so queued diagnostic events are drained only
 // after their workers have stopped. Desktop only; no command-line on mobile.

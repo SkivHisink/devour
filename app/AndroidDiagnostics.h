@@ -16,9 +16,13 @@ public:
     [[nodiscard]] QString snapshot() const { return snapshot_; }
     Q_INVOKABLE void refresh();
     Q_INVOKABLE bool share();
+    // Part of the reset: deletes the app's and the VPN service's log files and
+    // the last shared copy; logging goes on in new files.
+    [[nodiscard]] bool erase();
 signals:
     void changed();
 private:
+    [[nodiscard]] bool startNative() const;
     [[nodiscard]] QString nativeSnapshot() const;
     QString directory_;
     QString snapshot_;

@@ -6192,6 +6192,27 @@ void diagnosticsSwitchReachesTheServiceLogOnly()
         "a service without the switch did not say so");
     expect(ask(true, false, false) == LocalAgentError::AuthenticationRequired && choices.size() == 3U,
         "an unidentified caller turned the service log off");
+
+    unsigned erased = 0U;
+    bool deleted = true;
+    const auto askErase = [&](const bool configured, const bool identified = true) {
+        WindowsNamedPipeServerConfiguration options{.pipeName = pipeName, .allowedClientSid = identity.sid,
+            .allowedClientImageSha256 = identity.clientHash, .capabilities = {.available = true,
+                .protocolVersion = LocalAgentProtocolVersion, .maximumRequestBytes = MaximumAgentRequestBytes},
+            .acceptTimeout = 2s};
+        if (identified) options.protectionControl = std::make_shared<Identified>();
+        if (configured) options.eraseDiagnosticLog = [&] { ++erased; return deleted; };
+        WindowsNamedPipeAgentServer server(std::move(options));
+        auto agent = client(pipeName, identity, identity.clientHash);
+        std::jthread serve([&] { (void)server.serveOne(); });
+        return static_cast<ILocalAgentClient&>(agent).eraseDiagnosticLog();
+    };
+    expect(askErase(true) == LocalAgentError::None && erased == 1U, "the erase did not reach the service");
+    deleted = false;
+    expect(askErase(true) == LocalAgentError::Unavailable, "log files that were left looked erased");
+    expect(askErase(false) == LocalAgentError::CapabilityUnavailable, "a service that cannot erase did not say so");
+    expect(askErase(true, false) == LocalAgentError::AuthenticationRequired && erased == 2U && choices.size() == 3U,
+        "an unidentified caller erased the service log");
 }
 
 void pendingFirstHealthPrecedesOptionalRequestsWithBoundedFairness()

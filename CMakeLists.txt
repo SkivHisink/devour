@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.2
+    VERSION 0.7.3
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -4436,6 +4436,7 @@ if(DEVOUR_BUILD_GUI)
         components/OfflineProfileDialog.qml
         components/OpenVpnLanDialog.qml
         components/PageHeader.qml
+        components/PrivacyNotice.qml
         components/RouteProtocolSettings.qml
         components/RouteSettings.qml
         components/SettingCard.qml
@@ -4447,6 +4448,7 @@ if(DEVOUR_BUILD_GUI)
         pages/AboutPage.qml
         pages/ActivationPage.qml
         pages/ApplicationSettingsPage.qml
+        pages/PrivacyPage.qml
         components/ProtectionPanel.qml
         components/ExitModeChoice.qml
         components/ProtectionModeChoice.qml

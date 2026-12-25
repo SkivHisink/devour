@@ -100,6 +100,18 @@ TestCase {
         function retry() { ++startCalls }
     }
 
+    QtObject {
+        id: updateOffer
+        property bool available: true
+        property string version: "0.7.10"
+        property bool busy: false
+        property bool canInstallMsi: true
+        property string directDownloadName: ""
+        property string installCommand: ""
+        property string updateStatus: ""
+        property int updatePercent: 100
+    }
+
     Component {
         id: startingProfileHomeComponent
         HomePage {
@@ -613,6 +625,65 @@ TestCase {
         compare(route.text, homeRoute.entryStatusText + "  ·  " + homeRoute.protocolSummary)
         verify(route.text.length > 0)
         compare(countVisibleNamed(page, "lifecycleFailure"), 0)
+    }
+
+    // An update notice must not take the height of the connection block, which
+    // would scale the whole of it down.
+    function test_updateNoticeDoesNotShrinkHome_data() {
+        // Pages of an 800 px window and of one on a lower screen.
+        return [{tag: "ready", height: 740, connected: false}, {tag: "connected", height: 740, connected: true},
+                {tag: "ready, lower window", height: 690, connected: false},
+                {tag: "connected, lower window", height: 690, connected: true}]
+    }
+
+    function test_updateNoticeDoesNotShrinkHome(data) {
+        const fixture = startingProfileFixture
+        const saved = {}
+        for (const name of ["subscription", "connectionState", "standbyState", "activeRouteSummary"])
+            saved[name] = fixture[name]
+        startingProfileFixture.clientServiceStarting = false
+        startingProfileFixture.clientProfileReady = true
+        startingProfileFixture.canStart = true
+        startingProfileFixture.subscription = {
+            available: true, title: "Owner", usedBytes: 280e9, limitBytes: 0,
+            deviceUsedBytes: 83e9, expiresAt: new Date(2036, 7, 19)
+        }
+        if (data.connected) {
+            fixture.online = true
+            fixture.trafficProtected = true
+            fixture.connectionState = "Online"
+            fixture.protectionState = "Protected"
+            fixture.standbyState = "Ready"
+            fixture.activeRouteSummary = "Server 1  ·  Hysteria2"
+        }
+        try {
+            const page = createTemporaryObject(startingProfileHomeComponent, testCase, {height: data.height})
+            verify(page !== null)
+            const centre = findChild(page, "homeCentreColumn")
+            verify(waitForPolish(page))
+            verify(findChild(page, "subscriptionPlanTraffic").visible)
+            compare(findChild(page, "trafficStatistics").visible, data.connected)
+            const scale = centre.scale
+            verify(scale === 1 || (data.connected && data.height < 740), "the block alone must fit: " + scale)
+            startingProfileFixture.updateDiscoveryController = updateOffer
+            tryCompare(findChild(page, "updateNotice"), "visible", true)
+            for (const status of ["", "downloading", "confirming", "download_failed"]) {
+                updateOffer.updateStatus = status
+                verify(waitForPolish(page))
+                verify(centre.scale >= scale - 0.01, "scaled down with the update status '" + status + "': "
+                    + centre.implicitHeight + " in " + centre.parent.height)
+            }
+        } finally {
+            updateOffer.updateStatus = ""
+            startingProfileFixture.updateDiscoveryController = null
+            for (const name in saved) fixture[name] = saved[name]
+            fixture.online = false
+            fixture.trafficProtected = false
+            fixture.protectionState = "Unprotected"
+            startingProfileFixture.canStart = false
+            startingProfileFixture.clientProfileReady = false
+            startingProfileFixture.clientServiceStarting = true
+        }
     }
 
     // A running service session found while its protection read is still
