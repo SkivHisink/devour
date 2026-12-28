@@ -301,8 +301,15 @@ TestCase {
             verify(waitForPolish(f.notice))
             verify(!compactTitle.truncated && !compactButton.contentItem.truncated, compactButton.text)
             verify(compactButton.mapToItem(f.notice, compactButton.width, 0).x <= f.notice.width)
-            verify(compactTitle.lineCount + (compactText.visible ? compactText.lineCount : 0) <= 3,
-                compactTitle.text + " / " + compactText.text)
+            // Home has 79 px for the notice in its usual window: a taller one
+            // would make the connection block smaller.
+            verify(f.notice.implicitHeight <= 72, f.notice.implicitHeight + " px: " + compactTitle.text
+                + " / " + compactText.text)
+            // Other systems have wider fonts, or none for a script.
+            if (Qt.platform.os === "windows") {
+                verify(compactTitle.lineCount + (compactText.visible ? compactText.lineCount : 0) <= 3,
+                    compactTitle.text + " / " + compactText.text)
+            }
             if (msi && languageDriver.screenshotsEnabled()) {
                 wait(250)
                 verify(languageDriver.saveScreenshot(testCase, "update-notice-compact-" + data.code + ".png"))

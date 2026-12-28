@@ -76,6 +76,15 @@ if(ANDROID)
     )
 endif()
 
+if(DEVOUR_TARGET_MOBILE)
+    target_sources(
+        Devour
+        PRIVATE
+            "${CMAKE_CURRENT_LIST_DIR}/MobileLanguagePreference.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/MobileLanguagePreference.h"
+    )
+endif()
+
 if(NOT DEVOUR_TARGET_MOBILE)
     target_sources(
         Devour

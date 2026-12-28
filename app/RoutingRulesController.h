@@ -34,9 +34,6 @@ class RoutingRulesController final : public QObject {
     Q_PROPERTY(QString preset READ preset NOTIFY changed)
     Q_PROPERTY(QString finalAction READ finalAction NOTIFY changed)
     Q_PROPERTY(QVariantList rules READ rules NOTIFY changed)
-    // The names of the rules that reach the policy, in order: the journal's
-    // rule u<N> is entry N - 1 ("" for a rule without a name).
-    Q_PROPERTY(QStringList activeRuleNames READ activeRuleNames NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool protocolSupported READ protocolSupported NOTIFY changed)
     Q_PROPERTY(bool reconnectRequired READ reconnectRequired NOTIFY changed)
@@ -72,6 +69,8 @@ public:
     [[nodiscard]] QString preset() const { return preset_; }
     [[nodiscard]] QString finalAction() const;
     [[nodiscard]] QVariantList rules() const;
+    // The names of the rules that reach the policy, in order: u<N> in the
+    // journal of a connection that uses them is entry N - 1 ("" = no name).
     [[nodiscard]] QStringList activeRuleNames() const;
     [[nodiscard]] QString error() const { return error_; }
     [[nodiscard]] bool protocolSupported() const noexcept { return protocolSupported_; }
@@ -112,8 +111,8 @@ public:
     Q_INVOKABLE QString removeMatcher(int index, const QString& matcher);
     Q_INVOKABLE QString moveRule(int from, int to);
     // Journal rows into one rule: the rule at `folder`, or with folder < 0 the
-    // first rule called `name` with this action for TCP and UDP, made first in
-    // the list when there is none. A target joins once; it leaves the turned-on
+    // first rule called `name` with this action for TCP and UDP that has room,
+    // made first in the list when there is none. A target joins once; it leaves the turned-on
     // rules with another action that it covers, so the newest choice decides.
     // Returns {error, added, moved, folder (its index after the change)}.
     Q_INVOKABLE QVariantMap addTargetsToFolder(const QStringList& targets, int folder, const QString& name,
@@ -138,6 +137,9 @@ public:
     Q_INVOKABLE QVariantMap importFromFile(const QUrl& file);
     Q_INVOKABLE QString exportToFile(const QUrl& file) const;
     Q_INVOKABLE QString validateMatchers(const QString& matchers) const;
+    // For the full reset of the application: no rules, nothing stored and the
+    // journal off. The policy follows like after any edit: applyPending, error.
+    Q_INVOKABLE bool reset();
 
     Q_INVOKABLE void setJournalEnabled(bool enabled);
     // Follow the service closely while the journal page is visible. With the
@@ -160,6 +162,11 @@ private:
     [[nodiscard]] QString requestPublication();
     [[nodiscard]] QString settlePublication();
     [[nodiscard]] QString publish(const std::optional<agent::SplitTunnelPolicy>& next);
+    // The names a journal row's rule had when it decided: "" when it has none
+    // or it is not certain which rules were in use at that moment.
+    [[nodiscard]] QString journalRuleName(const std::string& rule, qint64 time) const;
+    void startNaming(QStringList names);
+    [[nodiscard]] std::optional<QStringList> stopNaming();
     void applyQueuedPublication();
     [[nodiscard]] bool liveSession() const;
     void load();
@@ -189,6 +196,14 @@ private:
     // One name per rule in document_.rules, "" = none. Stored and exported as
     // the rule's Xray ruleTag; the policy never sees it.
     std::vector<QString> names_;
+    // What u<N> meant and when, for rows still in the journal. No entry covers
+    // the time in which the service was changing the rules.
+    struct NamedRules {
+        qint64 from{0};
+        std::optional<qint64> to;
+        QStringList names;
+    };
+    std::vector<NamedRules> namedRules_;
     QString preset_{QStringLiteral("all-vpn")};
     bool enabled_{false};
     QString error_;

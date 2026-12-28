@@ -2,6 +2,7 @@
 #include "profile/ClientStoragePaths.h"
 #include "app/ApplicationController.h"
 #include "app/BackgroundMemoryGuard.h"
+#include "app/MobileLanguagePreference.h"
 #if defined(__ANDROID__)
 #include "app/AndroidDiagnostics.h"
 #include "app/AndroidRoutingRules.h"
@@ -1042,17 +1043,7 @@ int main(int argc, char* argv[])
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
     QTranslator mobileTranslator;
     bool mobileTranslationInstalled = false;
-    QSettings mobileSettings;
-    const auto mobileSupportedLanguage = [](const QString& language) {
-        return language.isEmpty() || language == QStringLiteral("en")
-            || language == QStringLiteral("ru") || language == QStringLiteral("de")
-            || language == QStringLiteral("fr") || language == QStringLiteral("hi")
-            || language == QStringLiteral("zh") || language == QStringLiteral("es");
-    };
-    QString mobileStoredLanguage = mobileSettings.value(QStringLiteral("app/language")).toString();
-    if (!mobileSupportedLanguage(mobileStoredLanguage)) mobileStoredLanguage.clear();
-    QQmlPropertyMap mobileLanguagePreference;
-    mobileLanguagePreference.insert(QStringLiteral("language"), mobileStoredLanguage);
+    devour::app::MobileLanguagePreference mobileLanguagePreference;
     const auto applyMobileLanguage = [&](const QString& selected) {
         QString mobileUiLanguage = selected;
         if (mobileUiLanguage.isEmpty()) {
@@ -1088,21 +1079,9 @@ int main(int argc, char* argv[])
         qobject_cast<devour::app::ClientMetadataController*>(applicationController.metadataController())->setLocale(mobileMetadataLanguage);
         qobject_cast<devour::app::ClientSubscriptionController*>(applicationController.subscriptionController())->setLocale(mobileMetadataLanguage);
     };
-    applyMobileLanguage(mobileStoredLanguage);
-    // QML writes the property; unsupported values snap back to the stored one.
-    QObject::connect(&mobileLanguagePreference, &QQmlPropertyMap::valueChanged, &app,
-        [&](const QString& key, const QVariant& value) {
-            if (key != QStringLiteral("language")) return;
-            const QString selected = value.toString();
-            if (!mobileSupportedLanguage(selected)) {
-                mobileLanguagePreference.insert(QStringLiteral("language"),
-                    mobileSettings.value(QStringLiteral("app/language")).toString());
-                return;
-            }
-            mobileSettings.setValue(QStringLiteral("app/language"), selected);
-            mobileSettings.sync();
-            applyMobileLanguage(selected);
-        });
+    applyMobileLanguage(mobileLanguagePreference.language());
+    QObject::connect(&mobileLanguagePreference, &devour::app::MobileLanguagePreference::languageChanged, &app,
+        [&] { applyMobileLanguage(mobileLanguagePreference.language()); });
     engine.rootContext()->setContextProperty(
         QStringLiteral("mobileLanguagePreference"), &mobileLanguagePreference);
 #elif !defined(DEVOUR_DESKTOP_CLI)

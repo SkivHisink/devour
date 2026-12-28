@@ -95,6 +95,8 @@ Page {
     readonly property var pageRules: shownRules.slice(currentPage * rulesPerPage, (currentPage + 1) * rulesPerPage)
     readonly property string filterKey: [search, actionFilter, kindFilter, stateFilter].join("\n")
     onFilterKeyChanged: wantedPage = 0
+    // A page that is gone is not remembered: a longer list would reopen it.
+    onPageCountChanged: wantedPage = Math.min(wantedPage, pageCount - 1)
     function pageRange(number) {
         return qsTr("%1–%2 of %3").arg(number * rulesPerPage + 1)
             .arg(Math.min((number + 1) * rulesPerPage, shownRules.length)).arg(shownRules.length)
@@ -231,6 +233,12 @@ Page {
         page.act(allSkipped ? "" : result.error)
         if (result.error.length === 0 || allSkipped)
             page.notice = page.importResultText(result)
+        if (result.error.length === 0) {
+            // Another set of rules: start from its first one.
+            page.wantedPage = 0
+            rulesList.forceLayout()
+            page.openAtTop()
+        }
         return result.error.length === 0
     }
 

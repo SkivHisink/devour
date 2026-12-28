@@ -31,9 +31,9 @@ TestCase {
         property string journalState: "off"
         property string journalError: ""
         property var journal: []
-        property var activeRuleNames: []
         property string lastAction: ""
         property string lastImport: ""
+        property var importedRules: []
         property string lastName: ""
         property string quickActionError: ""
         property bool journalActive: false
@@ -76,7 +76,13 @@ TestCase {
         }
         function setEnabled(value) { enabled = value; return "" }
         function applyPreset(id) { preset = id; return "" }
-        function moveRule(from, to) { lastAction = "move:" + from + ":" + to; return "" }
+        function moveRule(from, to) {
+            lastAction = "move:" + from + ":" + to
+            const next = rules.slice()
+            next.splice(to, 0, next.splice(from, 1)[0])
+            rules = next
+            return ""
+        }
         function removeRule(index) { lastAction = "remove:" + index; return "" }
         function setFinalAction(action) { finalAction = action; return "" }
         function updateRule(index, action, text, network) {
@@ -87,6 +93,8 @@ TestCase {
             if (text.indexOf("bad") >= 0) return "invalid:bad"
             lastAction = "add:" + action + ":" + text + ":" + network
             lastName = name === undefined ? "<none>" : name
+            rules = rules.concat([{action: action, name: name || "", text: text, matchers: [text], count: 1,
+                                   kinds: ["site"], network: network, enabled: true}])
             return ""
         }
         function setRuleEnabled(index, value) {
@@ -100,6 +108,7 @@ TestCase {
             lastImport = text
             if (text.indexOf("full:files.example") >= 0)
                 return {error: "compound", count: 0, skippedRules: 0, skippedValues: 0}
+            if (importedRules.length > 0) rules = importedRules
             return {error: "", count: 3, skippedRules: 1, skippedValues: 0}
         }
         function exportJson() { return "{\"routing\":{\"rules\":[]}}" }
@@ -189,6 +198,7 @@ TestCase {
         failOnWarning(/(TypeError|ReferenceError|Unable to assign|Binding loop)/)
         fakeRules.lastAction = ""
         fakeRules.lastImport = ""
+        fakeRules.importedRules = []
         fakeRules.nativeTunnel = false
         page.search = ""
         page.actionFilter = "all"
@@ -310,7 +320,12 @@ TestCase {
         tryVerify(() => !menu.visible)
         compare(fakeRules.lastAction, "move:1:0")
 
-        mouseClick(card, card.width / 2, card.height / 2, Qt.RightButton)
+        // The move put the other rule here, in a card of its own.
+        tryVerify(() => findChild(page, "routingRuleRow1") !== null
+            && part(1, "routingRuleText").text.indexOf("geosite:category-ru") >= 0)
+        waitForRendering(page)
+        const moved = row(1)
+        mouseClick(moved, moved.width / 2, moved.height / 2, Qt.RightButton)
         tryVerify(() => menu.opened)
         mouseClick(findChild(menu, "routingRuleMenuDelete"))
         tryVerify(() => !menu.visible)
@@ -328,11 +343,14 @@ TestCase {
         compare(fakeRules.lastAction, "move:0:1")
 
         // Touch screens: a long press on the card.
+        tryVerify(() => findChild(page, "routingRuleRow1") !== null
+            && part(1, "routingRuleText").text.indexOf("geosite:category-ru") >= 0)
+        waitForRendering(page)
         const card = row(1)
         mousePress(card, card.width / 2, card.height / 2)
         tryVerify(() => menu.opened, 3000)
         mouseRelease(card, card.width / 2, card.height / 2)
-        verify(findChild(menu, "routingRuleMenuTitle").text.indexOf("ads.example.com") >= 0)
+        verify(findChild(menu, "routingRuleMenuTitle").text.indexOf("geosite:category-ru") >= 0)
     }
 
     function test_editOpensADialogWithTheRule() {
@@ -628,6 +646,9 @@ TestCase {
         menu.move(0)
         compare(fakeRules.lastAction, "move:1023:0")
         compare(page.currentPage, 0)
+        tryVerify(() => findChild(page, "routingRuleRow0") !== null
+            && part(0, "routingRuleText").text.indexOf("site1023.example") >= 0)
+        compare(page.shownRules[1023].rule.text, "site1022.example")
         menu.close()
         tryVerify(() => !menu.visible)
 
@@ -653,24 +674,124 @@ TestCase {
         tryVerify(() => !pager.visible && list.count === 3)
     }
 
+    // The rule itself is on screen after the move, not only the page it went to.
+    function test_movedRuleIsOnScreenAcrossThePageBorder() {
+        const list = findChild(page, "routingRulesList")
+        const menu = findChild(page, "routingRuleMenu")
+        const move = (position, to) => {
+            page.openRuleMenu(page, page.pageRules[position], 0, 0)
+            tryVerify(() => menu.opened)
+            menu.move(to)
+            menu.close()
+            tryVerify(() => !menu.visible)
+        }
+        const seen = (index, text) => tryVerify(() => {
+            const item = findChild(page, "routingRuleRow" + index)
+            if (item === null || findChild(item, "routingRuleText").text.indexOf(text) < 0) return false
+            const place = rectIn(item, list)
+            return place.y > -item.height && place.y < list.height
+        }, 3000, text + " is not on screen as rule " + (index + 1))
+        fakeRules.rules = manyRules(120)
+        tryCompare(list, "count", 50)
+        move(49, 50)
+        compare(page.currentPage, 1)
+        seen(50, "site49.example")
+        compare(part(50, "routingRuleNumber").text, "51.")
+        compare(page.shownRules[49].rule.text, "site50.example")
+        move(0, 49)
+        compare(page.currentPage, 0)
+        seen(49, "site49.example")
+
+        // With a filter a page border is somewhere else in the full list.
+        fakeRules.rules = manyRules(120)
+        page.actionFilter = "proxy"
+        try {
+            compare(page.shownRules.length, 80)
+            const last = page.pageRules[49]
+            const after = page.shownRules[50]
+            compare(last.index, 74)
+            compare(after.index, 76)
+            move(49, after.index)
+            compare(page.currentPage, 1)
+            seen(after.index, last.rule.text)
+            compare(page.shownRules[50].rule.text, last.rule.text)
+            compare(page.shownRules[49].rule.text, after.rule.text)
+        } finally {
+            page.actionFilter = "all"
+        }
+    }
+
+    function test_importStartsFromTheFirstRule() {
+        const list = findChild(page, "routingRulesList")
+        const pager = findChild(page, "routingRulesPager")
+        const choice = findChild(pager, "routingRulesPageChoice")
+        const importRules = count => {
+            fakeRules.importedRules = manyRules(count)
+            verify(page.finishImport(fakeRules.importJson("{}")))
+        }
+        const atTop = count => {
+            tryCompare(list, "count", Math.min(count, 50))
+            compare(page.currentPage, 0)
+            compare(page.wantedPage, 0)
+            tryVerify(() => findChild(page, "routingRuleRow0") !== null)
+            // The result of the import is written above the rules.
+            tryVerify(() => Math.abs(list.contentY - list.originY) < 1, 3000, "the import is not shown from its start")
+        }
+        fakeRules.rules = manyRules(1024)
+        tryVerify(() => pager.visible)
+        page.goToPage(20)
+        importRules(3)
+        atTop(3)
+        importRules(1024)
+        atTop(1024)
+        tryCompare(choice, "displayText", "1–50 of 1024")
+        // The same number of rules is another set all the same.
+        page.goToPage(20)
+        list.positionViewAtEnd()
+        importRules(1024)
+        atTop(1024)
+        // A refused import leaves the user where they are.
+        page.goToPage(20)
+        verify(!page.finishImport({error: "json", count: 0, skippedRules: 0, skippedValues: 0}))
+        compare(page.currentPage, 20)
+        page.act("")
+        // Shorter and longer again without an import, as edits in another window do.
+        fakeRules.rules = manyRules(3)
+        fakeRules.rules = manyRules(1024)
+        compare(page.currentPage, 0)
+    }
+
     function test_newRuleShowsItsPage() {
         const dialog = popup("routingRuleDialog")
-        const add = () => {
+        const add = (name = "") => {
             mouseClick(findChild(page, "routingRuleAdd"))
             tryVerify(() => dialog.opened)
             findChild(dialog, "routingRuleMatchers").text = "example.net"
+            findChild(dialog, "routingRuleNameInput").text = name
             mouseClick(findChild(dialog, "routingRuleSave"))
             tryVerify(() => !dialog.visible)
         }
+        // The first rule of a new page, found by its own name and number.
+        fakeRules.rules = manyRules(100)
+        add("Newest rule")
+        compare(page.currentPage, 2)
+        tryVerify(() => findChild(page, "routingRuleRow100") !== null)
+        compare(part(100, "routingRuleName").text, "Newest rule")
+        compare(part(100, "routingRuleNumber").text, "101.")
+        compare(page.pageRules.length, 1)
         fakeRules.rules = manyRules(91)
         add()
         compare(page.currentPage, 1)
+        compare(page.shownRules[91].rule.text, "example.net")
         // The filter hides the last rule: stay where the user is.
-        page.actionFilter = "proxy"
+        fakeRules.rules = manyRules(160)
+        page.actionFilter = "block"
         try {
             compare(page.pageCount, 2)
             compare(page.currentPage, 0)
             add()
+            compare(page.allRules.length, 161)
+            compare(page.shownRules.length, 54)
             compare(page.currentPage, 0)
         } finally {
             page.actionFilter = "all"
@@ -689,6 +810,16 @@ TestCase {
         tryVerify(() => offer().visible)
         const button = findChild(offer(), "routingRulesGatherButton")
         verify(button.background.border.width > 0)
+        // The header is laid out after the offer appears. Until then the button
+        // is outside the window or moves away from the click.
+        let last = null
+        tryVerify(() => {
+            const corner = button.mapToItem(testCase, button.width, button.height)
+            const settled = last !== null && corner.x === last.x && corner.y === last.y
+                && corner.x <= testCase.width && corner.y <= testCase.height
+            last = corner
+            return settled
+        }, 3000, "the button did not settle in the window")
         mouseClick(button)
         compare(fakeRules.lastAction, "gather")
         // The same folders the journal's own actions fill.
@@ -1234,7 +1365,7 @@ TestCase {
     function folderRows() {
         return [
             {sequence: 3, time: "10:00:03", network: "TCP", destination: "192.0.2.7:443", domain: "",
-             target: "192.0.2.7:443", rule: "u1", outbound: "direct", app: "game.exe", engine: "xray"},
+             target: "192.0.2.7:443", rule: "u1", ruleName: "Games", outbound: "direct", app: "game.exe", engine: "xray"},
             {sequence: 2, time: "10:00:02", network: "UDP", destination: "192.0.2.8:3478", domain: "",
              target: "192.0.2.8:3478", rule: "final", outbound: "proxy", app: "game.exe", engine: "xray"},
             {sequence: 1, time: "10:00:01", network: "TCP", destination: "192.0.2.7:80", domain: "",
@@ -1301,13 +1432,24 @@ TestCase {
             journalPage.groupRepeats = false
             fakeRules.rules = [{action: "direct", name: "Games", text: "192.0.2.9", matchers: ["192.0.2.9"], count: 1,
                                 kinds: ["address"], network: "any", enabled: true}].concat(defaultRules())
-            fakeRules.activeRuleNames = ["Games", "", ""]
             setJournal(true, "recording", "")
             fakeRules.journal = folderRows()
             tryVerify(() => findChild(journalPage, "trafficJournalRow0") !== null)
             const first = findChild(journalPage, "trafficJournalRow0")
             // The journal names the rule that decided.
             verify(journalPage.detailLine(first.modelData).indexOf("rule “Games”") >= 0, journalPage.detailLine(first.modelData))
+            // What the rules are now does not change what decided then.
+            const rules = fakeRules.rules
+            fakeRules.rules = [Object.assign({}, rules[0], {enabled: false}),
+                               {action: "direct", name: "Calls", text: "calls.example", matchers: ["calls.example"], count: 1,
+                                kinds: ["site"], network: "any", enabled: true}].concat(rules.slice(1))
+            verify(journalPage.detailLine(findChild(journalPage, "trafficJournalRow0").modelData).indexOf("rule “Games”") >= 0)
+            fakeRules.rules = rules
+            // Not certain which rules decided: the number alone.
+            const unnamed = Object.assign({}, first.modelData, {ruleName: ""})
+            verify(journalPage.detailLine(unnamed).indexOf("rule 1") >= 0, journalPage.detailLine(unnamed))
+            compare(journalPage.grouped([first.modelData, unnamed]).length, 2)
+            compare(journalPage.grouped([unnamed, unnamed]).length, 1)
 
             mouseClick(first, 60, 10, Qt.RightButton)
             tryVerify(() => menu.opened)
@@ -1332,7 +1474,6 @@ TestCase {
         } finally {
             menu.close()
             dialog.close()
-            fakeRules.activeRuleNames = []
             journalPage.groupRepeats = true
             journalPage.actionError = ""
             fakeRules.lastAction = ""
@@ -1423,9 +1564,8 @@ TestCase {
             page.visible = false
             journalPage.visible = true
             journalPage.groupRepeats = false
-            fakeRules.activeRuleNames = ["Игры", "Из журнала: через VPN", ""]
             setJournal(true, "recording", "")
-            fakeRules.journal = folderRows()
+            fakeRules.journal = folderRows().map(row => Object.assign(row, {ruleName: row.rule === "u1" ? "Игры" : ""}))
             for (const size of [[440, 800], [360, 800]]) {
                 testCase.width = size[0]
                 testCase.height = size[1]
@@ -1448,7 +1588,6 @@ TestCase {
             dialog.close()
             journalPage.stopSelecting()
             journalPage.groupRepeats = true
-            fakeRules.activeRuleNames = []
             fakeRules.journal = []
             setJournal(false, "off", "")
             journalPage.visible = false

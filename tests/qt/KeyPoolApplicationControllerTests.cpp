@@ -14,7 +14,11 @@
 #include "app/AppPreferences.h"
 #include "app/ClientLifecycleController.h"
 #include "app/KeyPoolController.h"
+#include "app/MobileLanguagePreference.h"
 #include "app/ResponsiveTunnelAgent.h"
+#include "app/RoutingRulesController.h"
+#include "app/SplitTunnelController.h"
+#include "app/SplitTunnelSettings.h"
 #include "agent/AgentEncryptionIdentity.h"
 #include "client/SelfHostedKeyCatalogCodec.h"
 #include "ProtectionReconnectPipeFixture.h"
@@ -1187,15 +1191,20 @@ void applyReconnect(app::ApplicationController& controller, const QString& path)
     }
 }
 
+// Stands for any owner of settings: the drafts, the preferences or the rules.
 class ResetData final : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool applyPending MEMBER applyPending)
+    Q_PROPERTY(QString error MEMBER error)
 public:
     bool draftsWritable{true};
-    bool preferencesWritable{true};
+    bool writable{true};
+    bool applyPending{false};
+    QString error;
     int clears{0};
     int resets{0};
     Q_INVOKABLE bool clearDrafts() { ++clears; return draftsWritable; }
-    Q_INVOKABLE bool reset() { ++resets; return preferencesWritable; }
+    Q_INVOKABLE bool reset() { ++resets; return writable; }
 };
 } // namespace
 
@@ -4562,6 +4571,7 @@ private slots:
     void resetSettlesAdmissionClearsPoolSelectionAndSignsOut()
     {
         Fixture fixture;
+        ResetData drafts;
         ResetData data;
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
         const auto selected = fixture.add(ServerA);
@@ -4569,9 +4579,9 @@ private slots:
         bool admitted = false;
         QTRY_VERIFY_WITH_TIMEOUT(admitted || (admitted = fixture.controller.connectPoolKey(selected)), 3000);
         QTRY_VERIFY_WITH_TIMEOUT(fixture.state->stageEntered.load(), 3000);
-        QVERIFY(fixture.controller.resetApplicationData(&data, &data));
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data));
         QVERIFY(fixture.controller.applicationResetBusy());
-        QVERIFY(!fixture.controller.resetApplicationData(&data, &data));
+        QVERIFY(!fixture.controller.resetApplicationData(&drafts, &data));
         QVERIFY(!fixture.controller.connectPoolKey(selected));
         QVERIFY(!fixture.controller.clientCanDeactivate());
         QVERIFY(!fixture.controller.clientCanSwitchAccount());
@@ -4588,7 +4598,8 @@ private slots:
         QCOMPARE(fixture.state->deactivations.load(), 1);
         QCOMPARE(fixture.state->bootstraps.load(), 1);
         QCOMPARE(data.resets, 1);
-        QCOMPARE(data.clears, 1);
+        QCOMPARE(drafts.clears, 1);
+        QCOMPARE(drafts.resets, 1);
         const auto stored = client::SelfHostedKeyCatalogCodec::decode(fixture.state->catalogBytes);
         QVERIFY(stored.decoded());
         QVERIFY(stored.catalog->keys().empty());
@@ -4608,12 +4619,13 @@ private slots:
     {
         QFETCH(bool, catalogFailure);
         Fixture fixture;
+        ResetData drafts;
         ResetData data;
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
         QVERIFY(!fixture.add(ServerA).isEmpty());
         fixture.state->failWrites = catalogFailure;
         fixture.state->failSignout = !catalogFailure;
-        QVERIFY(fixture.controller.resetApplicationData(&data, &data));
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data));
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
         QCOMPARE(fixture.controller.applicationResetError(),
             catalogFailure ? QStringLiteral("key_catalog") : QStringLiteral("operator_signout"));
@@ -4625,14 +4637,176 @@ private slots:
     void resetReportsPreferencesWriteFailure()
     {
         Fixture fixture;
+        ResetData drafts;
         ResetData data;
-        data.preferencesWritable = false;
+        data.writable = false;
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
-        QVERIFY(fixture.controller.resetApplicationData(&data, &data));
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data));
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
         QCOMPARE(fixture.controller.applicationResetError(), QStringLiteral("preferences"));
         QCOMPARE(fixture.state->deactivations.load(), 1);
         QCOMPARE(data.resets, 1);
+    }
+
+    void resetGoesOnWithoutTheVpnService_data()
+    {
+        QTest::addColumn<QString>("refused");
+        QTest::newRow("rules not stored") << QStringLiteral("rules");
+        QTest::newRow("rules not accepted") << QStringLiteral("policy");
+        QTest::newRow("split tunneling") << QStringLiteral("split");
+    }
+
+    // A policy the service does not release is reported and can be retried,
+    // but the keys and the other settings are gone all the same.
+    void resetGoesOnWithoutTheVpnService()
+    {
+        QFETCH(QString, refused);
+        Fixture fixture;
+        ResetData drafts;
+        ResetData data;
+        ResetData rules;
+        rules.applyPending = true;
+        rules.writable = refused != QStringLiteral("rules");
+        drafts.writable = refused != QStringLiteral("split");
+        int erased = 0;
+        fixture.controller.setDiagnosticsEraser([&] { ++erased; return true; });
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
+        QVERIFY(!fixture.add(ServerA).isEmpty());
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data, &rules));
+        QTRY_COMPARE_WITH_TIMEOUT(rules.resets, 1, 3000);
+        QTest::qWait(200);
+        // Split tunneling is released only after the rules that share its policy.
+        QVERIFY(fixture.controller.applicationResetBusy());
+        QCOMPARE(rules.resets, 1);
+        QCOMPARE(drafts.resets, 0);
+        QCOMPARE(data.resets, 0);
+        if (refused == QStringLiteral("policy")) rules.error = QStringLiteral("admission");
+        rules.applyPending = false;
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
+        QCOMPARE(fixture.controller.applicationResetError(),
+            refused == QStringLiteral("split") ? QStringLiteral("split_policy") : QStringLiteral("routing_rules"));
+        QVERIFY(fixture.pool.keys().isEmpty());
+        QCOMPARE(fixture.state->deactivations.load(), 1);
+        QCOMPARE(drafts.resets, 1);
+        QCOMPARE(data.resets, 1);
+        QCOMPARE(erased, 0);
+
+        rules.error.clear();
+        rules.writable = drafts.writable = true;
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data, &rules));
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
+        QCOMPARE(fixture.controller.applicationResetError(), QString{});
+        QCOMPARE(rules.resets, 2);
+        QCOMPARE(erased, 1);
+    }
+
+    void resetRemovesRulesSplitTunnelingAndLanguage_data()
+    {
+        QTest::addColumn<bool>("rulesInUse");
+        QTest::addColumn<bool>("refusedAtFirst");
+        QTest::newRow("sites in use") << false << false;
+        QTest::newRow("rules in use") << true << false;
+        QTest::newRow("service busy") << true << true;
+    }
+
+    // With the real owners of the settings: what is left is read as the next
+    // start of the application reads it.
+    void resetRemovesRulesSplitTunnelingAndLanguage()
+    {
+        QFETCH(bool, rulesInUse);
+        QFETCH(bool, refusedAtFirst);
+        const auto stored = [](const char* group) {
+            QSettings settings;
+            settings.sync();
+            settings.beginGroup(QLatin1String(group));
+            return settings.allKeys();
+        };
+        QSettings().clear();
+        {
+            Fixture fixture;
+            const auto shared = std::make_shared<app::SplitTunnelSettings>();
+            app::SplitTunnelController split(shared);
+            QString answer;
+            std::vector<agent::SplitTunnelPolicy> admitted;
+            const auto admission = [&](const agent::SplitTunnelPolicy& policy) {
+                if (answer.isEmpty()) admitted.push_back(policy);
+                return answer;
+            };
+            split.setRuntimePolicyAdmission(admission);
+            app::RoutingRulesController rules(&split, {}, [&] { return fixture.controller.canDisconnect(); });
+            split.setPolicyAdmission(admission);
+            app::MobileLanguagePreference language;
+            language.setLanguage(QStringLiteral("de"));
+            QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
+            QCOMPARE(split.addEntry(QStringLiteral("8.8.8.0/24")), QString{});
+            QCOMPARE(rules.addRule(QStringLiteral("direct"), QStringLiteral("games.example"), QStringLiteral("any"),
+                QStringLiteral("Games")), QString{});
+            if (rulesInUse) QCOMPARE(rules.setEnabled(true), QString{});
+            else split.setEnabled(true);
+            QTRY_VERIFY_WITH_TIMEOUT(!rules.applyPending() && !split.mutationPending(), 3000);
+            QCOMPARE(shared->policy().routingRulesEnabled, rulesInUse);
+            QCOMPARE(split.enabled(), !rulesInUse);
+            QVERIFY(shared->policy() != agent::SplitTunnelPolicy{});
+            QVERIFY(!stored("RoutingRules").isEmpty() && !stored("splitTunnel").isEmpty());
+            QCOMPARE(app::MobileLanguagePreference().language(), QStringLiteral("de"));
+
+            if (refusedAtFirst) {
+                answer = QStringLiteral("admission");
+                QVERIFY(fixture.controller.resetApplicationData(&split, &language, &rules));
+                QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
+                QCOMPARE(fixture.controller.applicationResetError(), QStringLiteral("routing_rules"));
+                QVERIFY(rules.rules().isEmpty() && language.language().isEmpty());
+                answer.clear();
+            }
+            QVERIFY(fixture.controller.resetApplicationData(&split, &language, &rules));
+            QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
+            QCOMPARE(fixture.controller.applicationResetError(), QString{});
+            QVERIFY(shared->policy() == agent::SplitTunnelPolicy{});
+            QVERIFY(shared->validationError().empty());
+            if (rulesInUse) QVERIFY(admitted.back() == agent::SplitTunnelPolicy{});
+            QVERIFY(!rules.enabled() && rules.rules().isEmpty());
+            QVERIFY(!split.enabled() && split.entries().isEmpty());
+            QCOMPARE(language.language(), QString{});
+        }
+        QCOMPARE(stored("RoutingRules"), QStringList{});
+        QCOMPARE(stored("splitTunnel"), QStringList{});
+        QVERIFY(!QSettings().contains(QStringLiteral("app/language")));
+        const auto shared = std::make_shared<app::SplitTunnelSettings>();
+        app::SplitTunnelController split(shared);
+        app::RoutingRulesController rules(&split, {}, [] { return false; });
+        QVERIFY(!rules.enabled() && rules.rules().isEmpty());
+        QVERIFY(!split.enabled() && split.entries().isEmpty());
+        QVERIFY(shared->policy() == agent::SplitTunnelPolicy{});
+        QCOMPARE(app::MobileLanguagePreference().language(), QString{});
+    }
+
+    void phoneLanguageIsKeptUntilItIsReset()
+    {
+        QSettings().clear();
+        app::MobileLanguagePreference language;
+        QSignalSpy changes(&language, &app::MobileLanguagePreference::languageChanged);
+        QCOMPARE(language.language(), QString{});
+        language.setLanguage(QStringLiteral("fr"));
+        language.setLanguage(QStringLiteral("fr"));
+        QCOMPARE(changes.size(), 1);
+        // Unknown to this version: the choice stays as it is.
+        language.setLanguage(QStringLiteral("xx"));
+        QCOMPARE(language.language(), QStringLiteral("fr"));
+        QCOMPARE(changes.size(), 1);
+        QCOMPARE(app::MobileLanguagePreference().language(), QStringLiteral("fr"));
+        // The system language can be chosen by hand as well.
+        language.setLanguage(QString{});
+        QCOMPARE(app::MobileLanguagePreference().language(), QString{});
+        language.setLanguage(QStringLiteral("es"));
+        QVERIFY(language.reset());
+        QCOMPARE(language.language(), QString{});
+        QCOMPARE(changes.size(), 4);
+        QVERIFY(!QSettings().contains(QStringLiteral("app/language")));
+        QVERIFY(language.reset());
+        QCOMPARE(changes.size(), 4);
+        // Written by a version with a language this one does not have.
+        QSettings().setValue(QStringLiteral("app/language"), QStringLiteral("xx"));
+        QCOMPARE(app::MobileLanguagePreference().language(), QString{});
     }
 
     void resetDeletesTheLogsLast_data()
@@ -4646,6 +4820,7 @@ private slots:
     {
         QFETCH(bool, deleted);
         Fixture fixture;
+        ResetData drafts;
         ResetData data;
         int erased = 0;
         fixture.controller.setDiagnosticsEraser([&] {
@@ -4653,7 +4828,7 @@ private slots:
             return data.resets == 1 && fixture.state->deactivations.load() == 1 && deleted;
         });
         QTRY_VERIFY_WITH_TIMEOUT(fixture.controller.canStart() && !fixture.controller.clientLifecycleBusy(), 3000);
-        QVERIFY(fixture.controller.resetApplicationData(&data, &data));
+        QVERIFY(fixture.controller.resetApplicationData(&drafts, &data));
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.controller.applicationResetBusy(), 3000);
         QCOMPARE(erased, 1);
         QCOMPARE(fixture.controller.applicationResetError(), deleted ? QString{} : QStringLiteral("diagnostics"));

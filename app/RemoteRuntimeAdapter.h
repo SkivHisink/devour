@@ -290,7 +290,7 @@ public:
     QVariantMap subscription() const { return values_.value("subscription").value<QVariantMap>(); }
     QVariantMap exits() const { return values_.value("exits").value<QVariantMap>(); }
     int exitSwitchElapsedSeconds() const { return values_.value("exitSwitchElapsedSeconds").toInt(); }
-    Q_INVOKABLE bool resetApplicationData(QObject* splitDrafts = nullptr, QObject* preferences = nullptr) { refuse("capability_unavailable"); return false; }
+    Q_INVOKABLE bool resetApplicationData(QObject* splitDrafts = nullptr, QObject* preferences = nullptr, QObject* routingRules = nullptr) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool connectPoolKey(const QString& keyId) { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool useOperatorProfile() { refuse("capability_unavailable"); return false; }
     Q_INVOKABLE bool removePoolKey(const QString& keyId) { refuse("capability_unavailable"); return false; }

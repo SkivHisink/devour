@@ -272,6 +272,7 @@ add_test(NAME qml-home-main COMMAND devour_qml_tests
 add_test(NAME qml-settings-simple COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_SettingsPages.qml"
     SimpleSettingsPages::test_updateCheckShowsItsStateAndRunsOnRequest
+    SimpleSettingsPages::test_resetIsToldAboutEveryOwnerOfSettings
     SimpleSettingsPages::test_privacyPolicyOpensFromAbout
     SimpleSettingsPages::test_privacyNoticeBlocksTheAppUntilAccepted
     SimpleSettingsPages::test_serversTabOwnsProviderSections

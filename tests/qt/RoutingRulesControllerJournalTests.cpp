@@ -285,7 +285,7 @@ struct RulesScript {
     std::function<void()> duringApply;
 };
 
-class ScriptedRulesClient final : public ILocalAgentClient {
+class ScriptedRulesClient : public ILocalAgentClient {
 public:
     explicit ScriptedRulesClient(RulesScript& script) : script_(script) {}
 
@@ -308,6 +308,19 @@ public:
 
 private:
     RulesScript& script_;
+};
+
+class ScriptedServiceClient final : public ScriptedRulesClient {
+public:
+    ScriptedServiceClient(RulesScript& rules, JournalScript& journal) : ScriptedRulesClient(rules), journal_(journal) {}
+
+    std::optional<TrafficJournalSnapshot> trafficJournal(const TrafficJournalQuery& query) override
+    {
+        return journal_.trafficJournal(query);
+    }
+
+private:
+    ScriptedJournalClient journal_;
 };
 
 void waitForPublication(RoutingRulesController& rules)
@@ -531,6 +544,66 @@ void quickActionsReuseFoldersAndConsiderObservedDestination()
     check(limited.applyJournalQuickAction(host, directName, direct), 0);
     expect(limited.rules().size() == static_cast<qsizetype>(MaximumRoutingRules - 1),
         "switching the sole exact matcher back consumed another rule slot");
+}
+
+void quickActionsContinueInANewFolderWhenOneIsFull()
+{
+    const auto direct = QStringLiteral("direct");
+    const auto folder = QStringLiteral("Journal Direct");
+    const auto address = [](const std::size_t index) {
+        return QStringLiteral("10.%1.%2.%3").arg(index / 62500U).arg(index / 250U % 250U).arg(index % 250U + 1U);
+    };
+    const auto sizes = [](const RoutingRulesController& controller) {
+        QList<int> result;
+        for (const auto& rule : controller.rules()) result.push_back(rule.toMap()[QStringLiteral("count")].toInt());
+        return result;
+    };
+    const auto answer = [](const QVariantMap& result, const int added, const int place) {
+        return result.value(QStringLiteral("error")).toString().isEmpty() &&
+            result.value(QStringLiteral("added")).toInt() == added && result.value(QStringLiteral("folder")).toInt() == place;
+    };
+    const auto Full = static_cast<int>(MaximumRoutingRuleMatchers);
+    const auto fill = [&](RoutingRulesController& controller, const std::size_t count) {
+        QStringList targets;
+        for (std::size_t index = 0; index < count; ++index) targets.push_back(address(index));
+        expect(answer(controller.addTargetsToFolder(targets, -1, folder, direct), static_cast<int>(count), 0),
+            "could not prepare a large folder");
+    };
+    QSettings().clear();
+    {
+        RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+        fill(controller, MaximumRoutingRuleMatchers - 1U);
+        expect(answer(controller.applyJournalQuickAction(QStringLiteral("last.example"), folder, direct), 1, 0) &&
+            sizes(controller) == QList<int>{Full}, "the last free place of a folder was not used");
+        // The same target again, now in a full folder.
+        expect(answer(controller.applyJournalQuickAction(QStringLiteral("last.example"), folder, direct), 0, 0) &&
+            answer(controller.applyJournalQuickAction(address(0U), folder, direct), 0, 0) &&
+            answer(controller.addTargetsToFolder({address(1U)}, -1, folder, direct), 0, 0) &&
+            sizes(controller) == QList<int>{Full}, "a target the full folder already has was added again");
+        // A new one goes on in a folder of the same name, checked first.
+        expect(answer(controller.applyJournalQuickAction(QStringLiteral("next.example"), folder, direct), 1, 0) &&
+            sizes(controller) == QList<int>{1, Full} &&
+            controller.activeRuleNames() == QStringList{folder, folder}, "a full folder refused a quick action");
+        expect(answer(controller.applyJournalQuickAction(QStringLiteral("more.example"), folder, direct), 1, 0) &&
+            answer(controller.applyJournalQuickAction(QStringLiteral("last.example"), folder, direct), 0, 1) &&
+            answer(controller.addTargetsToFolder({QStringLiteral("rows.example")}, -1, folder, direct), 1, 0) &&
+            sizes(controller) == QList<int>{3, Full}, "quick actions did not go on in the folder with room");
+        // Behind a rule that may decide first the full folder's own copy is no use.
+        expect(controller.addRule(QStringLiteral("block"), QStringLiteral("domain:last.example")).isEmpty() &&
+            controller.moveRule(2, 1).isEmpty() &&
+            answer(controller.applyJournalQuickAction(QStringLiteral("last.example"), folder, direct), 1, 0) &&
+            sizes(controller) == QList<int>{4, 1, Full}, "a target was left behind a rule that decides first");
+    }
+    QSettings().clear();
+    RoutingRulesController controller{[](const auto&) { return true; }, {}, {}};
+    fill(controller, MaximumRoutingRuleMatchers - 1U);
+    // Rows picked together stay together: two do not fit in the last place.
+    expect(answer(controller.addTargetsToFolder({QStringLiteral("a.example"), QStringLiteral("b.example")}, -1, folder, direct),
+        2, 0) && sizes(controller) == QList<int>{2, Full - 1}, "picked rows did not go on in a new folder");
+    // The folder the user picked by hand is never swapped for another one.
+    expect(controller.addTargetsToFolder({QStringLiteral("c.example"), QStringLiteral("d.example")}, 1, {}, {})
+        .value(QStringLiteral("error")).toString() == QStringLiteral("limits") &&
+        sizes(controller) == QList<int>{2, Full - 1}, "a picked folder went over its limit");
 }
 
 void quickActionsTreatUnknownDestinationAsPossibleSingleAddressShadow()
@@ -1046,6 +1119,212 @@ void publishesLiveAndCoalescesEdits()
         "failed rollback authorized a new snapshot or silently scheduled a restart");
 }
 
+// Rows of a journal: when each connection was decided and by which rule.
+class DecisionLog {
+public:
+    explicit DecisionLog(JournalScript& script) : script_(script) {}
+
+    // A moment of its own: no edit happens within the same millisecond.
+    static qint64 moment()
+    {
+        QThread::msleep(3);
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        QThread::msleep(3);
+        return now;
+    }
+    void start(RoutingRulesController& rules)
+    {
+        script_.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, 1U));
+        rules.setJournalEnabled(true);
+    }
+    // Delivers the rows and answers with the names they got, joined by commas.
+    QString names(RoutingRulesController& rules, const std::vector<std::pair<qint64, std::string>>& rows)
+    {
+        std::vector<TrafficJournalEntry> entries;
+        for (const auto& [time, rule] : rows) {
+            entries.push_back(tunnelRow(++sequence_, time));
+            entries.back().rule = rule;
+        }
+        script_.replies.push_back(journalReply(TrafficJournalState::Recording, 13U, sequence_ + 1U, std::move(entries)));
+        rules.refreshJournal();
+        QStringList result;
+        for (auto number = sequence_ - rows.size() + 1U; number <= sequence_; ++number)
+            result.push_back(name(rules, number));
+        return result.join(QLatin1Char(','));
+    }
+    static QString name(const RoutingRulesController& rules, const std::uint64_t sequence)
+    {
+        for (const auto& value : rules.journal()) {
+            const auto row = value.toMap();
+            if (row.value(QStringLiteral("sequence")).toULongLong() == sequence)
+                return row.value(QStringLiteral("ruleName")).toString();
+        }
+        return QStringLiteral("<no row>");
+    }
+
+private:
+    JournalScript& script_;
+    std::uint64_t sequence_{0U};
+};
+
+void journalRowsKeepTheNameOfTheRuleThatDecided()
+{
+    QSettings settings;
+    settings.clear();
+    settings.sync();
+    const auto direct = QStringLiteral("direct"), any = QStringLiteral("any");
+    auto snapshot = std::make_shared<SplitTunnelSettings>();
+    SplitTunnelController split(snapshot);
+    RulesScript script;
+    JournalScript journal;
+    RoutingRulesController rules(&split, [&] { return std::make_unique<ScriptedServiceClient>(script, journal); },
+        [] { return true; });
+    expect(rules.addRule(direct, QStringLiteral("music.example"), any, QStringLiteral("Music")).isEmpty() &&
+        rules.addRule(direct, QStringLiteral("calls.example"), any, QStringLiteral("Calls")).isEmpty() &&
+        rules.addRule(QStringLiteral("block"), QStringLiteral("ads.example")).isEmpty() &&
+        rules.setEnabled(true).isEmpty(), "could not prepare the named rules");
+    waitForPublication(rules);
+    DecisionLog log(journal);
+    log.start(rules);
+    const auto first = log.moment();
+    expect(log.names(rules, {{first, "u1"}, {first, "u2"}, {first, "u3"}, {first, "u4"}, {first, "final"}, {first, "ux"}}) ==
+        QStringLiteral("Music,Calls,,,,"), "a journal row did not get the name of its rule");
+
+    // Turning a rule off renumbers the ones after it.
+    qint64 switching = 0;
+    script.duringApply = [&] { switching = DecisionLog::moment(); };
+    expect(rules.setRuleEnabled(0, false).isEmpty() && rules.applyPending(), "could not turn a rule off");
+    const auto waiting = log.moment();
+    waitForPublication(rules);
+    const auto second = log.moment();
+    expect(switching != 0 && log.names(rules, {{waiting, "u1"}, {switching, "u1"}, {second, "u1"}, {second, "u2"}}) ==
+        QStringLiteral("Music,,Calls,"), "a row was named by rules that did not decide it");
+    expect(log.name(rules, 1U) == QStringLiteral("Music") && log.name(rules, 2U) == QStringLiteral("Calls"),
+        "an edit renamed the rows already in the journal");
+
+    // The order of the rules, then a name alone: nothing is sent for a name.
+    expect(rules.moveRule(2, 1).isEmpty(), "could not move a rule");
+    waitForPublication(rules);
+    const auto moved = log.moment();
+    const auto sent = script.requested.size();
+    expect(rules.renameRule(2, QStringLiteral("Phone")).isEmpty() && !rules.applyPending() &&
+        script.requested.size() == sent, "a new name was sent to the service");
+    const auto renamed = log.moment();
+    expect(log.names(rules, {{second, "u1"}, {moved, "u1"}, {moved, "u2"}, {renamed, "u1"}, {renamed, "u2"}}) ==
+        QStringLiteral("Calls,,Calls,,Phone"), "a move or a rename reached the wrong rows");
+
+    // The service kept the rules it had.
+    script.nextError = LocalAgentError::RoutingRulesApplyFailed;
+    script.duringApply = [&] { switching = DecisionLog::moment(); };
+    expect(rules.removeRule(1).isEmpty(), "could not remove a rule");
+    waitForPublication(rules);
+    const auto refused = log.moment();
+    expect(rules.error() == QStringLiteral("routing_rules_apply_failed") &&
+        rules.activeRuleNames() == QStringList{QStringLiteral("Phone")} &&
+        log.names(rules, {{switching, "u2"}, {refused, "u1"}, {refused, "u2"}}) == QStringLiteral(",,Phone"),
+        "rules that were never applied named a connection");
+    // After this nobody can tell which rules are in use.
+    script.nextError = LocalAgentError::RoutingRulesRollbackFailed;
+    expect(rules.setFinalAction(direct).isEmpty(), "could not change the final action");
+    waitForPublication(rules);
+    const auto unknown = log.moment();
+    expect(log.names(rules, {{refused, "u2"}, {unknown, "u1"}, {unknown, "u2"}}) == QStringLiteral("Phone,,"),
+        "a connection was named by a guess");
+    // The next set that is applied is certain again.
+    expect(rules.setFinalAction(QStringLiteral("proxy")).isEmpty(), "could not change the final action back");
+    waitForPublication(rules);
+    expect(rules.error().isEmpty() && log.names(rules, {{log.moment(), "u1"}}) == QStringLiteral("Phone"),
+        "names did not come back with the next applied rules");
+}
+
+// Without live changes the tunnel goes on with the rules it started with, and
+// takes the new ones at a moment the app does not see.
+void journalRowsAreNotNamedAcrossAPendingReconnect()
+{
+    QSettings().clear();
+    JournalScript journal;
+    bool connected = false;
+    std::vector<std::optional<SplitTunnelPolicy>> bound;
+    const auto direct = QStringLiteral("direct"), any = QStringLiteral("any");
+    const auto make = [&] {
+        return std::make_unique<RoutingRulesController>(
+            [&](const std::optional<SplitTunnelPolicy>& policy) { bound.push_back(policy); return true; },
+            [&] { return std::make_unique<ScriptedJournalClient>(journal); }, [&] { return connected; });
+    };
+    {
+        const auto rules = make();
+        expect(rules->addRule(direct, QStringLiteral("music.example"), any, QStringLiteral("Music")).isEmpty() &&
+            rules->addRule(direct, QStringLiteral("calls.example"), any, QStringLiteral("Calls")).isEmpty() &&
+            rules->setEnabled(true).isEmpty(), "could not prepare the named rules");
+        connected = true;
+        rules->connectionChanged();
+        DecisionLog log(journal);
+        log.start(*rules);
+        const auto before = log.moment();
+        expect(rules->setRuleEnabled(0, false).isEmpty() && rules->reconnectRequired(), "reconnect fixture");
+        const auto after = log.moment();
+        expect(rules->renameRule(1, QStringLiteral("Phone")).isEmpty() && rules->reconnectRequired(),
+            "a new name hid that the tunnel still runs other rules");
+        const auto renamed = log.moment();
+        expect(log.names(*rules, {{before, "u1"}, {after, "u1"}, {renamed, "u1"}}) == QStringLiteral("Music,,"),
+            "rules that wait for a reconnect named a connection");
+        connected = false;
+        rules->connectionChanged();
+        connected = true;
+        rules->connectionChanged();
+        expect(!rules->reconnectRequired() && log.names(*rules, {{log.moment(), "u1"}}) == QStringLiteral("Phone"),
+            "the new connection did not get the names of its rules");
+    }
+    // The app opens beside a running tunnel.
+    const auto rules = make();
+    DecisionLog log(journal);
+    log.start(*rules);
+    expect(log.names(*rules, {{log.moment(), "u1"}}) == QStringLiteral("Phone"), "an adopted session lost the names");
+}
+
+void resetLeavesNoRules()
+{
+    QSettings().clear();
+    const auto stored = [] {
+        QSettings settings;
+        settings.beginGroup(QStringLiteral("RoutingRules"));
+        return settings.allKeys();
+    };
+    JournalScript journal;
+    std::vector<std::optional<SplitTunnelPolicy>> bound;
+    bool writable = true;
+    const auto make = [&] {
+        return std::make_unique<RoutingRulesController>(
+            [&](const std::optional<SplitTunnelPolicy>& policy) { bound.push_back(policy); return writable; },
+            [&] { return std::make_unique<ScriptedJournalClient>(journal); }, [] { return false; });
+    };
+    const auto isDefault = [](const RoutingRulesController& rules) {
+        return !rules.enabled() && rules.rules().isEmpty() && rules.preset() == QStringLiteral("all-vpn") &&
+            rules.finalAction() == QStringLiteral("proxy") && !rules.journalEnabled() && rules.journal().isEmpty();
+    };
+    {
+        const auto rules = make();
+        expect(rules->addRule(QStringLiteral("direct"), QStringLiteral("a.example"), QStringLiteral("any"),
+            QStringLiteral("Games")).isEmpty() && rules->setFinalAction(QStringLiteral("direct")).isEmpty() &&
+            rules->setEnabled(true).isEmpty() && bound.back() && !stored().isEmpty(), "could not prepare rules to reset");
+        DecisionLog log(journal);
+        log.start(*rules);
+        (void)log.names(*rules, {{log.moment(), "u1"}});
+        journal.replies.push_back(journalReply(TrafficJournalState::Off, 13U, 3U));
+        expect(rules->reset() && rules->error().isEmpty() && isDefault(*rules) && !bound.back() && stored().isEmpty() &&
+            journal.requests.back().setEnabled == false, "a reset kept rules, their policy or the journal");
+        expect(rules->reset() && stored().isEmpty(), "a repeated reset stored something");
+    }
+    expect(isDefault(*make()) && stored().isEmpty(), "rules came back after a restart");
+    // The rules are gone even if the policy could not be replaced yet.
+    const auto rules = make();
+    expect(rules->addRule(QStringLiteral("direct"), QStringLiteral("a.example")).isEmpty() &&
+        rules->setEnabled(true).isEmpty(), "could not prepare rules to reset");
+    writable = false;
+    expect(rules->reset() && rules->error() == QStringLiteral("storage") && isDefault(*rules) && stored().isEmpty(),
+        "a refused policy brought the rules back or hid the refusal");
+}
+
 void oldAgentNeedsReconnect()
 {
     QSettings settings;
@@ -1278,11 +1557,15 @@ int main(int argc, char** argv)
         quickActionsOverrideOnlyTheSelectedTarget();
         quickActionsRefuseWithoutRoomForAnOverride();
         quickActionsReuseFoldersAndConsiderObservedDestination();
+        quickActionsContinueInANewFolderWhenOneIsFull();
         quickActionsTreatUnknownDestinationAsPossibleSingleAddressShadow();
         foldersCollectJournalTargets();
         singleJournalRulesGatherIntoFolders();
         compoundImportsPreserveDevourMarksAndRefuseForeignDocuments();
         publishesLiveAndCoalescesEdits();
+        journalRowsKeepTheNameOfTheRuleThatDecided();
+        journalRowsAreNotNamedAcrossAPendingReconnect();
+        resetLeavesNoRules();
         unansweredStartupRulesAreRetriedAndPublishedBeforeConnect();
         oldAgentNeedsReconnect();
         savedRulesOwnStartupPublication();

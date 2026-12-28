@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.3
+    VERSION 0.7.4
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -8787,7 +8787,12 @@ if(DEVOUR_BUILD_TESTS)
 
         qt_add_executable(devour_key_pool_application_controller_tests tests/qt/KeyPoolApplicationControllerTests.cpp
             app/AppPreferences.cpp app/AppPreferences.h
-            app/SignInIntegration.cpp app/SignInIntegration.h)
+            app/SignInIntegration.cpp app/SignInIntegration.h
+            app/MobileLanguagePreference.cpp app/MobileLanguagePreference.h
+            app/RoutingRulesController.cpp app/RoutingRulesController.h
+            app/InverseSplitDraft.cpp app/InverseSplitDraft.h
+            app/SplitTunnelController.cpp app/SplitTunnelController.h
+            app/ApplicationSplitDraft.cpp app/ApplicationSplitDraft.h)
         # This C++ controller test has no QML module or engine-loaded QML.
         # Avoid Qt's directory-wide import scan across unrelated diagnostic trees.
         set_target_properties(devour_key_pool_application_controller_tests PROPERTIES

@@ -546,7 +546,7 @@ static const ExpectedProperty expectedProperties[] = {
     {"int", "exitSwitchElapsedSeconds", "exitSwitchProgressChanged", false, false},
 };
 static const ExpectedMethod expectedMethods[] = {
-    {"resetApplicationData(QObject*,QObject*)", "bool", false},
+    {"resetApplicationData(QObject*,QObject*,QObject*)", "bool", false},
     {"connectPoolKey(const QString&)", "bool", false},
     {"useOperatorProfile()", "bool", false},
     {"removePoolKey(const QString&)", "bool", false},

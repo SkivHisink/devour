@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -53,9 +54,17 @@ public:
 
 private:
     friend class SignInLauncher;
+    struct Request {
+        DWORD session{0U};
+        std::chrono::steady_clock::time_point due{};
+        unsigned attempts{0U};
+        SignInLaunchAttempt last;
+    };
     std::mutex mutex_;
     std::condition_variable_any wake_;
-    std::deque<DWORD> sessions_;
+    std::deque<Request> requests_;
+    // Being started right now, so in no other place of the queue.
+    std::optional<DWORD> launching_;
 };
 
 class SignInLauncher final {

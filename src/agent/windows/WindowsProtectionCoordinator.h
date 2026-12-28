@@ -399,6 +399,7 @@ private:
     [[nodiscard]] std::optional<protection::JournalRecord> startupRestoreRequestLocked() const;
     void adoptStartupRestoreLocked(const std::optional<protection::JournalRecord>& request);
     void followStartupRestoreNetworkLocked(std::chrono::steady_clock::time_point now);
+    [[nodiscard]] bool resumesAfterNormalReleaseLocked() const;
     [[nodiscard]] WindowsProtectionCoordinatorSnapshot retireUnusableStartupSelectionLocked(
         protection::ProtectionError reason, std::optional<protection::ClockSample> cleanIdleClock = std::nullopt);
     [[nodiscard]] protection::JournalRecord initialRecordLocked(

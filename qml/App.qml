@@ -537,6 +537,7 @@ ApplicationWindow {
             applicationController: window.applicationController
             preferences: window.preferences
             splitDrafts: window.splitTunnel
+            routingRules: window.routingRules
             onBackRequested: StackView.view.pop()
         }
     }

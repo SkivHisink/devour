@@ -608,12 +608,14 @@ void gitHubRequestedCheckIgnoresTheScheduleOnly()
     Clock clock;
     std::atomic<unsigned> requests{0};
     std::atomic<bool> offline{false};
+    std::atomic<bool> released{false};
     auto configuration = githubOptions(directory, clock, requests, {});
     configuration.installedVersion = "0.7.2";
     configuration.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token) {
         ++requests;
         return offline ? UpdateFeedFetchResult{{}, QStringLiteral("network_error")}
-            : UpdateFeedFetchResult{R"({"tag_name":"v0.7.2","draft":false,"prerelease":false})"};
+            : UpdateFeedFetchResult{released ? R"({"tag_name":"v0.7.3","draft":false,"prerelease":false})"
+                                             : R"({"tag_name":"v0.7.2","draft":false,"prerelease":false})"};
     };
     ClientUpdateDiscoveryController controller(configuration);
     controller.checkDue();
@@ -637,6 +639,22 @@ void gitHubRequestedCheckIgnoresTheScheduleOnly()
     controller.checkNow();
     settle(controller);
     expect(requests == 4 && controller.checkState() == "current", "a failed request cannot be repeated at once");
+    // With an offer on screen the outcome of the check is still told apart from it.
+    released = true;
+    clock.advance(1min);
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 5 && controller.checkState() == "available" && controller.version() == "0.7.3", "offer fixture");
+    offline = true;
+    clock.advance(1min);
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 6 && controller.checkState() == "failed" && controller.available() &&
+        controller.version() == "0.7.3" && controller.canCheck(), "a saved offer hid a failed check");
+    offline = false;
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 7 && controller.checkState() == "available", "the check could not be repeated at once");
 
     // The signed feed keeps its own schedule and offers no manual check.
     QTemporaryDir signedDirectory;
@@ -685,18 +703,18 @@ void gitHubScheduleSurvivesDamageAndClockCorrection()
 
 void gitHubDoesNotOfferSupersededReleases()
 {
-    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0", "v0.7.1", "v0.7.2"}) {
+    for (const std::string_view tag : {"v0.6.11", "v0.6.12", "v0.7.0", "v0.7.1", "v0.7.2", "v0.7.3"}) {
         QTemporaryDir directory;
         Clock clock;
         std::atomic<unsigned> requests{0};
         auto configuration = githubOptions(directory, clock, requests,
             R"({"tag_name":")" + std::string(tag) + R"(","draft":false,"prerelease":false})");
-        configuration.installedVersion = "0.7.3";
+        configuration.installedVersion = "0.7.4";
         ClientUpdateDiscoveryController controller(configuration);
         controller.checkDue();
         settle(controller);
         expect(requests == 1 && !controller.available() && controller.errorCode() == "none",
-            "a valid stable tag older than 0.7.3 must not offer an update");
+            "a valid stable tag older than 0.7.4 must not offer an update");
     }
 }
 
@@ -761,6 +779,65 @@ void gitHubRefreshFailureKeepsOfferOnlyUntilExpiry()
             expect(!restarted.available(), "expired offer remains expired after restart");
         }
     }
+}
+
+// Two failed requests within one second: the schedule keeps whole seconds and
+// must not read its own rounding as a clock that was set back.
+void gitHubRepeatedFailureKeepsTheOffer()
+{
+    for (const auto pause : {0ms, 300ms, 899ms, 1200ms}) {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        auto configuration = githubOptions(directory, clock, requests, {});
+        configuration.fetch = [&requests](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+            if (++requests == 1)
+                return UpdateFeedFetchResult{R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})"};
+            return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+        };
+        const auto found = clock.wall;
+        const auto pass = [&clock](const std::chrono::milliseconds duration) {
+            clock.wall += duration;
+            clock.steady += duration;
+        };
+        ClientUpdateDiscoveryController controller(configuration);
+        controller.checkDue();
+        settle(controller);
+        pass(60s + 100ms);
+        controller.checkNow();
+        settle(controller);
+        pass(pause);
+        controller.checkNow();
+        settle(controller);
+        expect(requests == 3 && controller.version() == "0.7.0" && controller.errorCode() == "network_error",
+            "a repeated failure removed a valid offer");
+        expect(controller.checkState() == "failed" && controller.canCheck(),
+            "a saved offer hid the failure of the requested check");
+        // Neither failure moved the end of the offer.
+        pass(std::chrono::duration_cast<std::chrono::milliseconds>(found + 48h - clock.wall) - 1ms);
+        expect(controller.available(), "a repeated failure shortened the offer");
+        pass(1ms);
+        expect(!controller.available(), "a repeated failure extended the offer");
+    }
+    // A clock that really was set back still ends an offer with the wrong time.
+    QTemporaryDir directory;
+    Clock clock;
+    std::atomic<unsigned> requests{0};
+    auto configuration = githubOptions(directory, clock, requests, {});
+    configuration.fetch = [&requests](const devour::client::PolicyUpdateFeed&, std::stop_token) {
+        if (++requests == 1)
+            return UpdateFeedFetchResult{R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})"};
+        return UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+    };
+    ClientUpdateDiscoveryController controller(configuration);
+    controller.checkDue();
+    settle(controller);
+    expect(controller.available(), "clock correction fixture");
+    clock.wall -= 1min;
+    clock.steady += 1min;
+    controller.checkNow();
+    settle(controller);
+    expect(requests == 2 && !controller.available(), "an offer outlived the clock it was dated by");
 }
 
 void configuredSigningKeysRetainSignedDiscovery()
@@ -977,23 +1054,34 @@ void githubUpdateInstallsTheLatestRelease()
         {"no installer yet", {QJsonDocument(withoutInstaller).toJson().toStdString()}, {}, QStringLiteral("0.6.12")},
         {"withdrawn", {R"({"tag_name":"v0.6.2","draft":false,"prerelease":false})"}, {}, {}},
     };
-    for (const auto& item : cases) {
+    // Another Devour process writes its schedule at this very moment, keeps it
+    // locked until the answer is handled, or the file cannot be written.
+    enum class Schedule { Busy, Locked, ReadOnly };
+    for (const auto schedule : {Schedule::Busy, Schedule::Locked, Schedule::ReadOnly}) for (const auto& item : cases) {
         QTemporaryDir directory;
         Clock clock;
         std::atomic<unsigned> requests{0};
         auto config = githubOptions(directory, clock, requests, {});
         config.assetKind = GitHubAssetKind::WindowsMsi;
         config.updatesDirectory = directory.path();
+        std::promise<void> handled;
+        const auto release = handled.get_future().share();
+        std::atomic<bool> online{true};
         std::jthread neighbour;
         config.fetch = [&](const devour::client::PolicyUpdateFeed&, std::stop_token) {
-            if (++requests == 1) return UpdateFeedFetchResult{sample};
-            // Another Devour process writes its schedule at this very moment.
+            if (++requests != 2) return online ? UpdateFeedFetchResult{sample}
+                : UpdateFeedFetchResult{{}, QStringLiteral("network_error")};
+            if (schedule == Schedule::ReadOnly) {
+                (void)QFile::setPermissions(config.settingsPath, QFileDevice::ReadOwner | QFileDevice::ReadUser);
+                return item.answer;
+            }
             const auto held = std::make_shared<std::promise<void>>();
-            neighbour = std::jthread([held, path = config.settingsPath] {
+            neighbour = std::jthread([held, release, schedule, path = config.settingsPath] {
                 QLockFile lock(path + ".discovery-lock");
                 (void)lock.tryLock(0);
                 held->set_value();
-                std::this_thread::sleep_for(30ms);
+                if (schedule == Schedule::Busy) std::this_thread::sleep_for(30ms);
+                else (void)release.wait_for(5s);
             });
             held->get_future().wait();
             return item.answer;
@@ -1016,6 +1104,24 @@ void githubUpdateInstallsTheLatestRelease()
         expect(requests == 2 && controller.version() == item.offered, item.name);
         expect(installed == (item.installed.isEmpty() ? QStringList{} : QStringList{item.installed}), item.name);
         expect(!item.installed.isEmpty() || controller.updateStatus().isEmpty(), item.name);
+        // An answer that could not be saved is an answer: the check did not fail.
+        expect(controller.checkState() == (item.name == std::string_view("damaged answer") ? "failed"
+            : item.offered.isEmpty() ? "current" : "available"), item.name);
+        // The answer stands although the file still names the older offer.
+        handled.set_value();
+        if (neighbour.joinable()) neighbour.join();
+        online = false;
+        clock.advance(1min);
+        controller.checkNow();
+        settle(controller);
+        expect(controller.version() == item.offered && controller.checkState() == "failed", item.name);
+        // The next answer that can be saved replaces it.
+        (void)QFile::setPermissions(config.settingsPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+            QFileDevice::ReadUser | QFileDevice::WriteUser);
+        online = true;
+        controller.checkNow();
+        settle(controller);
+        expect(controller.version() == QStringLiteral("0.6.11") && controller.errorCode() == QStringLiteral("none"), item.name);
     }
     // Quit while GitHub is still being asked: nothing is downloaded.
     QTemporaryDir directory;
@@ -1178,13 +1284,15 @@ int main(int argc, char* argv[])
         {"0.7.0 detects a stable 0.7.1 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.1"), "0.7.0"); }},
         {"0.7.1 detects a stable 0.7.2 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.2"), "0.7.1"); }},
         {"0.7.2 detects a stable 0.7.3 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.3"), "0.7.2"); }},
+        {"0.7.3 detects a stable 0.7.4 update", [] { gitHubAutomaticallyChecksAndRestoresNewerRelease(QStringLiteral("0.7.4"), "0.7.3"); }},
         {"GitHub release is noticed after start and while running", gitHubNoticesANewReleaseSoonAfterStartAndWhileRunning},
         {"announced GitHub release is found within minutes", gitHubAnnouncedVersionIsFoundWithinMinutes},
         {"GitHub requested check ignores only the schedule", gitHubRequestedCheckIgnoresTheScheduleOnly},
         {"GitHub schedule survives damage and clock correction", gitHubScheduleSurvivesDamageAndClockCorrection},
-        {"0.7.3 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
+        {"0.7.4 rejects older stable tags", gitHubDoesNotOfferSupersededReleases},
         {"GitHub rejects unsupported release metadata", gitHubRejectsDraftsPreviewsAndNoncanonicalTags},
         {"GitHub failed refresh and cached offer expiry", gitHubRefreshFailureKeepsOfferOnlyUntilExpiry},
+        {"GitHub repeated failure keeps the offer", gitHubRepeatedFailureKeepsTheOffer},
         {"configured keys retain signed discovery", configuredSigningKeysRetainSignedDiscovery},
     };
     tests.emplace_back("GitHub DEB and Android APK assets survive cache reload", githubPlatformAssetsAndCache);

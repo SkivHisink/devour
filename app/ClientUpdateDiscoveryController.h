@@ -109,7 +109,7 @@ private:
     bool loadGitHubOffer(const QSettings& settings, qlonglong attempt);
     bool rememberGitHubOffer(const QString& version, const std::optional<GitHubReleaseAsset>& asset);
     [[nodiscard]] const GitHubReleaseAsset* githubAsset() const;
-    void finishGitHubCheck(const std::string& document);
+    void finishGitHubCheck(const std::string& document, bool reserved);
     void finishUpdateRefresh(const UpdateFeedFetchResult& result);
     void installOffer(const GitHubReleaseAsset& asset);
     [[nodiscard]] QString releaseScope() const;
@@ -139,6 +139,9 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     std::optional<GitHubOffer> githubOffer_;
+    // When an answer came that the file could not take: what the file says
+    // about releases up to this second is older and no longer counts.
+    std::optional<qlonglong> unsavedAnswerUtc_;
     std::string announcedVersion_;
     QString errorCode_{QStringLiteral("none")};
     GitHubMsiStatus msiStatus_{GitHubMsiStatus::Idle};
@@ -150,6 +153,8 @@ private:
     // Results of the checks this process made, not of a cached schedule.
     bool checked_{false};
     bool lastCheckSucceeded_{false};
+    // GitHub gave a valid answer, whether or not it could be saved.
+    bool lastCheckAnswered_{false};
     quint64 generation_{0};
     QTimer timer_;
     std::mutex handoffMutex_;

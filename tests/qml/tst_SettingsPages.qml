@@ -77,6 +77,28 @@ TestCase {
         }
     }
     Component {
+        id: resetPageComponent
+        ApplicationSettingsPage {
+            anchors.fill: parent
+            applicationController: QtObject {
+                property var protectionController: null
+                property var devicesController: null
+                property bool applicationResetBusy: false
+                property string applicationResetError: ""
+                signal applicationResetChanged()
+                property var owners: []
+                function resetApplicationData(drafts, preferences, routingRules) {
+                    owners = [drafts, preferences, routingRules]
+                    return true
+                }
+            }
+        }
+    }
+    Component {
+        id: settingsOwnerComponent
+        QtObject { property string language: "de" }
+    }
+    Component {
         id: privacyNoticeComponent
         QtObject { property bool accepted: false }
     }
@@ -171,6 +193,39 @@ TestCase {
         updates.checkState = ""
         verify(!row.visible)
         row.updates = original
+    }
+
+    function test_resetIsToldAboutEveryOwnerOfSettings() {
+        const split = createTemporaryObject(settingsOwnerComponent, testCase)
+        const rules = createTemporaryObject(settingsOwnerComponent, testCase)
+        const language = createTemporaryObject(settingsOwnerComponent, testCase)
+        const reset = page => {
+            findChild(page, "resetApplicationRow").clicked()
+            verify(page.confirmReset)
+            findChild(page, "confirmResetButton").clicked()
+            return page.applicationController.owners
+        }
+        const desktop = createTemporaryObject(resetPageComponent, testCase,
+            { preferences: testPreferences, splitDrafts: split, routingRules: rules })
+        compare(reset(desktop), [split, testPreferences, rules])
+        // Phones have no preferences object, only the language of their own.
+        const phone = createTemporaryObject(resetPageComponent, testCase,
+            { languagePreference: language, routingRules: rules })
+        compare(reset(phone), [null, language, rules])
+
+        // The window hands its own objects to the page.
+        const shell = createTemporaryObject(shellComponent, testCase, { splitTunnel: split, routingRules: rules })
+        verify(shell !== null)
+        shell.showTab(shell.settingsTabIndex)
+        const settingsStack = findChild(shell.contentItem, "settingsStack")
+        settingsStack.currentItem.applicationRequested()
+        tryCompare(settingsStack, "depth", 2)
+        tryCompare(settingsStack, "busy", false)
+        const page = settingsStack.currentItem
+        verify(findChild(page, "resetApplicationRow") !== null)
+        compare(page.splitDrafts, split)
+        compare(page.routingRules, rules)
+        compare(page.languagePreference, testPreferences)
     }
 
     function test_privacyPolicyOpensFromAbout() {

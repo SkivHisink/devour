@@ -647,13 +647,21 @@ void WindowsProtectionCoordinator::adoptStartupRestoreLocked(const std::optional
     startupRestoreHandover_.reset();
 }
 
+// The Normal window ended and opened the Internet, but the request is kept.
+bool WindowsProtectionCoordinator::resumesAfterNormalReleaseLocked() const
+{
+    return normalReconnectReleased_ && completedNormalRequestRelease(record_) &&
+        normalTerminalReleaseDurable_.load(std::memory_order_acquire) && record_.resumeSelection.has_value();
+}
+
 void WindowsProtectionCoordinator::followStartupRestoreNetworkLocked(const std::chrono::steady_clock::time_point now)
 {
     const bool awaitsConnection = startupRestoreGeneration_ && !startupRestoreReadinessDeadline_ &&
         sameGeneration(record_.generation, *startupRestoreGeneration_) && record_.resumeSelection &&
         (record_.phase == ProtectionPhase::IdleOpen || record_.phase == ProtectionPhase::DisconnectedProtected ||
             record_.phase == ProtectionPhase::RecoveryProtected) &&
-        !windowsProtectionOwnerStopRequested(record_) && !windowsBootstrapProtectionHasNoConnectionRequest(record_);
+        !windowsProtectionOwnerStopRequested(record_) &&
+        (!windowsBootstrapProtectionHasNoConnectionRequest(record_) || resumesAfterNormalReleaseLocked());
     if (!config_.networkIdentity || !awaitsConnection) {
         startupRestoreNetwork_.reset();
         return;
@@ -691,8 +699,7 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::restoreConnec
     };
     if (!initialized_ || !sameGeneration(record_.generation, expected) || zeroPrincipal(record_.owner)) return declined(3U);
     if (ownerReleaseCleanupPending_) return declined(4U);
-    const bool resumeAfterTerminalRelease = normalReconnectReleased_ && completedNormalRequestRelease(record_) &&
-        normalTerminalReleaseDurable_.load(std::memory_order_acquire) && record_.resumeSelection.has_value();
+    const bool resumeAfterTerminalRelease = resumesAfterNormalReleaseLocked();
     const bool openNormalRecovery = record_.mode == ProtectionMode::Normal && resumeAfterTerminalRelease;
     const bool staleHistory = staleStartupHistory(record_);
     if (!staleHistory && windowsBootstrapProtectionHasNoConnectionRequest(record_) && !resumeAfterTerminalRelease) return declined(5U);
@@ -4692,6 +4699,9 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::releaseNormal
     if (std::chrono::steady_clock::now().time_since_epoch().count() <
         negativePublicationOpeningDeadlineTicks_.load(std::memory_order_acquire))
         return snapshotLocked(ProtectionError::DurableWriteRequired, WindowsProtectionStateStoreError::Unavailable);
+    // The window may end for the connection the service itself is restoring.
+    const bool endsStartupRestore = reason == ProtectionReleaseReason::FailedConnectTerminal &&
+        startupRestoreGeneration_ == record_.generation;
     bool terminalJournalPublished = false;
     std::shared_ptr<const PendingNormalTerminalCertificate> terminalPublication;
     const bool knownOnlineOutageLease = normalUnreadyDeadline_ &&
@@ -4859,6 +4869,10 @@ WindowsProtectionCoordinatorSnapshot WindowsProtectionCoordinator::releaseNormal
     }
     normalTerminalReleaseDurable_.store(completedNormalRequestRelease(record_) && exactJournalPublished,
         std::memory_order_release);
+    // Only the block ends here. The release has its own generation, so the
+    // worker follows it, or it would take this for a user's change and stop.
+    if (endsStartupRestore && normalReconnectReleased_ && completedNormalRequestRelease(record_) && record_.resumeSelection)
+        startupRestoreGeneration_ = record_.generation;
     return snapshotLocked(lastError_, lastStorageError_);
 }
 

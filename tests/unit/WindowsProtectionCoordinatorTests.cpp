@@ -12001,6 +12001,108 @@ void bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears()
     expect(probes == 0U, "an idle service polled the network");
 }
 
+void normalBootRestoreOutlivesItsWindow()
+{
+    std::uint64_t network = 0U;
+    const auto start = [&](Fixture& fixture) {
+        seed(fixture, ownedRecord(ProtectionMode::Normal));
+        fixture.native.cleanHandoffProof = true;
+        fixture.native.now = clock(4'000U, 2U);
+        fixture.networkIdentity = [&] { return network; };
+        expect(fixture.coordinator.initialize().error == ProtectionError::None, "Normal boot init");
+        fixture.native.resumeError = ProtectionError::CleanupRequired;
+    };
+    // The service does both every second: its timer ends the window, its
+    // worker connects.
+    const auto second = [](Fixture& fixture) {
+        fixture.retryNow += 1s; fixture.native.now.bootElapsedMs += 1'000U;
+        (void)fixture.coordinator.tick();
+        (void)fixture.coordinator.observeConnection();
+        return fixture.coordinator.retryStartupConnectionRestore();
+    };
+    const auto windowEnded = [](const Fixture& fixture) {
+        const auto opened = fixture.coordinator.snapshot();
+        return opened.record.phase == ProtectionPhase::IdleOpen && opened.record.resumeSelection == selectionProof() &&
+            !opened.record.recoveryDeadlineElapsedMs && !fixture.native.observation.nativeOwnedGuard;
+    };
+
+    // The window ends the block, not the request saved before the restart.
+    for (const unsigned offlineSeconds : {46U, 60U, 75U, 200U}) {
+        network = 0U;
+        Fixture offline; start(offline);
+        for (unsigned tick = 0U; tick < offlineSeconds; ++tick) (void)second(offline);
+        expect(windowEnded(offline), "the Normal window kept its block" + describeCoordinator(offline.coordinator.snapshot()));
+        const auto attempts = offline.native.resumes;
+        const auto arms = offline.native.arms;
+        offline.native.resumeError = ProtectionError::None;
+        network = 7U;
+        for (unsigned tick = 0U; tick < 3U && offline.native.resumes == attempts; ++tick) (void)second(offline);
+        expect(offline.native.resumes == attempts + 1 && offline.native.arms == arms &&
+            offline.coordinator.snapshot().record.phase == ProtectionPhase::ConnectingProtected,
+            "a network that came " + std::to_string(offlineSeconds) + " s after the start did not connect" +
+                describeCoordinator(offline.coordinator.snapshot()));
+    }
+
+    // With a network but no answer the attempts go on at their usual pace.
+    network = 3U;
+    Fixture unanswered; start(unanswered);
+    for (unsigned tick = 0U; tick < 46U; ++tick) (void)second(unanswered);
+    expect(windowEnded(unanswered), "the Normal window kept its block without an answer");
+    const auto attempts = unanswered.native.resumes;
+    for (unsigned tick = 0U; tick < 60U; ++tick) (void)second(unanswered);
+    expect(unanswered.native.resumes >= attempts + 2 && unanswered.native.resumes <= attempts + 3,
+        "the end of the window changed the pace of the attempts: " + std::to_string(unanswered.native.resumes - attempts));
+
+    // Stop still ends the request for good.
+    network = 0U;
+    Fixture stopped; start(stopped);
+    for (unsigned tick = 0U; tick < 50U; ++tick) (void)second(stopped);
+    LocalAgentWireRequest stop;
+    stop.command = LocalAgentCommand::ReleaseOwnedProtection;
+    stop.context = context("normal-boot-stop", "normal-boot-stop-key");
+    stop.protectionMutation = ProtectionMutation{.expected = stopped.coordinator.captureGeneration()};
+    expect(ownerStopAccepted(stopped.coordinator.handle(actor(), stop, stopped.coordinator.captureGeneration(),
+        [] { return legacySession(); })), "Stop after the Normal window was refused");
+    const auto beforeStop = stopped.native.resumes;
+    stopped.native.resumeError = ProtectionError::None;
+    network = 7U;
+    for (unsigned tick = 0U; tick < 60U; ++tick) (void)second(stopped);
+    expect(stopped.native.resumes == beforeStop, "a stopped request was connected again");
+
+    // Connect by hand is still accepted after the window, and the worker leaves
+    // that request alone.
+    network = 0U;
+    Fixture manual; start(manual);
+    for (unsigned tick = 0U; tick < 50U; ++tick) (void)second(manual);
+    const auto beforeManual = manual.native.resumes;
+    LocalAgentWireRequest again;
+    again.command = LocalAgentCommand::ConnectSession;
+    again.context = context("normal-boot-manual", "normal-boot-manual-key");
+    again.sessionSelection = sessionSelection();
+    again.connectAuthority = manual.coordinator.captureGeneration();
+    const auto connected = manual.coordinator.handle(actor(), again, manual.coordinator.captureGeneration(),
+        [] { return legacySession(); });
+    expect(connected.session && connected.session->succeeded(), "the pending restore refused a Connect by hand");
+    network = 7U;
+    manual.native.resumeError = ProtectionError::None;
+    for (unsigned tick = 0U; tick < 10U; ++tick) (void)second(manual);
+    expect(manual.native.resumes == beforeManual, "the worker repeated a Connect made by hand");
+
+    // A connection the user started is not taken over when its window ends.
+    Fixture own;
+    own.networkIdentity = [&] { return network; };
+    expect(own.coordinator.initialize().error == ProtectionError::None, "own Connect init");
+    LocalAgentWireRequest connect;
+    connect.command = LocalAgentCommand::ConnectSession;
+    connect.context = context("normal-own-connect", "normal-own-connect-key");
+    connect.sessionSelection = sessionSelection();
+    expect(own.coordinator.handle(actor(), connect, own.coordinator.captureGeneration(),
+        [] { return legacySession(); }).session->succeeded(), "own Connect");
+    for (unsigned tick = 0U; tick < 120U; ++tick) (void)second(own);
+    expect(own.coordinator.snapshot().record.phase == ProtectionPhase::IdleOpen && own.native.resumes == 0,
+        "the service took over the user's own request" + describeCoordinator(own.coordinator.snapshot()));
+}
+
 void startupRestoreRecapturesAuthorityAfterTransientJournalRead()
 {
     for (const bool stopWhileUnreadable : {false, true}) {
@@ -13244,6 +13346,7 @@ int main(int argc, char** argv)
         run("signInDuringFailedBootRestoreKeepsTheRequestAndAcceptsPolicy", signInDuringFailedBootRestoreKeepsTheRequestAndAcceptsPolicy);
         run("unconfirmedSignInDoesNotHandOverTheBootRestore", unconfirmedSignInDoesNotHandOverTheBootRestore);
         run("bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears", bootRestoreWaitsForTheNetworkAndConnectsWhenItAppears);
+        run("normalBootRestoreOutlivesItsWindow", normalBootRestoreOutlivesItsWindow);
         run("selectorlessStartupHistorySettlesAndAdmitsConnect", selectorlessStartupHistorySettlesAndAdmitsConnect);
         run("selectorlessStartupHistoryDoesNotReattachIntent", selectorlessStartupHistoryDoesNotReattachIntent);
         run("bootRestoreUsesSuccessorAndOnlyRetriesNetwork", bootRestoreUsesSuccessorAndOnlyRetriesNetwork);

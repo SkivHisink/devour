@@ -1,13 +1,5 @@
 # Devour Privacy Policy
 
-Effective date: **[TO FILL IN: DATE]**
-
-Publisher: **[TO FILL IN: NAME OF THE PERSON OR COMPANY]**
-
-Contact: **[TO FILL IN: E-MAIL]**
-
-Public address of this policy: **[TO FILL IN: URL]**
-
 ## In short
 
 - Devour is a standalone VPN client. The app sells no access and comes with no servers or keys. You add them yourself.
@@ -73,4 +65,4 @@ Mods are written by other people. A mod can see the state of the VPN, the curren
 
 ## Changes
 
-If this policy changes, the new version is published at the address above and included in the next version of the app, with a new effective date.
+If this policy changes, the new text is included in the next version of the app.

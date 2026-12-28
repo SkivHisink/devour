@@ -1,8 +1,10 @@
 #include "agent/windows/WindowsSignInLaunch.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -45,12 +47,15 @@ struct Fixture {
     std::vector<unsigned> finished;
     std::vector<SignInLaunchState> results;
     std::vector<DWORD> recent;
+    // Runs inside every launch, before its answer.
+    std::function<void(DWORD)> during;
 
     SignInLaunchApi api()
     {
         return {
             [this] { return recent; },
             [this](const DWORD session) {
+                if (during) during(session);
                 const std::lock_guard lock(mutex);
                 launches.push_back(session);
                 return launches.size() <= answers.size() ? answers[launches.size() - 1U]
@@ -123,6 +128,68 @@ void retriesAreBounded()
         fixture.results.front() == SignInLaunchState::Retry, "the last refusal is reported after the final attempt");
 }
 
+void aSessionStillLoadingDoesNotHoldBackAnother()
+{
+    Fixture fixture;
+    std::mutex mutex;
+    std::vector<DWORD> launches;
+    unsigned attemptsAtSecond = 0U;
+    auto api = fixture.api();
+    api.launch = [&](const DWORD session) {
+        const std::lock_guard lock(mutex);
+        launches.push_back(session);
+        if (session == 1U) return SignInLaunchAttempt{SignInLaunchState::Retry, ERROR_NO_TOKEN};
+        attemptsAtSecond = static_cast<unsigned>(std::ranges::count(launches, 1U));
+        return SignInLaunchAttempt{SignInLaunchState::Launched, 0U};
+    };
+    SignInLauncher launcher(std::move(api), 20ms);
+    launcher.queue()->signedIn(1U);
+    launcher.queue()->signedIn(2U);
+    launcher.start();
+    expect(fixture.waitFinished(1U), "the session that is ready is started");
+    {
+        const std::lock_guard lock(mutex);
+        expect(attemptsAtSecond == 1U, "another session waited for the retries of the first");
+    }
+    // The same once the first is well into its retries.
+    std::this_thread::sleep_for(60ms);
+    launcher.queue()->signedIn(3U);
+    expect(fixture.waitFinished(2U), "a later sign-in is started between the retries");
+    {
+        const std::lock_guard lock(mutex);
+        expect(attemptsAtSecond > 1U && attemptsAtSecond < SignInLauncher::MaximumAttempts,
+            "a later sign-in waited for the retry limit of another session");
+    }
+    expect(fixture.waitFinished(3U), "the session that never loads still ends");
+    const std::lock_guard lock(fixture.mutex);
+    expect(fixture.finished == std::vector<unsigned>{1U, 1U, SignInLauncher::MaximumAttempts} &&
+        fixture.results == std::vector<SignInLaunchState>{SignInLaunchState::Launched, SignInLaunchState::Launched,
+            SignInLaunchState::Retry}, "sharing the worker changed how many attempts a session gets");
+}
+
+void aRepeatedNotificationDuringTheLaunchIsTheSameSignIn()
+{
+    Fixture fixture;
+    fixture.answers = {{SignInLaunchState::Retry, ERROR_NO_TOKEN}, {SignInLaunchState::Launched, 0U}};
+    SignInLauncher launcher(fixture.api(), 1ms);
+    fixture.during = [&](const DWORD session) { launcher.queue()->signedIn(session); };
+    launcher.start();
+    launcher.queue()->signedIn(1U);
+    expect(fixture.waitFinished(1U), "the sign-in is answered");
+    std::this_thread::sleep_for(20ms);
+    {
+        const std::lock_guard lock(fixture.mutex);
+        expect(fixture.launches == std::vector<DWORD>{1U, 1U} && fixture.finished == std::vector<unsigned>{2U},
+            "a repeated notification for the sign-in being started made another launch");
+    }
+    // Signing out and in again keeps the session's number: that one is new.
+    launcher.queue()->signedIn(1U);
+    expect(fixture.waitFinished(2U), "a later sign-in to the same session is answered");
+    std::this_thread::sleep_for(20ms);
+    const std::lock_guard lock(fixture.mutex);
+    expect(fixture.launches == std::vector<DWORD>{1U, 1U, 1U}, "a later sign-in to the same session is one launch");
+}
+
 void stoppingTheServiceDoesNotWaitForARetry()
 {
     Fixture fixture;
@@ -136,6 +203,8 @@ void stoppingTheServiceDoesNotWaitForARetry()
         std::this_thread::sleep_for(20ms);
     }
     expect(std::chrono::steady_clock::now() - started < 5s, "a stop interrupts the wait between attempts");
+    expect(fixture.finished == std::vector<unsigned>{1U} && fixture.results.front() == SignInLaunchState::Retry,
+        "an interrupted sign-in is still reported");
 }
 
 } // namespace
@@ -148,6 +217,8 @@ int main()
         signInBeforeTheServiceIsNotMissed();
         aProfileStillLoadingIsRetriedAndARefusalIsNot();
         retriesAreBounded();
+        aSessionStillLoadingDoesNotHoldBackAnother();
+        aRepeatedNotificationDuringTheLaunchIsTheSameSignIn();
         stoppingTheServiceDoesNotWaitForARetry();
         std::cout << "PASS sign-in launch\n";
         return 0;

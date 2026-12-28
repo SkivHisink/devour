@@ -129,9 +129,12 @@ QString ClientUpdateDiscoveryController::checkState() const
 {
     if (!options_.checkGitHubReleases) return {};
     if (checking_) return QStringLiteral("checking");
+    // A saved offer stays on offer after a failed check, which still has to be
+    // seen: nothing else tells that the version shown may not be the latest.
+    if (checked_ && !lastCheckAnswered_) return QStringLiteral("failed");
     if (available()) return QStringLiteral("available");
-    if (checked_ && lastCheckSucceeded_) return QStringLiteral("current");
-    return checked_ || errorCode_ != QStringLiteral("none") ? QStringLiteral("failed") : QStringLiteral("idle");
+    if (checked_) return QStringLiteral("current");
+    return errorCode_ != QStringLiteral("none") ? QStringLiteral("failed") : QStringLiteral("idle");
 }
 
 bool ClientUpdateDiscoveryController::announcementPending() const
@@ -245,7 +248,7 @@ bool ClientUpdateDiscoveryController::loadGitHubOffer(const QSettings& settings,
     const auto cached = settings.value(QStringLiteral("release_version"));
     const auto checkedUtc = settings.value(QStringLiteral("release_checked_utc"));
     if (!cached.isValid() && !checkedUtc.isValid()) {
-        githubOffer_.reset();
+        if (!unsavedAnswerUtc_ || attempt > *unsavedAnswerUtc_) githubOffer_.reset();
         return true;
     }
     bool timeOk = false;
@@ -254,6 +257,7 @@ bool ClientUpdateDiscoveryController::loadGitHubOffer(const QSettings& settings,
     constexpr auto latest = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::duration::max() - GitHubOfferLifetime).count();
     if (!candidate || !timeOk || seconds < 0 || seconds > attempt || seconds > latest) return false;
+    if (unsavedAnswerUtc_ && seconds <= *unsavedAnswerUtc_) return true;
     const auto checked = std::chrono::system_clock::time_point{std::chrono::seconds(seconds)};
     const auto expires = checked + GitHubOfferLifetime;
     if (*candidate <= *stableVersion(options_.installedVersion) || wallNow() >= expires) {
@@ -298,7 +302,10 @@ bool ClientUpdateDiscoveryController::reserveAttempt(const bool requested)
         settingsHealthy_ = false;
         return false;
     }
-    const bool clockCorrected = options_.checkGitHubReleases && lastAttempt_ && now < *lastAttempt_;
+    // The file keeps whole seconds, rounded up: compare with the same precision.
+    const auto roundedSeconds = std::chrono::ceil<std::chrono::seconds>(now.time_since_epoch());
+    const bool clockCorrected = options_.checkGitHubReleases && lastAttempt_ &&
+        std::chrono::system_clock::time_point{roundedSeconds} < *lastAttempt_;
     lastAttempt_ = now;
     lastAttemptSteady_ = steadyNow();
     QSettings settings(options_.settingsPath, QSettings::IniFormat);
@@ -307,11 +314,11 @@ bool ClientUpdateDiscoveryController::reserveAttempt(const bool requested)
         // Its offer carries the wrong time as well.
         settings.clear();
         githubOffer_.reset();
+        unsavedAnswerUtc_.reset();
     }
     settings.setValue(QStringLiteral("schema"), 1U);
     // Round up, so a restart cannot shorten the interval by a fractional second.
-    settings.setValue(QStringLiteral("last_attempt_utc"),
-        static_cast<qlonglong>(std::chrono::ceil<std::chrono::seconds>(now.time_since_epoch()).count()));
+    settings.setValue(QStringLiteral("last_attempt_utc"), static_cast<qlonglong>(roundedSeconds.count()));
     settings.sync();
     settingsHealthy_ = settings.status() == QSettings::NoError;
     if (!settingsHealthy_) errorCode_ = QStringLiteral("settings_error");
@@ -456,6 +463,7 @@ void ClientUpdateDiscoveryController::checkNow()
     settingsHealthy_ = loadAttempt();
     checked_ = true;
     lastCheckSucceeded_ = false;
+    lastCheckAnswered_ = false;
     startCheck(true);
 }
 
@@ -507,10 +515,11 @@ void ClientUpdateDiscoveryController::finish(const quint64 generation,
         schedule();
         return;
     }
+    lastCheckAnswered_ = false;
     if (result.errorCode != QStringLiteral("none")) {
         errorCode_ = QStringLiteral("network_error");
     } else if (options_.checkGitHubReleases) {
-        finishGitHubCheck(result.document);
+        finishGitHubCheck(result.document, true);
     } else {
         const auto now = wallNow();
         const CapturedClock clock(now);
@@ -575,10 +584,12 @@ bool ClientUpdateDiscoveryController::rememberGitHubOffer(
         settings.setValue(QStringLiteral("release_checked_utc"), checked);
     }
     settings.sync();
-    return settings.status() == QSettings::NoError && loadGitHubOffer(settings, checked.toLongLong());
+    if (settings.status() != QSettings::NoError) return false;
+    unsavedAnswerUtc_.reset();
+    return loadGitHubOffer(settings, checked.toLongLong());
 }
 
-void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& document)
+void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& document, const bool reserved)
 {
     const auto data = QJsonDocument::fromJson(QByteArray::fromStdString(document)).object();
     const auto tag = data.value(QStringLiteral("tag_name")).toString();
@@ -586,8 +597,10 @@ void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& docum
     if (data.value(QStringLiteral("draft")) != QJsonValue(false) ||
         data.value(QStringLiteral("prerelease")) != QJsonValue(false) || !candidate) {
         errorCode_ = QStringLiteral("verification_failed");
+        lastCheckAnswered_ = false;
         return;
     }
+    lastCheckAnswered_ = true;
     const auto offeredVersion = *candidate > *stableVersion(options_.installedVersion) ? tag.mid(1) : QString{};
     std::optional<GitHubReleaseAsset> asset;
     if (!offeredVersion.isEmpty() && options_.assetKind != GitHubAssetKind::None) {
@@ -607,7 +620,18 @@ void ClientUpdateDiscoveryController::finishGitHubCheck(const std::string& docum
                 assetData.value(QStringLiteral("digest")).toString());
         }
     }
-    errorCode_ = rememberGitHubOffer(offeredVersion, asset) ? QStringLiteral("none") : QStringLiteral("settings_error");
+    if (reserved && rememberGitHubOffer(offeredVersion, asset)) {
+        errorCode_ = QStringLiteral("none");
+        return;
+    }
+    // The answer counts even if it cannot be saved: an offer it replaced or
+    // withdrew must not be installed.
+    if (reserved) errorCode_ = QStringLiteral("settings_error");
+    const auto now = wallNow();
+    unsavedAnswerUtc_ = std::chrono::ceil<std::chrono::seconds>(now.time_since_epoch()).count();
+    githubOffer_.reset();
+    if (!offeredVersion.isEmpty())
+        githubOffer_ = GitHubOffer{offeredVersion, std::move(asset), now + GitHubOfferLifetime, steadyNow() + GitHubOfferLifetime};
 }
 
 bool ClientUpdateDiscoveryController::openReleasePage()
@@ -712,9 +736,8 @@ void ClientUpdateDiscoveryController::finishUpdateRefresh(const UpdateFeedFetchR
 {
     // Without an answer the verified offer on screen is still good. It keeps
     // its own check time, so this request does not extend its lifetime.
-    if (!quitting_ && result.errorCode == QStringLiteral("none") && reserveAttempt(true)) {
-        errorCode_ = QStringLiteral("none");
-        finishGitHubCheck(result.document);
+    if (!quitting_ && result.errorCode == QStringLiteral("none")) {
+        finishGitHubCheck(result.document, reserveAttempt(true));
         checked_ = true;
         lastCheckSucceeded_ = errorCode_ == QStringLiteral("none");
     }

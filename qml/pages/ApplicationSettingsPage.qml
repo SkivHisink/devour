@@ -14,8 +14,9 @@ Page {
     // AppPreferences; null where the platform has none (mobile), in which
     // case only the reset is offered.
     property var preferences: null
-    // Inactive draft owner, independent from the active site policy.
+    // Split tunneling and the routing rules: a reset clears them too.
     property var splitDrafts: null
+    property var routingRules: null
     property bool applicationDraftResetFailed: false
     readonly property bool resetBusy: applicationController.applicationResetBusy === true
     readonly property string resetError: applicationController.applicationResetError || ""
@@ -509,7 +510,8 @@ Page {
                         enabled: !page.resetBusy
                         onClicked: {
                             page.applicationDraftResetFailed = false
-                            page.applicationController.resetApplicationData(page.splitDrafts, page.preferences)
+                            page.applicationController.resetApplicationData(page.splitDrafts,
+                                page.languagePreference, page.routingRules)
                         }
                     }
                 }

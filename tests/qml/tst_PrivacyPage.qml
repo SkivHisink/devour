@@ -19,7 +19,8 @@ TestCase {
     Component { id: noticeComponent; PrivacyNotice { anchors.fill: testCase } }
     SignalSpy { id: accepted; signalName: "accepted" }
 
-    function initTestCase() {
+    // Not in initTestCase: a skip there still runs the rows of data-driven tests.
+    function init() {
         if (!driver) skip("Runs in devour_qml_language_tests")
     }
 

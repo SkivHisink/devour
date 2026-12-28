@@ -209,7 +209,7 @@ Page {
     // No app in the key: several apps may reach one address in a run, and
     // the opened run shows which app made each connection.
     function groupKey(row) {
-        return [row.target, row.network, row.engine, row.outbound, row.rule].join("|")
+        return [row.target, row.network, row.engine, row.outbound, row.rule, row.ruleName || ""].join("|")
     }
     // Merges a row only into the group right before it, so the order of the
     // journal is kept and a repeat after other traffic stays a separate row.
@@ -258,7 +258,9 @@ Page {
     function pathColor(outbound) {
         return outbound === "direct" ? Theme.warning : outbound === "block" ? Theme.danger : Theme.primary
     }
-    function ruleLabel(rule) {
+    // name: what the rule was called when it decided. The rules may have
+    // changed since, so the number alone says nothing about the present ones.
+    function ruleLabel(rule, name) {
         if (rule === "engine-managed") return qsTr("Engine decision unavailable")
         if (rule === "final") return qsTr("default action")
         if (rule === "dns") return qsTr("DNS always via VPN")
@@ -266,12 +268,8 @@ Page {
         if (rule === "split") return qsTr("split tunneling")
         if (rule === "killswitch") return qsTr("kill switch")
         if (rule === "default") return qsTr("no rule")
-        if (/^u[0-9]+$/.test(rule)) {
-            // The engine numbers the rules that are on, from 1.
-            const names = routingRules && routingRules.activeRuleNames ? routingRules.activeRuleNames : []
-            const name = names[Number(rule.substring(1)) - 1]
+        if (/^u[0-9]+$/.test(rule))
             return name ? qsTr("rule “%1”").arg(name) : qsTr("rule %1").arg(rule.substring(1))
-        }
         return rule
     }
     function engineLabel(engine) {
@@ -308,7 +306,7 @@ Page {
         if (apps.length > 0)
             parts.push(apps.length > 2 ? apps.slice(0, 2).join(", ") + " +" + (apps.length - 2) : apps.join(", "))
         if (showAddress || row.domain.length > 0) parts.push(row.destination)
-        parts.push(ruleLabel(row.rule))
+        parts.push(ruleLabel(row.rule, row.ruleName))
         const engine = engineLabel(row.engine)
         if (engine.length > 0) parts.push(engine)
         return parts.join("  ")

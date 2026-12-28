@@ -196,8 +196,9 @@ void SignInQueue::signedIn(const DWORD session) noexcept
 {
     try {
         const std::lock_guard lock(mutex_);
-        if (std::find(sessions_.begin(), sessions_.end(), session) == sessions_.end())
-            sessions_.push_back(session);
+        if (launching_ == session || std::ranges::find(requests_, session, &Request::session) != requests_.end())
+            return;
+        requests_.push_back({.session = session});
     } catch (...) { return; }
     wake_.notify_all();
 }
@@ -208,20 +209,38 @@ void SignInLauncher::run(const std::stop_token stop)
         auto& queue = *queue_;
         for (const auto session : api_.recentSessions()) queue.signedIn(session);
         std::unique_lock lock(queue.mutex_);
-        while (queue.wake_.wait(lock, stop, [&] { return !queue.sessions_.empty(); })) {
-            const auto session = queue.sessions_.front();
-            queue.sessions_.pop_front();
-            lock.unlock();
-            SignInLaunchAttempt result;
-            unsigned attempts = 0U;
-            while (!stop.stop_requested()) {
-                result = api_.launch(session);
-                if (++attempts == MaximumAttempts || result.state != SignInLaunchState::Retry) break;
-                std::unique_lock waiting(queue.mutex_);
-                (void)queue.wake_.wait_for(waiting, stop, retryDelay_, [] { return false; });
+        while (queue.wake_.wait(lock, stop, [&] { return !queue.requests_.empty(); }) && !stop.stop_requested()) {
+            // One session's profile can load for half a minute: the others are
+            // started in between, each on its own schedule.
+            const auto next = std::ranges::min_element(queue.requests_, {}, &SignInQueue::Request::due);
+            if (const auto due = next->due; due > std::chrono::steady_clock::now()) {
+                (void)queue.wake_.wait_until(lock, stop, due, [&] {
+                    return std::ranges::any_of(queue.requests_, [&](const auto& request) { return request.due < due; });
+                });
+                continue;
             }
-            if (attempts != 0U) api_.finished(result, attempts);
+            auto request = *next;
+            queue.requests_.erase(next);
+            queue.launching_ = request.session;
+            lock.unlock();
+            request.last = api_.launch(request.session);
+            const bool finished = ++request.attempts == MaximumAttempts ||
+                request.last.state != SignInLaunchState::Retry;
             lock.lock();
+            queue.launching_.reset();
+            if (!finished) {
+                request.due = std::chrono::steady_clock::now() + retryDelay_;
+                queue.requests_.push_back(request);
+                continue;
+            }
+            lock.unlock();
+            api_.finished(request.last, request.attempts);
+            lock.lock();
+        }
+        const auto unfinished = std::exchange(queue.requests_, {});
+        lock.unlock();
+        for (const auto& request : unfinished) {
+            if (request.attempts != 0U) api_.finished(request.last, request.attempts);
         }
     } catch (...) {
         // Explorer still starts the application; the VPN service continues.

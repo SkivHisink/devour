@@ -5967,15 +5967,17 @@ void ClientOrchestrator::resetLocalKeys()
     if (canResetLocalKeys()) clientLifecycle_->resetSavedAccounts();
 }
 
-bool ClientOrchestrator::resetApplicationData(QObject* splitDrafts, QObject* preferences)
+bool ClientOrchestrator::resetApplicationData(QObject* splitDrafts, QObject* preferences, QObject* routingRules)
 {
     if (applicationResetBusy_) return false;
     applicationResetBusy_ = true;
     applicationResetSignoutStarted_ = false;
     applicationResetLocalDataCleared_ = false;
+    applicationResetRulesError_.reset();
     applicationResetError_.clear();
     applicationResetDrafts_ = splitDrafts;
     applicationResetPreferences_ = preferences;
+    applicationResetRoutingRules_ = routingRules;
     applicationResetDeadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     if (keyPool_) {
         keyPool_->setConnectionActive(true);
@@ -6059,11 +6061,28 @@ void ClientOrchestrator::continueApplicationReset()
         QTimer::singleShot(50, this, &ClientOrchestrator::continueApplicationReset);
         return;
     }
-    bool preferencesReset = false;
-    if (applicationResetPreferences_ &&
-        (!QMetaObject::invokeMethod(applicationResetPreferences_, "reset", Qt::DirectConnection,
-            Q_RETURN_ARG(bool, preferencesReset)) || !preferencesReset)) {
-        finishApplicationReset(QStringLiteral("preferences"));
+    const auto reset = [](QObject* const owner) {
+        bool done = false;
+        return !owner || (QMetaObject::invokeMethod(owner, "reset", Qt::DirectConnection,
+            Q_RETURN_ARG(bool, done)) && done);
+    };
+    // Rules and split tunneling in use are released through the VPN service.
+    // They follow the keys and never stop the rest: a service that does not
+    // answer must not leave the keys or the other settings behind.
+    if (!applicationResetRulesError_)
+        applicationResetRulesError_ = reset(applicationResetRoutingRules_) ? QString{} : QStringLiteral("routing_rules");
+    if ((applicationResetRoutingRules_ && applicationResetRoutingRules_->property("applyPending").toBool()) ||
+        (applicationResetDrafts_ && applicationResetDrafts_->property("mutationPending").toBool())) {
+        QTimer::singleShot(50, this, &ClientOrchestrator::continueApplicationReset);
+        return;
+    }
+    auto error = *applicationResetRulesError_;
+    if (applicationResetRoutingRules_ && !applicationResetRoutingRules_->property("error").toString().isEmpty())
+        error = QStringLiteral("routing_rules");
+    if (!reset(applicationResetDrafts_) && error.isEmpty()) error = QStringLiteral("split_policy");
+    if (!reset(applicationResetPreferences_) && error.isEmpty()) error = QStringLiteral("preferences");
+    if (!error.isEmpty()) {
+        finishApplicationReset(std::move(error));
         return;
     }
     managedProtocolPin_.clear();
@@ -6078,6 +6097,7 @@ void ClientOrchestrator::finishApplicationReset(QString error)
     applicationResetError_ = std::move(error);
     applicationResetDrafts_.clear();
     applicationResetPreferences_.clear();
+    applicationResetRoutingRules_.clear();
     emit applicationResetChanged();
     emit clientLifecycleChanged();
     publishConnectionChange();

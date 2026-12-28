@@ -299,6 +299,8 @@ RoutingRulesController::RoutingRulesController(Publisher publisher, ClientFactor
     if (publisher_) {
         (void)settlePublication();
         reconnectRequired_ = false;
+        // The same goes for the names: an adopted session is taken to use them.
+        if (namedRules_.empty() && error_.isEmpty()) startNaming(enabled_ ? activeRuleNames() : QStringList{});
     }
 }
 
@@ -370,6 +372,39 @@ QStringList RoutingRulesController::activeRuleNames() const
         names.push_back(index < names_.size() ? names_[index] : QString{});
     }
     return names;
+}
+
+void RoutingRulesController::startNaming(QStringList names)
+{
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    std::erase_if(namedRules_, [now](const NamedRules& used) {
+        return used.to && *used.to < now - agent::TrafficJournalRetentionMilliseconds;
+    });
+    if (!namedRules_.empty() && !namedRules_.back().to) {
+        if (namedRules_.back().names == names) return;
+        namedRules_.back().to = now;
+    }
+    namedRules_.push_back({now, std::nullopt, std::move(names)});
+}
+
+std::optional<QStringList> RoutingRulesController::stopNaming()
+{
+    if (namedRules_.empty() || namedRules_.back().to) return std::nullopt;
+    namedRules_.back().to = QDateTime::currentMSecsSinceEpoch();
+    return namedRules_.back().names;
+}
+
+QString RoutingRulesController::journalRuleName(const std::string& rule, const qint64 time) const
+{
+    // The engine numbers the rules that are on, from 1.
+    if (!rule.starts_with('u')) return {};
+    bool numbered = false;
+    const auto number = QString::fromStdString(rule.substr(1U)).toInt(&numbered);
+    if (!numbered) return {};
+    const auto used = std::ranges::find_if(namedRules_, [time](const NamedRules& rules) {
+        return time >= rules.from && (!rules.to || time < *rules.to);
+    });
+    return used == namedRules_.end() ? QString{} : used->names.value(number - 1);
 }
 
 void RoutingRulesController::setProtocol(const QString& protocol)
@@ -583,9 +618,24 @@ QString RoutingRulesController::settlePublication()
 {
     const auto next = policy();
     const bool live = liveSession();
+    auto names = enabled_ ? activeRuleNames() : QStringList{};
+    const bool sent = publicationUncertain_ || !published_ || *published_ != next;
+    // Until the service answers either set of rules may decide a connection.
+    auto previous = sent ? stopNaming() : std::nullopt;
     publishing_ = true;
     const auto result = publish(next);
     publishing_ = false;
+    if (result.isEmpty()) {
+        // Without the split controller a running tunnel keeps the rules it
+        // started with, or takes the new ones when it reconnects by itself.
+        const bool certain = split_ || !(connected_ && connected_()) ||
+            (!namedRules_.empty() && !namedRules_.back().to);
+        if (certain) startNaming(std::move(names));
+    } else if (split_ && previous && (result == QStringLiteral("disconnect") ||
+                   result == QStringLiteral("routing_rules_apply_failed"))) {
+        // The session goes on with the rules it had.
+        startNaming(std::move(*previous));
+    }
     if (publicationQueued_) {
         // An edit delivered during the responsive IPC wait owns the status.
         publicationTimer_.start();
@@ -612,7 +662,10 @@ QString RoutingRulesController::settlePublication()
 
 QString RoutingRulesController::publish(const std::optional<agent::SplitTunnelPolicy>& next)
 {
-    if (!publicationUncertain_ && published_ && *published_ == next) return {};
+    if (!publicationUncertain_ && published_ && *published_ == next) {
+        // A name alone changes nothing for a tunnel that still runs other rules.
+        return publisher_ && reconnectRequired_ && connected_ && connected_() ? QStringLiteral("disconnect") : QString{};
+    }
 #if DEVOUR_ROUTING_SPLIT_CONTROLLER
     if (split_) {
         const bool connected = liveSession();
@@ -798,11 +851,21 @@ QVariantMap RoutingRulesController::addTargetsToFolder(const QStringList& target
         if (!parsedAction) return fail(QStringLiteral("action"));
         const auto cleanName = cleanRuleName(name);
         if (cleanName.size() > MaximumRuleNameLength) return fail(QStringLiteral("name"));
-        // A name already used for this action is the same folder.
+        // A name already used for this action is the same folder. A full one
+        // goes on in the next folder with that name.
+        const auto fits = [&matchers](const agent::RoutingRule& rule) {
+            const auto added = std::ranges::count_if(matchers, [&rule](const auto& matcher) {
+                const auto& list = matcher.ip ? rule.ips : rule.domains;
+                return std::ranges::find(list, matcher.matcher) == list.end();
+            });
+            return rule.domains.size() + rule.ips.size() + static_cast<std::size_t>(added) <=
+                agent::MaximumRoutingRuleMatchers;
+        };
         std::optional<std::size_t> existing;
         for (std::size_t index = 0; !cleanName.isEmpty() && index < document.rules.size() && !existing; ++index) {
             const auto& rule = document.rules[index];
-            if (names[index] == cleanName && rule.action == *parsedAction && rule.network == agent::RoutingRuleNetwork::Any)
+            if (names[index] == cleanName && rule.action == *parsedAction &&
+                rule.network == agent::RoutingRuleNetwork::Any && fits(rule))
                 existing = index;
         }
         if (existing) {
@@ -887,7 +950,7 @@ QVariantMap RoutingRulesController::applyJournalQuickAction(const QString& targe
     names.resize(document.rules.size());
     const auto host = matcher->ip ? QString{} : QString::fromStdString(matcher->matcher.substr(5U));
     const QHostAddress observed(matcher->ip ? targetText : targetMatcherText(destination));
-    const auto matches = [&matcher](agent::RoutingRule& rule) -> auto& {
+    const auto matches = [&matcher](auto& rule) -> auto& {
         return matcher->ip ? rule.ips : rule.domains;
     };
     int moved = 0;
@@ -904,19 +967,24 @@ QVariantMap RoutingRulesController::applyJournalQuickAction(const QString& targe
         }
     }
 
+    // The folder that has this target already, otherwise the first with room.
     auto place = document.rules.size();
-    bool shadowed = false;
     for (std::size_t index = 0; index < document.rules.size(); ++index) {
         if (disabled[index]) continue;
         const auto& rule = document.rules[index];
-        if (rule.action == *parsedAction) {
-            if (names[index] == cleanName && rule.network == agent::RoutingRuleNetwork::Any) {
-                if (!shadowed) place = index;
-                break;
-            }
-        } else if (mayMatchJournalTarget(rule, host, observed)) {
-            shadowed = true;
+        if (rule.action != *parsedAction) {
+            // A folder behind this rule might never decide for the target.
+            if (mayMatchJournalTarget(rule, host, observed)) break;
+            continue;
         }
+        if (names[index] != cleanName || rule.network != agent::RoutingRuleNetwork::Any) continue;
+        const auto& list = matches(rule);
+        if (std::ranges::find(list, matcher->matcher) != list.end()) {
+            place = index;
+            break;
+        }
+        if (place == document.rules.size() &&
+            rule.domains.size() + rule.ips.size() < agent::MaximumRoutingRuleMatchers) place = index;
     }
     if (place == document.rules.size()) {
         if (document.rules.size() >= agent::MaximumRoutingRules) return fail(QStringLiteral("limits"));
@@ -1160,6 +1228,16 @@ QString RoutingRulesController::validateMatchers(const QString& matchers) const
     return parseRule(QStringLiteral("proxy"), matchers, &error) ? QString{} : error;
 }
 
+bool RoutingRulesController::reset()
+{
+    if (journalEnabled_) setJournalEnabled(false);
+    // The outcome of the publication is in error() once it has settled.
+    (void)commit(*agent::routingRulesPreset("all-vpn"), {}, {}, QStringLiteral("all-vpn"), false);
+    settings_->remove(QStringLiteral("RoutingRules"));
+    settings_->sync();
+    return settings_->status() == QSettings::NoError;
+}
+
 void RoutingRulesController::load()
 {
     settings_->beginGroup(QStringLiteral("RoutingRules"));
@@ -1371,6 +1449,7 @@ void RoutingRulesController::pollJournal()
             {QStringLiteral("domain"), domain},
             {QStringLiteral("target"), domain.isEmpty() ? destination : domain},
             {QStringLiteral("rule"), QString::fromStdString(entry.rule)},
+            {QStringLiteral("ruleName"), journalRuleName(entry.rule, entry.unixMilliseconds)},
             {QStringLiteral("outbound"), QString::fromStdString(entry.outbound)},
             {QStringLiteral("app"), QString::fromStdString(entry.app)},
             {QStringLiteral("engine"), QString::fromStdString(entry.engine)},
