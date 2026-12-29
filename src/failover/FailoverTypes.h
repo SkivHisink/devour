@@ -81,6 +81,7 @@ enum class StandbyUnavailableReason {
     PrepareFailed,
     StandbyUnhealthy,
     PromotionFailed,
+    AgentUnanswered,
 };
 
 struct Candidate {
@@ -146,6 +147,8 @@ struct HealthSnapshot {
     std::string errorCode;
     // Empty without fresh authoritative operator egress evidence.
     std::string actualExitRegion;
+    // The running service did not answer in time. Says nothing about the path.
+    bool serviceBusy{false};
 
     // Entry authentication establishes Online. Xray can prove it with strict
     // owned private-proxy success; failed DNS/HTTPS never invalidates it.

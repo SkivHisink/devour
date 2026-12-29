@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>Subdomains einschließen</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com umfasst auch www.example.com.</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>Nur example.com selbst, ohne www.example.com.</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1 (mit Subdomains)</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1 (ohne Subdomains)</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour kann Regeln, die Websites und IP-Adressen kombinieren, nicht exakt anwenden. Es wurde nichts importiert.</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>Websites, Listen und Netze für die Regel</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>Trennen Sie Einträge durch Kommas oder Zeilenumbrüche. Schreiben Sie jedes regexp:-Muster in eine eigene Zeile. Eine Website umfasst ihre Subdomains. Sie können auch full:genauer.name, keyword:text, geosite:liste, geoip:land und IPv4/IPv6-Netze verwenden.</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Trennen Sie Einträge durch Kommas oder Zeilenumbrüche, jedes regexp:-Muster in einer eigenen Zeile. Möglich sind auch domain:website (mit Subdomains), full:website (ohne), keyword:text, geosite:liste, geoip:land und IPv4/IPv6-Netze.</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

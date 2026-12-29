@@ -10,6 +10,7 @@
 #include "agent/windows/WindowsManagedAwgPhaseStore.h"
 #include "agent/windows/WindowsWireGuardWfpLeakGuard.h"
 #include "agent/windows/WindowsAmneziaWireGuardUapi.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsPipeIoRetention.h"
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
@@ -66,7 +67,7 @@ constexpr std::string_view FixedGuidLabel =
 {
     if (!isValidWireGuardEndpointAddress(endpoint.address) || excluded.empty()) return std::nullopt;
     MIB_IF_TABLE2* raw = nullptr;
-    if (GetIfTable2(&raw) != NO_ERROR || !raw) return std::nullopt;
+    if (readWindowsInterfaceTable(&raw) != NO_ERROR || !raw) return std::nullopt;
     const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
     if (table->NumEntries > 65536U) return std::nullopt;
     SOCKADDR_INET destination{};
@@ -1612,7 +1613,7 @@ static int runWindowsAmneziaWireGuardTunnelHelperCore(
         if (!underlay) return 27;
         MIB_IF_ROW2 underlayRow{};
         underlayRow.InterfaceLuid.Value = underlay->selectedUnderlayLuid;
-        if (GetIfEntry2(&underlayRow) != NO_ERROR || !underlayRow.InterfaceIndex ||
+        if (readWindowsInterfaceRow(&underlayRow) != NO_ERROR || !underlayRow.InterfaceIndex ||
             underlayRow.InterfaceIndex != underlay->selectedUnderlayIfIndex ||
             !isWindowsRoutedUnderlayInterface(underlayRow)) return 27;
         WindowsDpapiAmneziaWireGuardRuntimeStore store(stateDirectory);

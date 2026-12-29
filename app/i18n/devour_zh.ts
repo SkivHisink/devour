@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>包含子域名</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com 也包括 www.example.com。</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>仅 example.com 本身，不包括 www.example.com。</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1（含子域名）</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1（不含子域名）</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour 无法准确应用同时包含网站和 IP 地址的规则。未导入任何内容。</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>规则的网站、列表和网段</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>用逗号或换行符分隔条目。每个 regexp: 表达式需单独占一行。网站包含其子域名。还可以使用 full:完整域名、keyword:文本、geosite:列表、geoip:国家和 IPv4/IPv6 网段。</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>用逗号或换行符分隔条目，每个 regexp: 表达式需单独占一行。还可以使用 domain:网站（含子域名）、full:网站（不含子域名）、keyword:文本、geosite:列表、geoip:国家和 IPv4/IPv6 网段。</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

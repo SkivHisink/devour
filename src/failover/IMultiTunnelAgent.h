@@ -33,6 +33,9 @@ struct TunnelAgentCapabilities {
     // with only the dedicated prepareStandby/promoteStandby path leaves this
     // false so ordinary failover still tears down the old active first.
     bool supportsMakeBeforeBreak{false};
+    // The running service gave no answer. That is not a verdict that it
+    // cannot hold a reserve, so it must never retire one.
+    bool unanswered{false};
 };
 
 struct TunnelPrepareResult {
@@ -81,6 +84,8 @@ struct StandbySupportStatus {
     bool supported{false};
     StandbyUnavailableReason reason{
         StandbyUnavailableReason::AgentUnsupported};
+    // The agent has not said yet whether it supports this reserve.
+    bool unanswered{false};
 };
 
 enum class CandidatePreference {

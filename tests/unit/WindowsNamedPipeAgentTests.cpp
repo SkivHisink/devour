@@ -2743,6 +2743,14 @@ void ownerStopUsesProtectionLaneWhilePrimaryIsBlocked()
             });
             const auto enterDeadline = std::chrono::steady_clock::now() + 1s;
             while (!control->entered && std::chrono::steady_clock::now() < enterDeadline) std::this_thread::sleep_for(1ms);
+            // A held worker cannot answer a health read in time. The client
+            // must still know that the service itself is running.
+            WindowsNamedPipeAgentClient waiting({.pipeName = pipeName, .expectedServerSid = identity.sid,
+                .expectedServerImageSha256 = identity.clientHash, .connectTimeout = 200ms, .requestTimeout = 200ms});
+            const auto unanswered = waiting.sessionHealth();
+            expect(unanswered.error == LocalAgentError::Unavailable && unanswered.unanswered &&
+                    waiting.serviceProcess() == GetCurrentProcessId(),
+                "a running service with a held worker looked like a missing one");
             const auto pressed = std::chrono::steady_clock::now();
             auto stopClient = client(pipeName, identity, identity.clientHash);
             const auto status = stopClient.protectionStatusForOwnerRelease();
@@ -3677,6 +3685,50 @@ void unconfiguredLanStatusUsesAuthenticatedIsolatedLane()
     expect(missingStatus.error == LocalAgentError::Unavailable &&
         std::chrono::steady_clock::now() - started < std::chrono::seconds{2},
         "missing service waited for the default pipe timeout or looked like a known unconfigured session");
+
+    const auto gonePipe = uniquePipeName();
+    WindowsNamedPipeAgentClient gone({.pipeName = gonePipe, .expectedServerSid = identity.sid,
+        .expectedServerImageSha256 = identity.clientHash, .connectTimeout = std::chrono::milliseconds{200},
+        .requestTimeout = std::chrono::milliseconds{200}});
+    {
+        WindowsNamedPipeAgentServer running({.pipeName = gonePipe, .allowedClientSid = identity.sid,
+            .allowedClientImageSha256 = identity.clientHash,
+            .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+                .maximumRequestBytes = MaximumAgentRequestBytes},
+            .acceptTimeout = std::chrono::seconds{5}});
+        std::jthread answering([&] { served = running.serveOne(); });
+        expect(gone.capabilities().available && gone.serviceProcess() == GetCurrentProcessId(),
+            "an answering service was not observed");
+    }
+    const auto left = gone.sessionHealth();
+    expect(left.error == LocalAgentError::Unavailable && left.unanswered && gone.serviceProcess() == 0U,
+        "a service that left was still called busy");
+}
+
+void replacedServiceIsNotTheSlowOneBeforeIt()
+{
+    using namespace devour::agent;
+    TemporaryDirectory temporary;
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName() + L"-lan";
+    auto agent = client(pipeName, identity, identity.serverHash);
+    for (unsigned run = 0U; run < 2U; ++run) {
+        ChildProcess server(L"lan", pipeName, identity.sid, identity.clientHash, 12U, temporary.path());
+        // A decoded refusal is an answer, whatever it says.
+        const auto answered = agent.sessionHealth();
+        expect(answered.error == LocalAgentError::CapabilityUnavailable && !answered.unanswered &&
+                agent.serviceProcess() == server.processId(),
+            "a restarted service was not told apart by its process");
+        server.terminate(0U);
+    }
+    expect(agent.sessionHealth().unanswered && agent.serviceProcess() == 0U, "a killed service was still called running");
+    // Busy pipe instances may already belong to its successor.
+    detail::WindowsNamedPipeRequestQueue queue;
+    queue.observeEndpoint(7U);
+    queue.refreshEndpoint([](std::uint64_t) { return true; });
+    expect(queue.endpoint() == 7U, "a busy service was forgotten");
+    queue.refreshEndpoint([](std::uint64_t) { return false; });
+    expect(queue.endpoint() == 0U, "busy pipe instances revived a service that had ended");
 }
 
 void lanAcknowledgementFailureRetainsGuardAndAbandonsOnlyLan()
@@ -6745,6 +6797,7 @@ int main(const int argc, char* argv[])
             {"protection-only admission denials stay typed failures", protectionOnlyAdmissionDenialsRemainFailuresAcrossLegacySessionIpc},
             {"LAN dedicated authenticated lane", lanPipeIsIndependentAndAcknowledgesOnlyItsSession},
             {"LAN authenticated unconfigured status and missing lane", unconfiguredLanStatusUsesAuthenticatedIsolatedLane},
+            {"replaced service is not the slow one before it", replacedServiceIsNotTheSlowOneBeforeIt},
             {"LAN durable ACK failure ownership", lanAcknowledgementFailureRetainsGuardAndAbandonsOnlyLan},
             {"LAN lost and mismatched ACK ownership", missingOrMismatchedLanAcknowledgementAbandonsDedicatedConnect},
             {"LAN primary configuration isolation", lanLaneRejectsPrimaryOwnedConfiguration},

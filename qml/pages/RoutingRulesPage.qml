@@ -203,6 +203,34 @@ Page {
         page.notice = ""
         page.actionError = result
     }
+    // "domain:" and "full:" look alike but cover different hosts: say it in words.
+    function matcherLabel(matcher) {
+        const value = String(matcher)
+        return value.startsWith("domain:") ? qsTr("%1 (with subdomains)").arg(value.slice(7))
+            : value.startsWith("full:") ? qsTr("%1 (without subdomains)").arg(value.slice(5)) : value
+    }
+    // Two lines on screen never need more than the first entries of a long rule.
+    function ruleLabel(rule) {
+        const entries = Array.prototype.slice.call(rule.matchers || [], 0, 40).map(page.matcherLabel)
+        if (entries.length === 0) return rule.text
+        return entries.join(entries.some(entry => entry.startsWith("regexp:")) ? "\n" : ", ")
+    }
+    // The controller splits entries the same way: a regexp takes the rest of its line.
+    readonly property var entryPattern: /regexp:[^\r\n]*|[^,;\s]+/gi
+    // The subdomain switch was turned: the entries already marked follow it.
+    function withSubdomains(text, included) {
+        return text.replace(page.entryPattern, entry => included ? entry.replace(/^full:/i, "domain:")
+                                                                 : entry.replace(/^domain:/i, "full:"))
+    }
+    // A site typed without a prefix means that name only. Prefixes, addresses
+    // and *.example.com keep their own meaning.
+    function exactSites(text) {
+        return text.replace(page.entryPattern, entry => {
+            const site = entry.replace(/^https?:\/\//i, "")
+            if (site.indexOf(":") >= 0 || /^[\d.]+(\/\d+)?$/.test(site) || /^\*?\./.test(site)) return entry
+            return "full:" + site.split("/")[0]
+        })
+    }
     function openEditor(index) {
         page.act("")
         ruleDialog.editingIndex = index
@@ -213,6 +241,9 @@ Page {
         ruleDialog.originalName = rule ? String(rule.name || "") : ""
         ruleName.text = ruleDialog.originalName
         matcherInput.text = original
+        const matchers = rule ? Array.prototype.slice.call(rule.matchers || []) : []
+        subdomainSwitch.checked = !matchers.some(value => value.startsWith("full:"))
+            || matchers.some(value => value.startsWith("domain:"))
         // Even a clipped value can still look like a valid matcher.
         ruleDialog.incomplete = matcherInput.text !== original
         matcherInput.cursorPosition = 0
@@ -744,7 +775,7 @@ Page {
                                 objectName: "routingRuleText"
                                 Layout.fillWidth: true
                                 visible: !ruleRow.entriesOpen
-                                text: ruleRow.rule.text
+                                text: page.ruleLabel(ruleRow.rule)
                                 textFormat: Text.PlainText
                                 color: ruleRow.rule.name ? Theme.textSecondary : ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
                                 font.pixelSize: ruleRow.rule.name ? Theme.fontCaption : Theme.fontLabel
@@ -773,11 +804,13 @@ Page {
                                         spacing: Theme.spacingSmall
                                         Label {
                                             Layout.fillWidth: true
-                                            text: String(entryRow.modelData)
+                                            text: page.matcherLabel(entryRow.modelData)
                                             textFormat: Text.PlainText
                                             color: ruleRow.ruleOn ? Theme.textPrimary : Theme.textSecondary
                                             font.pixelSize: Theme.fontCaption
-                                            elide: Text.ElideMiddle
+                                            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
                                         }
                                         AbstractButton {
                                             id: entryRemove
@@ -786,7 +819,7 @@ Page {
                                             implicitHeight: implicitWidth
                                             hoverEnabled: true
                                             focusPolicy: Qt.TabFocus
-                                            Accessible.name: qsTr("Remove %1 from the rule").arg(String(entryRow.modelData))
+                                            Accessible.name: qsTr("Remove %1 from the rule").arg(page.matcherLabel(entryRow.modelData))
                                             ToolTip.visible: Theme.hoverTooltipsEnabled && hovered
                                             ToolTip.delay: 600
                                             ToolTip.text: qsTr("Remove from the rule")
@@ -957,7 +990,7 @@ Page {
                 anchors.margins: Theme.spacingSmall
                 anchors.leftMargin: Theme.spacingMedium
                 text: ruleMenu.entry ? qsTr("Rule %1: %2").arg(ruleMenu.ruleIndex + 1)
-                                           .arg(ruleMenu.entry.rule.name || ruleMenu.entry.rule.text) : ""
+                                           .arg(ruleMenu.entry.rule.name || page.ruleLabel(ruleMenu.entry.rule)) : ""
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontLabel
                 font.bold: true
@@ -1140,15 +1173,21 @@ Page {
             // maximumLength truncation. Each regexp keeps its own line.
             ScrollView {
                 Layout.fillWidth: true
+                // On a small phone the field gives way, so the buttons stay on screen.
+                Layout.fillHeight: true
+                Layout.minimumHeight: Theme.controlHeight
                 Layout.preferredHeight: 2 * Theme.controlHeight
+                Layout.maximumHeight: 2 * Theme.controlHeight
                 contentWidth: availableWidth
+                // The text wraps; Qt would size the bar by the one-line placeholder.
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 TextArea {
                     id: matcherInput
                     objectName: "routingRuleMatchers"
                     readOnly: ruleDialog.incomplete
                     textFormat: TextEdit.PlainText
                     wrapMode: TextEdit.WrapAnywhere
-                    placeholderText: "example.com, geosite:google, geoip:private, 10.0.0.0/8"
+                    placeholderText: "example.com, geosite:google\ngeoip:private, 10.0.0.0/8"
                     Accessible.name: qsTr("Sites, lists and networks for the rule")
                     color: Theme.textPrimary
                     placeholderTextColor: Theme.textSecondary
@@ -1165,9 +1204,26 @@ Page {
                     }
                 }
             }
+            AppSwitch {
+                id: subdomainSwitch
+                objectName: "routingRuleSubdomains"
+                padding: 0
+                enabled: !ruleDialog.incomplete
+                text: qsTr("Include subdomains")
+                onToggled: matcherInput.text = page.withSubdomains(matcherInput.text, checked)
+            }
+            Label {
+                objectName: "routingRuleSubdomainsHint"
+                Layout.fillWidth: true
+                text: subdomainSwitch.checked ? qsTr("example.com also covers www.example.com.")
+                                              : qsTr("Only example.com itself, without www.example.com.")
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontCaption
+                wrapMode: Text.WordWrap
+            }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.")
+                text: qsTr("Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap
@@ -1225,9 +1281,10 @@ Page {
                         if (!enabled) return
                         const action = ["proxy", "direct", "block"][actionBox.currentIndex]
                         const network = page.networkValues[networkBox.currentIndex]
+                        const matchers = subdomainSwitch.checked ? matcherInput.text : page.exactSites(matcherInput.text)
                         let result = ruleDialog.editingIndex >= 0
-                            ? page.routingRules.updateRule(ruleDialog.editingIndex, action, matcherInput.text, network)
-                            : page.routingRules.addRule(action, matcherInput.text, network, ruleName.text)
+                            ? page.routingRules.updateRule(ruleDialog.editingIndex, action, matchers, network)
+                            : page.routingRules.addRule(action, matchers, network, ruleName.text)
                         if (result.length === 0 && ruleDialog.editingIndex >= 0 && ruleName.text.trim() !== ruleDialog.originalName)
                             result = page.routingRules.renameRule(ruleDialog.editingIndex, ruleName.text)
                         ruleDialog.error = result
@@ -1333,6 +1390,8 @@ Page {
                 objectName: "routingRulesJsonScroll"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 TextArea {
                     id: jsonArea
                     objectName: "routingRulesJson"

@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsForeignVpnTransport.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #ifdef _WIN32
 #include "../../../packaging/windows/WindowsInstallerAcl.h"
@@ -486,7 +487,7 @@ bool wireGuardService(const MIB_IF_ROW2& vpn, const std::filesystem::path& expec
     if (wait == WAIT_FAILED) return transportFailure(6279, GetLastError());
     if (wait != WAIT_TIMEOUT) return transportFailure(6350U, wait);
     MIB_IF_ROW2 current{}; current.InterfaceLuid = vpn.InterfaceLuid;
-    const auto interfaceStatus = GetIfEntry2(&current);
+    const auto interfaceStatus = readWindowsInterfaceRow(&current);
     if (interfaceStatus != NO_ERROR) return transportFailure(6280, interfaceStatus);
     return IsEqualGUID(current.InterfaceGuid, vpn.InterfaceGuid) && std::wstring_view(current.Alias) == alias
         ? true : transportFailure(6351U);

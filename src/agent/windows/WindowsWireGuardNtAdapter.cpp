@@ -10,6 +10,7 @@
 #include "agent/windows/WindowsUserspaceAdapterCleanup.h"
 #include "agent/windows/WindowsBoundedNativeOperation.h"
 #include "agent/windows/WindowsNamedPipeBudget.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsWireGuardNetworkPolicy.h"
 #include "agent/windows/WindowsRouteDiagnostics.h"
 
@@ -649,7 +650,7 @@ std::optional<bool> WindowsWireGuardNtLibrary::adapterExists(const std::wstring_
 {
     if (!validAdapterToken(name)) return std::nullopt;
     PMIB_IF_TABLE2 raw = nullptr;
-    if (GetIfTable2(&raw) != NO_ERROR || !raw) return std::nullopt;
+    if (readWindowsInterfaceTable(&raw) != NO_ERROR || !raw) return std::nullopt;
     const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
     if (table->NumEntries > 65536U) return std::nullopt;
     for (ULONG index = 0U; index < table->NumEntries; ++index) {

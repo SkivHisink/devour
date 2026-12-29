@@ -45,6 +45,14 @@ void LocalAgentVpnAgent::setReconnectAuthority(std::optional<protection::Generat
 
 namespace {
 
+// The service answered and cannot hold a reserve. Any other error, including a
+// broken-off handshake, only means that it could not be asked.
+[[nodiscard]] constexpr bool standbyCapabilitiesRefused(const LocalAgentError error) noexcept
+{
+    return error == LocalAgentError::CapabilityUnavailable ||
+        error == LocalAgentError::ProtocolVersionMismatch;
+}
+
 [[nodiscard]] std::string knownProtectionFailure(const std::string_view code)
 {
     // The IPC adapter supplies only these fixed enum-derived names. Never
@@ -359,6 +367,11 @@ bool LocalAgentVpnAgent::adoptServiceSession(const LocalAgentSessionResult& resu
     const bool selectionChanged = (active_ && active_->selection != result.selection) ||
         (activeHealthUnavailable_ && activeHealthUnavailable_->selection != *result.selection);
     if (generationChanged || selectionChanged) activeHealthUnavailable_.reset();
+    if (generationChanged) {
+        // The new service lifetime confirms its reserve support itself.
+        standbyCapabilitiesExpires_ = {};
+        standbyCapabilitiesRetryAt_ = {};
+    }
     if (selectionChanged) observedServiceGeneration_.reset();
     if (generation) observedServiceGeneration_ = generation;
     reserveHealthUnavailable_.reset();
@@ -648,6 +661,7 @@ failover::HealthSnapshot LocalAgentVpnAgent::health()
     }
     const auto sampleStarted = healthClock_();
     const auto result = client_.counterHealth();
+    if (!result.unanswered) answeringServiceProcess_ = client_.serviceProcess();
     const auto protocol = activeCandidateId_ ? candidateProtocols_.find(*activeCandidateId_) : candidateProtocols_.end();
     const std::string* code = protocol == candidateProtocols_.end() ? nullptr : &protocol->second;
     const auto expected = active_ && active_->selection ? *active_->selection : LocalAgentSessionSelection{
@@ -690,7 +704,7 @@ failover::HealthSnapshot LocalAgentVpnAgent::health()
     if (lostService) {
         // Keep the original deadline while service recovery provides only
         // inconclusive or differently bound observations.
-        return unavailableHealth(expected, sampleStarted, activeHealthUnavailable_, true);
+        return unavailableHealth(expected, sampleStarted, activeHealthUnavailable_, true, result.unanswered);
     }
     if (activeCandidateId_ && !result.snapshot && result.error == LocalAgentError::None &&
         result.sessionError == LocalAgentSessionError::HealthUnavailable &&
@@ -708,7 +722,8 @@ failover::HealthSnapshot LocalAgentVpnAgent::health()
         (result.error == LocalAgentError::Unavailable || refusedRead ||
             (result.error == LocalAgentError::None && result.sessionError == LocalAgentSessionError::HealthUnavailable &&
                 !result.snapshot))) {
-        return unavailableHealth(expected, sampleStarted, activeHealthUnavailable_, result.error == LocalAgentError::Unavailable);
+        return unavailableHealth(expected, sampleStarted, activeHealthUnavailable_,
+            result.error == LocalAgentError::Unavailable, result.unanswered);
     }
     if (!boundSample) {
         return nativeFailureHealth(result.adapterErrorCode);
@@ -722,13 +737,20 @@ failover::HealthSnapshot LocalAgentVpnAgent::unavailableHealth(
     const LocalAgentSessionSelection& selection,
     const std::chrono::steady_clock::time_point sampleStarted,
     std::optional<UnavailableHealthObservation>& observation,
-    const bool transportUnavailable)
+    const bool transportUnavailable, const bool unanswered)
 {
     const auto now = healthClock_();
     if (!observation || observation->selection != selection)
         observation = UnavailableHealthObservation{selection, sampleStarted};
     observation->transportUnavailable = observation->transportUnavailable || transportUnavailable;
-    const bool expired = now < observation->since || now - observation->since >= std::chrono::seconds{10};
+    // A loaded PC can keep a healthy service from answering for tens of
+    // seconds while the tunnel carries traffic. Any other observation, such as
+    // a missing or restarted service, keeps the short grace.
+    const auto process = client_.serviceProcess();
+    observation->serviceBusy = observation->serviceBusy && unanswered &&
+        process != 0U && process == answeringServiceProcess_;
+    const auto grace = std::chrono::seconds{observation->serviceBusy ? 30 : 10};
+    const bool expired = now < observation->since || now - observation->since >= grace;
     if (expired && !observation->transportUnavailable) {
         auto failure = failover::HealthSnapshot::hardFailureSample();
         // Local provenance for the selection-bound health grace. A known
@@ -746,6 +768,7 @@ failover::HealthSnapshot LocalAgentVpnAgent::unavailableHealth(
         // agent crash, erasing the user's durable Connected intent. The GUI
         // retires its presentation after the grace, then discovers read-only.
         unknown.errorCode = expired ? "service_unavailable_timeout" : "service_unavailable";
+    unknown.serviceBusy = observation->serviceBusy && !expired;
     return unknown;
 }
 
@@ -764,6 +787,8 @@ failover::TunnelAgentCapabilities LocalAgentVpnAgent::capabilities() const
         .supportsStableInnerIdentity = false,
         .maximumConcurrentTunnels = supported ? 2U : 1U,
         .supportsMakeBeforeBreak = false,
+        .unanswered = standbyCapabilitiesError_ != LocalAgentError::None &&
+            !standbyCapabilitiesRefused(standbyCapabilitiesError_),
     };
 }
 
@@ -808,10 +833,14 @@ failover::StandbySupportStatus LocalAgentVpnAgent::standbySupport(
         (connectionSplitPolicy_.routingRulesEnabled && !routingRulesProtocolSupported(candidate.protocol)))
         return {.supported = false, .reason = failover::StandbyUnavailableReason::AgentUnsupported};
     const auto caps = standbyCapabilities();
-    if (!capabilities().supportsWarmStandby) {
+    if (const auto tunnels = capabilities(); !tunnels.supportsWarmStandby) {
+        // Silence with no earlier answer. A remembered answer is judged below.
+        const bool unanswered = tunnels.unanswered && !standbyCapabilitiesCache_;
         return {
             .supported = false,
-            .reason = failover::StandbyUnavailableReason::AgentUnsupported,
+            .reason = unanswered ? failover::StandbyUnavailableReason::AgentUnanswered
+                : failover::StandbyUnavailableReason::AgentUnsupported,
+            .unanswered = unanswered,
         };
     }
     if (!active_.has_value()) {
@@ -1348,6 +1377,7 @@ failover::HealthSnapshot LocalAgentVpnAgent::health(
     const auto expectedIdentity = reserve_->identity;
     const auto sampleStarted = healthClock_();
     const auto result = client_.standbyHealth();
+    if (!result.unanswered) answeringServiceProcess_ = client_.serviceProcess();
     if (result.status.reserve.has_value() &&
         (result.status.reserve->selection != expectedSelection ||
             (expectedIdentity.has_value() &&
@@ -1368,12 +1398,17 @@ failover::HealthSnapshot LocalAgentVpnAgent::health(
         reserveHealthUnavailable_.reset();
         return nativeFailureHealth(result.adapterErrorCode);
     }
+    // As for the primary: a refused read carries no verdict about the tunnel.
+    const bool refusedRead = (result.error == LocalAgentError::Rejected ||
+        result.error == LocalAgentError::AuthenticationRequired) &&
+        result.sessionError == LocalAgentSessionError::None && result.adapterErrorCode.empty() &&
+        !result.status.reserve;
     if (!result.reserveHealth &&
-        (result.error == LocalAgentError::Unavailable ||
+        (result.error == LocalAgentError::Unavailable || refusedRead ||
             (result.error == LocalAgentError::None && result.sessionError == LocalAgentSessionError::HealthUnavailable &&
                 result.status.state == LocalAgentStandbyState::Ready)))
         return unavailableHealth(expectedSelection, sampleStarted, reserveHealthUnavailable_,
-            result.error == LocalAgentError::Unavailable);
+            result.error == LocalAgentError::Unavailable, result.unanswered);
     reserveHealthUnavailable_.reset();
     applyStandbyStatus(result.status);
     if (result.reserveHealth && result.reserveHealth->hardFailure) {
@@ -1991,19 +2026,28 @@ LocalAgentVpnAgent::standbyCapabilities() const
 {
     const auto now = healthClock_();
     if (standbyCapabilitiesCache_ && now < standbyCapabilitiesExpires_) return *standbyCapabilitiesCache_;
-    if (now < standbyCapabilitiesRetryAt_) return {.admissionError=LocalAgentError::Unavailable};
+    // Until the service answers again its last confirmed answer describes the
+    // reserve it already holds. A busy service used to look like one that
+    // cannot hold a reserve, and a healthy reserve was dropped for it.
+    const auto lastKnown = [this] {
+        return standbyCapabilitiesCache_ ? *standbyCapabilitiesCache_
+            : LocalAgentStandbyCapabilities{.admissionError = standbyCapabilitiesError_};
+    };
+    if (now < standbyCapabilitiesRetryAt_) return lastKnown();
     LocalAgentStandbyCapabilities observed;
     try { observed = client_.extensionCapabilities(); }
     catch (...) { observed.admissionError = LocalAgentError::Unavailable; }
     if (observed.admissionError != LocalAgentError::None) {
-        standbyCapabilitiesCache_.reset();
+        standbyCapabilitiesError_ = observed.admissionError;
+        if (standbyCapabilitiesRefused(observed.admissionError)) standbyCapabilitiesCache_.reset();
         const auto delay = std::chrono::seconds{1U << (std::min)(standbyCapabilitiesRetryAttempt_, 2U)};
         if (standbyCapabilitiesRetryAttempt_ < 2U) ++standbyCapabilitiesRetryAttempt_;
         standbyCapabilitiesRetryAt_ = now + delay;
-        return {.admissionError=observed.admissionError};
+        return lastKnown();
     }
     standbyCapabilitiesRetryAttempt_ = 0U;
     standbyCapabilitiesRetryAt_ = {};
+    standbyCapabilitiesError_ = LocalAgentError::None;
     standbyCapabilitiesCache_ = observed;
     // Even a confirmed unsupported answer belongs to one service lifetime.
     // A later service upgrade/restart is rediscovered without restarting GUI.

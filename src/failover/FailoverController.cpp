@@ -2184,21 +2184,8 @@ bool FailoverController::observeStandbyHealth(const bool requireEgressProof)
     }
 
     const auto now = clock_.now();
-    if (!requireEgressProof && standbyPrepareStartedAt_.has_value() &&
-        now - *standbyPrepareStartedAt_ > StandbyPrepareTimeout) {
-        if (standbyCandidateIndex_.has_value()) {
-            markStandbyCoolingDown(*standbyCandidateIndex_);
-        }
-        const bool dropped = tearDownStandbyTunnel();
-        standbyState_ = StandbyState::Unavailable;
-        if (!dropped) return false;
-        standbyUnavailableReason_ =
-            StandbyUnavailableReason::PrepareFailed;
-        standbyErrorCode_ = "standby_prepare_timeout";
-        nextStandbyPrepareAllowedAt_ = now + StandbyPrepareBackoff;
-        return false;
-    }
-
+    const bool prepareExpired = !requireEgressProof && standbyPrepareStartedAt_.has_value() &&
+        now - *standbyPrepareStartedAt_ > StandbyPrepareTimeout;
     const auto active = activeTunnelHandle_;
     const auto reserve = standbyTunnelHandle_;
     const auto generation = activeGeneration_;
@@ -2283,6 +2270,21 @@ bool FailoverController::observeStandbyHealth(const bool requireEgressProof)
     // An unknown read cannot authorize promotion or demote the last known
     // state. A definitive read updates the readiness used by future polls.
     if (!snapshot.telemetryAvailable || (requireEgressProof && !egressFailureConfirmed_)) return false;
+    // Only an answer that still says "not ready" can end a preparation. A
+    // service that was silent meanwhile may already hold a ready reserve.
+    if (prepareExpired) {
+        if (standbyCandidateIndex_.has_value()) {
+            markStandbyCoolingDown(*standbyCandidateIndex_);
+        }
+        const bool dropped = tearDownStandbyTunnel();
+        standbyState_ = StandbyState::Unavailable;
+        if (!dropped) return false;
+        standbyUnavailableReason_ =
+            StandbyUnavailableReason::PrepareFailed;
+        standbyErrorCode_ = "standby_prepare_timeout";
+        nextStandbyPrepareAllowedAt_ = now + StandbyPrepareBackoff;
+        return false;
+    }
     if (!standbyPrepareStartedAt_) standbyPrepareStartedAt_ = now;
     standbyState_ = StandbyState::Preparing;
     standbyUnavailableReason_ = StandbyUnavailableReason::None;
@@ -2304,11 +2306,12 @@ bool FailoverController::reconciledStandbyCandidateEligible()
     const auto& active = candidates_[*activeCandidateIndex_].candidate;
     // The reserve has its own scope and can use protocols outside the
     // active-only pin. It still owes the same diversity and pair checks.
+    const auto support = agent_.standbySupport(reserve);
     return (!standbyEligibleCandidateIds_ || standbyEligibleCandidateIds_->contains(reserve.id)) &&
         reserve.entryCode != active.entryCode &&
         !active.faultDomain.empty() && !reserve.faultDomain.empty() &&
         reserve.faultDomain != active.faultDomain &&
-        agent_.standbySupport(reserve).supported;
+        (support.supported || support.unanswered);
 }
 
 void FailoverController::sustainStandbyPool(const bool requireEgressProof)
@@ -2402,6 +2405,19 @@ void FailoverController::sustainStandbyPool(const bool requireEgressProof)
         return;
     }
     if (!continueWork()) return;
+    if (capabilities.unanswered) {
+        // Silence neither proves nor disproves support. Watch the reserve we
+        // have and start nothing new until the service answers.
+        if (standbyTunnelHandle_) {
+            (void)observeStandbyHealth(requireEgressProof);
+        } else {
+            clearStandbyRuntime(StandbyState::Unavailable,
+                StandbyUnavailableReason::AgentUnanswered, "standby_capability_unavailable");
+            // Keep asking even while the primary's own health is unknown.
+            if (!nextStandbyPrepareAllowedAt_) nextStandbyPrepareAllowedAt_ = now;
+        }
+        return;
+    }
     if (!capabilities.supportsWarmStandby ||
         capabilities.maximumConcurrentTunnels < 2U) {
         if (standbyTunnelHandle_.has_value() &&

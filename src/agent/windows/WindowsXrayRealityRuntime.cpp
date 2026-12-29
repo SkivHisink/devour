@@ -4,6 +4,7 @@
 
 #include "agent/RoutingRulesCodec.h"
 #include "agent/XrayRealityClientConfig.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsProcessIdentity.h"
 #include "agent/windows/WindowsUpdateLaunch.h"
 #include "agent/windows/WindowsTrafficJournalObserver.h"
@@ -673,7 +674,7 @@ std::optional<WindowsXrayUnderlay> WindowsSystemXrayUnderlayApi::resolve(
         }
         MIB_IF_ROW2 interfaceRow{};
         interfaceRow.InterfaceLuid = route.InterfaceLuid;
-        if (GetIfEntry2(&interfaceRow) != NO_ERROR ||
+        if (readWindowsInterfaceRow(&interfaceRow) != NO_ERROR ||
             !isWindowsRoutedUnderlayInterface(interfaceRow)) {
             return std::nullopt;
         }

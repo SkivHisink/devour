@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>सबडोमेन शामिल करें</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com में www.example.com भी शामिल है।</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>केवल example.com, www.example.com नहीं।</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1 (सबडोमेन सहित)</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1 (सबडोमेन के बिना)</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour साइट और IP पते दोनों को जोड़ने वाले नियम ठीक-ठीक लागू नहीं कर सकता। कुछ भी आयात नहीं किया गया।</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>नियम के लिए साइटें, सूचियाँ और नेटवर्क</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>प्रविष्टियों को अल्पविराम या नई पंक्ति से अलग करें। हर regexp: पैटर्न को अलग पंक्ति में लिखें। साइट में उसके सबडोमेन भी शामिल हैं। आप full:सटीक.नाम, keyword:टेक्स्ट, geosite:सूची, geoip:देश और IPv4/IPv6 नेटवर्क भी इस्तेमाल कर सकते हैं।</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>प्रविष्टियों को अल्पविराम या नई पंक्ति से अलग करें, हर regexp: पैटर्न अलग पंक्ति में लिखें। आप domain:साइट (सबडोमेन सहित), full:साइट (सबडोमेन के बिना), keyword:टेक्स्ट, geosite:सूची, geoip:देश और IPv4/IPv6 नेटवर्क भी इस्तेमाल कर सकते हैं।</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

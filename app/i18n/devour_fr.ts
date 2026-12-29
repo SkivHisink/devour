@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>Inclure les sous-domaines</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com couvre aussi www.example.com.</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>Uniquement example.com, sans www.example.com.</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1 (avec les sous-domaines)</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1 (sans les sous-domaines)</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour ne peut pas appliquer exactement les règles qui combinent des sites et des adresses IP. Rien n’a été importé.</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>Sites, listes et réseaux de la règle</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>Séparez les entrées par des virgules ou des sauts de ligne. Placez chaque motif regexp: sur une ligne distincte. Un site inclut ses sous-domaines. Vous pouvez aussi utiliser full:nom.exact, keyword:texte, geosite:liste, geoip:pays et des réseaux IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Séparez les entrées par des virgules ou des sauts de ligne, chaque motif regexp: sur une ligne distincte. Vous pouvez aussi utiliser domain:site (avec les sous-domaines), full:site (sans), keyword:texte, geosite:liste, geoip:pays et des réseaux IPv4/IPv6.</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

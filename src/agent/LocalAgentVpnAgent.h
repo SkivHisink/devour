@@ -245,12 +245,14 @@ private:
         LocalAgentSessionSelection selection;
         std::chrono::steady_clock::time_point since;
         bool transportUnavailable{false};
+        // Every read since then met the same running service without a reply.
+        bool serviceBusy{true};
     };
     [[nodiscard]] failover::HealthSnapshot unavailableHealth(
         const LocalAgentSessionSelection& selection,
         std::chrono::steady_clock::time_point sampleStarted,
         std::optional<UnavailableHealthObservation>& observation,
-        bool transportUnavailable = false);
+        bool transportUnavailable, bool unanswered);
 
     LocalAgentVpnProfileBinding profile_;
     ILocalAgentClient& client_;
@@ -259,6 +261,8 @@ private:
     std::atomic<std::uint64_t> acceptedConnectSequence_{0U};
     bool lastAcceptedConnectUsedBoundPolicy_{false};
     std::optional<UnavailableHealthObservation> activeHealthUnavailable_;
+    // The service process that last answered a health read.
+    std::uint64_t answeringServiceProcess_{0U};
     std::optional<protection::Generation> observedServiceGeneration_;
     std::optional<UnavailableHealthObservation> reserveHealthUnavailable_;
     bool protectionEnabled_{false};
@@ -290,6 +294,7 @@ private:
     mutable std::chrono::steady_clock::time_point standbyCapabilitiesExpires_;
     mutable std::chrono::steady_clock::time_point standbyCapabilitiesRetryAt_;
     mutable unsigned standbyCapabilitiesRetryAttempt_{0U};
+    mutable LocalAgentError standbyCapabilitiesError_{LocalAgentError::None};
     LocalAgentSessionResult lastResult_{
         .error = LocalAgentError::Unavailable};
 };

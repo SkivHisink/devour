@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -81,6 +82,32 @@ public:
         return pending_.size();
     }
 
+    // The verified service process seen on this pipe a moment ago, shared by
+    // every client of the pipe. A request that ran out of time then met a busy
+    // service, not a missing one. The window covers one full request that
+    // waited in line.
+    static constexpr auto EndpointPresence = std::chrono::seconds(8);
+    void observeEndpoint(const std::uint64_t process)
+    {
+        std::lock_guard lock(endpointMutex_);
+        endpointProcess_ = process;
+        endpointSeenAt_ = Clock::now();
+    }
+    // Every pipe instance is taken, so nothing could be verified. The known
+    // process counts as seen only while it is still running.
+    void refreshEndpoint(bool (*running)(std::uint64_t))
+    {
+        std::lock_guard lock(endpointMutex_);
+        if (endpointProcess_ != 0U && !running(endpointProcess_)) endpointProcess_ = 0U;
+        endpointSeenAt_ = Clock::now();
+    }
+    // Zero once the process is gone or has not been seen lately.
+    [[nodiscard]] std::uint64_t endpoint() const
+    {
+        std::lock_guard lock(endpointMutex_);
+        return Clock::now() - endpointSeenAt_ <= EndpointPresence ? endpointProcess_ : 0U;
+    }
+
 private:
     struct Waiter { bool firstProof; bool recovery; Clock::time_point queued; };
     [[nodiscard]] Waiter* nextLocked() const
@@ -102,6 +129,9 @@ private:
     std::deque<Waiter*> pending_;
     bool active_{false};
     unsigned proofBypasses_{0U};
+    mutable std::mutex endpointMutex_;
+    std::uint64_t endpointProcess_{0U};
+    Clock::time_point endpointSeenAt_{};
 };
 
 } // namespace devour::agent::detail

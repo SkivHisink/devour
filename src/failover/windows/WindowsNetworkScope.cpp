@@ -1,5 +1,6 @@
 #include "failover/windows/WindowsNetworkScope.h"
 #include "profile/OpenSslCrypto.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
 #include "diagnostics/DiagnosticLog.h"
 
@@ -353,7 +354,7 @@ namespace {
 {
     MIB_IF_ROW2 adapter{};
     adapter.InterfaceLuid = route.InterfaceLuid;
-    if (GetIfEntry2(&adapter) != NO_ERROR ||
+    if (agent::readWindowsInterfaceRow(&adapter) != NO_ERROR ||
         !agent::isWindowsRoutedUnderlayInterface(adapter)) return {};
     const auto guid = canonicalGuid(adapter.InterfaceGuid);
     if (!isValidNetworkGuid(guid) || std::ranges::find(excluded, guid) != excluded.end())
@@ -478,7 +479,7 @@ namespace {
         [](const NET_LUID luid) -> std::optional<MIB_IF_ROW2> {
             MIB_IF_ROW2 row{};
             row.InterfaceLuid = luid;
-            return GetIfEntry2(&row) == NO_ERROR ? std::optional{row} : std::nullopt;
+            return agent::readWindowsInterfaceRow(&row) == NO_ERROR ? std::optional{row} : std::nullopt;
         }, [](const NET_LUID luid, const ADDRESS_FAMILY ipFamily) -> std::optional<MIB_IPINTERFACE_ROW> {
             MIB_IPINTERFACE_ROW row{};
             InitializeIpInterfaceEntry(&row);

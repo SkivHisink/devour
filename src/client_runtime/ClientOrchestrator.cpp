@@ -108,6 +108,7 @@ constexpr auto LinuxDesktopConfirmedStopSerialKey = "runtime/linuxDesktopConfirm
 // Three generation-bound exchanges (500 ms status + 1500 ms release),
 // two 250 ms stale-generation waits and 500 ms for local dispatch.
 constexpr auto DesktopOwnerStopExchangeBudget = 7s;
+constexpr auto DesktopOwnerStopReplyMargin = 250ms;
 constexpr int ConnectionIntentRetryIntervalMs = 2000;
 
 template <typename Result, typename Completion>
@@ -443,6 +444,8 @@ struct OpenVpnLanFileResult {
         return "standby_unhealthy";
     case failover::StandbyUnavailableReason::PromotionFailed:
         return "promotion_failed";
+    case failover::StandbyUnavailableReason::AgentUnanswered:
+        return "agent_unanswered";
     }
     return "agent_unsupported";
 }
@@ -3801,15 +3804,29 @@ void ClientOrchestrator::refreshPendingDesktopOwnerStop()
             }
         });
 #else
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    struct PendingStopObservation {
+        agent::ProtectionSnapshot snapshot;
+        // Only the ordinary lane reports what the network does now.
+        bool proven{false};
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
     desktopOwnerStopStatusInFlight_ = true;
-    dispatchBoundedAgentWork<agent::ProtectionSnapshot>(this, [factory, deadline] {
-        const diagnostics::RequestDeadlineScope scope(deadline);
+    dispatchBoundedAgentWork<PendingStopObservation>(this, [factory, deadline] {
+        // Return before the caller gives up on this work and its answers.
+        const diagnostics::RequestDeadlineScope scope(deadline - DesktopOwnerStopReplyMargin);
+        PendingStopObservation observation;
         try {
-            if (auto client = factory()) return client->protectionStatus();
+            if (auto client = factory()) {
+                // A slow service still answers its owner lane, which knows
+                // whether the Stop arrived.
+                observation.snapshot = client->protectionStatusForOwnerRelease();
+                auto proof = client->protectionStatus();
+                if (proof.available) observation = {.snapshot = std::move(proof), .proven = true};
+            }
         } catch (...) { }
-        return agent::ProtectionSnapshot{};
-    }, deadline, [this, request](const agent::ProtectionSnapshot snapshot) {
+        return observation;
+    }, deadline, [this, request](const PendingStopObservation observation) {
+        const auto& snapshot = observation.snapshot;
         desktopOwnerStopStatusInFlight_ = false;
         if (request != requestGeneration_ || !desktopOwnerStopPending_ || stopping() ||
             !snapshot.available || !agent::validProtectionSnapshot(snapshot)) return;
@@ -3820,6 +3837,7 @@ void ClientOrchestrator::refreshPendingDesktopOwnerStop()
         const bool currentOwnerStop = snapshot.lastOwnerStop == snapshot.generation;
         if (currentOwnerStop || desktopOwnerStopAcknowledged_) {
             if (!serviceStopCleanupPending()) setDesktopOwnerStopPending(true, false, true);
+            if (!observation.proven) return;
             const bool cleanupSettled = snapshot.error == agent::protection::ProtectionError::None &&
                 snapshot.ownerStopCleanup == agent::OwnerStopCleanup::None;
             const bool observedOpen = snapshot.observed == agent::ProtectionObservation::Open ||
@@ -4011,31 +4029,59 @@ std::function<ClientOrchestrator::ServiceStopOutcome()> ClientOrchestrator::serv
                         return matchesScope(snapshot) && snapshot.lastOwnerStop == snapshot.generation;
                     };
                     const bool cleanupInProgress = released.error == Error::DurableWriteRequired && matchesScope(released);
+                    bool openingUnproven = false;
                     if (desktopStop && waitDeadline && (cleanupInProgress || !released.available)) {
                         // The legacy mutation reply omits the owner watermark.
                         // Status proves the exact Stop while the GUI remains
                         // Stopping. The service has already begun opening traffic.
                         const auto expected = cleanupInProgress ? std::optional(released.generation) : std::nullopt;
+                        const auto accepted = [&](const agent::ProtectionSnapshot& snapshot) {
+                            return currentOwnerStop(snapshot) && (expected
+                                ? snapshot.generation == *expected
+                                : newerObservedOwnerStop(snapshot, protection.generation));
+                        };
+                        const auto retrying = [](const agent::ProtectionSnapshot& snapshot) {
+                            return snapshot.error != Error::None &&
+                                snapshot.ownerStopCleanup == agent::OwnerStopCleanup::Retrying;
+                        };
+                        // Return before the caller gives up on this work: an
+                        // accepted Stop must not be lost with a late answer.
+                        const auto replyDeadline = *waitDeadline - DesktopOwnerStopReplyMargin;
+                        const diagnostics::RequestDeadlineScope replyScope(replyDeadline);
                         do {
-                            auto observed = client->protectionStatus();
-                            if (currentOwnerStop(observed) && (expected
-                                ? observed.generation == *expected
-                                : newerObservedOwnerStop(observed, protection.generation))) {
-                                released = std::move(observed);
-                                if (released.error != Error::DurableWriteRequired ||
-                                    released.ownerStopCleanup != agent::OwnerStopCleanup::Retrying) break;
-                            } else if (matchesScope(observed) && expected && observed.generation.value > expected->value) {
-                                break;
+                            // The owner lane answers while a slow service still
+                            // works on ordinary requests. It shows an accepted
+                            // Stop, never the opened network: that last proof
+                            // comes from the ordinary lane once cleanup ends.
+                            auto observed = client->protectionStatusForOwnerRelease();
+                            if (accepted(observed)) {
+                                released = observed;
+                                openingUnproven = true;
                             }
-                            std::this_thread::sleep_until((std::min)(*waitDeadline,
+                            if (!accepted(observed) || !retrying(observed)) {
+                                // One blocked request must not take the time
+                                // the owner lane needs.
+                                const diagnostics::RequestDeadlineScope proofScope(
+                                    std::chrono::steady_clock::now() + 2s);
+                                observed = client->protectionStatus();
+                                if (accepted(observed) && !(retrying(observed) &&
+                                    observed.error == Error::DurableWriteRequired)) {
+                                    released = std::move(observed);
+                                    openingUnproven = false;
+                                    break;
+                                }
+                            }
+                            if (!accepted(observed) && matchesScope(observed) && expected &&
+                                observed.generation.value > expected->value) break;
+                            std::this_thread::sleep_until((std::min)(replyDeadline,
                                 std::chrono::steady_clock::now() + 100ms));
-                        } while (std::chrono::steady_clock::now() + 100ms < *waitDeadline);
+                        } while (std::chrono::steady_clock::now() + 100ms < replyDeadline);
                     }
                     result.protectionError = released.error;
                     const bool ownerStop = desktopStop && currentOwnerStop(released);
-                    result.cleanupAccepted = ownerStop && (released.error == Error::CleanupRequired ||
+                    result.cleanupAccepted = ownerStop && (openingUnproven || released.error == Error::CleanupRequired ||
                         released.error == Error::DurableWriteRequired || released.error == Error::RecoveryRequired);
-                    result.confirmed = released.mode == protection.mode && internetReleaseProven(released) &&
+                    result.confirmed = !openingUnproven && released.mode == protection.mode && internetReleaseProven(released) &&
                         (!desktopStop || released.error == Error::None);
                     if (result.confirmed) {
                         result.releasedProtection = released;
@@ -5338,7 +5384,9 @@ void ClientOrchestrator::handleUnconfirmedServiceStop()
         pendingCommandTimer_.stop();
         cancellationRetryTimer_.stop();
         serviceStopConfirmationExhausted_ = true;
-        serviceDisconnectError_ = DisconnectError::RetriesExhausted;
+        // A pending desktop Stop is still checked, and sent again if it was
+        // lost, by refreshPendingDesktopOwnerStop().
+        serviceDisconnectError_ = desktopOwnerStopPending_ ? DisconnectError::Unconfirmed : DisconnectError::RetriesExhausted;
     }
     setHomeActionError(QStringLiteral("service_stop_unconfirmed"));
     updateHealthPolling();
@@ -7439,6 +7487,10 @@ void ClientOrchestrator::reconcileServiceRecoveryObservation()
         return;
     }
     const bool firstUnavailable = !serviceRecoveryPending();
+    // The service is running, only too slow to answer. Discovery would add
+    // questions to its queue and present their delay as a lost connection.
+    // The next health poll asks again; a missing service still recovers here.
+    if (firstUnavailable && sample.serviceBusy) return;
     if (firstUnavailable) beginServiceRecovery();
     serviceSessionPresent_ = true;
     serviceConnectionActive_ = false;

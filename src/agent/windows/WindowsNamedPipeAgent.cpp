@@ -1223,6 +1223,14 @@ void clearWireBytes(LocalAgentWireBytes& bytes) noexcept
             configuration.expectedServerImageSha256);
 }
 
+[[nodiscard]] bool processStillRunning(const std::uint64_t processId)
+{
+    const UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(processId)));
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD exitCode = 0U;
+    return GetExitCodeProcess(process.get(), &exitCode) && exitCode == STILL_ACTIVE;
+}
+
 [[nodiscard]] bool installedAgentPipeStartupRefused(const WindowsNamedPipeClientConfiguration& configuration)
 {
     if (!detail::isInstalledWindowsAgentPipe(configuration.pipeName, configuration.expectedServerSid)) return false;
@@ -1588,6 +1596,12 @@ WindowsNamedPipeAgentClient::WindowsNamedPipeAgentClient(
         throw std::invalid_argument(
             "invalid named-pipe client configuration");
     }
+    ordinaryQueue_ = ordinaryRequestQueue(configuration_.pipeName);
+}
+
+std::uint64_t WindowsNamedPipeAgentClient::serviceProcess() const
+{
+    return ordinaryQueue_->endpoint();
 }
 
 LocalAgentCapabilities
@@ -1965,7 +1979,7 @@ WindowsNamedPipeAgentClient::sessionHealth()
         auto response = call(
             encodeSessionHealthRequest(context), context);
         if (!response.has_value()) {
-            return {.error = LocalAgentError::Unavailable};
+            return {.error = LocalAgentError::Unavailable, .unanswered = true};
         }
         if (effectiveResponseError(*response) != LocalAgentError::None ||
             !response->health.has_value()) {
@@ -1999,7 +2013,7 @@ WindowsNamedPipeAgentClient::counterHealth()
             }
         }
         if (!response.has_value()) {
-            return {.error = LocalAgentError::Unavailable};
+            return {.error = LocalAgentError::Unavailable, .unanswered = true};
         }
         if (response->protection && response->protection->error != protection::ProtectionError::None)
             return {.error = effectiveResponseError(*response)};
@@ -2270,7 +2284,7 @@ WindowsNamedPipeAgentClient::standbyHealth()
             ? LocalAgentCommand::StandbyHealthProof : LocalAgentCommand::StandbyHealth);
         auto response = egressProof ? readStandbyProof(context) : call(encodeStandbyHealthRequest(context), context);
         if (!response) {
-            return {.error = LocalAgentError::Unavailable};
+            return {.error = LocalAgentError::Unavailable, .unanswered = true};
         }
         if (response->error != LocalAgentError::None) {
             return {.error = response->error};
@@ -2581,7 +2595,7 @@ WindowsNamedPipeAgentClient::call(
     // including fresh environment validation and its durable ACK. Deadline
     // expiry removes the waiter without opening a pipe or extending its budget.
     const auto ordinaryQueue = !protectionLane && !cancellationLane && !protectionModeLane
-        ? ordinaryRequestQueue(configuration_.pipeName) : nullptr;
+        ? ordinaryQueue_ : nullptr;
     std::optional<detail::WindowsNamedPipeRequestQueue::Reservation> queued;
     if (ordinaryQueue) {
         const auto started = std::chrono::steady_clock::now();
@@ -2626,6 +2640,11 @@ WindowsNamedPipeAgentClient::call(
         pipe = openClientPipe(transport, (std::min)(deadline,
             boundedLocalAgentDeadline(std::chrono::steady_clock::now(), configuration_.connectTimeout)), &openError);
     }
+    // Every instance taken still means a running service. Only a full wait
+    // without the endpoint reports it gone; the short optional probe does not.
+    if (!pipe && openError == ERROR_PIPE_BUSY) ordinaryQueue_->refreshEndpoint(processStillRunning);
+    else if (!pipe && ordinaryQueue && openError == ERROR_FILE_NOT_FOUND &&
+        context.command != LocalAgentCommand::OpenVpnLanStatus) ordinaryQueue_->observeEndpoint(0U);
     if (!pipe.has_value()) {
         clearWireBytes(frame);
         if (openError == ERROR_ACCESS_DENIED ||
@@ -2638,6 +2657,8 @@ WindowsNamedPipeAgentClient::call(
         clearWireBytes(frame);
         return fail(WindowsNamedPipeClientError::ServerIdentityRejected,LocalAgentError::AuthenticationRequired);
     }
+    ULONG serverProcess = 0U;
+    if (GetNamedPipeServerProcessId(pipe->get(), &serverProcess)) ordinaryQueue_->observeEndpoint(serverProcess);
     if (!performClientHandshake(pipe->get(), deadline)) {
         clearWireBytes(frame);
         return fail(WindowsNamedPipeClientError::HandshakeFailure,LocalAgentError::InvalidRequest);
@@ -2655,6 +2676,8 @@ WindowsNamedPipeAgentClient::call(
     LocalAgentWireBytes responseFrame;
     const auto readResult = readFrame(pipe->get(), responseFrame, deadline);
     if (readResult != IoResult::Success) {
+        // A stopped or crashed service closes its pipe; the next call decides.
+        if (readResult == IoResult::PeerClosed && ordinaryQueue) ordinaryQueue_->observeEndpoint(0U);
         const bool closedOptionalQuery = readResult == IoResult::PeerClosed &&
             (context.command == LocalAgentCommand::LiveRoutingRulesCapabilities ||
              context.command == LocalAgentCommand::LiveApplicationPolicyCapabilities);

@@ -39,6 +39,7 @@ struct WindowsStandbyHealthLog {
 };
 
 class WindowsTrafficJournalObserver;
+namespace detail { class WindowsNamedPipeRequestQueue; }
 
 enum class WindowsNamedPipeClientError {
     None,
@@ -74,6 +75,7 @@ public:
         WindowsNamedPipeClientConfiguration configuration);
 
     [[nodiscard]] LocalAgentCapabilities capabilities() override;
+    [[nodiscard]] std::uint64_t serviceProcess() const override;
 
     [[nodiscard]] AgentEncryptionIdentityResult
     encryptionIdentity() override;
@@ -200,6 +202,7 @@ private:
     [[nodiscard]] ConnectionDiagnosticJobResult diagnosticResponse(std::optional<LocalAgentWireResponse> response);
 
     WindowsNamedPipeClientConfiguration configuration_;
+    std::shared_ptr<detail::WindowsNamedPipeRequestQueue> ordinaryQueue_;
     client::OpenSslRequestIdGenerator requestIds_;
     std::mutex standbyDiagnosticsMutex_;
     std::uint64_t standbyCandidateFingerprint_{};

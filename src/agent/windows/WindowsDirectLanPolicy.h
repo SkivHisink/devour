@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsForeignVpnClassifier.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/WireGuardConfiguration.h"
 
@@ -130,7 +131,7 @@ namespace direct_lan_detail {
             ~Tables() { if (interfaces) FreeMibTable(interfaces); if (addresses) FreeMibTable(addresses);
                 if (routes) FreeMibTable(routes); }
         } tables{rawInterfaces, rawAddresses, rawRoutes};
-        const auto interfaceStatus = GetIfTable2(&rawInterfaces);
+        const auto interfaceStatus = readWindowsInterfaceTable(&rawInterfaces);
         if (interfaceStatus != NO_ERROR || !rawInterfaces) {
             windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(6100), interfaceStatus);
             return std::nullopt;
@@ -179,7 +180,7 @@ namespace direct_lan_detail {
         if (!direct_lan_detail::ordinaryUnicast(endpoint.address) || !endpoint.port || excludedGuids.empty())
             return std::nullopt;
         PMIB_IF_TABLE2 interfaces = nullptr;
-        const auto interfaceStatus = GetIfTable2(&interfaces);
+        const auto interfaceStatus = readWindowsInterfaceTable(&interfaces);
         if (interfaceStatus != NO_ERROR || !interfaces) {
             windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(6110), interfaceStatus);
             return std::nullopt;

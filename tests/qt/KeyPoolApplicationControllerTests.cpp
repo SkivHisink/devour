@@ -333,6 +333,8 @@ struct State {
 void syncModelProtection(const std::shared_ptr<State>& state)
 {
     if (!state->modelService) return;
+    // The service thread replaces its coordinator on a simulated restart.
+    const std::shared_lock lifetime(state->modelService->service.coordinatorLifetime);
     const auto snapshot = state->modelService->service.coordinator.snapshot();
     state->typedMode = snapshot.record.mode;
     state->typedPhase = snapshot.record.phase;
@@ -2799,10 +2801,11 @@ private slots:
         std::size_t externalReceiptFaults = 0U, externalReceiptReleaseBypasses = 0U;
         std::uint64_t serviceTimerTicks = 0U;
         QString failure;
-        const auto waitForWithService = [](const std::function<bool()>& predicate, ModelProtectionService& service) {
+        const auto waitForWithService = [](const std::function<bool()>& predicate, ModelProtectionService& service,
+                                            const int limit = 2500) {
             QElapsedTimer budget;
             budget.start();
-            while (!predicate() && budget.elapsed() < 2500) {
+            while (!predicate() && budget.elapsed() < limit) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 1);
                 service.pumpServiceTimerWhileWaiting();
                 QThread::yieldCurrentThread();
@@ -3211,7 +3214,9 @@ private slots:
                 }
                 case EventCount: break;
                 }
-                if (requireOnline && !check(waitFor([&] { return controller.online(); }), "I4_requested_reconnect_Online")) return false;
+                // The core's own bounded recovery of a lost reply takes about eight seconds.
+                if (requireOnline && !check(waitForWithService([&] { return controller.online(); }, *state->modelService, 15000),
+                        "I4_requested_reconnect_Online")) return false;
                 if (!check(waitFor([&] { return !app::agentCallInFlight() && !controller.clientLifecycleBusy(); }), "event_quiescent")) return false;
                 controller.refreshProtectionStatus();
                 if (!check(waitFor([&] { auto* p = qobject_cast<app::ProtectionController*>(controller.protectionController());

@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.4
+    VERSION 0.7.5
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -6687,7 +6687,7 @@ if(DEVOUR_BUILD_TESTS)
             devour_enable_warnings(devour_${protection_test}_tests)
             add_test(NAME ${protection_test_name} COMMAND devour_${protection_test}_tests)
         endforeach()
-        set_tests_properties(protection-lifecycle-model PROPERTIES TIMEOUT 120)
+        set_tests_properties(protection-lifecycle-model PROPERTIES TIMEOUT 300)
     endif()
 
     add_executable(

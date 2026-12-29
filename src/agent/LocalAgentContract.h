@@ -470,6 +470,8 @@ struct LocalAgentHealthResult {
         LocalAgentSessionError::None};
     std::string adapterErrorCode;
     std::optional<LocalAgentHealthSnapshot> snapshot;
+    // No reply arrived. An answered Unavailable is the service's own verdict.
+    bool unanswered{false};
 
     [[nodiscard]] bool succeeded() const noexcept
     {
@@ -542,6 +544,7 @@ struct LocalAgentStandbyHealthResult {
     std::string adapterErrorCode;
     LocalAgentStandbyStatus status;
     std::optional<LocalAgentHealthSnapshot> reserveHealth;
+    bool unanswered{false};
 
     [[nodiscard]] bool succeeded() const noexcept
     {
@@ -584,6 +587,11 @@ struct AgentEncryptionIdentityResult {
 class ILocalAgentClient {
 public:
     [[nodiscard]] virtual LocalAgentCapabilities capabilities() = 0;
+
+    // The verified service process seen a moment ago, zero if none. After a
+    // request without an answer the same process means a slow service; another
+    // one or none means a restart or an outage.
+    [[nodiscard]] virtual std::uint64_t serviceProcess() const { return 0U; }
 
     // Owner-only RAM traffic journal (ROADMAP 18). Older agents and
     // platforms without it report nothing.

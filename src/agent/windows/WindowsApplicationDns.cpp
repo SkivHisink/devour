@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsApplicationDns.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 
 #ifdef _WIN32
@@ -126,7 +127,7 @@ public:
                     MIB_IF_ROW2 row{};
                     row.InterfaceLuid = adapter->Luid;
                     if (!row.InterfaceLuid.Value) return std::nullopt;
-                    const auto interfaceStatus = GetIfEntry2(&row);
+                    const auto interfaceStatus = readWindowsInterfaceRow(&row);
                     if (interfaceStatus != NO_ERROR) return dnsUnavailable(6401, interfaceStatus);
                     if (row.InterfaceLuid.Value != adapter->Luid.Value || row.Type != adapter->IfType ||
                         row.OperStatus != adapter->OperStatus ||
@@ -198,7 +199,7 @@ public:
     {
         MIB_IF_ROW2 result{};
         result.InterfaceLuid.Value = interfaceLuid;
-        const auto status = GetIfEntry2(&result);
+        const auto status = readWindowsInterfaceRow(&result);
         if (status != NO_ERROR) return dnsUnavailable(6413, status);
         return result;
     }

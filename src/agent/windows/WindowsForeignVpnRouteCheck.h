@@ -3,6 +3,7 @@
 
 #include "agent/WireGuardConfiguration.h"
 #include "agent/windows/WindowsForeignVpnClassifier.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -191,7 +192,7 @@ using WindowsForeignVpnRouteChecker = std::function<WindowsForeignVpnRouteAssess
 {
     try {
         PMIB_IF_TABLE2 rawInterfaces = nullptr;
-        if (GetIfTable2(&rawInterfaces) != NO_ERROR || !rawInterfaces) return {};
+        if (readWindowsInterfaceTable(&rawInterfaces) != NO_ERROR || !rawInterfaces) return {};
         const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> interfaces(rawInterfaces, &FreeMibTable);
         PMIB_IPFORWARD_TABLE2 rawRoutes = nullptr;
         if (GetIpForwardTable2(AF_UNSPEC, &rawRoutes) != NO_ERROR || !rawRoutes) return {};

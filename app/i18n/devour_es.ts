@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>Incluir subdominios</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com también incluye www.example.com.</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>Solo example.com, sin www.example.com.</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1 (con subdominios)</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1 (sin subdominios)</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour no puede aplicar con exactitud reglas que combinan sitios y direcciones IP. No se ha importado nada.</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>Sitios, listas y redes de la regla</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>Separa las entradas con comas o saltos de línea. Escribe cada patrón regexp: en una línea aparte. Un sitio incluye sus subdominios. También puedes usar full:nombre.exacto, keyword:texto, geosite:lista, geoip:país y redes IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Separa las entradas con comas o saltos de línea, cada patrón regexp: en una línea aparte. También puedes usar domain:sitio (con subdominios), full:sitio (sin ellos), keyword:texto, geosite:lista, geoip:país y redes IPv4/IPv6.</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

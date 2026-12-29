@@ -9,6 +9,7 @@
 #include "client/AccessKey.h"
 #include "client/PendingEnrollmentRecordCodec.h"
 #include "diagnostics/DiagnosticLog.h"
+#include "diagnostics/DiagnosticSpan.h"
 #include "failover/SingleTunnelAgentAdapter.h"
 #ifdef _WIN32
 #include "app/SplitTunnelController.h"
@@ -6577,6 +6578,14 @@ struct StopConfirmationObservation {
     std::atomic<bool> holdDiscoveryReply{false}, discoveryReplyEntered{false};
     std::atomic<bool> discoveryUnavailable{false};
     std::atomic<bool> hideOwnerStopWatermark{false};
+    // The service answers its owner lane but not ordinary requests.
+    std::atomic<bool> ordinaryLaneSilent{false};
+    std::atomic<int> silentOrdinaryReads{0};
+    // Releases that never reach the service.
+    std::atomic<int> loseReleases{0}, lostReleases{0};
+    // The owner lane reports outstanding DNS cleanup this way.
+    std::atomic<bool> ownerLaneCleanupRequired{false};
+    std::chrono::milliseconds stopSettling{550};
     std::atomic<bool> heldStopPublished{false};
     bool holdStopBeforePublication{false};
     bool delayStopConfirmation{false};
@@ -6644,6 +6653,27 @@ public:
     }
     devour::agent::ProtectionSnapshot protectionStatus() override
     {
+        if (value_->ordinaryLaneSilent) {
+            ++value_->silentOrdinaryReads;
+            // The real request blocks until its own or its caller's limit.
+            std::this_thread::sleep_until((std::min)(devour::diagnostics::currentRequestDeadline,
+                std::chrono::steady_clock::now() + std::chrono::seconds(3)));
+            return {};
+        }
+        return currentProtection();
+    }
+    devour::agent::ProtectionSnapshot protectionStatusForOwnerRelease() override
+    {
+        auto snapshot = currentProtection();
+        // Like the real lane, which never claims a fresh native observation.
+        if (value_->ordinaryLaneSilent) snapshot.observed = devour::agent::ProtectionObservation::Unknown;
+        if (value_->ownerLaneCleanupRequired &&
+            snapshot.ownerStopCleanup == devour::agent::OwnerStopCleanup::Retrying)
+            snapshot.error = devour::agent::protection::ProtectionError::CleanupRequired;
+        return snapshot;
+    }
+    devour::agent::ProtectionSnapshot currentProtection()
+    {
         ++value_->protectionReads;
         if (value_->discoveryUnavailable) return {};
         auto snapshot = value_->protection;
@@ -6678,6 +6708,11 @@ public:
             auto retained = value_->protection;
             retained.reconnectEpoch = retained.generation;
             return retained;
+        }
+        if (value_->loseReleases > 0) {
+            --value_->loseReleases;
+            ++value_->lostReleases;
+            return {};
         }
         ++value_->typedReleases;
         expect(operation == ProtectionOperation::Release && mutation.expected == value_->protection.generation,
@@ -6718,7 +6753,7 @@ public:
             return released;
         }
         if (value_->delayStopConfirmation) {
-            value_->stopConfirmationReady = std::chrono::steady_clock::now() + std::chrono::milliseconds(550);
+            value_->stopConfirmationReady = std::chrono::steady_clock::now() + value_->stopSettling;
             released.lastOwnerStop = released.generation;
             value_->protection = released;
             value_->session = {};
@@ -7914,6 +7949,103 @@ void desktopStopWithDelayedConfirmationNeverProjectsAnError()
         "desktop Stop did not settle to Ready", 7000);
     expect(sawStopping && !sawError && service->typedReleases == 1 && service->connects == 0,
         "a successful Stop showed a cleanup error between Stopping and Ready");
+    controller->shutdownForTesting();
+}
+
+void desktopStopFollowsTheOwnerLaneWhileTheServiceIsSlow()
+{
+    using namespace std::chrono_literals;
+    // The service accepts Stop at once and finishes in half a second, but its
+    // ordinary requests stay silent: within, then beyond, the Stop budget.
+    for (const auto silence : {1500ms, 9000ms}) {
+        QTemporaryDir temporary;
+        expect(temporary.isValid(), "cannot create slow Stop settings");
+        const auto service = std::make_shared<StopConfirmationObservation>();
+        auto controller = applicationWithStopConfirmation(service);
+        controller->enableDesktopConnectionIntent(temporary.filePath(QStringLiteral("desktop.ini")));
+        controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+        controller->startClientLifecycle();
+        waitUntilCondition([&] { return controller->online(); }, "slow Stop did not adopt its session");
+        service->delayStopConfirmation = true;
+        service->ordinaryLaneSilent = true;
+        const auto pressed = std::chrono::steady_clock::now();
+        controller->stop();
+        expect(controller->stopping(), "Stop was not shown at once");
+        bool sawError = false;
+        bool stoppedEarly = false;
+        waitUntilCondition([&] {
+            const bool silent = std::chrono::steady_clock::now() - pressed < silence;
+            if (!silent) service->ordinaryLaneSilent = false;
+            sawError |= !controller->homeActionError().isEmpty();
+            stoppedEarly |= silent && controller->canStart();
+            expect(!controller->serviceDisconnectError().contains(QStringLiteral("Automatic retries have stopped")),
+                "a Stop the service had accepted was reported as given up");
+            return !silent && !controller->stopping() && controller->canStart();
+        }, "an accepted Stop did not settle by itself after the service answered again", 16000);
+        expect(!stoppedEarly && sawError == (silence > 7s) && service->typedReleases == 1 && service->connects == 0 &&
+                controller->homeActionError().isEmpty() && controller->serviceDisconnectError().isEmpty(),
+            "a slow service made Stop claim success without proof, repeat itself or keep an error");
+        controller->shutdownForTesting();
+    }
+}
+
+void desktopStopLostByASlowServiceIsSentAgain()
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create lost Stop settings");
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    auto controller = applicationWithStopConfirmation(service);
+    controller->enableDesktopConnectionIntent(temporary.filePath(QStringLiteral("desktop.ini")));
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->online(); }, "lost Stop did not adopt its session");
+    service->delayStopConfirmation = true;
+    service->ordinaryLaneSilent = true;
+    service->loseReleases = 1;
+    controller->stop();
+    // The owner lane alone shows that nothing arrived.
+    waitUntilCondition([&] { return service->typedReleases == 1; },
+        "a Stop that never arrived waited for ordinary requests before it was sent again", 14000);
+    expect(service->lostReleases == 1 && service->ordinaryLaneSilent && !controller->canStart(),
+        "a repeated Stop claimed success without proof");
+    service->ordinaryLaneSilent = false;
+    waitUntilCondition([&] { return !controller->stopping() && controller->canStart(); },
+        "a repeated Stop did not settle", 10000);
+    expect(service->typedReleases == 1 && service->connects == 0 && controller->homeActionError().isEmpty(),
+        "a repeated Stop was sent twice or kept an error");
+    controller->shutdownForTesting();
+}
+
+void desktopStopKeepsItsReceiptWhileCleanupOutlastsTheBudget()
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir temporary;
+    expect(temporary.isValid(), "cannot create cleanup Stop settings");
+    const auto settingsFile = temporary.filePath(QStringLiteral("desktop.ini"));
+    const auto service = std::make_shared<StopConfirmationObservation>();
+    auto controller = applicationWithStopConfirmation(service);
+    controller->enableDesktopConnectionIntent(settingsFile);
+    controller->setSessionControlClientFactory([service] { return std::make_unique<StopConfirmationClient>(service); });
+    controller->startClientLifecycle();
+    waitUntilCondition([&] { return controller->online(); }, "cleanup Stop did not adopt its session");
+    service->delayStopConfirmation = true;
+    service->stopSettling = 9s;
+    service->ownerLaneCleanupRequired = true;
+    service->ordinaryLaneSilent = true;
+    controller->stop();
+    waitUntilCondition([&] { return !controller->homeActionError().isEmpty(); }, "a long cleanup was never reported", 9000);
+    expect(service->silentOrdinaryReads == 0 &&
+            QSettings(settingsFile, QSettings::IniFormat).value(QStringLiteral("runtime/desktopOwnerStopPending")).toString() ==
+                QStringLiteral("stop_acknowledged"),
+        "a Stop with outstanding cleanup spent its time on blocked requests or lost its receipt");
+    std::this_thread::sleep_until(service->stopConfirmationReady);
+    expect(!controller->canStart(), "an unfinished cleanup was shown as a finished Stop");
+    service->ordinaryLaneSilent = false;
+    waitUntilCondition([&] { return !controller->stopping() && controller->canStart(); },
+        "a finished cleanup did not settle its Stop", 10000);
+    expect(service->typedReleases == 1 && service->connects == 0 && controller->homeActionError().isEmpty(),
+        "a Stop with a long cleanup was sent twice or kept an error");
     controller->shutdownForTesting();
 }
 
@@ -11628,6 +11760,9 @@ int main(int argc, char* argv[])
             {"hidden local discovery defers permanent provisioning retries", hiddenLocalDiscoveryDoesNotRevalidateProvisioning},
             {"desktop Stop then Quit fences stale Connected discovery", desktopStopThenQuitFencesStaleConnectedDiscovery},
             {"desktop Stop delayed confirmation goes from Stopping to Ready", desktopStopWithDelayedConfirmationNeverProjectsAnError},
+            {"desktop Stop follows the owner lane while the service is slow", desktopStopFollowsTheOwnerLaneWhileTheServiceIsSlow},
+            {"desktop Stop lost by a slow service is sent again", desktopStopLostByASlowServiceIsSentAgain},
+            {"desktop Stop keeps its receipt while cleanup outlasts the budget", desktopStopKeepsItsReceiptWhileCleanupOutlastsTheBudget},
             {"desktop owner Stop hands off cleanup and reconnects after restart", desktopOwnerStopHandsOffCleanupAndReconnectsAfterRestart},
             {"desktop installer requires an exact settled Stop", desktopInstallerRequiresAnExactSettledStop},
             {"desktop owner Stop bounds a lost reply and observes its receipt", desktopOwnerStopTimesOutBeforeLostReplyAndObservesItsReceipt},

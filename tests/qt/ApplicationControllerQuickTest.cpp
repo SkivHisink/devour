@@ -2206,6 +2206,7 @@ struct StartupDiscoveryState {
     std::atomic<bool> failDiscovery{false};
     std::atomic<bool> serviceHealthUnavailable{false};
     std::atomic<bool> serviceHealthUnavailableExpired{false};
+    std::atomic<bool> serviceHealthBusy{false};
     std::atomic<bool> serviceRestoreFailed{false};
     std::atomic<int> newConnections{0};
     std::atomic<int> adoptions{0};
@@ -2424,6 +2425,7 @@ public:
         unknown.telemetryAvailable = false;
         unknown.errorCode = state_->serviceHealthUnavailableExpired
             ? "service_unavailable_timeout" : "service_unavailable";
+        unknown.serviceBusy = state_->serviceHealthBusy;
         return unknown;
     }
     bool adoptServiceOwnedCleanup(bool retainPrimary, bool protectedState) override
@@ -2690,7 +2692,7 @@ void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
             return runtime;
         });
         controller.setSessionControlClientFactory([state] { return std::make_unique<StartupDiscoveryClient>(state); });
-        const auto waitFor = [&](const std::function<bool()>& complete) {
+        const auto waitFor = [&](const std::function<bool()>& complete, const int limit = 3000) {
             if (complete()) return true;
             QEventLoop loop;
             QTimer poll;
@@ -2699,13 +2701,26 @@ void verifyAgentCrashRecoveryAdoptsReadOnlyAndExplicitStopWins()
             QTimer timeout;
             timeout.setSingleShot(true);
             QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-            poll.start(); timeout.start(3000); loop.exec();
+            poll.start(); timeout.start(limit); loop.exec();
             return complete();
         };
         controller.startClientLifecycle();
         if (!waitFor([&] { return controller.online(); })) qFatal("crash recovery fixture did not adopt startup session");
         state->failDiscovery = true;
         state->serviceHealthUnavailable = true;
+        // A running service that answers late is neither an outage nor a
+        // reason to ask it more questions.
+        state->serviceHealthBusy = true;
+        for (unsigned poll = 0U; poll < 4U; ++poll) {
+            controller.pollHealthForTesting();
+            (void)waitFor([] { return false; }, 50);
+        }
+        if (!controller.online() || controller.busy() || controller.serviceConnectionRecoveryPending() ||
+            !controller.homeActionError().isEmpty() || state->unavailableCapabilityCalls.load() != 0 ||
+            state->disconnects.load() != 0)
+            qFatal("a slow service was presented as a lost connection or got discovery on top (state=%s discovery=%d)",
+                qPrintable(controller.connectionState()), state->unavailableCapabilityCalls.load());
+        state->serviceHealthBusy = false;
         controller.pollHealthForTesting();
         if (!waitFor([&] { return controller.connectionState() == QStringLiteral("Connecting"); }) ||
             state->unavailableCapabilityCalls.load() == 0 || !controller.busy() || controller.online() ||

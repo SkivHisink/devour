@@ -1,5 +1,6 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
 #include "agent/windows/WindowsDirectLanPolicy.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include "agent/windows/WindowsManagedAwgNetworkObserver.h"
 #include "agent/windows/WindowsUserspaceRuntimeSupport.h"
@@ -904,7 +905,7 @@ std::optional<std::wstring> formatWindowsDnsServerList(
 ULONG WindowsSystemIpHelperNativeApi::getIfEntry(
     MIB_IF_ROW2* row) noexcept
 {
-    return diagnosticNativeResult(GetIfEntry2(row), IpHelperDiagnosticOperation::GetInterface);
+    return diagnosticNativeResult(readWindowsInterfaceRow(row), IpHelperDiagnosticOperation::GetInterface);
 }
 
 ULONG WindowsSystemIpHelperNativeApi::getIpInterface(
@@ -1189,7 +1190,7 @@ std::optional<WindowsLanUnderlayRoute> WindowsSystemIpHelperNativeApi::selectLan
         if (endpoint.address.family != WireGuardAddressFamily::Ipv4 ||
             !isValidWireGuardEndpointAddress(endpoint.address) || excludedAdapterGuids.empty()) return std::nullopt;
         PMIB_IF_TABLE2 raw = nullptr;
-        if (GetIfTable2(&raw) != NO_ERROR || !raw) return std::nullopt;
+        if (readWindowsInterfaceTable(&raw) != NO_ERROR || !raw) return std::nullopt;
         const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
         std::optional<WindowsLanUnderlayRoute> selected;
         std::uint64_t selectedMetric = (std::numeric_limits<std::uint64_t>::max)();
@@ -1238,7 +1239,7 @@ WindowsSystemIpHelperNativeApi::selectPhysicalEndpointUnderlay(
         if (!isValidWireGuardEndpointAddress(endpoint.address) ||
             excludedAdapterGuids.empty()) return std::nullopt;
         PMIB_IF_TABLE2 raw = nullptr;
-        const auto tableStatus = GetIfTable2(&raw);
+        const auto tableStatus = readWindowsInterfaceTable(&raw);
         if (tableStatus != NO_ERROR || !raw) { (void)managedAwgFailure(3440U, tableStatus); return std::nullopt; }
         // Candidate failures are provisional: a different physical interface
         // can still satisfy the full proof. Publish only if no candidate wins.
@@ -1307,7 +1308,7 @@ std::optional<WindowsLanUnderlayRoute> WindowsSystemIpHelperNativeApi::selectByp
 {
     try {
         PMIB_IF_TABLE2 raw = nullptr;
-        if (GetIfTable2(&raw) != NO_ERROR || !raw) return std::nullopt;
+        if (readWindowsInterfaceTable(&raw) != NO_ERROR || !raw) return std::nullopt;
         const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, &FreeMibTable);
         // Any public address: only the per-interface default route matters.
         SOCKADDR_INET destination{};
@@ -1430,7 +1431,7 @@ bool WindowsSystemIpHelperNativeApi::observeLanUnderlay(const WindowsLanUnderlay
     if (!isValidWindowsLanUnderlayRoute(route)) return false;
     MIB_IF_ROW2 interfaceRow{};
     interfaceRow.InterfaceLuid.Value = route.interfaceLuid;
-    if (GetIfEntry2(&interfaceRow) != NO_ERROR || !physicalLanUnderlay(interfaceRow)) return false;
+    if (readWindowsInterfaceRow(&interfaceRow) != NO_ERROR || !physicalLanUnderlay(interfaceRow)) return false;
     SOCKADDR_INET destination{}, source{};
     copyAddress(route.destination, destination);
     MIB_IPFORWARD_ROW2 best{};
@@ -1447,7 +1448,7 @@ bool WindowsSystemIpHelperNativeApi::observePhysicalEndpointUnderlay(
     if (!isValidWindowsPhysicalEndpointRoute(route)) return false;
     MIB_IF_ROW2 interfaceRow{};
     interfaceRow.InterfaceLuid.Value = route.interfaceLuid;
-    const auto interfaceStatus = GetIfEntry2(&interfaceRow);
+    const auto interfaceStatus = readWindowsInterfaceRow(&interfaceRow);
     if (interfaceStatus != NO_ERROR) return managedAwgFailure(3430U, interfaceStatus);
     WindowsManagedAwgDiagnosticDetail classificationFailure;
     if (!physicalLanUnderlay(interfaceRow, &classificationFailure)) {

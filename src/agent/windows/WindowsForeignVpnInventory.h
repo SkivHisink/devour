@@ -5,6 +5,7 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
 #include "agent/windows/WindowsForeignVpnRouteCheck.h"
 #include "agent/windows/WindowsForeignVpnTransport.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsManagedAwgDiagnostics.h"
 #include <algorithm>
 #include <cstring>
@@ -360,7 +361,7 @@ struct WindowsForeignVpnInventoryDetail {
     try {
         if (error) *error = WindowsForeignVpnInventoryError::Unavailable;
         PMIB_IF_TABLE2 rawInterfaces = nullptr;
-        const auto interfaceStatus = GetIfTable2(&rawInterfaces);
+        const auto interfaceStatus = readWindowsInterfaceTable(&rawInterfaces);
         if (interfaceStatus != NO_ERROR || !rawInterfaces) {
             if (detail) { detail->substep = 12U; detail->proofStep = 6000U; detail->proofStatus = interfaceStatus; }
             windowsManagedAwgDiagnosticFailure(static_cast<WindowsManagedAwgDiagnosticStep>(6000), interfaceStatus);

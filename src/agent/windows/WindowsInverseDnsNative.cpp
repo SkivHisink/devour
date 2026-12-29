@@ -1,3 +1,4 @@
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsInverseDns.h"
 #include "agent/windows/WindowsLanDns.h"
 #include "diagnostics/DiagnosticLog.h"
@@ -251,7 +252,7 @@ bool bindingValid(const WindowsInverseDnsNetwork& network, const WireGuardIpAddr
     if (!network.interfaceLuid || !network.interfaceIndex ||
         ConvertInterfaceIndexToLuid(network.interfaceIndex, &current) != NO_ERROR || current.Value != network.interfaceLuid) return false;
     MIB_IF_ROW2 interfaceRow{}; interfaceRow.InterfaceLuid = current;
-    if (GetIfEntry2(&interfaceRow) != NO_ERROR || interfaceRow.OperStatus != IfOperStatusUp ||
+    if (readWindowsInterfaceRow(&interfaceRow) != NO_ERROR || interfaceRow.OperStatus != IfOperStatusUp ||
         interfaceRow.InterfaceIndex != network.interfaceIndex) return false;
     MIB_UNICASTIPADDRESS_ROW address{}; InitializeUnicastIpAddressEntry(&address);
     address.InterfaceLuid = current; address.Address = nativeAddress(source);

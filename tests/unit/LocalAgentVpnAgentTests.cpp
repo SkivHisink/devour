@@ -309,6 +309,9 @@ public:
         return {.status = standbyStatus};
     }
 
+    [[nodiscard]] std::uint64_t serviceProcess() const override { return process; }
+
+    std::uint64_t process{0U};
     LocalAgentSessionResult current;
     LocalAgentStandbyCapabilities standbyCapabilities;
     unsigned extensionCalls{0U};
@@ -2880,6 +2883,99 @@ void unavailableHealthHasBoundedGraceWithoutInventingTunnelProof()
         "live native engine exit lost its fixed actionable health reason");
 }
 
+void busyServiceKeepsItsSessionLongerThanAMissingOne()
+{
+    using Clock = std::chrono::steady_clock;
+    // 0: busy throughout. 1: the service disappears. 2 and 3: it answers
+    // without a verdict. 4: another process took its place. Only the first may
+    // use the long grace.
+    for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U}) {
+        auto now = Clock::time_point{};
+        RecordingClient client;
+        client.process = 7U;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids, [&] { return now; });
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "busy service connect fixture failed");
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        expect(reserve.prepared(), "busy service reserve fixture failed");
+        const auto active = bridge.activeTunnel();
+        const LocalAgentHealthResult silent{.error = LocalAgentError::Unavailable, .unanswered = true};
+        const LocalAgentHealthResult healthy{.snapshot = LocalAgentHealthSnapshot{
+            .selection = selectedCandidate(), .engineHealthy = true, .nativeAuthenticated = true,
+            .rxObserved = true, .rxBytes = 23U}};
+        const auto sampleBoth = [&](const LocalAgentHealthResult& primary) {
+            client.healthScript.push_back(primary);
+            client.standbyHealthScript.push_back({.error = LocalAgentError::Unavailable, .unanswered = true});
+            return std::pair{bridge.health(), bridge.health(reserve.handle)};
+        };
+        client.healthScript.push_back(healthy);
+        expect(bridge.health().isOnline(), "busy service fixture was not online");
+        const auto [first, firstReserve] = sampleBoth(silent);
+        expect(first.serviceBusy && first.errorCode == "service_unavailable" && !first.telemetryAvailable &&
+                firstReserve.serviceBusy && !firstReserve.hardFailure,
+            "a slow answer was not told apart from a missing service");
+        now += std::chrono::seconds{12};
+        if (scenario == 1U) client.process = 0U;
+        if (scenario == 4U) client.process = 8U;
+        const auto [later, laterReserve] = sampleBoth(scenario == 2U
+            ? LocalAgentHealthResult{.sessionError = LocalAgentSessionError::HealthUnavailable}
+            : scenario == 3U ? LocalAgentHealthResult{.error = LocalAgentError::Unavailable} : silent);
+        if (scenario != 0U) {
+            expect(!later.serviceBusy && later.errorCode == "service_unavailable_timeout" && !later.hardFailure,
+                "a missing or restarted service borrowed the grace of a busy one");
+            client.process = 7U;
+            expect(!sampleBoth(silent).first.serviceBusy,
+                "a later slow answer reopened the grace of an outage");
+            continue;
+        }
+        expect(later.serviceBusy && later.errorCode == "service_unavailable" && laterReserve.serviceBusy,
+            "a service busy for 12 seconds was reported as lost");
+        now += std::chrono::seconds{18};
+        const auto [expired, expiredReserve] = sampleBoth(silent);
+        expect(!expired.serviceBusy && expired.errorCode == "service_unavailable_timeout" && !expired.hardFailure &&
+                expiredReserve.errorCode == "service_unavailable_timeout" && !expiredReserve.hardFailure,
+            "a service silent for 30 seconds kept its session on screen");
+        client.healthScript.push_back(healthy);
+        expect(bridge.health().isOnline() && bridge.activeTunnel() == active && client.dropKeys.empty() &&
+                client.disconnectKeys.empty() && client.releaseKeys.empty(),
+            "the first answer after the silence did not restore the untouched session");
+        expect(sampleBoth(silent).first.serviceBusy, "a new silence inherited the previous deadline");
+    }
+}
+
+void refusedReserveReadIsNotAVerdictAboutTheReserve()
+{
+    using Clock = std::chrono::steady_clock;
+    for (const auto error : {LocalAgentError::Rejected, LocalAgentError::AuthenticationRequired}) {
+        auto now = Clock::time_point{};
+        RecordingClient client;
+        client.process = 7U;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids, [&] { return now; });
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "refused reserve read connect fixture failed");
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        expect(reserve.prepared(), "refused reserve read fixture failed");
+        client.standbyHealthScript.push_back({.error = error});
+        const auto refused = bridge.health(reserve.handle);
+        now += std::chrono::seconds{8};
+        client.standbyHealthScript.push_back({.error = error});
+        const auto repeated = bridge.health(reserve.handle);
+        expect(!refused.hardFailure && !refused.telemetryAvailable && !refused.serviceBusy &&
+                !repeated.hardFailure && client.dropKeys.empty(),
+            "a refused read was presented as a failed reserve");
+        // As for the primary, a refusal that lasts is not excused for ever.
+        now += std::chrono::seconds{4};
+        client.standbyHealthScript.push_back({.error = error});
+        expect(bridge.health(reserve.handle).hardFailure, "a lasting refusal kept an unproven reserve");
+        client.standbyHealthScript.push_back({.error = error, .adapterErrorCode = "engine_exited"});
+        expect(bridge.health(reserve.handle).hardFailure, "a native reserve failure was hidden by the refusal");
+    }
+}
+
 void agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession()
 {
     using Clock = std::chrono::steady_clock;
@@ -3699,11 +3795,30 @@ void transientCapabilitiesRetryAndServiceUpgradeRevalidate()
     LocalAgentVpnAgent bridge(profile(), client, ids, [&] { return now; });
     expect(!bridge.capabilities().supportsWarmStandby && client.extensionCalls==1U,
         "failed IPC granted a standby capability");
+    expect(bridge.capabilities().unanswered,
+        "failed IPC looked like a confirmed refusal");
     expect(!bridge.capabilities().supportsWarmStandby && client.extensionCalls==1U,
         "capability IPC failure started an immediate retry storm");
     now += 1s;
     expect(bridge.capabilities().supportsWarmStandby && client.extensionCalls==2U,
         "one IPC failure disabled standby for the whole GUI lifetime");
+    // A busy service that misses the 30 s refresh keeps its confirmed answer.
+    client.standbyCapabilities = standbyCapabilities();
+    for (const auto error : {LocalAgentError::Unavailable, LocalAgentError::InvalidRequest,
+             LocalAgentError::Rejected, LocalAgentError::AuthenticationRequired}) {
+        now += 31s;
+        const auto calls = client.extensionCalls;
+        client.extensionScript.push_back({.admissionError = error});
+        // It describes a reserve that exists; nothing new starts on it.
+        expect(bridge.capabilities().supportsWarmStandby && bridge.capabilities().unanswered &&
+                client.extensionCalls == calls + 1U,
+            "a missed capability refresh turned a confirmed answer into a refusal or a retry storm");
+        now += 5s;
+        expect(bridge.capabilities().supportsWarmStandby && !bridge.capabilities().unanswered &&
+                client.extensionCalls == calls + 2U,
+            "a missed capability refresh was not asked again");
+    }
+    client.extensionCalls = 2U;
     now += 31s;
     client.standbyCapabilities = {};
     expect(!bridge.capabilities().supportsWarmStandby && client.extensionCalls==3U,
@@ -3714,6 +3829,10 @@ void transientCapabilitiesRetryAndServiceUpgradeRevalidate()
     now += 31s;
     expect(bridge.capabilities().supportsWarmStandby && client.extensionCalls==4U,
         "service upgrade could not recover a confirmed unsupported capability");
+    now += 31s;
+    client.extensionScript.push_back({.admissionError = LocalAgentError::CapabilityUnavailable});
+    expect(!bridge.capabilities().supportsWarmStandby && !bridge.capabilities().unanswered,
+        "an answered refusal was treated as silence");
 }
 
 void acknowledgedRollbackCompletesPendingPromotionWithoutReplayLoop()
@@ -4091,6 +4210,8 @@ int main()
             healthRequiresExactActiveBinding,
         },
         {"unavailable health bounded grace without positive proof", unavailableHealthHasBoundedGraceWithoutInventingTunnelProof},
+        {"busy service keeps its session longer than a missing one", busyServiceKeepsItsSessionLongerThanAMissingOne},
+        {"refused reserve read is not a verdict about the reserve", refusedReserveReadIsNotAVerdictAboutTheReserve},
         {"agent outage stays read-only and explicit Stop wins", agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession},
         {"retained session outage reconciles outside cold scope", retainedSessionOutageReconcilesOutsideColdScope},
         {"repeated read-only adoption preserves health deadline and handle",

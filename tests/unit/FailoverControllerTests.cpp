@@ -100,6 +100,8 @@ public:
         candidateStandbySupport;
     std::function<CandidatePreference(const Candidate&)> preference;
     std::function<devour::failover::TunnelAgentCapabilities()> capabilityResult;
+    // Empty result: ask the inner agent.
+    std::function<std::optional<HealthSnapshot>()> standbyHealthResult;
 
     [[nodiscard]] devour::failover::TunnelAgentCapabilities
     capabilities() const override
@@ -188,6 +190,9 @@ public:
         const devour::failover::TunnelHandle handle) override
     {
         ++healthReads;
+        if (standbyHealthResult && inner.activeTunnel() != handle) {
+            if (auto scripted = standbyHealthResult()) return *scripted;
+        }
         return inner.health(handle);
     }
 
@@ -3359,6 +3364,168 @@ void standbyPoolSkipsUnsupportedAndCoolingCandidates()
             controller.standbyCandidate() != nullptr &&
             controller.standbyCandidate()->id == "mixed",
         "mixed fallback did not skip unsupported and cooling-down candidates");
+}
+
+void silentServiceNeverRetiresHealthyReserve()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyState() == StandbyState::Ready,
+        "silent service fixture did not hold a ready reserve");
+    const auto events = agent.inner.events();
+    // The busy service answers no capability question for five minutes.
+    agent.capabilityResult = [] {
+        return devour::failover::TunnelAgentCapabilities{.unanswered = true};
+    };
+    agent.candidateStandbySupport = [](const Candidate&) {
+        return devour::failover::StandbySupportStatus{
+            .supported = false, .reason = StandbyUnavailableReason::AgentUnanswered, .unanswered = true};
+    };
+    for (int poll = 0; poll < 10; ++poll) {
+        clock.advance(31s);
+        controller.onHealthSample(HealthSnapshot::online());
+    }
+    expect(controller.standbyTunnelHandle() == reserve &&
+            controller.standbyState() == StandbyState::Ready &&
+            controller.standbyUnavailableReason() == StandbyUnavailableReason::None &&
+            agent.inner.events() == events && agent.inner.liveTunnelCount() == 2U,
+        "an unanswered capability question retired or replaced a healthy reserve");
+    // A real answer still decides.
+    agent.capabilityResult = [] {
+        return devour::failover::TunnelAgentCapabilities{.supportsWarmStandby = false};
+    };
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(!controller.standbyTunnelHandle() && controller.standbyState() == StandbyState::Unsupported &&
+            agent.inner.liveTunnelCount() == 1U,
+        "a confirmed unsupported answer kept the reserve");
+}
+
+void reservePreparedWhileServiceGoesSilentIsKept()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    // Support was confirmed for the choice; the recheck after the prepare gets
+    // no answer. This dropped the reserve 0.7 s after it had been created.
+    bool silent = false;
+    agent.capabilityResult = [&] {
+        return silent ? devour::failover::TunnelAgentCapabilities{.unanswered = true}
+                      : agent.inner.capabilities();
+    };
+    agent.candidateStandbySupport = [&](const Candidate&) {
+        return devour::failover::StandbySupportStatus{.supported = !silent,
+            .reason = silent ? StandbyUnavailableReason::AgentUnanswered : StandbyUnavailableReason::None,
+            .unanswered = silent};
+    };
+    agent.afterStandbyPrepare = [&] { silent = true; };
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(silent && controller.standbyTunnelHandle() && controller.standbyState() == StandbyState::Ready &&
+            agent.inner.liveTunnelCount() == 2U,
+        "a reserve prepared by a service that then went silent was dropped");
+}
+
+void silenceNeverOverridesARefusedReserveCandidate()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    bool silent = false;
+    agent.capabilityResult = [&] {
+        auto known = agent.inner.capabilities();
+        known.unanswered = silent;
+        return known;
+    };
+    // The application or routing rules refuse this reserve for certain.
+    agent.candidateStandbySupport = [&](const Candidate&) {
+        return devour::failover::StandbySupportStatus{.supported = !silent,
+            .reason = silent ? StandbyUnavailableReason::AgentUnsupported : StandbyUnavailableReason::None};
+    };
+    agent.afterStandbyPrepare = [&] { silent = true; };
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(silent && controller.standbyState() != StandbyState::Ready && agent.inner.liveTunnelCount() == 1U,
+        "a silent service kept a reserve that the rules refuse");
+}
+
+void missingReserveIsAskedForAgainAfterSilence()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    bool silent = true;
+    agent.capabilityResult = [&] {
+        return silent ? devour::failover::TunnelAgentCapabilities{.unanswered = true}
+                      : agent.inner.capabilities();
+    };
+    HealthSnapshot unknown;
+    unknown.telemetryAvailable = false;
+    unknown.peerStatisticsAvailable = false;
+    unknown.errorCode = "service_unavailable";
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(!controller.standbyTunnelHandle() && controller.standbyState() == StandbyState::Unavailable &&
+            controller.standbyUnavailableReason() == StandbyUnavailableReason::AgentUnanswered,
+        "a silent service was reported as unable to hold a reserve");
+    // The primary's own health stays unknown while the service recovers.
+    silent = false;
+    clock.advance(5s);
+    controller.onHealthSample(unknown);
+    controller.onHealthSample(unknown);
+    expect(controller.standbyTunnelHandle().has_value(),
+        "the reserve waited for a health answer after the service had answered");
+}
+
+void prepareTimerNeedsAnAnswerBeforeDroppingReserve()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    HealthSnapshot unknown;
+    unknown.telemetryAvailable = false;
+    unknown.peerStatisticsAvailable = false;
+    unknown.errorCode = "service_unavailable";
+    std::optional<HealthSnapshot> reserveHealth = HealthSnapshot::softFailure();
+    agent.standbyHealthResult = [&] { return reserveHealth; };
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    const auto reserve = controller.standbyTunnelHandle();
+    expect(reserve && controller.standbyState() == StandbyState::Preparing,
+        "prepare timer fixture did not hold a preparing reserve");
+    reserveHealth = unknown;
+    clock.advance(31s);
+    controller.onHealthSample(HealthSnapshot::online());
+    clock.advance(31s);
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(controller.standbyTunnelHandle() == reserve && controller.standbyState() == StandbyState::Preparing,
+        "the prepare timer dropped a reserve nobody had reported on");
+    reserveHealth.reset();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(controller.standbyTunnelHandle() == reserve && controller.standbyState() == StandbyState::Ready,
+        "the first answer after the silence did not make the reserve ready");
+}
+
+void prepareTimerStillDropsReserveReportedNotReady()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    agent.standbyHealthResult = [] { return std::optional{HealthSnapshot::softFailure()}; };
+    FailoverController controller(standbyCandidates(), fastPolicy(), agent, clock);
+    controller.connect();
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(controller.standbyTunnelHandle() && controller.standbyState() == StandbyState::Preparing,
+        "not-ready reserve fixture did not start preparing");
+    clock.advance(31s);
+    controller.onHealthSample(HealthSnapshot::online());
+    expect(!controller.standbyTunnelHandle() && controller.standbyState() == StandbyState::Unavailable &&
+            controller.standbyUnavailableReason() == StandbyUnavailableReason::PrepareFailed &&
+            controller.standbyErrorCode() == "standby_prepare_timeout" &&
+            agent.inner.liveTunnelCount() == 1U,
+        "a reserve reported not ready for 31 seconds survived the prepare timer");
 }
 
 void standbyPoolRequiresDifferentEntryAndFaultDomain()
@@ -7629,6 +7796,12 @@ int main()
          liveConstraintKeepsActiveTunnelAndScopesFailover},
         {"standby pool prepares WireGuard reserve after online",
          standbyPoolPreparesWireGuardReserveAfterOnline},
+        {"silent service never retires a healthy reserve", silentServiceNeverRetiresHealthyReserve},
+        {"reserve prepared while the service goes silent is kept", reservePreparedWhileServiceGoesSilentIsKept},
+        {"silence never overrides a refused reserve candidate", silenceNeverOverridesARefusedReserveCandidate},
+        {"missing reserve is asked for again after silence", missingReserveIsAskedForAgainAfterSilence},
+        {"prepare timer needs an answer before dropping the reserve", prepareTimerNeedsAnAnswerBeforeDroppingReserve},
+        {"prepare timer still drops a reserve reported not ready", prepareTimerStillDropsReserveReportedNotReady},
         {"standby pool requires different entry and fault domain",
          standbyPoolRequiresDifferentEntryAndFaultDomain},
         {"standby pool prefers active protocol across all engines",

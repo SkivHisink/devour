@@ -1,5 +1,6 @@
 #include "agent/windows/WindowsWireGuardEndpointResolver.h"
 #include "agent/windows/WindowsInterfaceLookup.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 
 #ifdef _WIN32
 
@@ -525,7 +526,7 @@ WindowsSystemWireGuardEndpointResolutionApi::bestRouteExcluding(
         }
         const SOCKADDR_INET destination = socketAddress(address);
         PMIB_IF_TABLE2 raw = nullptr;
-        if (GetIfTable2(&raw) != NO_ERROR || raw == nullptr) {
+        if (readWindowsInterfaceTable(&raw) != NO_ERROR || raw == nullptr) {
             return std::nullopt;
         }
         const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(

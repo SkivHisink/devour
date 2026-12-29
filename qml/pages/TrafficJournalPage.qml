@@ -841,6 +841,11 @@ Page {
         modal: true
         title: qsTr("Add to folder")
         onOpened: if (choice < 0) folderName.forceActiveFocus()
+        // The same words as in the rule list.
+        function matcherLabel(value) {
+            return value.startsWith("domain:") ? qsTranslate("RoutingRulesPage", "%1 (with subdomains)").arg(value.slice(7))
+                : value.startsWith("full:") ? qsTranslate("RoutingRulesPage", "%1 (without subdomains)").arg(value.slice(5)) : value
+        }
         function save() {
             if (!saveFolder.enabled) return
             const action = ["proxy", "direct", "block"][folderAction.currentIndex]
@@ -950,6 +955,7 @@ Page {
                     checked: folderDialog.choice === index
                     // A rule without a name shows its first entries.
                     readonly property var entries: Array.prototype.slice.call(modelData.matchers || [], 0, 3)
+                        .map(matcher => folderDialog.matcherLabel(String(matcher)))
                     text: (index + 1) + ". " + (modelData.name || (entries.join(", ") + ((modelData.count || 0) > 3 ? "…" : "")))
                         + "  ·  "
                         + (modelData.action === "direct" ? qsTr("Direct") : modelData.action === "block" ? qsTr("Block") : qsTr("Via VPN"))

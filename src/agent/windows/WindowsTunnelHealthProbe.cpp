@@ -6,6 +6,7 @@
 #include "agent/windows/WindowsBoundedWinHttp.h"
 #include "agent/windows/WindowsDiagnosticNativeOperations.h"
 #include "agent/windows/WindowsForeignVpnClassifier.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "diagnostics/DiagnosticLog.h"
 
 #ifndef NOMINMAX
@@ -528,7 +529,7 @@ using TunnelBinding = WindowsTunnelProbeBinding;
     std::memcpy(result.interfaceGuid.data(), &guid, sizeof(guid));
     MIB_IF_ROW2 interfaceRow{};
     interfaceRow.InterfaceLuid = best.InterfaceLuid;
-    if (GetIfEntry2(&interfaceRow) == NO_ERROR) {
+    if (readWindowsInterfaceRow(&interfaceRow) == NO_ERROR) {
         result.foreignVpn = isWindowsForeignVpnInterface(interfaceRow, {},
             windowsReadRasConnectionKind(interfaceRow));
     }

@@ -5,6 +5,7 @@
 #include "agent/windows/WindowsWireGuardIpHelperApi.h"
 #include "agent/windows/WindowsInterfaceLookup.h"
 #include "agent/windows/WindowsAmneziaWireGuardRuntime.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "profile/OpenSslCrypto.h"
 #include "diagnostics/DiagnosticLog.h"
 #define NOMINMAX
@@ -203,7 +204,7 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
         const auto luidError = ConvertInterfaceGuidToLuid(&native, &observed);
         if (luidError != NO_ERROR || observed.Value != luid) return failed(2U, luidError, observed.Value != luid ? 1U : 0U);
         MIB_IF_ROW2 interfaceRow{}; interfaceRow.InterfaceLuid.Value = luid;
-        const auto interfaceError = GetIfEntry2(&interfaceRow);
+        const auto interfaceError = readWindowsInterfaceRow(&interfaceRow);
         if (interfaceError != NO_ERROR || std::memcmp(&interfaceRow.InterfaceGuid, &native, sizeof(native)) != 0) return failed(3U, interfaceError);
         const std::wstring_view observedAlias(interfaceRow.Alias);
         if (!isFixedWindowsAmneziaWireGuardServiceName(observedAlias)) return failed(4U);
@@ -350,7 +351,7 @@ WindowsManagedAwgNetworkProof WindowsSystemManagedAwgNetworkObserver::observe(
         const auto afterError = ConvertInterfaceGuidToLuid(&native, &after);
         if (afterError != NO_ERROR || after.Value != luid) return failed(21U, afterError);
         MIB_IF_ROW2 afterInterface{}; afterInterface.InterfaceLuid = after;
-        const auto afterInterfaceError = GetIfEntry2(&afterInterface);
+        const auto afterInterfaceError = readWindowsInterfaceRow(&afterInterface);
         if (afterInterfaceError != NO_ERROR ||
             afterInterface.InterfaceIndex != interfaceRow.InterfaceIndex ||
             std::memcmp(&afterInterface.InterfaceGuid,&native,sizeof(native)) != 0 ||

@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "agent/windows/WindowsInterfaceLookup.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #include "agent/windows/WindowsProcessIdentity.h"
 #include "diagnostics/DiagnosticLog.h"
 #include "diagnostics/DiagnosticSpan.h"
@@ -535,7 +536,7 @@ WindowsUserspaceAdapterCleanupResult capture(
     if (lookup.interfaceLuid) {
         MIB_IF_ROW2 row{};
         row.InterfaceLuid.Value = *lookup.interfaceLuid;
-        const auto error = GetIfEntry2(&row);
+        const auto error = readWindowsInterfaceRow(&row);
         if (error != NO_ERROR) return {.state = State::NativeFailure, .stage = 3U,
             .win32Error = static_cast<std::uint32_t>(error)};
         std::memcpy(evidence.interfaceGuid.data(), &row.InterfaceGuid, sizeof(row.InterfaceGuid));
@@ -620,7 +621,7 @@ WindowsUserspaceAdapterCleanupResult capture(
         }
         MIB_IF_ROW2 fresh{};
         fresh.InterfaceLuid.Value = *freshLookup.interfaceLuid;
-        const auto freshError = GetIfEntry2(&fresh);
+        const auto freshError = readWindowsInterfaceRow(&fresh);
         if (freshError != NO_ERROR) return {.state = State::NativeFailure, .stage = 23U,
             .win32Error = static_cast<std::uint32_t>(freshError)};
         std::memcpy(evidence.interfaceGuid.data(), &fresh.InterfaceGuid, sizeof(fresh.InterfaceGuid));
@@ -733,7 +734,7 @@ public:
     std::optional<std::vector<WindowsInterfaceIdentity>> interfaces() noexcept override {
         try {
             MIB_IF_TABLE2* table = nullptr;
-            const auto error = GetIfTable2(&table);
+            const auto error = readWindowsInterfaceTable(&table);
             struct Owner { MIB_IF_TABLE2* value; ~Owner() { if (value) FreeMibTable(value); } } owner{table};
             if (error != NO_ERROR || !table || table->NumEntries > MaximumWindowsInterfaceLookupRows) return std::nullopt;
             std::vector<WindowsInterfaceIdentity> result;
@@ -745,7 +746,7 @@ public:
     std::optional<WindowsInterfaceIdentity> interfaceForLuid(const std::uint64_t luid) noexcept override {
         MIB_IF_ROW2 row{};
         row.InterfaceLuid.Value = luid;
-        if (GetIfEntry2(&row) != NO_ERROR) return std::nullopt;
+        if (readWindowsInterfaceRow(&row) != NO_ERROR) return std::nullopt;
         return cleanupInterfaceIdentity(row);
     }
     std::optional<bool> retirementInProgress(const unsigned ordinal) override {
@@ -759,7 +760,7 @@ public:
         const std::uint64_t luid, std::uint32_t& error) override {
         MIB_IF_ROW2 row{};
         row.InterfaceLuid.Value = luid;
-        error = GetIfEntry2(&row);
+        error = readWindowsInterfaceRow(&row);
         if (error != NO_ERROR) return std::nullopt;
         return detail::WindowsUserspaceCleanupInterfaceRow{.identity = cleanupInterfaceIdentity(row),
             .type = row.Type, .operStatus = static_cast<std::uint32_t>(row.OperStatus),

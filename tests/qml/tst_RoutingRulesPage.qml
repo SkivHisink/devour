@@ -1,5 +1,6 @@
 import QtQuick
 import QtTest
+import QtQuick.Controls.Basic
 import Devour
 
 TestCase {
@@ -1866,6 +1867,147 @@ TestCase {
             fakeRules.journal = []
             setJournal(false, "off", "")
             journalPage.visible = false
+        }
+    }
+
+    function test_siteEntriesSayWhetherSubdomainsCount() {
+        const matchers = ["domain:one.example", "full:two.example", "geosite:google", "192.0.2.1"]
+        const rule = (name, list, separator) => ({action: "direct", name: name, text: list.join(separator), matchers: list,
+            count: list.length, kinds: ["site"], network: "any", enabled: true})
+        fakeRules.rules = [rule("", matchers.slice(0, 1), ", "), rule("Exact", matchers.slice(1, 2), ", "),
+                           rule("Mixed", matchers, ", "), rule("", ["full:two.example", "regexp:^a, b$"], "\n")]
+        tryVerify(() => findChild(page, "routingRuleRow3") !== null)
+        compare(part(0, "routingRuleText").text, "one.example (with subdomains)")
+        compare(part(1, "routingRuleText").text, "two.example (without subdomains)")
+        compare(part(2, "routingRuleText").text,
+            "one.example (with subdomains), two.example (without subdomains), geosite:google, 192.0.2.1")
+        compare(part(3, "routingRuleText").text, "two.example (without subdomains)\nregexp:^a, b$")
+        const menu = popup("routingRuleMenu")
+        mouseClick(row(0), row(0).width / 2, row(0).height / 2, Qt.RightButton)
+        tryVerify(() => menu.opened)
+        verify(findChild(menu, "routingRuleMenuTitle").text.indexOf("one.example (with subdomains)") >= 0)
+        menu.close()
+        tryVerify(() => !menu.visible)
+        // Removing an entry and editing the rule still use the stored form.
+        mouseClick(part(2, "routingRuleEntries"))
+        tryVerify(() => part(2, "routingRuleEntryList").visible)
+        tryVerify(() => part(2, "routingRuleEntry2").y > part(2, "routingRuleEntry1").y + 10)
+        const width = testCase.width
+        try {
+            testCase.width = 360
+            waitForRendering(page)
+            for (const index of [0, 1])
+                verify(!part(2, "routingRuleEntry" + index).children[0].truncated, "the ending tells the two kinds apart")
+        } finally {
+            testCase.width = width
+        }
+        // The rows move back first: a button that moves under the press is no click.
+        waitForRendering(page)
+        mouseClick(findChild(part(2, "routingRuleEntry1"), "routingRuleEntryRemove"))
+        compare(fakeRules.lastAction, "removeMatcher:2:full:two.example")
+        page.openEditor(1)
+        const dialog = popup("routingRuleDialog")
+        tryVerify(() => dialog.opened)
+        compare(findChild(dialog, "routingRuleMatchers").text, "full:two.example")
+    }
+
+    function test_subdomainSwitchDecidesWhatATypedSiteMeans() {
+        const dialog = popup("routingRuleDialog")
+        const input = findChild(dialog, "routingRuleMatchers")
+        const subdomains = findChild(dialog, "routingRuleSubdomains")
+        const save = findChild(dialog, "routingRuleSave")
+        const add = (text, included) => {
+            page.openEditor(-1)
+            tryVerify(() => dialog.opened)
+            wait(100)
+            verify(subdomains.checked, "a new rule includes subdomains")
+            input.text = text
+            if (!included) mouseClick(subdomains)
+            compare(subdomains.checked, included)
+            compare(input.text, text)
+            mouseClick(save)
+            tryVerify(() => !dialog.visible)
+            return fakeRules.lastAction
+        }
+        compare(add("one.example", true), "add:proxy:one.example:any")
+        compare(add("one.example", false), "add:proxy:full:one.example:any")
+        // Only plain names change; the separators stay.
+        compare(add("a.example, https://b.example/path; 10.0.0.0/8 2001:db8::/32\n*.c.example,geosite:google,keyword:x,192.0.2.1\nregexp:^a, b$\nd.example", false),
+            "add:proxy:full:a.example, full:b.example; 10.0.0.0/8 2001:db8::/32\n*.c.example,geosite:google,keyword:x,192.0.2.1\nregexp:^a, b$\nfull:d.example:any")
+
+        const rule = list => ({action: "direct", name: "", text: list.join(", "), matchers: list, count: list.length,
+            kinds: ["site"], network: "any", enabled: true})
+        fakeRules.rules = [rule(["full:one.example", "192.0.2.1"]), rule(["domain:two.example"]),
+                           rule(["domain:two.example", "full:three.example"]), rule(["geosite:google"])]
+        for (const expected of [[0, false], [1, true], [2, true], [3, true]]) {
+            page.openEditor(expected[0])
+            compare(subdomains.checked, expected[1], "rule " + expected[0])
+        }
+        // Turning the switch changes the saved entries in plain sight.
+        page.openEditor(0)
+        tryVerify(() => dialog.opened)
+        wait(100)
+        mouseClick(subdomains)
+        compare(input.text, "domain:one.example, 192.0.2.1")
+        mouseClick(subdomains)
+        compare(input.text, "full:one.example, 192.0.2.1")
+        input.text += ", four.example"
+        mouseClick(save)
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "update:0:direct:full:one.example, 192.0.2.1, full:four.example:any")
+        // A mixed rule keeps each entry's own prefix.
+        page.openEditor(2)
+        tryVerify(() => dialog.opened)
+        mouseClick(save)
+        tryVerify(() => !dialog.visible)
+        compare(fakeRules.lastAction, "update:2:direct:domain:two.example, full:three.example:any")
+    }
+
+    function test_editorButtonsStayOnASmallPhone() {
+        const dialog = popup("routingRuleDialog")
+        const size = [testCase.width, testCase.height]
+        try {
+            testCase.width = 360
+            testCase.height = 640
+            page.openEditor(-1)
+            tryVerify(() => dialog.opened)
+            wait(100)
+            const save = findChild(dialog, "routingRuleSave")
+            verify(save.mapToItem(null, 0, save.height).y <= testCase.height)
+            verify(findChild(dialog, "routingRuleMatchers").height >= Theme.controlHeight)
+        } finally {
+            testCase.width = size[0]
+            testCase.height = size[1]
+        }
+    }
+
+    function test_wrappedFieldsNeverScrollSideways() {
+        const flickable = area => {
+            let item = area.parent
+            while (item && item.contentWidth === undefined) item = item.parent
+            return item
+        }
+        const width = testCase.width
+        try {
+            testCase.width = 360
+            page.openEditor(-1)
+            const dialog = popup("routingRuleDialog")
+            tryVerify(() => dialog.opened)
+            const input = findChild(dialog, "routingRuleMatchers")
+            for (const text of ["example.com", "example.com, ".repeat(20), "a.example\n".repeat(20), ""]) {
+                input.text = text
+                waitForRendering(page)
+                verify(flickable(input).contentWidth <= flickable(input).width, JSON.stringify(text))
+                compare(flickable(input).parent.ScrollBar.horizontal.policy, ScrollBar.AlwaysOff)
+            }
+            dialog.close()
+            tryVerify(() => !dialog.visible)
+            const importing = popup("routingRulesImportDialog")
+            importing.open()
+            tryVerify(() => importing.opened)
+            compare(flickable(findChild(importing, "routingRulesJson")).parent.ScrollBar.horizontal.policy, ScrollBar.AlwaysOff)
+        } finally {
+            testCase.width = width
         }
     }
 

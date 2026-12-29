@@ -7881,6 +7881,26 @@
     <context>
         <name>RoutingRulesPage</name>
         <message>
+            <source>Include subdomains</source>
+            <translation>Включая поддомены</translation>
+        </message>
+        <message>
+            <source>example.com also covers www.example.com.</source>
+            <translation>example.com включает и www.example.com.</translation>
+        </message>
+        <message>
+            <source>Only example.com itself, without www.example.com.</source>
+            <translation>Только сам example.com, без www.example.com.</translation>
+        </message>
+        <message>
+            <source>%1 (with subdomains)</source>
+            <translation>%1 (с поддоменами)</translation>
+        </message>
+        <message>
+            <source>%1 (without subdomains)</source>
+            <translation>%1 (без поддоменов)</translation>
+        </message>
+        <message>
             <source>Devour cannot apply rules that combine sites and IP addresses exactly. Nothing was imported.</source>
             <translation>Devour не может точно применить правила, в которых одновременно указаны сайты и IP-адреса. Импорт отменён.</translation>
         </message>
@@ -8029,8 +8049,8 @@
             <translation>Сайты, списки и сети для правила</translation>
         </message>
         <message>
-            <source>Separate entries with commas or line breaks. Put each regexp: pattern on its own line. A site includes its subdomains. You can also use full:exact.name, keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
-            <translation>Разделяйте записи запятыми или переносами строк. Каждое выражение regexp: пишите на отдельной строке. Сайт включает свои поддомены. Также можно использовать full:точное.имя, keyword:текст, geosite:список, geoip:страна и сети IPv4/IPv6.</translation>
+            <source>Separate entries with commas or line breaks, each regexp: pattern on its own line. You can also use domain:site (with subdomains), full:site (without), keyword:text, geosite:list, geoip:country and IPv4/IPv6 networks.</source>
+            <translation>Разделяйте записи запятыми или переносами строк, каждое выражение regexp: пишите на отдельной строке. Также можно использовать domain:сайт (с поддоменами), full:сайт (без них), keyword:текст, geosite:список, geoip:страна и сети IPv4/IPv6.</translation>
         </message>
         <message>
             <source>The editor could not load the complete rule. Saving is disabled to keep the original rule intact.</source>

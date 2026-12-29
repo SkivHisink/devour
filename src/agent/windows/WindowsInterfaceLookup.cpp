@@ -1,4 +1,5 @@
 #include "agent/windows/WindowsInterfaceLookup.h"
+#include "agent/windows/WindowsInterfaceTable.h"
 #ifdef _WIN32
 #define NOMINMAX
 #include <winsock2.h>
@@ -45,7 +46,7 @@ public:
     {
         try {
             MIB_IF_TABLE2* raw = nullptr;
-            const auto status = GetIfTable2(&raw);
+            const auto status = readWindowsInterfaceTable(&raw);
             std::unique_ptr<MIB_IF_TABLE2, MibFree> table(raw);
             if (status != NO_ERROR || !table || table->NumEntries > MaximumWindowsInterfaceLookupRows)
                 return std::nullopt;
@@ -59,7 +60,7 @@ public:
     {
         MIB_IF_ROW2 row{};
         row.InterfaceLuid.Value = luid;
-        if (GetIfEntry2(&row) != NO_ERROR) return std::nullopt;
+        if (readWindowsInterfaceRow(&row) != NO_ERROR) return std::nullopt;
         return project(row);
     }
 };
