@@ -2651,11 +2651,11 @@ void ClientLifecycleController::cancelBackgroundRequests()
     // Queued old work checks its token before touching the runtime. A running
     // request stops through the normal API cancellation path; any rotation
     // already committed remains in the durable lifecycle journal.
-    catalogBusy_ = false;
+    const bool catalogInterrupted = std::exchange(catalogBusy_, false);
     policyBusy_ = false;
     metadataBusy_ = false;
     signedSubscriptionBusy_ = false;
-    profileRetryBusy_ = false;
+    const bool profileInterrupted = std::exchange(profileRetryBusy_, false);
     // The old cache-stage completion is fenced by its canceled token. It may
     // therefore never clear this busy bit itself. Re-arm the same local work
     // under the replacement token; cancellation does not consume a failure.
@@ -2666,6 +2666,11 @@ void ClientLifecycleController::cancelBackgroundRequests()
     catalogProfileInFlight_ = false;
     if (std::exchange(exitsRefreshBusy_, false)) emit exitsRefreshChanged();
     if (!localSourceActive_ && !dormant() && !observational_ && !backgroundSuspended_) {
+        // The canceled completion would have armed the next renewal. A catalog
+        // that carried the profile takes it along again when it is still due.
+        if (catalogInterrupted && catalogRefreshEnabled_)
+            catalogRefreshTimer_.start(static_cast<int>(catalogSchedule_.minimumInterval.count()));
+        if (profileInterrupted) scheduleProfileRetry();
         if (metadataRefreshEnabled_ && metadataCacheLoaded_)
             metadataRefreshTimer_.start(static_cast<int>(metadataSchedule_.minimumInterval.count()));
         if (subscriptionRefreshEnabled_ && subscriptionCacheLoaded_)

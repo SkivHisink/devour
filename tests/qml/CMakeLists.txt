@@ -246,6 +246,16 @@ if(WIN32)
     set_tests_properties(qml-key-pool PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DEVOUR_QT_BINARY_DIRECTORY}")
 endif()
+add_test(NAME qml-startup-connect COMMAND devour_qml_tests
+    -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_HomePage.qml"
+    HomePageApplicationController::test_startupAutoConnectAlreadyReady)
+set_tests_properties(qml-startup-connect PROPERTIES TIMEOUT 60
+    FAIL_REGULAR_EXPRESSION "SKIP   :"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_FORCE_STDERR_LOGGING=1;QT_LOGGING_TO_CONSOLE=1;QML_DISABLE_DISK_CACHE=1")
+if(WIN32)
+    set_tests_properties(qml-startup-connect PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${DEVOUR_QT_BINARY_DIRECTORY}")
+endif()
 add_test(NAME qml-exit-failover COMMAND devour_qml_tests
     -input "${CMAKE_CURRENT_SOURCE_DIR}/tst_HomePage.qml"
     HomePageApplicationController::test_temporaryExitShowsOnlyFreshDifferentAuthoritativeCountry)

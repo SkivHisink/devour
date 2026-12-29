@@ -62,7 +62,8 @@ enum class LinuxStartupRecoveryPhase { Pending, Ready, Failed };
     return response.error != LocalAgentError::None || response.capabilities.has_value() ||
         response.diagnosticsLogging.has_value() ||
         (response.session && !response.session->succeeded()) ||
-        (response.health && !response.health->succeeded());
+        (response.health && !response.health->succeeded()) ||
+        (response.counterHealth && !response.counterHealth->succeeded());
 }
 
 inline constexpr std::size_t LinuxAdmissionNonceBytes = 32U; // hex-encoded 128-bit server nonce

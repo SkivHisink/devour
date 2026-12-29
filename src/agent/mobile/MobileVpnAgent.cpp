@@ -134,6 +134,7 @@ failover::AgentConnectResult MobileVpnAgent::connect(
     }
 
     lastSnapshot_ = platform_->snapshot();
+    if (lastSnapshot_.userStopEpoch != 0U) return refuse("mobile_user_stopped");
     if (lastSnapshot_.error == MobileVpnPlatformError::ConsentDenied ||
         lastSnapshot_.state == MobileVpnPlatformState::Revoked) {
         const std::string reason = lastSnapshot_.state == MobileVpnPlatformState::Revoked
@@ -178,6 +179,7 @@ failover::AgentConnectResult MobileVpnAgent::startCandidate(
     trace(162U, "activation_begin", "none", lastSnapshot_);
     reconcileStagedProfile();
     const auto selection = selectionFor(candidate);
+    const auto primaryPreparationStarted = monotonicNow_();
     auto activated = activationClient_->activateStagedProfile(
         selection, *endpointPreparer_);
     if (!activated.activated()) {
@@ -237,7 +239,10 @@ failover::AgentConnectResult MobileVpnAgent::startCandidate(
         };
         bool valid = append(candidates.front(), activated);
         std::uint32_t keptCount = valid ? 1U : 0U;
-        for (std::size_t index = 1U; valid && index < candidates.size(); ++index) {
+        // Leave time for one bounded Android DNS lookup and Binder submission
+        // before any 30-second prepared-network token can expire.
+        const auto backupDeadline = primaryPreparationStarted + std::chrono::seconds(20);
+        for (std::size_t index = 1U; valid && index < candidates.size() && monotonicNow_() < backupDeadline; ++index) {
             const auto end = candidates.begin() + static_cast<std::ptrdiff_t>(index);
             if (std::ranges::find(candidates.begin(), end, candidates[index].id,
                     &failover::Candidate::id) != end) { valid = false; break; }
@@ -254,8 +259,24 @@ failover::AgentConnectResult MobileVpnAgent::startCandidate(
                 trace(167U, "connect_failed", reason, lastSnapshot_, static_cast<unsigned>(backup.error));
                 return failover::AgentConnectResult::failure(reason);
             }
+            if (monotonicNow_() >= backupDeadline) break;
             valid = append(candidates[index], backup);
             if (valid) ++keptCount;
+        }
+        if (valid && monotonicNow_() >= primaryPreparationStarted + std::chrono::seconds(25)) {
+            // A delayed lookup or process suspension may have aged the whole plan.
+            // Reprepare only the primary so no older backup can reject submission.
+            profile::secureWipe(std::span(bytes).subspan(16U));
+            bytes.resize(16U);
+            activated = activationClient_->activateStagedProfile(selection, *endpointPreparer_);
+            if (!activated.activated()) {
+                const auto reason = std::string("mobile_activation_") +
+                    std::string(mobileStageProfileActivationErrorCode(activated.error));
+                trace(167U, "connect_failed", reason, lastSnapshot_, static_cast<unsigned>(activated.error));
+                return failover::AgentConnectResult::failure(reason);
+            }
+            valid = append(candidates.front(), activated);
+            keptCount = 1U;
         }
         if (!valid) {
             profile::secureWipe(bytes);
@@ -287,6 +308,29 @@ failover::AgentConnectResult MobileVpnAgent::startCandidate(
     activeReported_ = false;
     trace(164U, "start_accepted", "none", lastSnapshot_);
     return failover::AgentConnectResult::success();
+}
+
+bool MobileVpnAgent::serviceUserStopped() const noexcept
+{
+    return lastSnapshot_.userStopEpoch != 0U &&
+        (!ownedSession_ || lastSnapshot_.userStopEpoch == ownedSession_->epoch);
+}
+
+void MobileVpnAgent::clearServiceUserStop()
+{
+    if (serviceUserStopped()) platform_->clearUserStop(lastSnapshot_.userStopEpoch);
+}
+
+bool MobileVpnAgent::adoptServiceOwnedCleanup(const bool retainPrimary, const bool protectedState)
+{
+    if (retainPrimary || protectedState || !serviceUserStopped()) return false;
+    pendingConsentCandidate_.reset();
+    activeSelection_.reset();
+    ownedSession_.reset();
+    acceptedGeneration_ = 0U;
+    activeReported_ = false;
+    startDeadline_.reset();
+    return true;
 }
 
 void MobileVpnAgent::disconnect()
@@ -340,6 +384,7 @@ void MobileVpnAgent::disconnect()
 failover::HealthSnapshot MobileVpnAgent::health()
 {
     lastSnapshot_ = platform_->snapshot();
+    if (serviceUserStopped()) return awaitingPlatform();
     if (pendingConsentCandidate_) {
         if (lastSnapshot_.state == MobileVpnPlatformState::ConsentPending) {
             return awaitingPlatform();

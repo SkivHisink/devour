@@ -134,6 +134,19 @@ template <typename Request, typename TransportFailed, typename NextDoor>
     return result;
 }
 
+// One attempt never replays a session renewal that a door may have handled.
+// The next attempt repeats the same journaled operation through another door:
+// one that answers reads but not renewals must not hold the profile for ever.
+template <typename NextDoor, typename Request>
+[[nodiscard]] auto renewSessionThroughNextDoor(bool& doorFailed, NextDoor&& nextDoor, Request&& request)
+{
+    if (std::exchange(doorFailed, false)) std::invoke(nextDoor);
+    auto session = std::invoke(request);
+    doorFailed = session.apiError == client::ClientApiError::ServerUnavailable ||
+        session.apiError == client::ClientApiError::RequestTimeout;
+    return session;
+}
+
 // Public routing hints only; the access-key secret is never persisted here.
 // The selected key door is retained across a pending enrollment retry. TLS
 // authentication remains mandatory even when these hints came from disk.

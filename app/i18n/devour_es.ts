@@ -70,6 +70,26 @@
             <source>What data the app handles and who receives it</source>
             <translation>Qué datos trata la aplicación y quién los recibe</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Buscar actualizaciones</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Buscando actualizaciones</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>La versión %1 es la más reciente</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>La versión %1 está disponible</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>No se pudieron buscar actualizaciones. Inténtalo de nuevo.</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -3171,6 +3191,14 @@
             <translation>EN ESPERA</translation>
         </message>
         <message>
+            <source>STOPPING</source>
+            <translation>DETENIENDO</translation>
+        </message>
+        <message>
+            <source>Stopping VPN</source>
+            <translation>Deteniendo VPN</translation>
+        </message>
+        <message>
             <source>BLOCKED</source>
             <translation>BLOQUEADO</translation>
         </message>
@@ -4797,30 +4825,6 @@
             <source>Mods</source>
             <translation>Mods</translation>
         </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>Buscar actualizaciones</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>Buscando actualizaciones</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>La versión %1 es la más reciente</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>La versión %1 está disponible</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>No se pudieron buscar actualizaciones. Inténtalo de nuevo.</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>Versión instalada: %1</translation>
-        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5456,6 +5460,10 @@
     </context>
     <context>
         <name>devour::app::ApplicationController</name>
+        <message>
+            <source>No server matches the saved connection. Select an available protocol or exit, then connect.</source>
+            <translation>Ningún servidor coincide con la conexión guardada. Elige un protocolo o una salida disponible y vuelve a conectarte.</translation>
+        </message>
         <message>
             <source>The saved connection is no longer available.</source>
             <translation>La conexión guardada ya no está disponible.</translation>
@@ -6414,8 +6422,8 @@
             <translation>La VPN se reconecta tras la actualización.</translation>
         </message>
         <message>
-            <source>The install command is in Settings.</source>
-            <translation>El comando de instalación está en Ajustes.</translation>
+            <source>The install command is in Settings → About.</source>
+            <translation>El comando de instalación está en Ajustes → Acerca de.</translation>
         </message>
     </context>
     <context>

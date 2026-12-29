@@ -4266,6 +4266,237 @@ void refreshedPlanReplenishesAndPromotesWithoutRestartingPrimary()
     }
 }
 
+void refreshedPlanKeepsTheReserveItStillContains()
+{
+    enum class Refresh { Unchanged, Excluded, Superseded };
+    for (const auto change : {Refresh::Unchanged, Refresh::Excluded, Refresh::Superseded}) {
+        FakeClock clock;
+        DedicatedStandbyAgent agent;
+        const auto policy = fastPolicy();
+        const auto plan = standbyCandidates();
+        FailoverController controller(plan, policy, agent, clock);
+        controller.connect();
+        controller.onHealthSample(HealthSnapshot::online());
+        const auto active = agent.activeTunnel();
+        const auto reserve = controller.standbyTunnelHandle();
+        const auto generation = controller.activeGeneration();
+        expect(active && reserve && controller.standbyState() == StandbyState::Ready,
+            "refresh fixture did not establish both roles");
+
+        const auto operations = engineOperationCount(agent.inner.events());
+        std::optional<std::unordered_set<std::string>> standbyScope;
+        if (change == Refresh::Excluded) standbyScope.emplace({plan.front().id});
+        if (change == Refresh::Superseded) {
+            // The service found another key or server behind the same candidate.
+            agent.standbyHealthResult = [&]() -> std::optional<HealthSnapshot> {
+                if (controller.standbyTunnelHandle() != reserve) return std::nullopt;
+                auto superseded = HealthSnapshot::hardFailureSample();
+                superseded.errorCode = "standby_profile_superseded";
+                return superseded;
+            };
+        }
+        controller.refreshConnectedPlan(plan, policy, 25U, std::nullopt, std::move(standbyScope));
+        if (change == Refresh::Unchanged) {
+            expect(controller.standbyState() == StandbyState::Ready && controller.standbyTunnelHandle() == reserve,
+                "refresh reported a retained reserve as missing");
+        }
+        controller.pollHealth();
+        controller.pollHealth();
+        expect(agent.activeTunnel() == active && controller.activeGeneration() == generation,
+            "refresh disturbed the primary");
+        if (change == Refresh::Unchanged) {
+            expect(controller.standbyTunnelHandle() == reserve && controller.standbyState() == StandbyState::Ready &&
+                engineOperationCount(agent.inner.events()) == operations,
+                "refresh rebuilt a reserve that the new plan repeats");
+            controller.onHealthSample(HealthSnapshot::hardFailureSample());
+            expectState(controller, ConnectionState::Online);
+            expect(agent.activeTunnel() == reserve && controller.activeGeneration() == generation + 1U,
+                "a reserve kept across refresh did not promote");
+        } else if (change == Refresh::Excluded) {
+            expect(!controller.standbyTunnelHandle() && agent.inner.liveTunnelCount() == 1U,
+                "refresh kept a reserve outside the new reserve scope");
+        } else {
+            expect(controller.standbyState() == StandbyState::Ready && controller.standbyTunnelHandle() &&
+                controller.standbyTunnelHandle() != reserve && agent.inner.liveTunnelCount() == 2U,
+                "a superseded reserve was not replaced after refresh");
+        }
+    }
+}
+
+void refreshedPlanKeepsThePreferredEntryWaitingForItsReturn()
+{
+    for (const bool returns : {true, false}) {
+        FakeClock clock;
+        DedicatedStandbyAgent agent;
+        auto plan = standbyCandidates();
+        // The preferred entry differs in protocol from both WireGuard servers, so
+        // an ordinary reserve choice would name the third one.
+        plan.front().protocol = "amneziawg";
+        plan[1].protocol = "wg_adaptive";
+        plan[1].priority = 950;
+        auto policy = fastPolicy();
+        policy.candidateCooldown = 60s;
+        policy.preemptToPrimary = true;
+        agent.candidateStandbySupport = [](const Candidate&) {
+            return devour::failover::StandbySupportStatus{
+                .supported = true, .reason = StandbyUnavailableReason::None};
+        };
+        FailoverController controller(plan, policy, agent, clock);
+        connectAndObserveOnline(controller);
+        controller.onHealthSample(HealthSnapshot::hardFailureSample());
+        expectState(controller, ConnectionState::Online);
+        const auto active = agent.activeTunnel();
+        expect(controller.activeCandidate() && controller.activeCandidate()->id != plan.front().id,
+            "preferred entry fixture did not hand over");
+
+        // It answers again, but has not proved Internet access yet.
+        auto unproven = HealthSnapshot::online();
+        unproven.probeFresh = false;
+        unproven.egressProbeHealthy = false;
+        agent.inner.scriptHealth(plan.front().id, unproven);
+        clock.advance(31min);
+        controller.pollHealth();
+        controller.pollHealth();
+        const auto waiting = controller.standbyTunnelHandle();
+        expect(waiting && controller.standbyCandidate()->id == plan.front().id && agent.activeTunnel() == active,
+            "preferred entry was not staged for its return");
+
+        const auto operations = engineOperationCount(agent.inner.events());
+        policy.preemptToPrimary = returns;
+        controller.refreshConnectedPlan(plan, policy, 25U, std::nullopt, std::nullopt);
+        if (returns) {
+            expect(controller.standbyState() == StandbyState::Ready && controller.standbyTunnelHandle() == waiting &&
+                    engineOperationCount(agent.inner.events()) == operations,
+                "refresh dropped the preferred entry that waited for its proof");
+        } else {
+            controller.pollHealth();
+            controller.pollHealth();
+            expect(controller.standbyCandidate() && controller.standbyCandidate()->id == plan[1].id,
+                "refresh kept a preferred entry that may no longer return");
+        }
+    }
+}
+
+void restartedServiceDoesNotLeaveTheOldReserveBehind()
+{
+    for (const bool renewedPrimary : {false, true}) {
+        FakeClock clock;
+        DedicatedStandbyAgent agent;
+        const auto plan = standbyCandidates();
+        FailoverController controller(plan, fastPolicy(), agent, clock);
+        connectAndObserveOnline(controller);
+        const auto reserve = controller.standbyTunnelHandle();
+        const auto generation = controller.activeGeneration();
+        expect(reserve && controller.refreshServiceOwnedSession(plan.front().id) &&
+                controller.standbyTunnelHandle() == reserve,
+            "a reserve that still exists was forgotten");
+
+        // The new service process no longer has it.
+        expect(agent.inner.dropStandby(*reserve), "fixture could not lose the reserve");
+        if (renewedPrimary) {
+            // Its protection generation gives the same primary a new handle.
+            agent.inner.destroy(*agent.activeTunnel());
+            const auto restored = agent.inner.prepare(plan.front());
+            expect(agent.inner.activate(restored.handle), "fixture could not restore the primary");
+        }
+        expect(controller.refreshServiceOwnedSession(plan.front().id) && !controller.standbyTunnelHandle() &&
+                controller.standbyState() == StandbyState::Preparing &&
+                (controller.activeGeneration() == generation) != renewedPrimary,
+            "the reserve of the previous service was kept");
+        controller.pollHealth();
+        controller.pollHealth();
+        expect(controller.standbyState() == StandbyState::Ready &&
+                controller.standbyCandidate()->id == plan.back().id,
+            "the lost reserve cost its server a pause");
+    }
+}
+
+void busyServiceDoesNotFailAPromotedPath()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    const auto plan = standbyCandidates();
+    auto policy = fastPolicy();
+    policy.candidateCooldown = 60s;
+    policy.minimumDwell = 60s;
+    FailoverController controller(plan, policy, agent, clock);
+    auto proven = onlineTraffic(32'000U, 45'000U);
+    proven.handshakeAgeBucket = 2U;
+    proven.probeFresh = true;
+    proven.probeAgeMilliseconds = 0U;
+    auto nativeOnly = proven;
+    nativeOnly.probeFresh = false;
+    nativeOnly.probeAgeMilliseconds.reset();
+    nativeOnly.egressProbeHealthy = false;
+    nativeOnly.lastProofError = 12175U;
+    agent.inner.scriptHealth(plan.front().id, proven);
+    agent.inner.scriptHealth(plan.back().id, nativeOnly);
+    connectAndObserveOnline(controller);
+    clock.advance(60s);
+    auto outage = nativeOnly;
+    outage.egressCheckFailed = true;
+    agent.inner.scriptHealth(plan.front().id, outage);
+    controller.pollHealth();
+    clock.advance(9s);
+    controller.pollHealth();
+    clock.advance(1s);
+    controller.pollHealth();
+    const auto promoted = agent.activeTunnel();
+    expect(controller.switchSequence() == 1U && controller.activeCandidate()->id == plan.back().id &&
+            controller.state() == ConnectionState::Connecting,
+        "busy service fixture did not promote a path that still owes its proof");
+
+    HealthSnapshot silent;
+    silent.telemetryAvailable = false;
+    // A silent service, then a reply that belongs to a newer profile.
+    for (const bool busy : {true, false}) {
+        silent.serviceBusy = busy;
+        clock.advance(12s);
+        controller.onHealthSample(silent);
+        expect(agent.activeTunnel() == promoted && controller.switchSequence() == 1U &&
+                controller.state() == ConnectionState::Connecting,
+            "a service that has not answered yet failed the promoted path");
+    }
+    clock.advance(30s);
+    controller.onHealthSample(silent);
+    expect(agent.activeTunnel() != promoted || controller.state() != ConnectionState::Connecting,
+        "a promoted path without any telemetry waits for ever");
+}
+
+void refreshedPlanReturnsTheReserveToTheBestServer()
+{
+    FakeClock clock;
+    DedicatedStandbyAgent agent;
+    auto plan = standbyCandidates();
+    plan.push_back({
+        .id = "candidate-other-reserve", .entryCode = "omsk",
+        .protocol = "wg_adaptive", .priority = 950,
+        .faultDomain = "omsk/rack-a",
+    });
+    agent.inner.scriptStandbyPrepareFailures("candidate-standby", {"network_guard_failure"});
+    const auto policy = fastPolicy();
+    FailoverController controller(plan, policy, agent, clock);
+    connectAndObserveOnline(controller);
+    clock.advance(30s);
+    controller.pollHealth();
+    controller.pollHealth();
+    expect(controller.standbyState() == StandbyState::Ready &&
+        controller.standbyCandidate()->id == "candidate-other-reserve", "second reserve server was not used");
+    const auto fallback = controller.standbyTunnelHandle();
+
+    controller.refreshConnectedPlan(plan, policy, 2U, std::nullopt, std::nullopt);
+    controller.pollHealth();
+    expect(controller.standbyTunnelHandle() == fallback, "refresh ignored the cooldown of the failed server");
+    clock.advance(300s);
+    controller.pollHealth();
+    controller.refreshConnectedPlan(plan, policy, 3U, std::nullopt, std::nullopt);
+    controller.pollHealth();
+    controller.pollHealth();
+    expect(controller.standbyState() == StandbyState::Ready &&
+        controller.standbyCandidate()->id == "candidate-standby" && agent.inner.liveTunnelCount() == 2U,
+        "refresh left the reserve on the second server after the first one recovered");
+}
+
 void promotedStandbyUsesNativeReadinessWithoutEgressProof()
 {
     FakeClock clock;
@@ -7844,6 +8075,16 @@ int main()
         {"owner Stop fences an in-flight Ready reserve check", ownerStopDuringReadyReserveCheckFencesFailover},
         {"signed refresh replaces reserve roster and promotes without restarting the primary",
          refreshedPlanReplenishesAndPromotesWithoutRestartingPrimary},
+        {"refreshed plan keeps the reserve it still contains",
+         refreshedPlanKeepsTheReserveItStillContains},
+        {"refreshed plan keeps the preferred entry waiting for its return",
+         refreshedPlanKeepsThePreferredEntryWaitingForItsReturn},
+        {"restarted service does not leave the old reserve behind",
+         restartedServiceDoesNotLeaveTheOldReserveBehind},
+        {"busy service does not fail a promoted path",
+         busyServiceDoesNotFailAPromotedPath},
+        {"refreshed plan returns the reserve to the best server",
+         refreshedPlanReturnsTheReserveToTheBestServer},
         {"promoted standby uses native readiness without egress proof",
          promotedStandbyUsesNativeReadinessWithoutEgressProof},
         {"promoted path retains native and unknown evidence without public proof",

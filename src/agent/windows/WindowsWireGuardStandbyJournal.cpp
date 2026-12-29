@@ -804,6 +804,18 @@ mutateRecord(
             WindowsWireGuardStandbyJournalPhase::RolledBack;
 }
 
+// Cleanup names the role by its generation. A rebind that was written but
+// could not be verified leaves only the manifest version different.
+[[nodiscard]] bool sameRetiredRole(
+    const LocalAgentTunnelIdentity& first,
+    const LocalAgentTunnelIdentity& second) noexcept
+{
+    return first.selection.profileId == second.selection.profileId &&
+        first.selection.deviceId == second.selection.deviceId &&
+        first.selection.candidateId == second.selection.candidateId &&
+        first.generation == second.generation;
+}
+
 [[nodiscard]] bool reusableForNewOperation(
     const WindowsWireGuardStandbyJournalRecord& record)
     noexcept
@@ -1053,6 +1065,34 @@ WindowsWireGuardStandbyJournal::markReserveReady(
 }
 
 WindowsWireGuardStandbyJournalError
+WindowsWireGuardStandbyJournal::rebindReadyReserve(
+    const std::string& idempotencyKey,
+    const LocalAgentTunnelIdentity& reserve,
+    const std::uint64_t manifestVersion)
+{
+    auto rebound = reserve;
+    rebound.selection.manifestVersion = manifestVersion;
+    if (manifestVersion <= reserve.selection.manifestVersion ||
+        !isValidLocalAgentTunnelIdentity(rebound, true)) {
+        return WindowsWireGuardStandbyJournalError::InvalidRecord;
+    }
+    return mutateRecord(
+        rootDirectory_,
+        journalPath(),
+        [&](WindowsWireGuardStandbyJournalRecord& record) {
+            if (record.idempotencyKey != idempotencyKey ||
+                record.operation != WindowsWireGuardStandbyOperation::PrepareReserve ||
+                record.phase != WindowsWireGuardStandbyJournalPhase::ReserveReady ||
+                !record.acknowledged || record.reserve != reserve) {
+                return RecordMutationResult{
+                    .error = WindowsWireGuardStandbyJournalError::Conflict};
+            }
+            record.reserve = rebound;
+            return RecordMutationResult{.save = true};
+        });
+}
+
+WindowsWireGuardStandbyJournalError
 WindowsWireGuardStandbyJournal::prepareDrop(
     const std::string& idempotencyKey,
     const LocalAgentTunnelIdentity& reserve)
@@ -1093,7 +1133,7 @@ WindowsWireGuardStandbyJournal::prepareDropForProtocol(
     if (loaded.loaded()) {
         const bool sameReserve = loaded.record->reserve.has_value() &&
             loaded.record->reserveProtocol == protocol &&
-            sameTunnelRole(*loaded.record->reserve, reserve) &&
+            sameRetiredRole(*loaded.record->reserve, reserve) &&
             (loaded.record->reserve->interfaceId == 0U ||
                 reserve.interfaceId == 0U ||
                 loaded.record->reserve->interfaceId == reserve.interfaceId);
@@ -1117,8 +1157,14 @@ WindowsWireGuardStandbyJournal::prepareDropForProtocol(
                     WindowsWireGuardStandbyJournalPhase::ReserveReady ||
                 loaded.record->phase ==
                     WindowsWireGuardStandbyJournalPhase::ProtectedTerminal);
+        // A delivered cleanup failure is debt for this reserve. A later
+        // request with its own key must still be able to finish it.
+        const bool retryDrop = sameReserve &&
+            loaded.record->operation == WindowsWireGuardStandbyOperation::DropReserve &&
+            loaded.record->phase == WindowsWireGuardStandbyJournalPhase::ProtectedTerminal &&
+            loaded.record->acknowledged;
         if (!reusableForNewOperation(*loaded.record) &&
-            !cancelPrepare && !sameDrop) {
+            !cancelPrepare && !sameDrop && !retryDrop) {
             return WindowsWireGuardStandbyJournalError::Conflict;
         }
     } else if (!loaded.loaded() && loaded.error !=

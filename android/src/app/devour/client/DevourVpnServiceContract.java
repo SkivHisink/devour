@@ -194,6 +194,13 @@ public final class DevourVpnServiceContract {
                 ? ((DevourVpnService) context).ownedSessionSnapshot() : DevourVpnIpc.snapshot(context);
     }
 
+    public static byte[] clearUserStop(Context context, byte[] expected) {
+        if (expected == null || expected.length != Long.BYTES) return unavailableSnapshot(STATUS_INVALID_REQUEST);
+        long epoch = ByteBuffer.wrap(expected).order(ByteOrder.LITTLE_ENDIAN).getLong();
+        byte[] response = DevourVpnIpc.clearUserStop(context, epoch);
+        return response != null ? response : unavailableSnapshot(STATUS_SERVICE_UNAVAILABLE);
+    }
+
     public static byte[] requestOwnedStop(Context context, byte[] expectedSnapshot) {
         byte[] response = context instanceof DevourVpnService
                 ? ((DevourVpnService) context).stopOwnedSession(expectedSnapshot)

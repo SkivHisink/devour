@@ -36,6 +36,7 @@ public final class DevourHotReserveServiceContractTests {
         prePromotionOwnedStopStillStopsTheSameSession();
         fullStopClosesBothPortsBeforeMuxAndFencesLateWork();
         exitHintAloneKeepsConnected();
+        repeatedlyFailedReserveYieldsToNextEntry();
         persistentExitHintCanSelectFreshReserveWithoutDisconnecting();
         failedEntryEvidencePromotesFreshReserve();
         reserveSharesTheExactSignedLeaseWithoutAcquiringIt();
@@ -65,7 +66,7 @@ public final class DevourHotReserveServiceContractTests {
         clockChangeChecksValidityWhileAsleep();
         forwardClockObservationShortensTheSingleSleepingAlarm();
         destructionUnregistersPowerReceiver();
-        System.out.println("40/40 Java hot reserve service contract tests passed");
+        System.out.println("41/41 Java hot reserve service contract tests passed");
     }
 
     private static byte[] digest(int value) { byte[] bytes = new byte[32]; bytes[0] = (byte) value; return bytes; }
@@ -153,32 +154,48 @@ public final class DevourHotReserveServiceContractTests {
         final List<String> events = new ArrayList<>();
         final Bridge primary = new Bridge("primary", events, 100L, 200L);
         final Bridge standby = new Bridge("standby", events, 10L, 20L);
-        final DevourVpnService service = new DevourVpnService();
+        final DevourVpnService service;
         final DevourVpnPlan plan;
         final DevourTunnelMuxNativeBridge mux;
         final DevourNativePacketEngine active, reserve;
         final DevourMobileProtocolHandoff.Validity validity;
         Fixture() throws Exception { this(false); }
-        Fixture(boolean observePower) throws Exception {
+        Fixture(boolean observePower) throws Exception { this(observePower, null); }
+        Fixture(boolean observePower, Bridge replacement) throws Exception {
+            service = replacement == null ? new DevourVpnService() : new DevourVpnService(engine -> replacement);
             VpnService.setConsentRequiredForContract(false);
             DevourVpnPreparedStartRegistry.clear();
             DevourVpnServiceContract.markStopped(service);
             if (observePower) service.onCreate();
             byte[] signed = DevourProtocolHandoffTestFixture.withValidity(
-                    DevourProtocolHandoffTestFixture.wrapXrayReality(),
+                    replacement == null ? DevourProtocolHandoffTestFixture.wrapXrayReality()
+                            : DevourProtocolHandoffTestFixture.wrapWireGuardForRenewal(),
                     System.currentTimeMillis() / 1000L, SystemClock.elapsedRealtime());
             DevourMobileProtocolHandoff decoded = DevourMobileProtocolHandoff.parseOwned(signed.clone());
             validity = decoded.validity(); decoded.close();
-            plan = DevourVpnPlan.validateOwned(new byte[][] {signed.clone(), signed.clone()},
-                    new byte[][] {digest(11), digest(22)}, new byte[][] {digest(1), digest(2)},
-                    new Network[] {new Network(), new Network()});
+            plan = replacement == null
+                    ? DevourVpnPlan.validateOwned(new byte[][] {signed.clone(), signed.clone()},
+                            new byte[][] {digest(11), digest(22)}, new byte[][] {digest(1), digest(2)},
+                            new Network[] {new Network(), new Network()})
+                    : DevourVpnPlan.validateOwned(new byte[][] {signed.clone(), signed.clone(), signed.clone()},
+                            new byte[][] {digest(11), digest(22), digest(33)},
+                            new byte[][] {digest(1), digest(2), digest(3)},
+                            new Network[] {new Network(), new Network(), new Network()});
             expect(plan != null, "signed plan fixture rejected");
             mux = DevourTunnelMuxNativeBridge.openOwnedTunnel(new ParcelFileDescriptor(501),
                     new DevourTunnelMuxNativeBridge.NativeBridge() {
                         @Override public int open(int fd) { return 9; }
                         @Override public void close(int id) { events.add("mux:close"); }
                     });
-            active = engine(primary); reserve = engine(standby);
+            if (replacement == null) active = engine(primary);
+            else {
+                active = new DevourNativePacketEngine(primary, new DevourAndroidSocketRouter(service));
+                DevourVpnPreparedStartRegistry.PreparedStart start = plan.decodeCandidate(0);
+                expect(start != null && active.startPreparedOnMux(mux, start.session, false) && active.activate(),
+                        "native fixture could not open the initial TUN port");
+                start.session.close();
+            }
+            reserve = engine(standby);
             set(service, "ownedPlan", plan); set(service, "packetEngine", active);
             set(service, "reserveEngine", reserve); set(service, "tunnelMux", mux);
             set(service, "activeValidity", validity); set(service, "validityConnectionStarted", true);
@@ -310,9 +327,25 @@ public final class DevourHotReserveServiceContractTests {
     }
     private static void sleepingStopAndExpiryStillCloseTheTunnel() throws Exception {
         try (Fixture f = new Fixture(true)) {
+            DevourVpnPlan automatic = DevourVpnPlan.validateOwned(new byte[][] {f.plan.handoffs[0].clone()},
+                    new byte[][] {digest(11)}, new byte[][] {digest(1)}, new Network[] {new Network()});
             sleep(f);
             f.service.onStartCommand(new Intent(DevourVpnService.ACTION_STOP), 0, 1);
             expect(!f.mux.isOpen() && f.primary.closed && f.service.isStoppedForContract(), "sleep blocked Stop");
+            byte[] stopped = new DevourVpnService().ownedSessionSnapshot();
+            expect(new String(stopped, 0, 8, java.nio.charset.StandardCharsets.US_ASCII).equals("RBUS0001")
+                            && longAt(stopped, 28) == 123L && stopped[17] == DevourVpnServiceContract.STATE_READY,
+                    "notification Stop lost its epoch when the owner service was recreated");
+            expect(automatic != null, "automatic restart fixture was invalid");
+            expect(f.service.startOwnedPlan(automatic)[8] == DevourVpnServiceContract.STATUS_INVALID_REQUEST
+                            && get(f.service, "ownedPlan") == null,
+                    "an automatic start reached service admission after notification Stop");
+            expect(f.service.clearUserStop(124L)[8] == DevourVpnServiceContract.STATUS_INVALID_REQUEST
+                            && longAt(f.service.ownedSessionSnapshot(), 28) == 123L,
+                    "a stale Connect cleared the Stop");
+            expect(f.service.clearUserStop(123L)[8] == DevourVpnServiceContract.STATUS_NONE
+                            && longAt(new DevourVpnService().ownedSessionSnapshot(), 28) == 0L,
+                    "an explicit Connect could not clear the matching Stop");
         }
         try (Fixture f = new Fixture(true)) {
             sleep(f);
@@ -443,6 +476,41 @@ public final class DevourHotReserveServiceContractTests {
                     "single exit hint disconnected or claimed failed standby ready");
         }
     }
+    private static void repeatedlyFailedReserveYieldsToNextEntry() throws Exception {
+        Bridge replacement = new Bridge("replacement", new ArrayList<>(), 0L, 0L);
+        try (Fixture f = new Fixture(false, replacement)) {
+            set(f.service, "reserveThread", null);
+            f.standby.probe = 0;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(!f.standby.closed, "one failed probe retired the reserve");
+            f.standby.probe = 1;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(f.service.ownedSessionSnapshot()[158] == 2, "successful probe did not restore readiness");
+            f.standby.probe = 0;
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(!f.standby.closed, "a successful probe did not reset the failure streak");
+            call(f.service, "probePaths", new Class<?>[] {long.class}, 7L);
+            expect(f.standby.closed && !f.primary.closed && f.mux.isOpen(),
+                    "repeated probe failures did not retire only the reserve");
+            Object lock = get(f.service, "lifecycleLock");
+            long offset = SystemClock.contractOffsetMilliseconds;
+            try {
+                Thread worker;
+                synchronized (lock) {
+                    call(f.service, "prepareReserveLocked", new Class<?>[] {long.class}, 7L);
+                    expect(get(f.service, "reserveThread") == null, "replacement bypassed retry backoff");
+                    SystemClock.contractOffsetMilliseconds += DevourHotReservePolicy.RETRY_INTERVAL_MS;
+                    call(f.service, "prepareReserveLocked", new Class<?>[] {long.class}, 7L);
+                    worker = (Thread) get(f.service, "reserveThread");
+                }
+                joinReserveWorker(worker);
+                byte[] snapshot = f.service.ownedSessionSnapshot();
+                expect(snapshot[158] == 2 && snapshot[164] == 33 && !replacement.active,
+                        "next compatible entry did not take the reserve slot");
+            } finally { SystemClock.contractOffsetMilliseconds = offset; }
+        }
+    }
+
     private static void persistentExitHintCanSelectFreshReserveWithoutDisconnecting() throws Exception {
         try (Fixture f = new Fixture()) {
             f.primary.probe = 0; f.primary.entry = 1;
@@ -637,6 +705,8 @@ public final class DevourHotReserveServiceContractTests {
             expect(primary.closed && mux.isOpen()
                             && service.ownedSessionSnapshot()[17] == DevourVpnServiceContract.STATE_STARTING,
                     "underlay loss did not keep the existing VPN route in recovery");
+            byte[] beforeRecovery = service.ownedSessionSnapshot();
+            byte[][] duringRecovery = new byte[1][];
             List<String> successorBinds = new ArrayList<>();
             Network successor = new Network(successorBinds);
             CountDownLatch probeEntered = new CountDownLatch(1);
@@ -645,6 +715,7 @@ public final class DevourHotReserveServiceContractTests {
             replacement.onProbe = () -> {
                 expect(mux.isOpen() && !replacement.active, "replacement accepted traffic before egress proof");
                 firstOperation[0] = power.lastWakeLock;
+                duringRecovery[0] = service.ownedSessionSnapshot();
                 if (retry == RecoveryRetry.RENEWAL) {
                     probeEntered.countDown();
                     try { new CountDownLatch(1).await(5, TimeUnit.SECONDS); }
@@ -679,6 +750,17 @@ public final class DevourHotReserveServiceContractTests {
             joinReserveWorker(worker);
             expect(replacement.probes == 1 && successorBinds.equals(List.of("bind", "bind")),
                     "replacement did not use both protected sockets on the successor underlay");
+            byte[] pending = duringRecovery[0];
+            expect(pending[17] == DevourVpnServiceContract.STATE_STARTING, "in-flight recovery was not Starting");
+            expect(java.util.Arrays.equals(beforeRecovery, 28, 140, pending, 28, 140),
+                    "in-flight recovery lost owner identity");
+            if (expectedIndex == 0) {
+                expect(java.util.Arrays.equals(pending, 158, 196, new byte[38], 0, 38),
+                        "reopening the current entry published a reserve for the active candidate");
+            } else {
+                expect(pending[158] == 1 && pending[164] == expectedIndex + 11,
+                        "recovery hid a different candidate's reserve");
+            }
             boolean promoted = probeResult == 1 && retry == RecoveryRetry.NONE;
             int expectedState = promoted
                     ? DevourVpnServiceContract.STATE_ACTIVE : DevourVpnServiceContract.STATE_STARTING;

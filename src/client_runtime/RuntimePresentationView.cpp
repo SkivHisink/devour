@@ -391,6 +391,8 @@ QString RuntimePresentationView::homeActionError() const
         return tr("The VPN service is restoring the connection. It will try again automatically.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("startup_reconnect_profile_expired"))
         return tr("The saved VPN profile is missing or expired. Get a current profile before connecting.");
+    if (runtime_.homeActionErrorCode_ == QStringLiteral("saved_connection_route_unavailable"))
+        return tr("No server matches the saved connection. Select an available protocol or exit, then connect.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("saved_connection_unavailable"))
         return tr("The saved connection is no longer available.");
     if (runtime_.homeActionErrorCode_ == QStringLiteral("clock_untrusted") ||

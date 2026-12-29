@@ -164,6 +164,21 @@ std::optional<OwnedSnapshot> decodeOwnedResponse(
 {
     constexpr std::string_view OwnedMagic{"RBOS0002"};
     constexpr std::string_view LegacyOwnedMagic{"RBOS0001"};
+    constexpr std::string_view UserStopMagic{"RBUS0001"};
+    if (encoded.size() == OwnedResponseEnvelopeSize &&
+        std::ranges::equal(UserStopMagic, encoded.first(8U))) {
+        const auto state = decodeResponse(encoded.subspan(8U, ResponseEnvelopeSize));
+        const auto epoch = readU64(encoded, 28U);
+        if (!state || state->state == State::Starting || state->state == State::Stopping ||
+            state->tunOwned || state->foregroundService || state->packetEngineRunning ||
+            epoch == 0U || epoch > 0x7fffffffffffffffULL ||
+            !std::ranges::all_of(encoded.subspan(36U), [](auto value) { return value == 0U; }))
+            return std::nullopt;
+        OwnedSnapshot stopped{};
+        stopped.snapshot = *state;
+        stopped.userStopEpoch = epoch;
+        return stopped;
+    }
     const bool legacy = encoded.size() == LegacyOwnedResponseEnvelopeSize &&
         std::ranges::equal(LegacyOwnedMagic, encoded.first(8U));
     if (!legacy && (encoded.size() != OwnedResponseEnvelopeSize ||

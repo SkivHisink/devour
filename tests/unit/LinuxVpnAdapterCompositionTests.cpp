@@ -78,7 +78,7 @@ void repeatedStartupRestartMarkerFailuresPreventAutomaticRetirement()
         "the initial generation lost its automatic restart after persisting the marker");
 }
 
-[[nodiscard]] SecretBytes wireGuardPlaintext()
+[[nodiscard]] SecretBytes wireGuardPlaintext(const std::uint32_t listenPort = 51821U)
 {
     using Json = nlohmann::json;
     const auto binary = [](std::vector<std::uint8_t> bytes) {
@@ -88,7 +88,7 @@ void repeatedStartupRestartMarkerFailuresPreventAutomaticRetirement()
         1U,
         Json::array({
             binary(std::vector<std::uint8_t>(32U, 0x11U)),
-            51821U,
+            listenPort,
             Json::array({Json::array({
                 4U,
                 binary(std::vector<std::uint8_t>{10U, 66U, 0U, 2U}),
@@ -348,9 +348,13 @@ public:
         if (afterHealth) {
             afterHealth();
         }
+        result.confirmedEgressFailure = confirmedEgressFailure.load();
+        result.egressProbeHealthy = result.probeFresh = recentEgressSuccess.load();
         return result;
     }
     std::function<void()> afterHealth;
+    std::atomic<bool> confirmedEgressFailure{false};
+    std::atomic<bool> recentEgressSuccess{false};
 };
 
 class FakeValidityClock final : public IProfileValidityClock {
@@ -1179,6 +1183,9 @@ struct ActiveReplayFixture {
         expect(connected.session && connected.session->succeeded() &&
                    backend->acknowledge(Sender, connectId), "active replay fixture connect failed");
         held = *fixture.adapter->active;
+        // A test that moves the clock must not outrun the readiness deadline of the new tunnel.
+        const auto ready = backend->handle(":1.92", commandRequest(LocalAgentCommand::SessionHealth));
+        expect(ready.health && ready.health->succeeded(), "active replay fixture is not ready");
     }
 
     LocalAgentWireRequest replay() const
@@ -1319,6 +1326,95 @@ void activeReplayRejectsEveryChangedAuthority()
                f.fixture.adapter->active == f.held,
            "active replay bypassed failed-cleanup recovery refusal");
     f.fixture.adapter->destroyFails = false;
+}
+
+void confirmedEgressFailureRetainsNativeHealth()
+{
+    ActiveReplayFixture f;
+    f.fixture.adapter->confirmedEgressFailure = true;
+    const auto read = [&](const LocalAgentCommand command) {
+        const auto response = f.backend->handle(":1.92", commandRequest(command));
+        auto decoded = decodeLocalAgentResponse(encodeLocalAgentResponse(response));
+        expect(decoded.decoded(), "Linux health reply could not be decoded");
+        return std::move(*decoded.value);
+    };
+    const auto outage = read(LocalAgentCommand::EgressHealth);
+    expect(outage.counterHealth && outage.counterHealth->succeeded() &&
+        outage.counterHealth->adapterErrorCode == "egress_probe_failed" &&
+        outage.counterHealth->snapshot->selection == selection() && outage.counterHealth->snapshot->engineHealthy &&
+        outage.counterHealth->snapshot->nativeAuthenticated && !outage.counterHealth->snapshot->hardFailure &&
+        f.fixture.adapter->destroyCount == 0U, "confirmed egress outage lost its bound diagnostic or native lifetime");
+    const auto legacy = read(LocalAgentCommand::SessionHealth);
+    expect(legacy.health && legacy.health->adapterErrorCode.empty(), "egress outage changed legacy session health");
+    f.fixture.adapter->confirmedEgressFailure = false;
+    f.fixture.adapter->recentEgressSuccess = true;
+    const auto recovery = read(LocalAgentCommand::EgressHealth);
+    expect(recovery.counterHealth && recovery.counterHealth->succeeded() &&
+        recovery.counterHealth->adapterErrorCode.empty() && recovery.counterHealth->snapshot->probeFresh &&
+        recovery.counterHealth->snapshot->egressProbeHealthy, "fresh egress recovery did not survive the wire");
+}
+
+void activeLeaseRenewalKeepsTheInstance()
+{
+    ActiveReplayFixture f;
+    auto renewed = validity();
+    renewed.offlineUsableUntilUnixSeconds += 100U;
+    renewed.continueExistingUntilUnixSeconds += 100U;
+    ++renewed.epoch;
+    const auto request = [&] {
+        return stageWireRequest(f.fixture.identity->identity, renewed, 43U);
+    };
+    auto removed = request();
+    removed.stageProfile->candidates.erase(removed.stageProfile->candidates.begin());
+    expect(f.backend->handle(":1.91", std::move(removed)).error == LocalAgentError::Rejected,
+           "renewal accepted a removed live entry");
+    auto changed = request();
+    auto& candidate = changed.stageProfile->candidates.front();
+    auto sealed = sealCredentialEnvelope(f.fixture.identity->identity,
+        credentialEnvelopeContext(*changed.stageProfile, candidate), wireGuardPlaintext(51822U));
+    expect(sealed.sealed(), "could not seal changed test configuration");
+    candidate.encryptedConfiguration = std::move(*sealed.ciphertext);
+    expect(f.backend->handle(":1.91", std::move(changed)).error == LocalAgentError::Rejected,
+           "renewal accepted changed live credentials");
+    f.expectHeld();
+
+    auto incoming = request();
+    auto replay = decodeStageProfilePayload(encodeStageProfilePayload(*incoming.stageProfile));
+    expect(replay.decoded(), "renewal replay fixture could not be decoded");
+    const auto id = incoming.context.requestId;
+    expect(f.backend->handle(":1.91", std::move(incoming)).error == LocalAgentError::None,
+           "higher-version live renewal was rejected");
+    f.expectHeld(false);
+    f.backend->abandon(":1.91", id);
+    f.expectHeld();
+    auto exact = request();
+    exact.stageProfile = std::move(replay.value);
+    expect(f.backend->handle(":1.91", std::move(exact)).error == LocalAgentError::None &&
+               f.backend->acknowledge(":1.91", id), "live renewal could not be acknowledged");
+
+    f.fixture.clock->set(1000U, 200000U);
+    auto expected = selection();
+    expected.manifestVersion = 43U;
+    const auto status = f.backend->handle(":1.92", commandRequest(LocalAgentCommand::SessionStatus));
+    const auto route = f.backend->handle(":1.92", commandRequest(LocalAgentCommand::GetTunnelRoute));
+    expect(status.session && status.session->selection == expected && route.tunnelRoute &&
+               route.tunnelRoute->selection == expected && f.fixture.adapter->active == f.held &&
+               f.fixture.adapter->createCount == 1U && f.fixture.adapter->destroyCount == 0U &&
+               f.fixture.adapter->releaseCount == 0U, "renewal replaced or lost the live tunnel");
+    f.fixture.clock->set(1000U, 300000U);
+    awaitCleanup(f.fixture.adapter->destroyCount);
+
+    ActiveReplayFixture abandoned;
+    auto newer = stageWireRequest(abandoned.fixture.identity->identity, renewed, 43U);
+    expect(abandoned.backend->handle(":1.91", std::move(newer)).error == LocalAgentError::None,
+           "ignored renewal fixture failed to stage");
+    abandoned.backend->abandon(":1.91", id);
+    const auto stopped = abandoned.backend->handle(Sender, disconnectWireRequest());
+    const auto reconnect = abandoned.backend->handle(Sender, connectWireRequest());
+    expect(stopped.session && stopped.session->succeeded() && reconnect.session &&
+               reconnect.session->sessionError == LocalAgentSessionError::ProfileNotApplied &&
+               abandoned.fixture.adapter->createCount == 1U,
+           "Stop allowed the old durable version to reconnect after an abandoned renewal");
 }
 
 void activeReplayRetainsOriginalLeaseAndFailedAckBarrier()
@@ -2523,6 +2619,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
         {"active replay preserves instance and ACK", exactActiveReplayPreservesAcknowledgementAndInstance},
         {"active replay rejects changed authority", activeReplayRejectsEveryChangedAuthority},
         {"active replay retains lease and failed ACK", activeReplayRetainsOriginalLeaseAndFailedAckBarrier},
+        {"active lease renewal keeps the instance", activeLeaseRenewalKeepsTheInstance},
+        {"egress outage preserves bound native health", confirmedEgressFailureRetainsNativeHealth},
         {"startup releases predecessor protection", startupReleasesPredecessorProtection},
         {"orderly unattended shutdown releases the admitted guard", orderlyShutdownReleasesGuardWithoutGui},
         {"deferred startup exposes recovery and releases guards per engine", deferredStartupRemainsRecoveringAndReleasesGuardsPerEngine},

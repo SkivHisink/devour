@@ -119,7 +119,7 @@ void compareValues(RemoteSession& f) {
         if(local!=remote)std::cerr<<"value mismatch "<<property.name()<<" local="<<local.toString().toStdString()<<" remote="<<remote.toString().toStdString()<<'\n';
         expect(local==remote,"current root scalar/list/map value parity failed");++values;
     }
-    expect(values==111U && privateFields==1U && localFields==2U,"root value coverage changed without contract review");
+    expect(values==112U && privateFields==1U && localFields==2U,"root value coverage changed without contract review");
     const auto compare=[&](QObject* local,QObject* remote) {
         expect(local && remote,"required current child source is absent");
         const auto* meta=local->metaObject();
@@ -148,7 +148,7 @@ void propertyParity() {
         expect(remote.metaType()==property.metaType() && remote.isWritable()==property.isWritable() && remote.isConstant()==property.isConstant() &&
             remote.notifySignal().name()==property.notifySignal().name(),"remote root property type/writability/CONSTANT/NOTIFY differs");++count;
     }
-    expect(count==124U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
+    expect(count==125U && actual->propertyCount()==expected.propertyCount(),"root property contract count differs");
     unsigned children=0;
     const auto check=[&](QObject* model,const char* file){children+=childParity(model,file);};
     check(f.remote->keyPool(),"KeyPoolController.h");

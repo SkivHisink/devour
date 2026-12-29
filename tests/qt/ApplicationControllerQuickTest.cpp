@@ -3145,6 +3145,83 @@ void verifyStartInTrayReceivesInitialVisibility(QQmlEngine* engine)
     controller.shutdownForTesting();
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+void verifyConnectOnStartWithLateLinuxAgent(QQmlEngine* engine)
+{
+    QQmlComponent component(engine);
+    component.setData(R"qml(
+        import QtQuick
+        import Devour
+        App {
+            visible: false
+            preferences: QtObject {
+                property bool startedAtSignIn: true
+                property bool launchAtSignInAvailable: true
+                property bool launchAtSignIn: true
+                property bool connectOnStart: true
+                property bool startInTray: true
+                property string language: ""
+                property string diagnosticsFolder: ""
+                function reset() {}
+            }
+        }
+    )qml", QUrl{});
+
+    enum class Scenario { Connect, ExistingSession, ExplicitStop };
+    for (const auto scenario : {Scenario::Connect, Scenario::ExistingSession, Scenario::ExplicitStop}) {
+        const bool stopFirst = scenario == Scenario::ExplicitStop;
+        const bool existingSession = scenario == Scenario::ExistingSession;
+        QTemporaryDir directory;
+        if (!directory.isValid()) qFatal("Late Linux agent settings fixture could not be created");
+        auto state = std::make_shared<StartupDiscoveryState>();
+        state->released = true;
+        state->failDiscovery = true;
+        state->legacyOwnerRelease = true;
+        ApplicationController controller(testCandidates(), testPolicy(), [state] {
+            return std::make_unique<StartupDiscoveryRuntime>(state);
+        }, [state](const devour::agent::LocalAgentVpnProfileBinding&) {
+            return std::make_unique<StartupManagedAgent>(state);
+        }, [] {
+            auto runtime = std::make_unique<devour::app::FailoverPersistenceRuntime>();
+            runtime->controllerLease = std::make_unique<StartupLease>();
+            runtime->networkScopeProvider = std::make_unique<StartupNetworkScope>();
+            runtime->networkChangeMonitor = std::make_unique<StartupNetworkMonitor>();
+            runtime->stateStore = std::make_unique<StartupFailoverState>();
+            runtime->sessionTimeSource = std::make_unique<StartupSessionTime>();
+            return runtime;
+        });
+        controller.enableDesktopConnectionIntent(directory.filePath(QStringLiteral("desktop.ini")));
+        controller.setSessionControlClientFactory([state] { return std::make_unique<StartupDiscoveryClient>(state); });
+        controller.startClientLifecycle();
+        if (!QTest::qWaitFor([&] { return controller.clientProfileReady() && controller.stopRetryAvailable(); }, 3000))
+            qFatal("Late Linux agent fixture never exposed recovery");
+
+        std::unique_ptr<QObject> shell(component.createWithInitialProperties({
+            {QStringLiteral("applicationController"), QVariant::fromValue(static_cast<QObject*>(&controller))}}));
+        if (!shell) qFatal("Late Linux agent App fixture failed: %s", qPrintable(component.errorString()));
+        if (shell->property("autoConnectSettled").toBool() || state->newConnections != 0)
+            qFatal("Connect on start was consumed while the Linux agent was unavailable");
+
+        if (stopFirst) controller.stop();
+        state->serviceConnected = existingSession;
+        state->failDiscovery = false;
+        // Bring the discovery timer out of dormant mode without starting a tunnel.
+        controller.setWindowVisible(true);
+        if (!QTest::qWaitFor([&] {
+                return stopFirst ? controller.canStart() && !controller.canDisconnect() : controller.online();
+            }, 7500))
+            qFatal("Late Linux agent did not settle startup (scenario=%d)", static_cast<int>(scenario));
+        QCoreApplication::processEvents();
+        if (state->newConnections.load() != (scenario == Scenario::Connect ? 1 : 0) ||
+            state->adoptions.load() != (existingSession ? 1 : 0))
+            qFatal("Late Linux agent made the wrong startup decision (scenario=%d)", static_cast<int>(scenario));
+        shell.reset();
+        controller.shutdownForTesting();
+    }
+    qInfo("LATE_LINUX_AGENT scenarios=3 passed=3");
+}
+#endif
+
 struct ExplicitStopState {
     devour::agent::LocalAgentSessionResult session{
         .error = devour::agent::LocalAgentError::Rejected,
@@ -3596,6 +3673,9 @@ public slots:
             QStringLiteral("testDriver"),
             driver_.get());
         verifyStartInTrayReceivesInitialVisibility(engine);
+#if defined(__linux__) && !defined(__ANDROID__)
+        verifyConnectOnStartWithLateLinuxAgent(engine);
+#endif
     }
 
 private:

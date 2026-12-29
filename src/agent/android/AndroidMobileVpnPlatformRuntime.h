@@ -21,6 +21,7 @@ public:
     [[nodiscard]] mobile::MobileVpnPlatformSnapshot
     stop() noexcept override;
     [[nodiscard]] bool supportsServiceFailover() const noexcept override { return true; }
+    void clearUserStop(std::uint64_t epoch) noexcept override;
     [[nodiscard]] mobile::MobileVpnPlatformSnapshot startPreparedPlanOwned(
         profile::SecretBytes plan) noexcept override;
     [[nodiscard]] mobile::MobileVpnPlatformSnapshot stopOwned(

@@ -371,6 +371,7 @@ Per-command deadlines come from `localAgentCommandHorizon` (`src/agent/windows/W
 2. The coordinator refuses when there is a pending transition, a pause or safe mode.
 3. Prepare runs in WWGS `prepareStandby`. Drop runs as `prepareDropForProtocol` → `dropReserveInstanceLocked` → `markDropApplied`.
 4. The outcome is logged as `standby_transition`.
+5. A profile refresh keeps a Ready reserve that repeats the same server and credentials: `reconcileProfileRefreshLocked` → `rebindReserveLocked` raises its manifest version in the WAL and in memory (reason 15). Any other reserve is superseded and prepared again.
 
 **Owner Stop: ReleaseOwnedProtection (28) on the `-protection` lane**
 1. `releaseOwnerFast` checks admission and generation, then runs the reducer `Release`.
@@ -454,7 +455,7 @@ Event and field names are defined in `src/diagnostics/DiagnosticLog.h` (`enum cl
 | `LocalAgentError` | 0 None, 1 Unavailable, 2 ProtocolVersionMismatch, 3 AuthenticationRequired, 4 InvalidRequest, 5 CapabilityUnavailable, 6 Rejected, 7 ProfileExpired, 8 ClockUntrusted, 9 ProfileNotYetValid, 10 SplitPolicyRecoveryRequired, 11 RoutingRuleNetworkUnsupported, 12 ApplicationSplitAmneziaWireGuardUnsupported, 13 RoutingRulesApplyFailed, 14 RoutingRulesRollbackFailed | `src/agent/LocalAgentContract.h` |
 | `OwnerReleaseDebt` (op 779 `cleanup_debt_kind`) | 0 None, 1 BindingAuthority, 2 NewerAuthority, 3 IndependentSweep, 4 FastOpen, 5 SelectorOpen, 6 JournalAuthority, 7 StopAll, 8 NativeReset, 9 ForeignGuard, 10 OwnedGuard, 11 PayloadInternet, 12 MaintenanceIntent, 13 Receipt, 14 FinalDurability, 15 ConnectionDns | `WindowsProtectionCoordinator.h` |
 | `LocalAgentStandbyState` (`standby_state`) | 0 Unavailable, 1 Empty, 2 Preparing, 3 Ready, 4 Promoting, 5 Dropping, 6 ProtectedTerminal | `LocalAgentContract.h` |
-| `StandbyReason` (`standby_reason`) | 0 Completed, 1 Preparing, 2 Ready, 3 ProofAvailable, 4 ProofUnavailable, 5 Empty, 6 TransportFailure, 7 AdmissionFailure, 8 SessionFailure, 9 AdapterFailure, 10 MissingPayload, 11 NativeFailure, 12 ProfileSuperseded, 13 ActiveRebound, 14 ActiveRetained | `DiagnosticLog.h` |
+| `StandbyReason` (`standby_reason`) | 0 Completed, 1 Preparing, 2 Ready, 3 ProofAvailable, 4 ProofUnavailable, 5 Empty, 6 TransportFailure, 7 AdmissionFailure, 8 SessionFailure, 9 AdapterFailure, 10 MissingPayload, 11 NativeFailure, 12 ProfileSuperseded, 13 ActiveRebound, 14 ActiveRetained, 15 ReserveRebound | `DiagnosticLog.h` |
 
 What `agent_error` means depends on the emitter:
 - `recordCommandResult` with a session payload writes `LocalAgentSessionError`.

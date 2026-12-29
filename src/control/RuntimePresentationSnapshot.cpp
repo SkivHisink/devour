@@ -63,6 +63,7 @@ constexpr Field Fields[]{
     {"","startUnavailableReason","QString"},
     {"","canDisconnect","bool"},
     {"","desktopRestorePending","bool"},
+    {"","startupConnectBlocked","bool"},
     {"","canRetry","bool"},
     {"","demoMode","bool"},
     {"","clientPolicyAvailable","bool"},
@@ -612,6 +613,7 @@ QJsonObject captureRuntimePresentation(const app::ClientOrchestrator& runtime) {
     properties.insert("startUnavailableReason",encode(view.startUnavailableReason()));
     properties.insert("canDisconnect",encode(runtime.canDisconnect()));
     properties.insert("desktopRestorePending",encode(runtime.desktopRestorePending()));
+    properties.insert("startupConnectBlocked",encode(runtime.startupConnectBlocked()));
     properties.insert("canRetry",encode(runtime.canRetry()));
     properties.insert("demoMode",encode(runtime.demoMode()));
     properties.insert("clientPolicyAvailable",encode(runtime.clientPolicyAvailable()));

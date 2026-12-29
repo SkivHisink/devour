@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@ namespace {
 
 namespace linux_runtime = devour::failover::linux_runtime;
 using devour::failover::FailoverControllerLeaseStatus;
+using devour::failover::NetworkScopeResult;
 using devour::failover::NetworkScopeStatus;
 
 void expect(const bool condition, const std::string& message)
@@ -103,6 +105,26 @@ void networkScopeExposesOnlyADigest()
     }
 }
 
+void unhealthyMonitorRecoversWithoutConsumingEvents()
+{
+    using namespace std::chrono_literals;
+    int samples = 0;
+    auto suspendTime = 0ms;
+    auto runtime = std::make_shared<linux_runtime::LinuxNetworkRuntime>([&] { return suspendTime; }, [&] {
+        if (++samples < 3) return NetworkScopeResult{.status = NetworkScopeStatus::Failure};
+        return NetworkScopeResult{.status = NetworkScopeStatus::Available, .scopeId = std::string(64U, 'a')};
+    });
+    linux_runtime::LinuxNetworkChangeMonitor monitor(runtime);
+    expect(!monitor.healthy() && samples == 1, "initial failure was treated as healthy or read again immediately");
+    suspendTime += 1h;
+    std::this_thread::sleep_for(1050ms);
+    expect(!monitor.healthy() && !monitor.healthy() && samples == 2, "failing route resample was not bounded");
+    std::this_thread::sleep_for(1050ms);
+    expect(monitor.healthy() && samples == 3, "health polling did not recover the initially failed route monitor");
+    const auto events = monitor.consumeEvents();
+    expect(events.networkChanged && events.resumed, "health resample consumed a pending network or resume event");
+}
+
 void sessionTimeUsesStableBootAnchor()
 {
     linux_runtime::LinuxFailoverSessionTimeSource source;
@@ -141,6 +163,7 @@ int main()
         tests{
             {"exclusive controller lease", leaseIsExclusiveAndReleased},
             {"hashed network scope", networkScopeExposesOnlyADigest},
+            {"failed route monitor resamples", unhealthyMonitorRecoversWithoutConsumingEvents},
             {"stable boot session time", sessionTimeUsesStableBootAnchor},
             {"same scope suspend produces one resume", sameScopeResumeIsReportedOnce},
         };

@@ -378,6 +378,45 @@ void exactServiceAdoptionReadsCountersAndStopsOnlyItsOwner()
         !agent.ownedServiceSessionPresent(), "Stop escaped exact service ownership");
 }
 
+void explicitEntrySelectionsRemainRestrictedWhenTheyCoverTheRoster()
+{
+    using SessionControl = mobile::IMobileVpnSessionControl;
+    expect(SessionControl::serviceFailoverRestricted(true, 1U, 1U),
+        "explicit single-entry selection would be lost on profile renewal");
+    expect(SessionControl::serviceFailoverRestricted(true, 2U, 2U),
+        "explicit full entry pool would be lost on profile renewal");
+    expect(!SessionControl::serviceFailoverRestricted(false, 2U, 2U) &&
+        SessionControl::serviceFailoverRestricted(false, 1U, 2U),
+        "unselected routes ignored actual candidate filtering");
+}
+
+void notificationStopRetiresOnlyItsOwnerWithoutCallingPlatformStop()
+{
+    auto observation = std::make_shared<PlatformObservation>();
+    const auto owner = exactOwner();
+    observation->current = {.state = mobile::MobileVpnPlatformState::Active,
+        .error = mobile::MobileVpnPlatformError::None, .trafficContained = true,
+        .engineRunning = true, .generation = 10U, .ownedSession = owner};
+    mobile::MobileVpnAgent agent(
+        {.profileId = "22222222-2222-4222-8222-222222222222",
+         .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 7U},
+        client(true), std::make_unique<EmptyEndpointPreparer>(),
+        std::make_unique<FakePlatform>(observation));
+    const std::vector<devour::failover::Candidate> candidates{
+        {.id = "candidate-a", .entryCode = "ENX-01", .protocol = "wg_adaptive"}};
+    expect(agent.serviceOwnedCandidate(candidates).has_value(), "notification Stop fixture lost its owner");
+    observation->current = {.state = mobile::MobileVpnPlatformState::Ready,
+        .error = mobile::MobileVpnPlatformError::None, .generation = 11U, .userStopEpoch = owner.epoch + 1U};
+    expect(agent.health().hardFailure && !agent.adoptServiceOwnedCleanup(false, false),
+        "a different Stop epoch retired the GUI owner");
+    observation->current.userStopEpoch = owner.epoch;
+    expect(!agent.health().hardFailure && agent.adoptServiceOwnedCleanup(false, false) &&
+        !agent.ownedServiceSessionPresent(), "matching Stop became a recoverable failure");
+    expect(agent.connect(candidates.front()).errorCode == "mobile_user_stopped" &&
+        observation->startCalls == 0 && observation->stopCalls == 0 && observation->ownedStopCalls == 0,
+        "observation of Stop started or stopped a platform tunnel");
+}
+
 void foreignVersionCandidateAndSuccessorCannotBeAdoptedOrStopped()
 {
     auto observation = std::make_shared<PlatformObservation>();
@@ -610,6 +649,8 @@ int main(int argc, char** argv)
         consentDenialDoesNotReopenTheSystemPrompt();
         terminalHealthPreservesFixedPlatformReason();
         exactServiceAdoptionReadsCountersAndStopsOnlyItsOwner();
+        notificationStopRetiresOnlyItsOwnerWithoutCallingPlatformStop();
+        explicitEntrySelectionsRemainRestrictedWhenTheyCoverTheRoster();
         foreignVersionCandidateAndSuccessorCannotBeAdoptedOrStopped();
         standbyRequiresCurrentSignedDifferentEntryAndBothNativeProofs();
         renewedSessionKeepsResidentOwnership(false);
@@ -617,7 +658,7 @@ int main(int argc, char** argv)
         renewedSessionKeepsResidentOwnership(false, true);
         renewedForeignBindingAndEpochRemainFenced();
         if (argc == 2) javaServiceRenewalCrossesResidentCppBoundary(argv[1]);
-        std::cout << (argc == 2 ? "15/15" : "14/14") << " mobile VPN agent tests passed\n";
+        std::cout << (argc == 2 ? "17/17" : "16/16") << " mobile VPN agent tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "mobile VPN agent test failed: " << error.what()

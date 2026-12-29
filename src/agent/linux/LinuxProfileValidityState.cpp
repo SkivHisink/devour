@@ -63,6 +63,13 @@ bool LinuxProfileValidityState::healthy() const noexcept
     return healthy_;
 }
 
+bool LinuxProfileValidityState::isCurrent(
+    const std::string& profileId, const std::uint64_t version) const noexcept
+{
+    const auto entry = entries_.find(profileId);
+    return entry != entries_.end() && entry->second.record.version == version;
+}
+
 LocalAgentSessionError LinuxProfileValidityState::failure(
     const std::string& profileId, const std::uint64_t version) const noexcept
 {

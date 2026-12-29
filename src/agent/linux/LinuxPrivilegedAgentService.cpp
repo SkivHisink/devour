@@ -199,6 +199,7 @@ void pruneCompletedReleases(LinuxCompletedReleaseReceipts& receipts)
     case LocalAgentCommand::ConnectSession:
     case LocalAgentCommand::SessionStatus:
     case LocalAgentCommand::SessionHealth:
+    case LocalAgentCommand::EgressHealth:
     case LocalAgentCommand::GetTunnelRoute:
     case LocalAgentCommand::ConnectOpenVpnLan:
     case LocalAgentCommand::OpenVpnLanStatus:

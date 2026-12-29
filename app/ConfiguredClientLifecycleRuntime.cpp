@@ -690,6 +690,18 @@ class ConfiguredClientLifecycleRuntime final
             [this, &visited, &signedTlsRefused] { return rotateOrigin(visited, signedTlsRefused); });
     }
 
+    [[nodiscard]] client::EnrollmentLifecycleResult refreshSessionThroughDoors()
+    {
+        return renewSessionThroughNextDoor(sessionDoorFailed_, [this] {
+            std::vector<ConfiguredClientApiDoorPosition> visited{
+                {.signedPolicy = signedOriginIndex_.has_value(), .index = signedOriginIndex_.value_or(originIndex_)}};
+            (void)rotateOrigin(visited, false);
+        }, [this] {
+            return withApiDoorFallback([this] { return lifecycle_.refreshSession(); },
+                [](const auto& result) { return result.apiError; });
+        });
+    }
+
     // Nested refresh/profile/door retries borrow the caller's remaining time;
     // changing doors must never create another full request budget.
     class ScopedOperationDeadline final {
@@ -1398,8 +1410,7 @@ public:
         const ScopedApiTunnelRoute routeScope(api_);
         if (!captureApiTunnelRoute()) return policyFailure(client::ClientApiError::TransportFailure);
         if (!lifecycle_.hasUsableAccessToken()) {
-            const auto session = withApiDoorFallback([this] { return lifecycle_.refreshSession(); },
-                [](const auto& result) { return result.apiError; });
+            const auto session = refreshSessionThroughDoors();
             if (!session.succeeded()) return policyFailure(session.apiError);
         }
         const auto response = withApiDoorFallback([this] {
@@ -1445,8 +1456,7 @@ public:
         const ScopedApiTunnelRoute routeScope(api_);
         if (!captureApiTunnelRoute()) return {.error = client::ClientApiError::TransportFailure};
         if (!lifecycle_.hasUsableAccessToken()) {
-            const auto session = withApiDoorFallback([this] { return lifecycle_.refreshSession(); },
-                [](const auto& result) { return result.apiError; });
+            const auto session = refreshSessionThroughDoors();
             if (!session.succeeded()) return {.error = session.apiError == client::ClientApiError::None
                 ? client::ClientApiError::InvalidResponse : session.apiError};
         }
@@ -1593,8 +1603,7 @@ public:
             return std::move(*unavailable);
         }
         if (!lifecycle_.hasUsableAccessToken()) {
-            auto session = withApiDoorFallback([this] { return lifecycle_.refreshSession(); },
-                [](const auto& result) { return result.apiError; });
+            auto session = refreshSessionThroughDoors();
             if (!session.succeeded()) {
                 return describe(std::move(session));
             }
@@ -2379,6 +2388,7 @@ private:
     std::string policyEtag_;
     std::vector<client::PolicyApiEndpoint> policyOrigins_;
     std::optional<std::size_t> signedOriginIndex_;
+    bool sessionDoorFailed_{false};
     std::uint64_t policyOriginVersion_{0U};
     profile::SystemWallClock wallClock_;
     client::OpenSslRequestIdGenerator requestIds_;

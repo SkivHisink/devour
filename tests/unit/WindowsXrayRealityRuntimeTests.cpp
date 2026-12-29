@@ -1648,6 +1648,15 @@ void directSuccessCannotAuthenticateAndOwnedProofCanPromotePlainReserve()
     const auto reserve = runtime->startStandby(candidate, shadowsocksConfiguration());
     expect(reserve.created() && runtime->armStandbyReadiness(reserve.handle,
         probeContext(candidate)).succeeded(), "plain reserve failed to arm");
+    // The service raises the version of a reserve that a profile refresh kept.
+    auto refreshed = probeContext(candidate);
+    refreshed.refreshStandbyProof = true;
+    ++refreshed.selection.manifestVersion;
+    expect(runtime->armStandbyReadiness(reserve.handle, refreshed).succeeded(),
+        "a kept plain reserve refused to renew its proof");
+    refreshed.expectedExitRegion += "x";
+    expect(!runtime->armStandbyReadiness(reserve.handle, refreshed).succeeded(),
+        "a changed request renewed the plain reserve proof");
     const WindowsTunnelHealthProbeConfiguration configuration{.endpoints = {
         WindowsTunnelProbeEndpoint{"primary.example.com", "/health", "provider-a"},
         WindowsTunnelProbeEndpoint{"secondary.example.com", "/health", "provider-b"}}};

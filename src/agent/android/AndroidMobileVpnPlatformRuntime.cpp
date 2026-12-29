@@ -68,6 +68,8 @@ AndroidMobileVpnPlatformRuntime::snapshot() noexcept
 {
     if (const auto owned = bridge_.queryOwnedSession()) {
         auto result = map(owned->snapshot);
+        result.userStopEpoch = owned->userStopEpoch;
+        if (result.userStopEpoch != 0U) return result;
         result.ownedSession = mobile::MobileVpnOwnedSession{
             .profileBinding = owned->profileBinding,
             .manifestVersion = owned->manifestVersion,
@@ -117,6 +119,11 @@ mobile::MobileVpnPlatformSnapshot AndroidMobileVpnPlatformRuntime::startPrepared
     // session nonce required for Stop, including before the engine is Active.
     if (accepted.error == mobile::MobileVpnPlatformError::None) return snapshot();
     return accepted;
+}
+
+void AndroidMobileVpnPlatformRuntime::clearUserStop(const std::uint64_t epoch) noexcept
+{
+    bridge_.clearUserStop(epoch);
 }
 
 mobile::MobileVpnPlatformSnapshot AndroidMobileVpnPlatformRuntime::stopOwned(

@@ -98,6 +98,7 @@ public:
     std::function<bool(LocalAgentCommand, std::chrono::milliseconds)> withhold;
     std::function<std::optional<devour::agent::LocalAgentSessionResult>()> ownerAckStatus;
     std::optional<devour::agent::LocalAgentHealthResult> startupRecoveryStatus;
+    std::optional<devour::agent::LocalAgentHealthResult> counterHealthReply;
     RecoveryRetry recoveryRetry{RecoveryRetry::Denied};
     bool clearRecoveryAfterPendingReply{false};
     std::vector<devour::agent::LocalAgentRequestContext> recoveryRequests;
@@ -234,6 +235,9 @@ public:
                 if (!omitReleaseSession && releaseError == LocalAgentError::None) {
                     response.session = devour::agent::LocalAgentSessionResult{};
                 }
+            } else if (command == LocalAgentCommand::EgressHealth && counterHealthReply) {
+                response.counterHealth = counterHealthReply;
+                response.includeEgressProof = true;
             } else if (command == LocalAgentCommand::ProtectionStatus) {
                 response.error = protectionStatusError;
             } else if (command == LocalAgentCommand::TrafficJournal) {
@@ -791,6 +795,39 @@ void ownerReleaseRequiresSessionProofPayload()
         !client.sessionStatus().succeeded(), "an acknowledged but empty reply confirmed teardown");
 }
 
+void egressHealthNegotiatesTheDiagnosticReply()
+{
+    using namespace devour::agent;
+    auto transport = std::make_shared<FakeTransport>();
+    LinuxSystemBusAgentClient client(configuration(), transport);
+    const LocalAgentHealthSnapshot snapshot{
+        .selection = {"22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333", 42U, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+        .engineHealthy = true,
+        .nativeAuthenticated = true,
+        .dnsHealthy = true,
+    };
+    transport->counterHealthReply = LocalAgentHealthResult{
+        .adapterErrorCode = "egress_probe_failed", .snapshot = snapshot};
+    const auto failed = client.counterHealth();
+    expect(failed.succeeded() && failed.snapshot->selection == snapshot.selection &&
+        failed.adapterErrorCode == "egress_probe_failed", "Linux client discarded the bound outage reply");
+
+    transport->counterHealthReply->adapterErrorCode.clear();
+    transport->counterHealthReply->snapshot->egressProbeHealthy = true;
+    transport->counterHealthReply->snapshot->probeFresh = true;
+    const auto restored = client.counterHealth();
+    expect(restored.succeeded() && restored.snapshot->probeFresh && restored.snapshot->egressProbeHealthy,
+        "Linux client discarded the fresh recovery reply");
+
+    transport->counterHealthReply.reset();
+    transport->startupRecoveryStatus = LocalAgentHealthResult{.snapshot = snapshot};
+    const auto legacy = client.counterHealth();
+    expect(legacy.succeeded() && legacy.snapshot->selection == snapshot.selection &&
+        transport->requests.size() == 3 && transport->requests.back().command == LocalAgentCommand::EgressHealth,
+        "Linux client failed to use a legacy health reply from the same exchange");
+}
+
 void startupRecoveryStatusUsesPinnedPeerWithoutAcknowledgement()
 {
     using namespace devour::agent;
@@ -1035,6 +1072,7 @@ int main()
         {"owner loss bounds Connect, health, Stop and lost reply", ownerLossInterruptsOutstandingCallAndConfirmsRelease},
         {"held process scopes ordinary Disconnect", heldClientScopesOrdinaryDisconnectToItsOwnSession},
         {"owner release requires a session proof payload", ownerReleaseRequiresSessionProofPayload},
+        {"egress health preserves failure, recovery and legacy health", egressHealthNegotiatesTheDiagnosticReply},
         {"startup recovery is typed and pinned outside the acknowledgement lane", startupRecoveryStatusUsesPinnedPeerWithoutAcknowledgement},
         {"explicit startup recovery needs replacement and cleanup proof", explicitStartupRecoveryRequiresReplacementAndAcknowledgedCleanup},
         {"explicit Stop restores persistent debt even before the VPN name exists or after admission revocation", explicitStopRestoresPersistentDebtWithoutAnAdmission},

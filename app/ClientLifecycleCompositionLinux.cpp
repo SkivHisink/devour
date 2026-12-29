@@ -115,6 +115,9 @@ public:
     [[nodiscard]] bool adoptProtectedDisconnect(const agent::ProtectionSnapshot& disconnected) override
     { return bridge_.adoptProtectedDisconnect(disconnected); }
 
+    [[nodiscard]] bool advanceProfile(const agent::LocalAgentVpnProfileBinding& profile) noexcept override
+    { return bridge_.advanceProfile(profile); }
+
     [[nodiscard]] failover::TunnelAgentCapabilities capabilities() const override
     { return bridge_.capabilities(); }
     [[nodiscard]] failover::TunnelPrepareResult prepare(const failover::Candidate& candidate) override

@@ -219,6 +219,7 @@ private:
     [[nodiscard]] bool resolvePendingStandbyPrepare(bool dropFailedPrepare = true);
     void preservePendingStandbyPrepareRole();
     [[nodiscard]] bool resolvePendingStandbyDrop();
+    void settleDroppedPromotion(const LocalAgentTunnelIdentity& dropped, const LocalAgentStandbyStatus& status);
     [[nodiscard]] bool resolvePendingStandbyPromotion();
     [[nodiscard]] bool hasStandbyStopDebt() const noexcept;
     void disconnect(bool requireInactiveSession);

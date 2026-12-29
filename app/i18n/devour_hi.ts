@@ -70,6 +70,26 @@
             <source>What data the app handles and who receives it</source>
             <translation>ऐप कौन-सा डेटा इस्तेमाल करता है और वह किसे मिलता है</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>अपडेट जाँचें</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>अपडेट की जाँच हो रही है</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>संस्करण %1 नवीनतम है</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>संस्करण %1 उपलब्ध है</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>अपडेट की जाँच नहीं हो सकी। फिर से कोशिश करें।</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -3171,6 +3191,14 @@
             <translation>प्रतीक्षा</translation>
         </message>
         <message>
+            <source>STOPPING</source>
+            <translation>रुक रहा है</translation>
+        </message>
+        <message>
+            <source>Stopping VPN</source>
+            <translation>VPN रुक रहा है</translation>
+        </message>
+        <message>
             <source>BLOCKED</source>
             <translation>अवरुद्ध</translation>
         </message>
@@ -4797,30 +4825,6 @@
             <source>Mods</source>
             <translation>मॉड</translation>
         </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>अपडेट जाँचें</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>अपडेट की जाँच हो रही है</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>संस्करण %1 नवीनतम है</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>संस्करण %1 उपलब्ध है</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>अपडेट की जाँच नहीं हो सकी। फिर से कोशिश करें।</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>इंस्टॉल किया गया संस्करण: %1</translation>
-        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5456,6 +5460,10 @@
     </context>
     <context>
         <name>devour::app::ApplicationController</name>
+        <message>
+            <source>No server matches the saved connection. Select an available protocol or exit, then connect.</source>
+            <translation>सहेजे गए कनेक्शन से कोई सर्वर मेल नहीं खाता। उपलब्ध प्रोटोकॉल या निकास चुनें, फिर कनेक्ट करें।</translation>
+        </message>
         <message>
             <source>The saved connection is no longer available.</source>
             <translation>सहेजा गया कनेक्शन अब उपलब्ध नहीं है।</translation>
@@ -6414,8 +6422,8 @@
             <translation>अपडेट के बाद VPN फिर से कनेक्ट होगा।</translation>
         </message>
         <message>
-            <source>The install command is in Settings.</source>
-            <translation>इंस्टॉल कमांड सेटिंग्स में है।</translation>
+            <source>The install command is in Settings → About.</source>
+            <translation>इंस्टॉल कमांड सेटिंग्स → परिचय में है।</translation>
         </message>
     </context>
     <context>

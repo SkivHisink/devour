@@ -912,7 +912,8 @@ int main(int argc, char* argv[])
             &explicitQuit, &devour::app::WindowsDesktopQuit::requestInstallerExit);
 #elif defined(DEVOUR_DESKTOP_CLI) && defined(__linux__) && !defined(__ANDROID__)
     applicationController.enableDesktopConnectionIntent();
-    const bool restoreLinuxDesktopInTray = request.atSignIn && applicationController.hasSavedDesktopConnectionIntent();
+    const bool restoreLinuxDesktopInTray = request.atSignIn &&
+        (request.afterInstall || applicationController.hasSavedDesktopConnectionIntent());
     bool linuxQuitRequested = false;
     const auto finishLinuxQuit = [&] {
         if (linuxQuitRequested && !applicationController.stopping()) QCoreApplication::quit();
@@ -935,8 +936,8 @@ int main(int argc, char* argv[])
         QObject::connect(upgradeWatch, &QTimer::timeout, &engine, [&, endpoint] {
             if (linuxQuitRequested || applicationController.stopping() || devour::app::agentCallInFlight() ||
                 QFileInfo::exists(QString::fromLatin1(LinuxUpgradeFence)) || !linuxDesktopExecutableWasReplaced()) return;
-            const auto arguments = applicationController.windowVisible() ? QStringList{}
-                : QStringList{QStringLiteral("--at-sign-in")};
+            QStringList arguments{QStringLiteral("--after-install")};
+            if (!applicationController.windowVisible()) arguments.append(QStringLiteral("--at-sign-in"));
             const auto hadEndpoint = instanceServer.isListening();
             if (hadEndpoint) instanceServer.close();
             if (QProcess::startDetached(QString::fromLatin1(LinuxInstalledDesktop), arguments))

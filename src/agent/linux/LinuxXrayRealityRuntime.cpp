@@ -35,6 +35,7 @@ namespace {
         // engine has no entry-transport marker, so the evidence is its own
         // observatory request through the entry (see the rendered probe).
         .authenticatedLogMessage = std::string(XrayEntryProbeAliveMessage),
+        .failedProbeLogMessage = "app/observatory: the outbound devour-reality is dead: GET request failed:",
         .maximumConfigurationBytes = MaximumRoutingRulesDocumentBytes,
     };
 }

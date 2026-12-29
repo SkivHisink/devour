@@ -537,19 +537,29 @@ LinuxNetworkRestoreResult LinuxSystemBusAgentClient::restoreNetwork()
 
 LocalAgentHealthResult LinuxSystemBusAgentClient::sessionHealth()
 {
+    return readSessionHealth(false);
+}
+
+LocalAgentHealthResult LinuxSystemBusAgentClient::counterHealth()
+{
+    return readSessionHealth(true);
+}
+
+LocalAgentHealthResult LinuxSystemBusAgentClient::readSessionHealth(const bool includeEgress)
+{
     try {
         auto context = requestContext({});
         const std::string requestId = context.requestId;
-        auto response = call(
-            encodeSessionHealthRequest(context), requestId);
+        auto response = call(includeEgress ? encodeEgressProofRequest(context, LocalAgentCommand::EgressHealth)
+                                          : encodeSessionHealthRequest(context), requestId);
         if (!response.has_value()) {
             return {.error = LocalAgentError::Unavailable};
         }
-        if (response->error != LocalAgentError::None ||
-            !response->health.has_value()) {
-            return {.error = response->error};
-        }
-        return std::move(*response->health);
+        if (response->error != LocalAgentError::None) return {.error = response->error};
+        if (includeEgress && response->counterHealth) return std::move(*response->counterHealth);
+        // Earlier Linux agents return plain health to the same read.
+        return response->health ? std::move(*response->health)
+                                : LocalAgentHealthResult{.error = LocalAgentError::Unavailable};
     } catch (...) {
         return {.error = LocalAgentError::Unavailable};
     }

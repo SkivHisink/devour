@@ -70,6 +70,26 @@
             <source>What data the app handles and who receives it</source>
             <translation>应用处理哪些数据，以及谁会收到这些数据</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>检查更新</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>正在检查更新</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>版本 %1 已是最新版本</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>版本 %1 可用</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>无法检查更新。请重试。</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -3171,6 +3191,14 @@
             <translation>等待中</translation>
         </message>
         <message>
+            <source>STOPPING</source>
+            <translation>正在停止</translation>
+        </message>
+        <message>
+            <source>Stopping VPN</source>
+            <translation>正在停止 VPN</translation>
+        </message>
+        <message>
             <source>BLOCKED</source>
             <translation>已阻断</translation>
         </message>
@@ -4797,30 +4825,6 @@
             <source>Mods</source>
             <translation>模组</translation>
         </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>检查更新</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>正在检查更新</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>版本 %1 已是最新版本</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>版本 %1 可用</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>无法检查更新。请重试。</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>已安装版本：%1</translation>
-        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5456,6 +5460,10 @@
     </context>
     <context>
         <name>devour::app::ApplicationController</name>
+        <message>
+            <source>No server matches the saved connection. Select an available protocol or exit, then connect.</source>
+            <translation>没有服务器与已保存的连接匹配。请选择可用的协议或出口，然后连接。</translation>
+        </message>
         <message>
             <source>The saved connection is no longer available.</source>
             <translation>已保存的连接不再可用。</translation>
@@ -6414,8 +6422,8 @@
             <translation>更新后 VPN 会重新连接。</translation>
         </message>
         <message>
-            <source>The install command is in Settings.</source>
-            <translation>安装命令位于“设置”中。</translation>
+            <source>The install command is in Settings → About.</source>
+            <translation>安装命令位于“设置”→“关于”中。</translation>
         </message>
     </context>
     <context>

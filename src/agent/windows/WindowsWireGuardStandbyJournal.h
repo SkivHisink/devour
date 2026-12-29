@@ -120,6 +120,16 @@ public:
         const std::string& idempotencyKey,
         const LocalAgentTunnelIdentity& reserve) = 0;
 
+    // Raises the manifest version of the exact Ready reserve this key prepared.
+    // The tunnel itself does not change. A receipt the client has not
+    // acknowledged keeps its old identity, so its replay still matches.
+    [[nodiscard]] virtual WindowsWireGuardStandbyJournalError
+    rebindReadyReserve(const std::string&, const LocalAgentTunnelIdentity&,
+        std::uint64_t)
+    {
+        return WindowsWireGuardStandbyJournalError::InvalidTransition;
+    }
+
     [[nodiscard]] virtual WindowsWireGuardStandbyJournalError
     prepareDrop(
         const std::string& idempotencyKey,
@@ -218,6 +228,11 @@ public:
     markReserveReady(
         const std::string& idempotencyKey,
         const LocalAgentTunnelIdentity& reserve) override;
+
+    [[nodiscard]] WindowsWireGuardStandbyJournalError
+    rebindReadyReserve(const std::string& idempotencyKey,
+        const LocalAgentTunnelIdentity& reserve,
+        std::uint64_t manifestVersion) override;
 
     [[nodiscard]] WindowsWireGuardStandbyJournalError
     prepareDrop(

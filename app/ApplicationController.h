@@ -121,6 +121,7 @@ class ApplicationController final : public ClientOrchestrator {
     Q_PROPERTY(QString startUnavailableReason READ startUnavailableReason NOTIFY presentationChanged)
     Q_PROPERTY(bool canDisconnect READ canDisconnect NOTIFY connectionChanged)
     Q_PROPERTY(bool desktopRestorePending READ desktopRestorePending NOTIFY connectionChanged)
+    Q_PROPERTY(bool startupConnectBlocked READ startupConnectBlocked NOTIFY connectionChanged)
     Q_PROPERTY(bool canRetry READ canRetry NOTIFY connectionChanged)
     Q_PROPERTY(bool demoMode READ demoMode CONSTANT)
     Q_PROPERTY(bool clientPolicyAvailable READ clientPolicyAvailable NOTIFY clientLifecycleChanged)

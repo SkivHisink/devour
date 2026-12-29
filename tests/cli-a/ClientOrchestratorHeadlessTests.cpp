@@ -468,6 +468,7 @@ static const ExpectedProperty expectedProperties[] = {
     {"QString", "startUnavailableReason", "presentationChanged", false, false},
     {"bool", "canDisconnect", "connectionChanged", false, false},
     {"bool", "desktopRestorePending", "connectionChanged", false, false},
+    {"bool", "startupConnectBlocked", "connectionChanged", false, false},
     {"bool", "canRetry", "connectionChanged", false, false},
     {"bool", "demoMode", "", false, true},
     {"bool", "clientPolicyAvailable", "clientLifecycleChanged", false, false},

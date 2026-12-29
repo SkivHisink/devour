@@ -44,7 +44,8 @@ private:
 class LinuxNetworkRuntime final {
 public:
     using SuspendTimeSource = std::function<std::optional<std::chrono::milliseconds>()>;
-    explicit LinuxNetworkRuntime(SuspendTimeSource suspendTime = {});
+    using RouteScopeSource = std::function<NetworkScopeResult()>;
+    explicit LinuxNetworkRuntime(SuspendTimeSource suspendTime = {}, RouteScopeSource routeScope = {});
     ~LinuxNetworkRuntime();
 
     LinuxNetworkRuntime(const LinuxNetworkRuntime&) = delete;

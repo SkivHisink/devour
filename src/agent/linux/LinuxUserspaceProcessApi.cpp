@@ -443,23 +443,39 @@ struct ProcessState {
     bool quiesceRequested{false};
     bool exitObserved{false};
     bool reaped{false};
-    // Owned-response evidence (LinuxUserspaceProcessConfiguration). Sticky
-    // for this exact child once observed; parsing stops after that.
+    // Initial authentication and current probe evidence belong to this child.
     std::string authenticationMessage;
+    std::string failedProbeMessage;
     std::string authenticationLine;
     bool authenticationLineOverflow{false};
     bool authenticationObserved{false};
+    unsigned int consecutiveProbeFailures{0U};
+    bool privateProbeFailed{false};
+    std::optional<std::chrono::steady_clock::time_point> lastProbeSuccess;
     std::string xrayReadinessSocket;
     std::chrono::steady_clock::time_point nextReadinessCheck{};
 };
 
 constexpr std::size_t MaximumAuthenticationLineBytes = 4096U;
+// Xray's serial observatory probes are at least 30 seconds apart.
+constexpr unsigned int ConfirmedProbeFailures = 3U;
+constexpr auto ProbeSuccessLifetime = std::chrono::seconds(40);
+constexpr auto ProbeConfirmationInterval = std::chrono::seconds(30);
+
+void recordProbeSuccess(ProcessState& state) noexcept
+{
+    state.authenticationObserved = true;
+    state.consecutiveProbeFailures = 0U;
+    state.privateProbeFailed = false;
+    state.lastProbeSuccess = std::chrono::steady_clock::now();
+}
 
 // Complete lines only: a partial read can never satisfy the exact-line
 // classifier, and an overlong line is discarded through its newline.
 void observeAuthentication(ProcessState& state, std::string_view chunk) noexcept try
 {
-    if (state.authenticationMessage.empty() || state.authenticationObserved) {
+    if (state.authenticationMessage.empty() ||
+        (state.authenticationObserved && state.failedProbeMessage.empty())) {
         return;
     }
     while (!chunk.empty()) {
@@ -478,9 +494,24 @@ void observeAuthentication(ProcessState& state, std::string_view chunk) noexcept
         if (!state.authenticationLineOverflow &&
             isLinuxUserspaceAuthenticationLogLine(
                 state.authenticationLine, state.authenticationMessage)) {
-            state.authenticationObserved = true;
-            state.authenticationLine.clear();
-            return;
+            recordProbeSuccess(state);
+        } else if (!state.authenticationLineOverflow && state.authenticationObserved) {
+            const auto failure = linuxUserspaceProbeFailureDetail(state.authenticationLine, state.failedProbeMessage);
+            if (!failure.empty()) {
+                state.lastProbeSuccess.reset();
+                // Without the independent private probe, only Xray's entry dial failure
+                // can distinguish an unavailable entry from a slow or failed probe host.
+                constexpr std::string_view entryDialFailure =
+                    "with outbound handler report underlying connection failed > "
+                    "app/observatory: underlying connection error > "
+                    "app/proxyman/outbound: failed to process outbound traffic > "
+                    "proxy/vless/outbound: failed to find an available destination";
+                if (!state.xrayReadinessSocket.empty() || failure.find(entryDialFailure) != std::string_view::npos) {
+                    state.consecutiveProbeFailures = std::min(state.consecutiveProbeFailures + 1U, ConfirmedProbeFailures);
+                } else if (state.consecutiveProbeFailures < ConfirmedProbeFailures) {
+                    state.consecutiveProbeFailures = 0U;
+                }
+            }
         }
         state.authenticationLine.clear();
         state.authenticationLineOverflow = false;
@@ -848,6 +879,7 @@ public:
             .readyImpliesAuthenticated =
                 configuration.readyImpliesAuthenticated,
             .authenticationMessage = configuration.authenticatedLogMessage,
+            .failedProbeMessage = configuration.failedProbeLogMessage,
             .xrayReadinessSocket = configuration.xrayReadinessSocket,
             .nextReadinessCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1),
         };
@@ -962,27 +994,39 @@ public:
             drainLogs(*state);
         }
         const auto now = std::chrono::steady_clock::now();
-        if (state->ready && !state->quiesceRequested && !state->authenticationObserved &&
+        const bool confirmingFailure = state->consecutiveProbeFailures == ConfirmedProbeFailures;
+        if (state->ready && !state->quiesceRequested &&
+            (!state->authenticationObserved || confirmingFailure) &&
             !state->xrayReadinessSocket.empty() && now >= state->nextReadinessCheck) {
             const auto pid = state->process;
             const auto path = state->xrayReadinessSocket;
-            state->nextReadinessCheck = now + std::chrono::seconds(5);
+            state->nextReadinessCheck = now +
+                (confirmingFailure ? ProbeConfirmationInterval : std::chrono::seconds(5));
             lock.unlock();
             const bool authenticated = xrayReadinessResponse(path, pid);
             lock.lock();
             state = std::ranges::find(states_, token, &ProcessState::token);
             if (state == states_.end()) return {};
-            if (authenticated && !state->quiesceRequested) state->authenticationObserved = true;
+            if (!state->quiesceRequested) {
+                if (authenticated) {
+                    recordProbeSuccess(*state);
+                } else if (confirmingFailure && state->consecutiveProbeFailures == ConfirmedProbeFailures) {
+                    state->privateProbeFailed = true;
+                }
+            }
         }
         const bool alive =
             !state->exitObserved && !state->reaped &&
             !processExited(state->process, state->pidDescriptor.get());
+        const bool ready = alive && !state->quiesceRequested && state->ready;
         return {
             .alive = alive,
-            .ready = alive && !state->quiesceRequested && state->ready,
-            .authenticated = alive && !state->quiesceRequested && state->ready &&
-                (state->readyImpliesAuthenticated ||
-                 state->authenticationObserved),
+            .ready = ready,
+            .authenticated = ready && (state->readyImpliesAuthenticated || state->authenticationObserved),
+            .recentProbeSuccess = ready && state->lastProbeSuccess &&
+                std::chrono::steady_clock::now() - *state->lastProbeSuccess < ProbeSuccessLifetime,
+            .confirmedProbeFailure = ready && state->consecutiveProbeFailures == ConfirmedProbeFailures &&
+                (state->xrayReadinessSocket.empty() || state->privateProbeFailed),
         };
     }
     catch (...) {

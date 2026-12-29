@@ -188,7 +188,10 @@ Page {
             return qsTr("UNSTABLE")
         case "ForeignVpn":
         case "CoolingDown":
+        case "StopUnconfirmed":
             return qsTr("WAITING")
+        case "Stopping":
+            return qsTr("STOPPING")
         case "OfflineProtected":
             return qsTr("BLOCKED")
         default:
@@ -203,6 +206,7 @@ Page {
         if (page.activationPending) {
             return qsTr("No access key")
         }
+        if (page.connectionState === "Stopping") return qsTr("Stopping VPN")
         if (page.reconnecting) return qsTr("Reconnecting…")
         if (page.serviceStarting) return qsTr("Starting the VPN service…")
         if (page.connectionUnavailable) {
@@ -245,6 +249,7 @@ Page {
     readonly property string statusDetail: {
         if (page.serviceStopCleanupPending) return applicationController.startUnavailableReason
         if (page.connectionState === "StopUnconfirmed"
+                || page.connectionState === "Stopping"
                 || page.connectionState === "ForeignVpn") return ""
         if (page.activationPending) return qsTr("Add an access key in the bottom panel.")
         if (page.reconnecting) return qsTr("Next attempt in %1 s").arg(page.automaticReconnectSeconds)

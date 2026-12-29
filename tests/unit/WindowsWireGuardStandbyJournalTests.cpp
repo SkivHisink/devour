@@ -608,6 +608,67 @@ void failedPrepareCanOnlyDropItsExactReserveBeforeReplenishment()
         "exact failed prepare cleanup did not release its WAL for replenishment");
 }
 
+void deliveredCleanupFailureIsRetriedForItsReserveOnly()
+{
+    TemporaryDirectory temporary;
+    WindowsWireGuardStandbyJournal journal(temporary.path());
+    const auto reserve = identity('4', 11U, 200U);
+    const std::string prepare = "prepare-standby:11111111-1111-4111-8111-111111111111";
+    const std::string first = "drop-standby:22222222-2222-4222-8222-222222222222";
+    const std::string second = "drop-standby:33333333-3333-4333-8333-333333333333";
+    expect(journal.prepareReserve(prepare, identity('4', 11U, 0U)) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markReserveReady(prepare, reserve) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markAcknowledged(prepare) == WindowsWireGuardStandbyJournalError::None &&
+        journal.prepareDrop(first, reserve) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markProtectedTerminal(first, LocalAgentSessionError::CleanupFailure,
+            VpnAdapterError::CleanupFailure) == WindowsWireGuardStandbyJournalError::None,
+        "failed cleanup fixture failed");
+    expect(journal.prepareDrop(second, reserve) == WindowsWireGuardStandbyJournalError::Conflict,
+        "a cleanup failure was replaced before its receipt was delivered");
+    expect(journal.markAcknowledged(first) == WindowsWireGuardStandbyJournalError::None &&
+        journal.prepareDrop(second, identity('4', 12U, 200U)) == WindowsWireGuardStandbyJournalError::Conflict,
+        "another reserve took over a cleanup failure");
+    expect(journal.prepareDrop(second, reserve) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markDropApplied(second) == WindowsWireGuardStandbyJournalError::None,
+        "a delivered cleanup failure could not be finished");
+}
+
+void readyReserveIsReboundOnceAndRetiredByEitherVersion()
+{
+    TemporaryDirectory temporary;
+    WindowsWireGuardStandbyJournal journal(temporary.path());
+    const auto reserve = identity('4', 11U, 200U);
+    const std::string prepare = "prepare-standby:11111111-1111-4111-8111-111111111111";
+    const std::string drop = "drop-standby:22222222-2222-4222-8222-222222222222";
+    expect(journal.prepareReserve(prepare, identity('4', 11U, 0U)) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markReserveReady(prepare, reserve) == WindowsWireGuardStandbyJournalError::None,
+        "ready reserve fixture failed");
+    expect(journal.rebindReadyReserve(prepare, reserve, 43U) == WindowsWireGuardStandbyJournalError::Conflict,
+        "a reserve without a delivered receipt was rebound");
+    expect(journal.markAcknowledged(prepare) == WindowsWireGuardStandbyJournalError::None &&
+        journal.rebindReadyReserve(prepare, reserve, 42U) == WindowsWireGuardStandbyJournalError::InvalidRecord &&
+        journal.rebindReadyReserve(drop, reserve, 43U) == WindowsWireGuardStandbyJournalError::Conflict &&
+        journal.rebindReadyReserve(prepare, identity('4', 12U, 200U), 43U) ==
+            WindowsWireGuardStandbyJournalError::Conflict,
+        "a rebind accepted the same version, another operation or another generation");
+    expect(journal.rebindReadyReserve(prepare, reserve, 43U) == WindowsWireGuardStandbyJournalError::None,
+        "a ready reserve was not rebound");
+    auto rebound = reserve;
+    rebound.selection.manifestVersion = 43U;
+    const auto kept = journal.load();
+    expect(kept.loaded() && kept.record->reserve == rebound && kept.record->acknowledged &&
+        kept.record->phase == WindowsWireGuardStandbyJournalPhase::ReserveReady,
+        "a rebind changed more than the profile version");
+    auto wrong = reserve;
+    ++wrong.generation;
+    expect(journal.prepareDrop(drop, wrong) == WindowsWireGuardStandbyJournalError::Conflict,
+        "a rebound reserve was retired by another generation");
+    // The session keeps the old version when it could not verify the rebind.
+    expect(journal.prepareDrop(drop, reserve) == WindowsWireGuardStandbyJournalError::None &&
+        journal.markDropApplied(drop) == WindowsWireGuardStandbyJournalError::None,
+        "an unverified rebind blocked the cleanup of its reserve");
+}
+
 void sharedReaderAndTransientScannerPreserveStandbyJournal()
 {
     TemporaryDirectory temporary;WindowsWireGuardStandbyJournal journal(temporary.path());
@@ -670,6 +731,8 @@ int main()
         prepareReceiptDoesNotCompleteWorkerPhase();
         dropCancelsAcknowledgedPreparingReserveAndRetriesCleanup();
         failedPrepareCanOnlyDropItsExactReserveBeforeReplenishment();
+        readyReserveIsReboundOnceAndRetiredByEitherVersion();
+        deliveredCleanupFailureIsRetriedForItsReserveOnly();
         sharedReaderAndTransientScannerPreserveStandbyJournal();
         engineExitErrorAppendsWithoutChangingExistingStandbyWireValues();
     } catch (const std::exception& error) {

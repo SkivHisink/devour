@@ -244,6 +244,18 @@ protocol::Snapshot AndroidVpnServiceBridge::requestPreparedPlan(profile::SecretB
 #endif
 }
 
+void AndroidVpnServiceBridge::clearUserStop(const std::uint64_t epoch) const
+{
+#if defined(__ANDROID__)
+    std::array<std::uint8_t, 8U> bytes{};
+    for (unsigned index = 0U; index < bytes.size(); ++index)
+        bytes[index] = static_cast<std::uint8_t>(epoch >> (8U * index));
+    (void)callOwnedRequest("clearUserStop", bytes);
+#else
+    (void)epoch;
+#endif
+}
+
 std::optional<protocol::OwnedSnapshot> AndroidVpnServiceBridge::queryOwnedSession() const
 {
 #if defined(__ANDROID__)

@@ -67,10 +67,7 @@ struct DefaultRoute {
     [[nodiscard]] auto operator<=>(const DefaultRoute&) const = default;
 };
 
-struct RouteObservation {
-    NetworkScopeStatus status{NetworkScopeStatus::Failure};
-    std::string scopeId;
-};
+constexpr auto UnhealthyRouteRetryInterval = std::chrono::seconds(1);
 
 [[nodiscard]] std::string hexDigest(
     const std::array<std::uint8_t, 32U>& digest)
@@ -265,7 +262,7 @@ void appendIpv6Routes(
     }
 }
 
-[[nodiscard]] RouteObservation observeRoutes() noexcept
+[[nodiscard]] NetworkScopeResult observeRoutes() noexcept
 {
     try {
         const auto ipv4 = readProcFile("/proc/net/route");
@@ -301,11 +298,11 @@ void appendIpv6Routes(
         }
         std::string digest = sha256Hex(canonical);
         return digest.size() == NetworkScopeIdSize
-            ? RouteObservation{
+            ? NetworkScopeResult{
                   .status = NetworkScopeStatus::Available,
                   .scopeId = std::move(digest),
               }
-            : RouteObservation{};
+            : NetworkScopeResult{};
     } catch (...) {
         return {};
     }
@@ -420,19 +417,23 @@ LinuxFailoverControllerLease::status() const noexcept
 
 class LinuxNetworkRuntime::Impl final {
 public:
-    explicit Impl(SuspendTimeSource suspendTime) : suspendTime_(std::move(suspendTime))
+    Impl(SuspendTimeSource suspendTime, RouteScopeSource routeScope)
+        : suspendTime_(std::move(suspendTime)), routeScope_(std::move(routeScope))
     {
-        const RouteObservation initial = observeRoutes();
+        const auto initial = routeScope_();
         healthy_ = initial.status != NetworkScopeStatus::Failure;
         observed_ = healthy_;
         available_ = initial.status == NetworkScopeStatus::Available;
         scopeId_ = initial.scopeId;
+        if (!healthy_) nextUnhealthyProbe_ = std::chrono::steady_clock::now() + UnhealthyRouteRetryInterval;
         observeSuspendTime();
     }
 
-    [[nodiscard]] bool healthy() const noexcept
+    [[nodiscard]] bool healthy() noexcept
     {
         std::scoped_lock lock(mutex_);
+        // The controller checks this before reading scope or consuming events.
+        if (!healthy_ && std::chrono::steady_clock::now() >= nextUnhealthyProbe_) observeLocked();
         return healthy_;
     }
 
@@ -481,10 +482,11 @@ private:
     void observeLocked() noexcept
     {
         observeSuspendTime();
-        const RouteObservation next = observeRoutes();
+        const auto next = routeScope_();
         if (next.status == NetworkScopeStatus::Failure) {
-            pending_.networkChanged = observed_;
-            pending_.suspended = available_;
+            pending_.networkChanged = pending_.networkChanged || observed_;
+            pending_.suspended = pending_.suspended || available_;
+            nextUnhealthyProbe_ = std::chrono::steady_clock::now() + UnhealthyRouteRetryInterval;
             healthy_ = false;
             available_ = false;
             scopeId_.clear();
@@ -514,11 +516,14 @@ private:
     std::string scopeId_;
     NetworkChangeEvents pending_;
     const SuspendTimeSource suspendTime_;
+    const RouteScopeSource routeScope_;
     std::optional<std::chrono::milliseconds> lastSuspendTime_;
+    std::chrono::steady_clock::time_point nextUnhealthyProbe_{};
 };
 
-LinuxNetworkRuntime::LinuxNetworkRuntime(SuspendTimeSource suspendTime)
-    : impl_(std::make_shared<Impl>(suspendTime ? std::move(suspendTime) : elapsedSuspendTime))
+LinuxNetworkRuntime::LinuxNetworkRuntime(SuspendTimeSource suspendTime, RouteScopeSource routeScope)
+    : impl_(std::make_shared<Impl>(suspendTime ? std::move(suspendTime) : elapsedSuspendTime,
+          routeScope ? std::move(routeScope) : observeRoutes))
 {
 }
 

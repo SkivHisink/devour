@@ -1883,6 +1883,9 @@ VpnAdapterResult WindowsXrayRealityRuntime::armStandbyReadiness(
         if (context.refreshStandbyProof) {
             auto expected = context;
             expected.refreshStandbyProof = false;
+            // A profile refresh can raise the version of a reserve it keeps.
+            if (probeRequest_)
+                expected.selection.manifestVersion = probeRequest_->context.selection.manifestVersion;
             if (role_ != Role::Standby || !probeRequest_ || probeRequest_->context != expected)
                 return {.error = VpnAdapterError::InvalidConfiguration};
             reserveProbe_->refresh();

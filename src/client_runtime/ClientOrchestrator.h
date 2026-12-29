@@ -223,6 +223,7 @@ public:
     [[nodiscard]] bool canStart() const noexcept;
 
     [[nodiscard]] bool canDisconnect() const noexcept;
+    [[nodiscard]] bool startupConnectBlocked() const noexcept;
     [[nodiscard]] bool canRetry() const noexcept;
     [[nodiscard]] bool demoMode() const noexcept;
     [[nodiscard]] bool clientPolicyAvailable() const noexcept;
@@ -612,6 +613,7 @@ protected:
     [[nodiscard]] bool configureMobileServiceFailover();
     [[nodiscard]] agent::mobile::MobileVpnStandbyObservation mobileServiceStandby() const;
     [[nodiscard]] bool adoptMobileServiceSession();
+    [[nodiscard]] bool reconcileMobileServiceUserStop();
     void handleClientLifecycleChange();
     void setHomeActionError(QString code);
     // The alias of another VPN's adapter when it carries the public internet
@@ -862,6 +864,7 @@ protected:
     std::uint64_t connectionValidityRenewalGeneration_{0U};
     bool mobileServiceAdoptionAllowed_{true};
     [[nodiscard]] unsigned startBlockers() const noexcept;
+    [[nodiscard]] bool hasConnectionToStop() const noexcept;
     mutable std::optional<unsigned> lastStartBlockers_;
     bool windowVisible_{true};
     SessionControlClientFactory sessionControlClientFactory_;
@@ -921,6 +924,7 @@ protected:
 #if defined(__linux__) && !defined(__ANDROID__)
     bool linuxExplicitStopPending_{false};
     bool linuxAgentRecoveryAvailable_{false};
+    bool linuxStartupConnectStopped_{false};
     std::optional<agent::LinuxNetworkRestoreResult> linuxNetworkRestoreResult_;
     [[nodiscard]] QString linuxNetworkRestoreFailureMessage() const;
 #endif

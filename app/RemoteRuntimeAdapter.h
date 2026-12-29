@@ -61,6 +61,7 @@ class RemoteRuntimeAdapter final : public QObject {
     Q_PROPERTY(QString startUnavailableReason READ startUnavailableReason NOTIFY presentationChanged)
     Q_PROPERTY(bool canDisconnect READ canDisconnect NOTIFY connectionChanged)
     Q_PROPERTY(bool desktopRestorePending READ desktopRestorePending NOTIFY connectionChanged)
+    Q_PROPERTY(bool startupConnectBlocked READ startupConnectBlocked NOTIFY connectionChanged)
     Q_PROPERTY(bool canRetry READ canRetry NOTIFY connectionChanged)
     Q_PROPERTY(bool demoMode READ demoMode CONSTANT)
     Q_PROPERTY(bool clientPolicyAvailable READ clientPolicyAvailable NOTIFY clientLifecycleChanged)
@@ -214,6 +215,7 @@ public:
     QString startUnavailableReason() const { return values_.value("startUnavailableReason").value<QString>(); }
     bool canDisconnect() const { return localBusy_ || values_.value("canDisconnect").toBool(); }
     bool desktopRestorePending() const { return values_.value("desktopRestorePending").toBool(); }
+    bool startupConnectBlocked() const { return values_.value("startupConnectBlocked").toBool(); }
     bool canRetry() const { return !client_.needsResnapshot() && !localBusy_ && values_.value("canRetry").toBool(); }
     bool demoMode() const { return values_.value("demoMode").value<bool>(); }
     bool clientPolicyAvailable() const { return values_.value("clientPolicyAvailable").value<bool>(); }

@@ -1072,7 +1072,11 @@ CommandLineRequest parseCommandLine(const QStringList& arguments)
         request.error = QStringLiteral("--until-stopped requires --connect and replaces --hold");
         return request;
     }
-    if (request.afterInstall && (request.kind != CommandLineRequest::Kind::None || request.atSignIn)) {
+    bool installerModeConflict = request.kind != CommandLineRequest::Kind::None;
+#if !defined(__linux__) || defined(__ANDROID__)
+    installerModeConflict = installerModeConflict || request.atSignIn;
+#endif
+    if (request.afterInstall && installerModeConflict) {
         request.kind = CommandLineRequest::Kind::Help;
         request.accessKey.clear();
         request.error = QStringLiteral("--after-install only opens the app");

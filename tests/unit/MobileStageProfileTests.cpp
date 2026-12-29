@@ -1161,6 +1161,40 @@ void backupEndpointFailureKeepsValidatedPrimaryButClockFailureAbortsPlan()
     }
 }
 
+void slowOptionalBackupPreservesFreshPrimary()
+{
+    for (const auto delay : {std::chrono::seconds(21), std::chrono::seconds(31)}) {
+        Environment environment;
+        auto clock = std::make_shared<FakeValidityClock>();
+        const auto request = environment.request(7U, true, "wg_adaptive", false, signedValidity());
+        auto client = environment.client(clock);
+        expect(client->stageProfile(cloneRequest(request)).succeeded(), "slow backup fixture did not stage");
+        auto endpoint = std::make_unique<FakeEndpointPreparer>();
+        endpoint->answer = ipv4Endpoint({198U, 51U, 100U, 9U});
+        auto* preparation = endpoint.get();
+        std::chrono::steady_clock::time_point now{};
+        endpoint->onPrepare = [&] {
+            if (preparation->calls == 2U) now += delay;
+        };
+        auto observed = std::make_shared<ServicePlanObservation>();
+        mobile::MobileVpnAgent vpn({.profileId = std::string(ProfileId),
+            .deviceId = std::string(DeviceId), .manifestVersion = 7U},
+            std::move(client), std::move(endpoint), std::make_unique<ServicePlanPlatform>(observed),
+            [&] { return now; });
+        std::vector<devour::failover::Candidate> candidates;
+        for (const auto& value : request.candidates) candidates.push_back({.id = value.id,
+            .entryCode = value.entryCode, .protocol = value.protocol,
+            .priority = static_cast<int>(value.priority)});
+        vpn.setServiceFailoverCandidates(candidates);
+        vpn.enableKillSwitch();
+        const auto result = vpn.connect(candidates.front());
+        expect(result.connected && observed->starts == 1U && observed->exactFraming,
+            "slow optional lookup prevented a primary-only submission");
+        expect(preparation->calls == (delay == std::chrono::seconds(31) ? 3U : 2U),
+            "old primary was reused or a fresh primary was unnecessarily refreshed");
+    }
+}
+
 void a1CapabilityExpansionReplaysOnlyTheExactPreviouslyStagedSubset()
 {
     const auto addHy2 = [](const Environment& environment, StageProfileRequest& request) {
@@ -1267,6 +1301,7 @@ int main(int argc, char** argv)
          residentAgentReconcilesAuthenticatedStageBeforeNextActivation},
         {"service plan keeps primary on backup endpoint failure and rejects clock rollback",
          backupEndpointFailureKeepsValidatedPrimaryButClockFailureAbortsPlan},
+        {"slow optional backup preserves fresh primary", slowOptionalBackupPreservesFreshPrimary},
         {"A1 expansion retains exact old stage until a new signed version",
          a1CapabilityExpansionReplaysOnlyTheExactPreviouslyStagedSubset},
     };

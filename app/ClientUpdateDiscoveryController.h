@@ -145,6 +145,7 @@ private:
     std::string announcedVersion_;
     QString errorCode_{QStringLiteral("none")};
     GitHubMsiStatus msiStatus_{GitHubMsiStatus::Idle};
+    QString installVersion_;
     int updatePercent_{0};
     bool networkAllowed_{false};
     bool settingsHealthy_{false};

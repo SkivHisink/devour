@@ -413,6 +413,7 @@ private:
         ProfileValidityLease&) noexcept;
     void reconcileProfileRefreshLocked(const StageProfileJournalRecord&);
     [[nodiscard]] bool reserveProfileSupersededLocked() const noexcept;
+    [[nodiscard]] bool rebindReserveLocked(const StageProfileJournalRecord&);
 
     void reconcileStandbyWorkerLocked() noexcept;
 

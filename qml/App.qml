@@ -226,18 +226,32 @@ ApplicationWindow {
         window.protocolRestoreSettled = true
         // Start only after the model-change handlers have returned.
         Qt.callLater(window.tryAutoConnect)
+        window.restoredProtocolPending = offered
         if (offered) Qt.callLater(window.applyRestoredProtocol)
     }
 
+    // The restored pin still has to reach a tunnel that was adopted from the
+    // service, possibly later than the catalog.
+    property bool restoredProtocolPending: false
+
     // A tunnel adopted from the service, or started before the catalog
     // arrived, may run another protocol. The pin means "always this one",
-    // so move the live tunnel onto it.
+    // so move the live tunnel onto it. A tunnel that already runs it stays;
+    // only failover has to learn about the pin. Android's service fixed its
+    // own plan at start.
     function applyRestoredProtocol() {
         const controller = window.applicationController
+        const active = controller.activePublicProtocol
+        if (!window.restoredProtocolPending || !controller.online || !active) return
+        window.restoredProtocolPending = false
         const pinned = routeState.selectedProtocolCatalogCode
-        if (routeState.protocolPinned && pinned.length > 0 && controller.online
-                && controller.activePublicProtocol !== pinned) {
-            routeState.protocolChoiceChanged()
+        if (!routeState.protocolPinned || pinned.length === 0) return
+        if (active !== pinned || (!window.mobilePlatform && controller.poolSourceActive !== true
+                && controller.managedProtocolPin !== pinned)) {
+            // A service call can be running at this moment. The connection
+            // reports its end, and the pin is applied then.
+            window.restoredProtocolPending = !routeState.protocolChoiceChanged()
+                && controller.routePreferenceError === "connection_locked"
         }
     }
 
@@ -283,11 +297,16 @@ ApplicationWindow {
         }
     }
 
-    function tryAutoConnect() {
+    function tryAutoConnect(deferStart) {
         const controller = window.applicationController
         // An owner Stop can be discovered before profile or protocol restore.
         if (controller.stopping === true || controller.connectionState === "StoppedWithCleanupPending") {
             window.autoConnectSettled = true
+            return
+        }
+        if (deferStart === true) {
+            // Discovery can publish recovery changes before settling the service session.
+            Qt.callLater(window.tryAutoConnect)
             return
         }
         if (window.protocolRestoreInProgress) {
@@ -295,7 +314,8 @@ ApplicationWindow {
         }
         window.restoreSavedProtocol()
         if (window.autoConnectSettled || window.preferences === null
-                || window.suppressAutoConnect || !window.preferences.connectOnStart
+                || window.suppressAutoConnect || controller.startupConnectBlocked
+                || !window.preferences.connectOnStart
                 || !(window.protocolRestoreSettled || window.protocolRestoreTimedOut)) {
             return
         }
@@ -318,12 +338,13 @@ ApplicationWindow {
         target: window.applicationController
 
         function onClientLifecycleChanged() {
-            window.tryAutoConnect()
+            window.tryAutoConnect(true)
         }
 
         function onConnectionChanged() {
             window.rememberProtocol()
-            window.tryAutoConnect()
+            window.tryAutoConnect(true)
+            if (window.restoredProtocolPending) Qt.callLater(window.applyRestoredProtocol)
         }
 
         function onDiagnosticReportRequested(resource) {

@@ -3613,9 +3613,16 @@ int main(int argc, char** argv)
         const auto installed = parseCommandLine({"Devour", "--after-install"});
         expect(installed.kind == CommandLineRequest::Kind::None && installed.afterInstall &&
             !installed.atSignIn && installed.error.isEmpty(), "installer restart became a CLI action");
+        const auto installedInTray = parseCommandLine({"Devour", "--after-install", "--at-sign-in"});
+#if defined(__linux__) && !defined(__ANDROID__)
+        expect(installedInTray.kind == CommandLineRequest::Kind::None && installedInTray.afterInstall &&
+            installedInTray.atSignIn && installedInTray.error.isEmpty(),
+            "Linux installer restart could not preserve tray visibility with startup suppressed");
+#else
+        expect(installedInTray.kind == CommandLineRequest::Kind::Help, "installer restart accepted sign-in mode");
+#endif
         for (const auto& mixed : {QStringList{"Devour", "--after-install", "--connect"},
-                QStringList{"Devour", "--activate", "SYNTHETIC_ACCESS_KEY", "--after-install"},
-                QStringList{"Devour", "--after-install", "--at-sign-in"}}) {
+                QStringList{"Devour", "--activate", "SYNTHETIC_ACCESS_KEY", "--after-install"}}) {
             const auto rejected = parseCommandLine(mixed);
             expect(rejected.kind == CommandLineRequest::Kind::Help && rejected.accessKey.isEmpty(),
                 "installer restart allowed connection or key entry");

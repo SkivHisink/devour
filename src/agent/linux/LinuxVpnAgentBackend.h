@@ -129,6 +129,7 @@ private:
     [[nodiscard]] std::optional<LocalAgentTunnelRoute> tunnelRouteUnlocked(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] const AgentProfileCandidate* selectedCandidate(
         const LocalAgentSessionSelection& selection) const noexcept;
+    [[nodiscard]] bool canRenewActiveLease(const StageProfileRequest& request) const;
     [[nodiscard]] bool validateStage(
         const StageProfileRequest& request) const;
     void scheduleRecoveryUnlocked() noexcept;

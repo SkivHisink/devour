@@ -10,7 +10,7 @@ ColumnLayout {
 
     required property var controller
     // One short row for Home, where every pixel of height belongs to the
-    // connection button. Settings shows the full notice.
+    // connection button. About shows the full notice.
     property bool compact: false
     property bool openFailed: false
     readonly property bool canInstallMsi: controller?.canInstallMsi === true
@@ -82,7 +82,7 @@ ColumnLayout {
                 text: notice.openFailed ? notice.openError
                     : notice.statusText.length > 0 ? notice.statusText
                     : notice.canInstallMsi ? qsTr("The VPN reconnects after the update.")
-                    : notice.installCommand.length > 0 ? qsTr("The install command is in Settings.")
+                    : notice.installCommand.length > 0 ? qsTr("The install command is in Settings → About.")
                     : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap

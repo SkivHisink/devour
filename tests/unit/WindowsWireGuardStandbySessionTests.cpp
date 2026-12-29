@@ -1946,7 +1946,10 @@ void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
 {
     using namespace devour::agent;
     using Json = nlohmann::json;
-    enum class Refresh { Unchanged, ActiveRemoved, ActiveChanged, ReserveRemoved, ApplicationCapture, QueuedPrepare };
+    // Every reserve credential changes unless the case is named ReserveKept*.
+    enum class Refresh { Unchanged, ActiveRemoved, ActiveChanged, ReserveRemoved, ApplicationCapture, QueuedPrepare,
+        ReserveKept, ReserveKeptActiveChanged, ReserveKeptThenDropped, ReservePolicyChanged, ReserveUnacknowledged,
+        ReserveRestored };
     struct Trace {
         const char* primary;
         const char* reserve;
@@ -1963,8 +1966,21 @@ void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
         {"wg_adaptive", "wg_adaptive", Refresh::ApplicationCapture},
         {"wg_adaptive", "wg_adaptive", Refresh::QueuedPrepare},
         {"hysteria2", "hysteria2"},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveKept},
+        {"wg_adaptive", "amneziawg", Refresh::ReserveKept},
+        {"amneziawg", "amneziawg", Refresh::ReserveKept},
+        {"hysteria2", "hysteria2", Refresh::ReserveKept},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveKeptActiveChanged},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveKeptThenDropped},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReservePolicyChanged},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveUnacknowledged},
+        {"wg_adaptive", "wg_adaptive", Refresh::ReserveRestored},
     };
     for (const auto& trace : traces) {
+        const bool kept = trace.change == Refresh::ReserveKept || trace.change == Refresh::ReserveKeptActiveChanged ||
+            trace.change == Refresh::ReserveKeptThenDropped;
+        const bool sameReserveKey = kept || trace.change == Refresh::ReservePolicyChanged ||
+            trace.change == Refresh::ReserveUnacknowledged;
         GenericStandbySessionFixture fixture(trace.primary, trace.reserve);
         auto clock = std::make_shared<FakeValidityClock>();
         TemporaryDirectory refreshedDirectory;
@@ -2032,7 +2048,8 @@ void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
         primary24.manifestVersion = reserve24.manifestVersion = 24U;
         expect(session.connect(primary24, connectKey()).succeeded() && session.acknowledge(connectKey()),
             "generation 24 Connect failed");
-        expect(session.prepareStandby(reserve24, prepareKey()).succeeded() && session.acknowledgeStandby(prepareKey()),
+        expect(session.prepareStandby(reserve24, prepareKey()).succeeded() &&
+            (trace.change == Refresh::ReserveUnacknowledged || session.acknowledgeStandby(prepareKey())),
             "generation 24 Prepare failed");
         const bool queued = trace.change == Refresh::QueuedPrepare;
         if (!queued) fixture.executor.runOne();
@@ -2050,15 +2067,19 @@ void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
         request.validity->offlineUsableUntilUnixSeconds += 300U;
         request.validity->continueExistingUntilUnixSeconds += 300U;
         request.validity->notAfterUnixSeconds += 300U;
-        seal(request.candidates[0], trace.change == Refresh::ActiveChanged ? 3U : 1U);
+        const bool activeChanged = trace.change == Refresh::ActiveChanged ||
+            trace.change == Refresh::ReserveKeptActiveChanged;
+        seal(request.candidates[0], activeChanged ? 3U : 1U);
         auto reserve25 = reserve24;
         reserve25.manifestVersion = 25U;
-        const bool retained = trace.change == Refresh::ActiveRemoved || trace.change == Refresh::ActiveChanged;
+        const bool retained = trace.change == Refresh::ActiveRemoved || activeChanged;
         if (trace.change == Refresh::ReserveRemoved) {
             reserve25.candidateId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
             request.candidates[1].id = reserve25.candidateId;
         }
-        seal(request.candidates[1], 4U);
+        if (trace.change == Refresh::ReservePolicyChanged)
+            request.candidates[1].probePolicy = AgentHealthProbePolicy::TunnelNativeHttps204ConnectivityOnly;
+        seal(request.candidates[1], sameReserveKey ? 2U : 4U);
         if (trace.change == Refresh::ActiveRemoved) {
             request.candidates.erase(request.candidates.begin());
             auto alternate = candidate("dddddddd-dddd-4ddd-8ddd-dddddddddddd", 1U, fixture.material->identity);
@@ -2069,13 +2090,65 @@ void profileRefreshReplenishesReserveAndPromotesCurrentCredentials()
         }
         persist();
         session.stagedProfileChanged();
+        if (trace.change == Refresh::ReserveRestored) {
+            // The next refresh repeats the credentials of the superseded reserve.
+            request.manifestVersion = 26U;
+            ++request.validity->epoch;
+            seal(request.candidates[0], 1U);
+            seal(request.candidates[1], 2U);
+            persist();
+            session.stagedProfileChanged();
+            reserve25.manifestVersion = 26U;
+        }
         if (queued) fixture.executor.runOne();
         auto expectedPrimary = primary24;
-        if (!retained) expectedPrimary.manifestVersion = 25U;
+        if (!retained) expectedPrimary.manifestVersion = reserve25.manifestVersion;
         expect(session.status().selection == expectedPrimary && oldAdapter->activeHandle == primaryHandle &&
             oldAdapter->events == nativeBeforeRefresh, "refresh replaced or mislabeled the live primary");
         expect(watchdog->evaluateLatest(false) == WindowsWireGuardConnectWatchdogDecision::Continue &&
             watchdog->armCalls == 1U, "profile refresh invalidated the original primary watchdog");
+
+        if (kept) {
+            auto keptReserve = *ready24.status.reserve;
+            keptReserve.selection = reserve25;
+            const auto current = session.standbyHealth(keptReserve);
+            const auto record = wal->load();
+            expect(current.succeeded() && current.status.state == LocalAgentStandbyState::Ready &&
+                current.status.reserve == keptReserve && current.status.active &&
+                current.status.active->selection == expectedPrimary && current.reserveHealth &&
+                current.reserveHealth->selection == reserve25 && oldAdapter->events == nativeBeforeRefresh &&
+                record.loaded() && record.record->reserve == keptReserve && record.record->acknowledged,
+                "refresh did not keep the unchanged reserve under its new version");
+            if (std::string_view(trace.reserve) != "hysteria2") {
+                const auto refreshes = fixture.standbyHealthProbe->refreshCalls;
+                auto otherGeneration = *ready24.status.reserve;
+                ++otherGeneration.generation;
+                expect(session.standbyHealth(*ready24.status.reserve).succeeded() &&
+                    fixture.standbyHealthProbe->refreshCalls == refreshes + 1U &&
+                    session.standbyHealth(otherGeneration).succeeded() &&
+                    fixture.standbyHealthProbe->refreshCalls == refreshes + 1U,
+                    "a proof request under the previous version was lost");
+            }
+            expect(session.promoteStandby(*ready24.status.active, *ready24.status.reserve, promoteKey('3'))
+                    .status.detailCode == StandbyProfileSuperseded && !reserveAdapter->promotedStandby,
+                "a promotion named by the previous version reached the reserve");
+            if (trace.change == Refresh::ReserveKeptThenDropped) {
+                // The client can retire the reserve before it reads the new version.
+                expect(session.dropStandby(*ready24.status.reserve, dropKey()).succeeded() &&
+                    session.dropStandby(*ready24.status.reserve, dropKey()).succeeded() &&
+                    session.acknowledgeStandby(dropKey()) && oldAdapter->activeHandle == primaryHandle &&
+                    session.standbyHealth().status.state == LocalAgentStandbyState::Empty,
+                    "a kept reserve could not be retired by its previous version");
+                continue;
+            }
+            expect(session.promoteStandby(*current.status.active, keptReserve, promoteKey('2')).succeeded() &&
+                session.acknowledgeStandby(promoteKey('2')) && session.activeSelection() == reserve25 &&
+                reserveAdapter->promotedStandby, "a kept reserve was not promoted");
+            clock->advance(151U);
+            expect(session.health().snapshot && session.status().selection == reserve25,
+                "a kept reserve inherited the previous continuation lease");
+            continue;
+        }
 
         const auto stale = session.standbyHealth();
         const auto staleWire = decodeLocalAgentResponse(encodeLocalAgentResponse({
@@ -3152,7 +3225,7 @@ void cancelledInflightAmbiguousNoHandlePrepareRetainsTerminalWal()
     }
 }
 
-void cancelledInflightPrepareCompletesDropAfterExactCleanupProof()
+void cancelledInflightPrepareCompletesDropAfterExactCleanupProof(const bool delivered)
 {
     RealJournalStandbySessionFixture fixture;
     auto session = fixture.makeSession();
@@ -3181,13 +3254,16 @@ void cancelledInflightPrepareCompletesDropAfterExactCleanupProof()
             fixture.adapter->standbyHandle == InvalidVpnInstanceHandle &&
             contains(fixture.adapter->events, "destroy:" + std::to_string(lateReserve)),
         "late successful create did not prove exact reserve destruction");
-    const auto replay = session.dropStandby(*preparing.status.reserve, dropKey('a'));
+    // The client that received the failure asks again with a key of its own.
+    if (delivered) expect(session.acknowledgeStandby(dropKey('a')), "failed drop receipt was not delivered");
+    const auto retryKey = dropKey(delivered ? 'c' : 'a');
+    const auto replay = session.dropStandby(*preparing.status.reserve, retryKey);
     const auto wal = fixture.standbyJournal->load();
     expect(replay.succeeded() && replay.status.state == LocalAgentStandbyState::Empty &&
             wal.loaded() && wal.record->phase == WindowsWireGuardStandbyJournalPhase::DropApplied &&
-            fixture.adapter->activeHandle == active,
+            wal.record->idempotencyKey == retryKey && fixture.adapter->activeHandle == active,
         "proven late cleanup did not finish the original DropReserve receipt");
-    expect(session.acknowledgeStandby(dropKey('a')) &&
+    expect(session.acknowledgeStandby(retryKey) &&
             session.prepareStandby(reserveSelection(), prepareKey('b')).succeeded(),
         "proven late cleanup did not permit next reserve preparation");
     fixture.executor.runOne();
@@ -5415,7 +5491,9 @@ int main(const int argc, char* argv[])
         {"canceled inflight ambiguous no-handle prepare retains terminal WAL",
             cancelledInflightAmbiguousNoHandlePrepareRetainsTerminalWal},
         {"canceled inflight prepare completes drop after exact cleanup proof",
-            cancelledInflightPrepareCompletesDropAfterExactCleanupProof},
+            [] { cancelledInflightPrepareCompletesDropAfterExactCleanupProof(false); }},
+        {"delivered cleanup failure is finished by a later drop request",
+            [] { cancelledInflightPrepareCompletesDropAfterExactCleanupProof(true); }},
         {"OpenVPN active-only handover uses exact old owner and rejects reserve",
             openVpnActiveOnlyHandoverUsesExactOldOwnerAndRejectsReserve},
         {"standby readiness arm binds exact context and failure cleans only reserve",

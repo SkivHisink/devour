@@ -16,7 +16,7 @@ endif()
 
 project(
     Devour
-    VERSION 0.7.5
+    VERSION 0.7.6
     DESCRIPTION "Cross-platform Devour client"
     LANGUAGES CXX
 )
@@ -8800,7 +8800,9 @@ if(DEVOUR_BUILD_TESTS)
         target_link_libraries(devour_key_pool_application_controller_tests PRIVATE devour_application Qt6::Test Qt6::Core Qt6::Qml)
         target_compile_features(devour_key_pool_application_controller_tests PRIVATE cxx_std_20)
         devour_enable_warnings(devour_key_pool_application_controller_tests)
-        add_test(NAME key-pool-application-controller COMMAND devour_key_pool_application_controller_tests)
+        # On Windows the console output of this suite does not reach CTest.
+        add_test(NAME key-pool-application-controller COMMAND devour_key_pool_application_controller_tests
+            -o "${CMAKE_CURRENT_BINARY_DIR}/key-pool-application-controller.txt,txt" -o -,txt)
         # The suite retains the full live lifecycle/receipt corpus and adds
         # own-network restage/lease tests with real bounded timer waits.
         set_tests_properties(key-pool-application-controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)

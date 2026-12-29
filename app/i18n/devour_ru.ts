@@ -70,6 +70,26 @@
             <source>What data the app handles and who receives it</source>
             <translation>Какие данные обрабатывает приложение и кто их получает</translation>
         </message>
+        <message>
+            <source>Check for updates</source>
+            <translation>Проверить обновления</translation>
+        </message>
+        <message>
+            <source>Checking for updates</source>
+            <translation>Проверяем обновления</translation>
+        </message>
+        <message>
+            <source>Version %1 is the latest</source>
+            <translation>Версия %1 — последняя</translation>
+        </message>
+        <message>
+            <source>Version %1 is available</source>
+            <translation>Доступна версия %1</translation>
+        </message>
+        <message>
+            <source>Could not check for updates. Try again.</source>
+            <translation>Не удалось проверить обновления. Попробуйте ещё раз.</translation>
+        </message>
     </context>
     <context>
         <name>ActivationPage</name>
@@ -3171,6 +3191,14 @@
             <translation>ОЖИДАНИЕ</translation>
         </message>
         <message>
+            <source>STOPPING</source>
+            <translation>ОСТАНОВКА</translation>
+        </message>
+        <message>
+            <source>Stopping VPN</source>
+            <translation>Остановка VPN</translation>
+        </message>
+        <message>
             <source>BLOCKED</source>
             <translation>ЗАБЛОКИРОВАНО</translation>
         </message>
@@ -4797,30 +4825,6 @@
             <source>Mods</source>
             <translation>Моды</translation>
         </message>
-        <message>
-            <source>Check for updates</source>
-            <translation>Проверить обновления</translation>
-        </message>
-        <message>
-            <source>Checking for updates</source>
-            <translation>Проверяем обновления</translation>
-        </message>
-        <message>
-            <source>Version %1 is the latest</source>
-            <translation>Версия %1 — последняя</translation>
-        </message>
-        <message>
-            <source>Version %1 is available</source>
-            <translation>Доступна версия %1</translation>
-        </message>
-        <message>
-            <source>Could not check for updates. Try again.</source>
-            <translation>Не удалось проверить обновления. Попробуйте ещё раз.</translation>
-        </message>
-        <message>
-            <source>Installed version: %1</source>
-            <translation>Установлена версия %1</translation>
-        </message>
 </context>
     <context>
         <name>SheetHeader</name>
@@ -5456,6 +5460,10 @@
     </context>
     <context>
         <name>devour::app::ApplicationController</name>
+        <message>
+            <source>No server matches the saved connection. Select an available protocol or exit, then connect.</source>
+            <translation>Для сохранённого подключения нет подходящего сервера. Выберите доступный протокол или выход и подключитесь.</translation>
+        </message>
         <message>
             <source>The saved connection is no longer available.</source>
             <translation>Сохранённое подключение больше недоступно.</translation>
@@ -6414,8 +6422,8 @@
             <translation>VPN переподключится после обновления.</translation>
         </message>
         <message>
-            <source>The install command is in Settings.</source>
-            <translation>Команда установки находится в «Настройках».</translation>
+            <source>The install command is in Settings → About.</source>
+            <translation>Команда установки: «Настройки» → «О программе».</translation>
         </message>
     </context>
     <context>

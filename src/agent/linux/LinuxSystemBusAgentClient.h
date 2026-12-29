@@ -119,6 +119,7 @@ public:
     [[nodiscard]] LocalAgentSessionResult sessionStatus() override;
 
     [[nodiscard]] LocalAgentHealthResult sessionHealth() override;
+    [[nodiscard]] LocalAgentHealthResult counterHealth() override;
 
     [[nodiscard]] LocalAgentTunnelRouteResult tunnelRoute() override;
 
@@ -129,6 +130,7 @@ public:
 
 private:
     [[nodiscard]] LinuxNetworkRestoreResult restoreNetwork();
+    [[nodiscard]] LocalAgentHealthResult readSessionHealth(bool includeEgress);
     [[nodiscard]] std::optional<LocalAgentWireResponse> call(
         LocalAgentWireBytes frame,
         const std::string& requestId,

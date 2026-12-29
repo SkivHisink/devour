@@ -10,6 +10,8 @@
 #include "agent/linux/LinuxProfileIdentifier.h"
 #include "diagnostics/DiagnosticLog.h"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -27,12 +29,12 @@ using diagnostics::Field;
 void recordCommandResult(const LocalAgentCommand command,
                          const LocalAgentWireResponse& response) noexcept
 {
+    const auto& health = response.counterHealth ? response.counterHealth : response.health;
     const auto sessionError = response.session ? response.session->sessionError :
-        response.health ? response.health->sessionError : LocalAgentSessionError::None;
-    const auto error = response.health && response.health->error != LocalAgentError::None
-        ? response.health->error : response.error;
-    const bool nativeFailure = response.health && response.health->snapshot &&
-        (!response.health->snapshot->engineHealthy || response.health->snapshot->hardFailure);
+        health ? health->sessionError : LocalAgentSessionError::None;
+    const auto error = health && health->error != LocalAgentError::None ? health->error : response.error;
+    const bool nativeFailure = health && health->snapshot &&
+        (!health->snapshot->engineHealthy || health->snapshot->hardFailure);
     const bool succeeded = error == LocalAgentError::None &&
         sessionError == LocalAgentSessionError::None && !nativeFailure;
     const bool mutation = command == LocalAgentCommand::StageProfile ||
@@ -308,11 +310,15 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         response.error = LocalAgentError::CapabilityUnavailable;
         return response;
     case LocalAgentCommand::SessionHealth:
+    case LocalAgentCommand::EgressHealth:
         break;
     }
 
+    const bool includeEgress = request.command == LocalAgentCommand::EgressHealth;
+    auto& health = includeEgress ? response.counterHealth : response.health;
+    response.includeEgressProof = includeEgress;
     if (recoveryRequired()) {
-        response.health = LocalAgentHealthResult{
+        health = LocalAgentHealthResult{
             .error = LocalAgentError::None,
             .sessionError = LocalAgentSessionError::RecoveryRequired,
             .adapterErrorCode = "linux_runtime_recovery_required",
@@ -321,7 +327,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         return response;
     }
     if (!active_.has_value()) {
-        response.health = LocalAgentHealthResult{
+        health = LocalAgentHealthResult{
             .error = LocalAgentError::None,
             .sessionError = LocalAgentSessionError::ProfileUnavailable,
             .adapterErrorCode = "no_active_linux_session",
@@ -339,7 +345,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         active_->selection != binding.selection || active_->handle != binding.handle ||
         active_->adapter != binding.adapter || active_->readinessExpired ||
         validityError_ != LocalAgentSessionError::None) {
-        response.health = LocalAgentHealthResult{
+        health = LocalAgentHealthResult{
             .error = LocalAgentError::Unavailable,
             .sessionError = LocalAgentSessionError::HealthUnavailable,
             .adapterErrorCode = "linux_health_binding_changed",
@@ -348,20 +354,21 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleRequest(
         return response;
     }
     acceptReadinessUnlocked(native);
-    response.health = LocalAgentHealthResult{
+    health = LocalAgentHealthResult{
         .error = LocalAgentError::None,
         .sessionError = LocalAgentSessionError::None,
-        .adapterErrorCode = {},
+        .adapterErrorCode = includeEgress && native.confirmedEgressFailure ? "egress_probe_failed" : "",
         .snapshot = LocalAgentHealthSnapshot{
             .selection = active_->selection,
             .engineHealthy = native.engineHealthy,
             .nativeAuthenticated = native.nativeAuthenticated,
             .rxObserved = native.rxObserved,
             .dnsHealthy = native.engineHealthy,
-            .egressProbeHealthy = false,
+            .egressProbeHealthy = includeEgress && native.egressProbeHealthy,
             .hardFailure = native.hardFailure,
             .rxBytes = native.rxBytes,
             .txBytes = native.txBytes,
+            .probeFresh = includeEgress && native.probeFresh,
         },
     };
     return response;
@@ -392,6 +399,7 @@ bool LinuxVpnAgentBackend::acknowledge(
         }
         stagedProfile_ = std::move(pending->second.stagedProfile);
         lease_ = std::move(pending->second.lease);
+        if (active_) active_->selection.manifestVersion = stagedProfile_->manifestVersion;
         validityError_ = LocalAgentSessionError::None;
         diagnostics::record(Event::ProfileStaged,
             {{Field::ManifestVersion, stagedProfile_->manifestVersion},
@@ -527,10 +535,11 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleStage(
         // A restarted client may acknowledge the exact held profile without
         // replacing the live instance. The idempotency key contains only its
         // profile/version, so require every canonical payload byte as well.
+        const auto& stage = *request.stageProfile;
         const auto held = stagedProfile_ ? stageProfilePayloadDigest(*stagedProfile_) : std::nullopt;
-        const auto incoming = stageProfilePayloadDigest(*request.stageProfile);
-        if (!stagedProfile_ || !lease_ || stagedProfile_->protocolVersion != request.stageProfile->protocolVersion ||
-            !held || !incoming || *held != *incoming) {
+        const auto incoming = stageProfilePayloadDigest(stage);
+        if (!stagedProfile_ || !lease_ || stagedProfile_->protocolVersion != stage.protocolVersion ||
+            !held || !incoming || (*held != *incoming && !canRenewActiveLease(stage))) {
             response.error = LocalAgentError::Rejected;
             return response;
         }
@@ -542,7 +551,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleStage(
     }
     // Once a higher epoch/version is durable, an abandoned handoff must not
     // reconnect the previously staged profile through the old in-memory slot.
-    // An exact active replay keeps the current authority until ACK. Abandon
+    // An active replay or renewal keeps the current authority until ACK. Abandon
     // or a refused ACK must leave its original lease and instance intact.
     if (!active_) {
         stagedProfile_.reset();
@@ -612,7 +621,7 @@ LocalAgentWireResponse LinuxVpnAgentBackend::handleConnect(
         }
         return response;
     }
-    if (!stagedProfile_) {
+    if (!stagedProfile_ || !validityState_.isCurrent(stagedProfile_->profileId, stagedProfile_->manifestVersion)) {
         response.session = sessionFailure(LocalAgentSessionError::ProfileNotApplied, "linux_profile_not_staged");
         return response;
     }
@@ -999,6 +1008,32 @@ const AgentProfileCandidate* LinuxVpnAgentBackend::selectedCandidate(
     return candidate == stagedProfile_->candidates.end()
         ? nullptr
         : &*candidate;
+}
+
+bool LinuxVpnAgentBackend::canRenewActiveLease(const StageProfileRequest& request) const
+{
+    const auto& selection = active_->selection;
+    if (!stagedProfile_->validity || !request.validity || request.localKeySource ||
+        request.profileId != selection.profileId || request.deviceId != selection.deviceId ||
+        request.manifestVersion <= selection.manifestVersion ||
+        request.expectedExitRegion != stagedProfile_->expectedExitRegion) {
+        return false;
+    }
+    const auto* held = selectedCandidate(selection);
+    const auto incoming = std::ranges::find(request.candidates, selection.candidateId, &AgentProfileCandidate::id);
+    if (!held || incoming == request.candidates.end() || held->protocol != incoming->protocol ||
+        held->entryCode != incoming->entryCode || held->faultDomain != incoming->faultDomain ||
+        held->transport != incoming->transport) {
+        return false;
+    }
+    const auto oldConfiguration = openCredentialEnvelope(
+        *identity_, credentialEnvelopeContext(*stagedProfile_, *held), held->encryptedConfiguration);
+    const auto newConfiguration = openCredentialEnvelope(
+        *identity_, credentialEnvelopeContext(request, *incoming), incoming->encryptedConfiguration);
+    return oldConfiguration.opened() && newConfiguration.opened() &&
+        oldConfiguration.plaintext->size() == newConfiguration.plaintext->size() &&
+        CRYPTO_memcmp(oldConfiguration.plaintext->bytes().data(), newConfiguration.plaintext->bytes().data(),
+            oldConfiguration.plaintext->size()) == 0;
 }
 
 bool LinuxVpnAgentBackend::validateStage(

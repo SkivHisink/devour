@@ -437,6 +437,8 @@ void ClientUpdateDiscoveryController::schedule()
         narrow(release_->expiresAt - wall);
         narrow(releaseDeadline_ - steady);
     }
+    // One failed read or write of the schedule must not end automatic checks.
+    if (networkAllowed_ && !settingsHealthy_ && !settingsRetryAt_) settingsRetryAt_ = steady + 1h;
     if (networkAllowed_ && settingsRetryAt_) narrow(*settingsRetryAt_ - steady);
     if (networkAllowed_ && settingsHealthy_ && !busy_) {
         auto cooldown = std::chrono::milliseconds::zero();
@@ -693,6 +695,8 @@ bool ClientUpdateDiscoveryController::openDirectDownload()
 
 QString ClientUpdateDiscoveryController::updateStatus() const
 {
+    // The outcome belongs to the release it was for, not to a newer one.
+    if ((!busy_ || checking_) && installVersion_ != version()) return {};
     switch (msiStatus_) {
     case GitHubMsiStatus::Idle: return {};
     case GitHubMsiStatus::Downloading: return QStringLiteral("downloading");
@@ -754,6 +758,7 @@ void ClientUpdateDiscoveryController::finishUpdateRefresh(const UpdateFeedFetchR
 
 void ClientUpdateDiscoveryController::installOffer(const GitHubReleaseAsset& offered)
 {
+    installVersion_ = version();
     worker_ = std::jthread([this, asset = offered](std::stop_token stop) {
         int lastPercent = -1;
         GitHubMsiStatus lastStatus = GitHubMsiStatus::Idle;

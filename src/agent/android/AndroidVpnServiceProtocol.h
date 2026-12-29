@@ -73,6 +73,7 @@ struct OwnedSnapshot {
     bool standbyEgressVerified{false};
     std::uint8_t standbyReason{0U};
     std::array<std::uint8_t, 32U> standbyCandidateDigest{};
+    std::uint64_t userStopEpoch{0U};
 };
 
 [[nodiscard]] std::optional<OwnedSnapshot> decodeOwnedResponse(

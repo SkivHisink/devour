@@ -1988,6 +1988,20 @@ bool ClientOrchestrator::canDisconnect() const noexcept
 #if defined(__linux__) && !defined(__ANDROID__)
     if (linuxAgentRecoveryAvailable_) return true;
 #endif
+    return hasConnectionToStop();
+}
+
+bool ClientOrchestrator::startupConnectBlocked() const noexcept
+{
+#if defined(__linux__) && !defined(__ANDROID__)
+    return linuxStartupConnectStopped_ || (linuxAgentRecoveryAvailable_ && !hasConnectionToStop());
+#else
+    return false;
+#endif
+}
+
+bool ClientOrchestrator::hasConnectionToStop() const noexcept
+{
     return offlineProtected() || poolConnectRequested_ || poolConnectionPending() ||
         (!ProtectionAuthorityRequiredForAdoption && desktopConnectionIntentToRestore_) ||
         serviceStopProtectionRetained_ || serviceSessionPresent_ || core_->canDisconnect() ||
@@ -3206,7 +3220,7 @@ void ClientOrchestrator::start()
 
 void ClientOrchestrator::startOnApplicationStartup()
 {
-    if (desktopRestorePending()) return;
+    if (startupConnectBlocked() || desktopRestorePending()) return;
     if (ProtectionAuthorityRequiredForAdoption && desktopConnectionIntentEnabled_ &&
         sessionControlClientFactory_ && !startupProtectionObserved_) {
         const auto request = requestGeneration_;
@@ -3362,6 +3376,16 @@ void ClientOrchestrator::performStart(const bool explicitStart)
         if (forbiddenExitActive()) QTimer::singleShot(0, this, &ClientOrchestrator::handleClientLifecycleChange);
         return;
     }
+#if defined(__ANDROID__)
+    if (reconcileMobileServiceUserStop()) {
+        homeConnectionActionPending_ = false;
+        // Connect and Connect on start are the user's own request; a retry is not.
+        if (!explicitStart) return;
+        auto* mobile = dynamic_cast<agent::mobile::IMobileVpnSessionControl*>(configuredAgent_.get());
+        if (mobile) runAgentCall([&] { mobile->clearServiceUserStop(); });
+        if (applyQueuedStop()) return;
+    }
+#endif
     if (!configureMobileServiceFailover()) {
         homeConnectionActionPending_ = false;
         setHomeActionError(QStringLiteral("connect_failed"));
@@ -3415,6 +3439,9 @@ void ClientOrchestrator::performStart(const bool explicitStart)
 
 void ClientOrchestrator::stop()
 {
+#if defined(__linux__) && !defined(__ANDROID__)
+    linuxStartupConnectStopped_ = true;
+#endif
     if (serviceStopCleanupPending()) return;
     setDesktopOwnerStopPending(true);
     cancelExitSwitch();
@@ -3631,11 +3658,17 @@ void ClientOrchestrator::restoreLinuxDesktopConnectionIntent()
             (!saved.exitRegion.isEmpty() && configuredExitRegion_ != saved.exitRegion.toStdString())) return;
         auto priorEntries = std::move(entryPool_);
         entryPool_.clear();
-        for (const auto& entry : saved.entries) entryPool_.emplace(entry.toStdString());
+        for (const auto& entry : saved.entries) {
+            const auto code = entry.toStdString();
+            if (std::ranges::any_of(candidates_, [&code](const auto& candidate) {
+                    return candidate.entryCode == code;
+                })) entryPool_.emplace(code);
+        }
         const auto priorPin = std::exchange(managedProtocolPin_, saved.protocolPin);
         if (!applyManagedProtocolConstraint()) {
             entryPool_ = std::move(priorEntries);
             managedProtocolPin_ = priorPin;
+            setHomeActionError(QStringLiteral("saved_connection_route_unavailable"));
             return;
         }
         (void)applyStandbyCandidateConstraint();
@@ -5790,6 +5823,9 @@ void ClientOrchestrator::installCoreHooks(
     });
     core.setHealthDecisionInterceptor([this, target = &core](const failover::HealthSnapshot& sample) {
         if (desktopOwnerStopPending_ || stopping()) return true;
+#if defined(__ANDROID__)
+        if (core_.get() == target && reconcileMobileServiceUserStop()) return true;
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
         if (core_.get() == target && reconcileExternalLinuxDesktopStop()) return true;
 #endif
@@ -6883,7 +6919,8 @@ bool ClientOrchestrator::configureMobileServiceFailover()
     for (const auto& candidate : candidates_) {
         if (eligible.contains(candidate.id)) plan.push_back(candidate);
     }
-    const bool restricted = plan.size() != candidates_.size();
+    const bool restricted = agent::mobile::IMobileVpnSessionControl::serviceFailoverRestricted(
+        !entryPool_.empty(), plan.size(), candidates_.size());
     mobile->setServiceFailoverCandidates(std::move(plan), restricted);
 #endif
     return true;
@@ -6914,13 +6951,35 @@ bool ClientOrchestrator::adoptMobileServiceSession()
     auto* mobile = dynamic_cast<agent::mobile::IMobileVpnSessionControl*>(configuredAgent_.get());
     if (mobile == nullptr) return false;
     const auto candidate = runAgentCall([&] { return mobile->serviceOwnedCandidate(candidates_); });
-    if (!candidate) return false;
+    if (reconcileMobileServiceUserStop() || !candidate) return false;
     // Both the native bridge and core match the accepted signed candidate;
     // updating this observation never connects, activates or destroys it.
     if (!core_->refreshServiceOwnedSession(candidate->id, mobile->serviceSessionStarting())) return false;
     connectionRequested_ = true;
     serviceConnectionActive_ = true;
     homeConnectionActionPending_ = false;
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool ClientOrchestrator::reconcileMobileServiceUserStop()
+{
+#if defined(__ANDROID__)
+    const auto* mobile = dynamic_cast<const agent::mobile::IMobileVpnSessionControl*>(configuredAgent_.get());
+    if (!mobile || !mobile->serviceUserStopped()) return false;
+    if (connectionRequested_ || core_->activeCandidate() || core_->automaticRecoveryPending()) {
+        if (!core_->adoptServiceOwnedCleanup(false, false)) core_->retireAutomaticRecovery();
+        connectionRequested_ = false;
+        serviceConnectionActive_ = false;
+        serviceRecoveryRequest_.reset();
+        ++requestGeneration_;
+        homeConnectionActionPending_ = false;
+        clientLifecycle_->setConnectionProofPending(false);
+        updateHealthPolling();
+        publishConnectionChange();
+    }
     return true;
 #else
     return false;
@@ -7265,6 +7324,8 @@ void ClientOrchestrator::pollNetworkChanges()
         }
         return;
     }
+    // A Stop from the notification leaves nothing to recover, but the core and
+    // the network scope below still have to be ready for the next Connect.
     const bool mobileOwned = adoptMobileServiceSession();
     if (mobileOwned) {
         // The independent VpnService owns its underlay and cold recovery.
@@ -7438,6 +7499,7 @@ void ClientOrchestrator::pollHealth()
         updateConfiguredProfile();
     }
     (void)adoptMobileServiceSession();
+    if (reconcileMobileServiceUserStop()) return;
     // installCoreHooks reconciles an external Stop after this read completes
     // and before the core may act on its current unhealthy/unknown sample.
     (void)runRuntimeConnectionWork([&] { core_->pollHealth(); });

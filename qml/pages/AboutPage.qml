@@ -3,7 +3,7 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import Devour
 
-// Version and build facts, and the state of the local diagnostic log.
+// Version and build facts, the update check, and the state of the local diagnostic log.
 Page {
     id: page
 
@@ -108,6 +108,37 @@ Page {
                 value: Qt.application.version.length > 0
                     ? Qt.application.version
                     : qsTr("Unknown")
+            }
+
+            NavigationRow {
+                objectName: "checkForUpdatesRow"
+
+                property var updates: page.applicationController.updateDiscoveryController ?? null
+
+                Layout.fillWidth: true
+                leftPadding: 0
+                rightPadding: 0
+                visible: (updates?.checkState ?? "").length > 0
+                iconName: "refresh"
+                text: qsTr("Check for updates")
+                value: {
+                    switch (updates?.checkState ?? "") {
+                    case "checking": return qsTr("Checking for updates")
+                    case "current": return qsTr("Version %1 is the latest").arg(updates.installedVersion)
+                    case "available": return qsTr("Version %1 is available").arg(updates.version)
+                    case "failed": return qsTr("Could not check for updates. Try again.")
+                    }
+                    return ""
+                }
+                enabled: updates?.canCheck === true
+                showChevron: false
+                onClicked: updates.checkNow()
+            }
+
+            UpdateNotice {
+                Layout.fillWidth: true
+                Layout.bottomMargin: Theme.spacingSmall
+                controller: page.applicationController.updateDiscoveryController ?? null
             }
 
             InfoRow {

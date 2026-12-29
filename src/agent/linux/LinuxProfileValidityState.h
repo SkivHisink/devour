@@ -22,6 +22,7 @@ public:
     [[nodiscard]] bool healthy() const noexcept;
     [[nodiscard]] bool observe() noexcept;
     [[nodiscard]] LinuxProfileValidityPrepare prepare(const StageProfileRequest& request);
+    [[nodiscard]] bool isCurrent(const std::string& profileId, std::uint64_t version) const noexcept;
     [[nodiscard]] LocalAgentSessionError failure(
         const std::string& profileId, std::uint64_t version) const noexcept;
     [[nodiscard]] bool invalidate(const std::string& profileId,

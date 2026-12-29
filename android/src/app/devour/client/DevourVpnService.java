@@ -74,6 +74,9 @@ public final class DevourVpnService extends VpnService {
     private long reserveEgressAt = -1L;
     private long lastPromotionAt = -1L;
     private long nextReserveAttemptAt;
+    private int reserveProbeFailures;
+    private byte[] failedReserveEntry;
+    private long failedReserveRetryAt;
     private long failureEvidenceAt = -1L;
     private boolean rateLimitLogged;
     private boolean recoveringMux;
@@ -97,6 +100,8 @@ public final class DevourVpnService extends VpnService {
     private final DevourVpnIpc privateBinder = new DevourVpnIpc(this);
     private DevourVpnPlan ownedPlan;
     private long sessionEpoch;
+    private static final String USER_STOP_EPOCH = "userStopEpoch";
+    private long userStopEpoch;
     private long completedRx;
     private long completedTx;
     private long observedRx;
@@ -287,7 +292,8 @@ public final class DevourVpnService extends VpnService {
     byte[] startOwnedPlan(DevourVpnPlan plan) {
         synchronized (lifecycleLock) {
             if (plan == null) return rejectedStart(DevourVpnServiceContract.STATUS_INVALID_REQUEST);
-            if (ownedPlan != null || activationThread != null || packetEngine != null || pendingEngine != null) {
+            if (userStopEpochLocked() != 0L || ownedPlan != null || activationThread != null
+                    || packetEngine != null || pendingEngine != null) {
                 plan.close();
                 return rejectedStart(DevourVpnServiceContract.STATUS_INVALID_REQUEST);
             }
@@ -324,8 +330,14 @@ public final class DevourVpnService extends VpnService {
             sampleTrafficLocked();
             refreshReserveReadinessLocked();
             ByteBuffer output = ByteBuffer.allocate(208).order(ByteOrder.LITTLE_ENDIAN);
-            output.put("RBOS0002".getBytes(StandardCharsets.US_ASCII));
+            long stoppedEpoch = userStopEpochLocked();
             byte[] state = DevourVpnServiceContract.transact(this, 0);
+            if (stoppedEpoch != 0L) {
+                output.put("RBUS0001".getBytes(StandardCharsets.US_ASCII));
+                output.put(state).putLong(stoppedEpoch);
+                return output.array();
+            }
+            output.put("RBOS0002".getBytes(StandardCharsets.US_ASCII));
             output.put(state);
             byte[] binding = ownedPlan == null ? new byte[64]
                     : ownedPlan.binding.getBytes(StandardCharsets.US_ASCII);
@@ -336,13 +348,33 @@ public final class DevourVpnService extends VpnService {
             output.putLong(countersAvailable ? observedRx : 0L).putLong(countersAvailable ? observedTx : 0L);
             output.put((byte) (countersAvailable ? 1 : 0));
             output.put((byte) (countersAvailable ? observedEngine : 0));
-            int reportedReserve = reserveState == 2 && state[9] != DevourVpnServiceContract.STATE_ACTIVE
-                    ? 1 : reserveState;
-            output.put((byte) reportedReserve).put((byte) reserveFlags).put((byte) reserveReason);
-            output.position(164);
-            output.put(ownedPlan != null && reserveIndex >= 0 && reserveState != 0
-                    ? ownedPlan.candidateHashes[reserveIndex] : new byte[32]);
+            boolean reopeningCurrent = ownedPlan != null && reserveIndex == ownedPlan.index;
+            if (!reopeningCurrent) {
+                int reportedReserve = reserveState == 2 && state[9] != DevourVpnServiceContract.STATE_ACTIVE
+                        ? 1 : reserveState;
+                output.put((byte) reportedReserve).put((byte) reserveFlags).put((byte) reserveReason);
+                if (ownedPlan != null && reserveIndex >= 0 && reportedReserve != 0) {
+                    output.position(164);
+                    output.put(ownedPlan.candidateHashes[reserveIndex]);
+                }
+            }
             return output.array();
+        }
+    }
+
+    private long userStopEpochLocked() {
+        if (userStopEpoch == 0L)
+            userStopEpoch = getSharedPreferences("vpnOwner", MODE_PRIVATE).getLong(USER_STOP_EPOCH, 0L);
+        return userStopEpoch;
+    }
+
+    byte[] clearUserStop(long expectedEpoch) {
+        synchronized (lifecycleLock) {
+            if (expectedEpoch <= 0L || expectedEpoch != userStopEpochLocked()
+                    || !getSharedPreferences("vpnOwner", MODE_PRIVATE).edit().remove(USER_STOP_EPOCH).commit())
+                return rejectedStart(DevourVpnServiceContract.STATUS_INVALID_REQUEST);
+            userStopEpoch = 0L;
+            return DevourVpnServiceContract.transact(this, 0);
         }
     }
 
@@ -482,6 +514,7 @@ public final class DevourVpnService extends VpnService {
     private void resumeOnUnderlayLocked(Network network) {
         if (ownedPlan == null || terminalStatePublished || VpnService.prepare(this) != null) return;
         currentUnderlay = network;
+        failedReserveEntry = null;
         Arrays.fill(ownedPlan.networks, network);
         awaitingUnderlay = false;
         if (tunnelMux != null) {
@@ -526,8 +559,15 @@ public final class DevourVpnService extends VpnService {
             return Service.START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(action)) {
-            shutdown();
-            stopSelfResult(startId);
+            synchronized (lifecycleLock) {
+                long stoppedEpoch = ownedPlan == null ? 0L : sessionEpoch;
+                shutdown();
+                if (stoppedEpoch != 0L) {
+                    userStopEpoch = stoppedEpoch;
+                    getSharedPreferences("vpnOwner", MODE_PRIVATE).edit().putLong(USER_STOP_EPOCH, userStopEpoch).commit();
+                }
+                stopSelfResult(startId);
+            }
             return Service.START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) {
@@ -555,7 +595,13 @@ public final class DevourVpnService extends VpnService {
                     VpnService.prepare(this) == null);
             return Service.START_NOT_STICKY;
         }
-        DevourVpnServiceContract.markForegroundService();
+        synchronized (lifecycleLock) {
+            if (userStopEpochLocked() != 0L) {
+                failAndStop(DevourVpnServiceContract.STATUS_INVALID_REQUEST, VpnService.prepare(this) == null);
+                return Service.START_NOT_STICKY;
+            }
+            DevourVpnServiceContract.markForegroundService();
+        }
         if (VpnService.prepare(this) != null) {
             failAndStop(
                     DevourVpnServiceContract.STATUS_CONSENT_REQUIRED,
@@ -1115,6 +1161,8 @@ public final class DevourVpnService extends VpnService {
                             DevourVpnDiagnostics.event(601, 0, DevourHotReservePolicy.DROP_SAME_ENTRY);
                             continue;
                         }
+                        if (!resumeCurrent && SystemClock.elapsedRealtime() < failedReserveRetryAt
+                                && Arrays.equals(failedReserveEntry, ownedPlan.entryDigests[index])) continue;
                         start = ownedPlan.decodeCandidate(index);
                         if (start == null) {
                             DevourVpnDiagnostics.event(601, 0, DevourHotReservePolicy.DROP_INVALID);
@@ -1291,6 +1339,7 @@ public final class DevourVpnService extends VpnService {
                 DevourVpnDiagnostics.event(standbyProbe == 1 ? 603 : 604, reserveEngineId,
                         standbyProbe == 1 ? 3 : (standbyProbe == 0 ? 3 : 5));
                 if (standbyProbe == 1 && standby.isEntryAuthenticated()) {
+                    reserveProbeFailures = 0;
                     reserveEgressAt = SystemClock.elapsedRealtime();
                     if (reserveState != 2) DevourVpnDiagnostics.event(602, observedEngine, 0);
                     reserveState = 2;
@@ -1299,6 +1348,15 @@ public final class DevourVpnService extends VpnService {
                 } else {
                     reserveState = 1;
                     reserveFlags = standby.isEntryAuthenticated() ? 1 : 0;
+                    if (standbyProbe != 0) reserveProbeFailures = 0;
+                    else if (reserveThread == null && !awaitingUnderlay && !recoveringUnderlay
+                            && reserveEgressAt >= 0L && ++reserveProbeFailures >= 2) {
+                        failedReserveEntry = ownedPlan.entryDigests[reserveIndex].clone();
+                        nextReserveAttemptAt = SystemClock.elapsedRealtime() + DevourHotReservePolicy.RETRY_INTERVAL_MS;
+                        failedReserveRetryAt = nextReserveAttemptAt + DevourHotReservePolicy.RETRY_INTERVAL_MS;
+                        DevourVpnDiagnostics.event(601, reserveEngineId, DevourHotReservePolicy.DROP_EGRESS);
+                        dropReserveLocked();
+                    }
                 }
             }
             if (activeFailureEvidence) promoteReserveLocked(generation);
@@ -1353,6 +1411,7 @@ public final class DevourVpnService extends VpnService {
         reserveState = reserveFlags = 0;
         reserveReason = 2;
         reserveEgressAt = -1L;
+        reserveProbeFailures = 0;
         lastPromotionAt = now;
         activeExitFailures = activeEntryFailures = 0;
         activeFailureEvidence = exitFailureLogged = false;
@@ -1411,6 +1470,7 @@ public final class DevourVpnService extends VpnService {
         reserveState = reserveFlags = 0;
         reserveReason = 3;
         reserveEgressAt = -1L;
+        reserveProbeFailures = 0;
     }
 
     private ParcelFileDescriptor establishPreparedTunnel(
@@ -1873,6 +1933,7 @@ public final class DevourVpnService extends VpnService {
         failureEvidenceAt = -1L;
         rateLimitLogged = false;
         nextReserveAttemptAt = 0L;
+        failedReserveEntry = null;
         recoveringMux = false;
         recoveringUnderlay = false;
         cancelUnderlayRetryLocked();

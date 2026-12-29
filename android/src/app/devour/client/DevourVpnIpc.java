@@ -31,6 +31,7 @@ final class DevourVpnIpc extends Binder {
     private static final int RENEWAL_NETWORK = 11;
     // RAM traffic journal (ROADMAP 18): long since, int setEnabled -> CBOR.
     private static final int TRAFFIC_JOURNAL = 12;
+    private static final int CLEAR_USER_STOP = 13;
     private static final int MAX_JOURNAL_BYTES = 1024 * 1024;
     // RBPR0001, attempt serial, candidate digest, profile binding, revision and session epoch.
     static final int RENEWAL_CONTEXT_BYTES = 128;
@@ -116,6 +117,10 @@ final class DevourVpnIpc extends Binder {
                 if (data.dataAvail() != 0 || since < 0 || setEnabled < -1 || setEnabled > 1)
                     throw new SecurityException("traffic journal query");
                 response = service.trafficJournal(since, setEnabled);
+            } else if (code == CLEAR_USER_STOP) {
+                long expectedEpoch = data.readLong();
+                if (data.dataAvail() != 0) throw new SecurityException("trailing user Stop epoch");
+                response = service.clearUserStop(expectedEpoch);
             } else if (code == STOP) {
                 if (data.dataAvail() != 0) throw new SecurityException("trailing VPN stop");
                 service.stopFromOwner();
@@ -303,6 +308,9 @@ final class DevourVpnIpc extends Binder {
 
     static byte[] query(Context context) { return call(context, QUERY, null); }
     static byte[] snapshot(Context context) { return call(context, SNAPSHOT, null); }
+    static byte[] clearUserStop(Context context, long epoch) {
+        return call(context, CLEAR_USER_STOP, parcel -> parcel.writeLong(epoch));
+    }
     static byte[] renewalRequest(Context context) { return call(context, RENEWAL_REQUEST, null); }
     /** Optional routing hint only: never bind to or create the VPN owner for it. */
     static Network preferredRenewalNetwork() {

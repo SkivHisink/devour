@@ -143,7 +143,7 @@ enum class StandbyReason : std::uint8_t {
     Completed, Preparing, Ready, ProofAvailable, ProofUnavailable, Empty,
     TransportFailure, AdmissionFailure, SessionFailure, AdapterFailure,
     MissingPayload, NativeFailure,
-    ProfileSuperseded, ActiveRebound, ActiveRetained,
+    ProfileSuperseded, ActiveRebound, ActiveRetained, ReserveRebound,
 };
 // StandbyErrorCode stores this domain in the upper 16 bits and a typed code
 // from that domain in the lower 16 bits. A zero word means success.

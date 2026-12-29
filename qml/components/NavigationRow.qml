@@ -30,6 +30,8 @@ AbstractButton {
             : row.hovered && row.enabled
               ? Theme.surface
               : "transparent"
+        border.width: row.visualFocus ? 2 : 0
+        border.color: Theme.primary
 
         Rectangle {
             anchors.left: parent.left

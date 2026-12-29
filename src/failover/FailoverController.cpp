@@ -35,6 +35,8 @@ constexpr auto EgressRecoveryDelay = std::chrono::seconds(10);
 constexpr auto MaximumEgressDwellHold = std::chrono::seconds(15);
 constexpr auto MaximumSoftFailureHold = std::chrono::seconds(15);
 constexpr auto PromotedProofTimeout = std::chrono::seconds(5);
+// Longer than the agent's own limit for a silent service (30 s).
+constexpr auto PromotedReplyGrace = std::chrono::seconds(45);
 constexpr auto RepeatedEgressComparisonWindow = std::chrono::seconds(30);
 constexpr auto RepeatedEgressHold = std::chrono::seconds(10);
 constexpr auto SupersededRecoveryDelay = std::chrono::seconds(1);
@@ -689,7 +691,16 @@ bool FailoverController::refreshServiceOwnedSession(const std::string_view candi
     const auto owned = std::ranges::find(paths, *active, &TunnelDescriptor::handle);
     if (owned == paths.end() || owned->state != PathState::Active ||
         owned->candidateId != candidateId) return false;
+    const auto retireForgottenReserve = [&] {
+        if (!standbyTunnelHandle_ ||
+            std::ranges::find(paths, *standbyTunnelHandle_, &TunnelDescriptor::handle) != paths.end()) return;
+        // The agent forgot this reserve with the previous service. Ask for
+        // the current one instead of blaming its server.
+        clearStandbyRuntime(StandbyState::Preparing, StandbyUnavailableReason::None);
+        nextStandbyPrepareAllowedAt_ = clock_.now();
+    };
     if (activeCandidateIndex_ == index && activeTunnelHandle_ == active) {
+        retireForgottenReserve();
         // The independent service keeps this exact route owner while its
         // transport recovers behind the blocked system TUN. Reconcile only
         // presentation, preserving its generation, counters and attempt budget.
@@ -703,6 +714,7 @@ bool FailoverController::refreshServiceOwnedSession(const std::string_view candi
     }
     if (eligibleCandidateIds_ && !eligibleCandidateIds_->contains(candidates_[*index].candidate.id)) return false;
     if (activeGeneration_ == (std::numeric_limits<std::uint64_t>::max)()) return false;
+    retireForgottenReserve();
     activeTunnelHandle_ = *active;
     activeCandidateIndex_ = *index;
     attemptCandidateIndex_ = *index;
@@ -957,7 +969,11 @@ void FailoverController::onHealthSample(const HealthSnapshot& snapshot)
             recordSwitchDecision(SwitchDecision::PromotedEgressVerified);
         } else if (!nativeFailure && liveness.peerTrafficProgress) {
             promotedProofDeadline_.reset();
-        } else if (!nativeFailure && !snapshot.egressCheckFailed && now < *promotedProofDeadline_) {
+        } else if (!nativeFailure && !snapshot.egressCheckFailed && now < *promotedProofDeadline_ +
+            (snapshot.telemetryAvailable ? std::chrono::seconds(0) : PromotedReplyGrace)) {
+            // A sample without telemetry says nothing about the path: the
+            // service is silent, or its reply belongs to a newer profile.
+            // The deadline judges the next real reply.
             return;
         } else {
             promotedProofDeadline_.reset();
@@ -1349,7 +1365,20 @@ void FailoverController::refreshConnectedPlan(
     eligibleCandidateIds_ = std::move(eligible);
     standbyEligibleCandidateIds_ = std::move(standbyEligible);
     nextStandbyPrepareAllowedAt_.reset();
-    if (standbyTunnelHandle_) {
+    // The agent rebinds a reserve whose server and credentials did not change
+    // and reports any other as superseded, so only the choice is checked here:
+    // the new plan or an expired cooldown can offer a better server.
+    bool keepStandby = standbyState_ == StandbyState::Ready && !standbyCleanupDebt_ &&
+        standbyCandidateIndex_ && (!standbyEligibleCandidateIds_ ||
+            standbyEligibleCandidateIds_->contains(candidates_[*standbyCandidateIndex_].candidate.id));
+    if (keepStandby) {
+        const auto best = selectStandbyCandidate();
+        // The preferred entry waits here for its proof before the return to it.
+        keepStandby = !best || best == standbyCandidateIndex_ ||
+            (policy_.preemptToPrimary && selectStandbyCandidate(true) == standbyCandidateIndex_);
+        standbyUnavailableReason_ = StandbyUnavailableReason::None;
+    }
+    if (standbyTunnelHandle_ && !keepStandby) {
         standbyCleanupDebt_ = true;
         standbyState_ = StandbyState::Preparing;
         standbyUnavailableReason_ = StandbyUnavailableReason::None;

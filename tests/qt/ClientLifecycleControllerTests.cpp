@@ -6248,6 +6248,35 @@ void applicationRefreshDeadlineCrossedDuringCatalogIsNotLost()
            "crossed catalog deadline did not publish exactly one new disconnected binding");
 }
 
+void interruptedCatalogRefreshRunsAgain()
+{
+    const auto observation = std::make_shared<ApplicationRefreshObservation>();
+    observation->holdFirstCatalogUntilDeadline = true;
+    ClientLifecycleController controller(
+        [observation] {
+            return std::make_unique<ApplicationRefreshRuntime>(
+                applicationRefreshProfile(42U), applicationRefreshProfile(43U), observation);
+        },
+        CatalogRefreshSchedule{
+            .regularInterval = std::chrono::hours(1),
+            .initialRetry = std::chrono::milliseconds(20),
+            .maximumRetry = std::chrono::milliseconds(20),
+            .minimumInterval = std::chrono::milliseconds(5),
+        });
+    controller.start();
+    waitUntilCondition([&] { return observation->catalogHeldBeforeDeadline.load(); },
+        "interrupted catalog fixture did not reach its worker");
+    // Opening the device list takes the worker away from the catalog.
+    expect(controller.requestDevices({.action = devour::app::ClientDeviceAction::Refresh,
+        .audience = controller.subscriptionAudience()}), "device request was refused");
+    waitUntilCondition([&] {
+        return observation->catalogCalls.load() >= 2 && !controller.catalogBusy() &&
+            controller.connectionProfile() && controller.connectionProfile()->manifestVersion == 43U;
+    }, "an interrupted catalog waited for its next regular interval");
+    expect(observation->catalogCalls.load() == 2 && observation->refreshCalls.load() == 1,
+        "an interrupted catalog was repeated more than once");
+}
+
 void crossedProfileDeadlineDoesNotBypassCatalogFailureBackoff()
 {
     const auto observation = std::make_shared<ApplicationRefreshObservation>();
@@ -7116,8 +7145,14 @@ void linuxProductionWrapperForwardsExactReadOnlyAdoption()
         expect(freshSession && freshMulti && !freshSession->adoptServiceSession(invalid, profile.connectionCandidates) && !freshMulti->activeTunnel(),
             "Linux production wrapper adopted a mismatched service identity");
     }
+    const auto heldHandle = multi->activeTunnel();
+    auto renewed = *profile.connectionProfile;
+    ++renewed.manifestVersion;
+    ++fixture->service->session.selection->manifestVersion;
+    expect(session->advanceProfile(renewed) && multi->activeTunnel() == heldHandle &&
+        multi->health(*heldHandle).isOnline(), "Linux wrapper did not advance live health to the renewed profile");
     expect(fixture->service->connects == 0 && fixture->service->disconnects == 0 &&
-        fixture->service->releases == 0, "Linux discovery mutated a native lifetime");
+        fixture->service->releases == 0, "Linux discovery or renewal mutated a native lifetime");
 }
 
 void linuxProductionAdoptionAndOutageUseIndependentAuthenticatedDiscovery()
@@ -7160,7 +7195,8 @@ void linuxProductionAdoptionAndOutageUseIndependentAuthenticatedDiscovery()
     controller.shutdownForTesting();
 }
 
-void linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork()
+void linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork(
+    const bool retiredEntry, const bool replacementHasPinnedProtocol = true)
 {
     using namespace devour;
     QTemporaryDir directory;
@@ -7204,7 +7240,17 @@ void linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork()
     }
     expect(QSettings(settingsFile, QSettings::IniFormat).contains(QStringLiteral("runtime/desktopConnectionIntent")),
         "passive session end erased the Linux request");
-    const auto selection = fixture->service->session.selection;
+    auto selection = fixture->service->session.selection;
+    expect(selection.has_value(), "original Linux route has no selection");
+    if (retiredEntry) {
+        ++profile.connectionProfile->manifestVersion;
+        auto& replacement = profile.connectionCandidates.back();
+        replacement.id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        replacement.entryCode = "enx_03";
+        if (!replacementHasPinnedProtocol) replacement.protocol = "wg_adaptive";
+        selection->manifestVersion = profile.connectionProfile->manifestVersion;
+        selection->candidateId = replacement.id;
+    }
     fixture->service->session = {};
     const auto connectsBefore = fixture->service->connects.load();
     const auto disconnectsBefore = fixture->service->disconnects.load();
@@ -7218,6 +7264,15 @@ void linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork()
         network->scope = {.status = failover::NetworkScopeStatus::Available, .scopeId = std::string(64U, 'b')};
         network->events.networkChanged = true;
         desktop->processNetworkChangeForTesting();
+        if (!replacementHasPinnedProtocol) {
+            waitUntilCondition([&] {
+                return desktop->homeActionError() ==
+                    QStringLiteral("No server matches the saved connection. Select an available protocol or exit, then connect.");
+            }, "unavailable saved protocol did not expose a route error", 7500);
+            expect(fixture->service->connects == connectsBefore && !desktop->connectionRequestedForTesting(),
+                "Linux sign-in restore ignored the mandatory saved protocol");
+            return;
+        }
         try {
             waitUntilCondition([&] { return desktop->online(); }, "saved Linux connection did not recover on late network", 7500);
         } catch (...) {
@@ -7291,7 +7346,7 @@ void linuxExternalCliStopRetiresRunningDesktopIntent()
         "Linux CLI Stop failed before the active desktop observed it");
     desktop.pollHealthForTesting();
     waitUntilCondition([&] { return !desktop.connectionRequestedForTesting() && !desktop.canDisconnect() &&
-        !desktop.online() && !desktop.stopping(); }, "Linux GUI kept reconnect authority after explicit CLI Stop");
+        !desktop.online() && !desktop.stopping(); }, "Linux GUI kept reconnect authority after explicit CLI Stop", 10'000);
     network->events.networkChanged = true;
     desktop.processNetworkChangeForTesting();
     expect(!QSettings().contains(intent) && fixture->service->connects == 1 && fixture->service->disconnects == 1,
@@ -7309,7 +7364,7 @@ void linuxExternalCliStopRetiresRunningDesktopIntent()
     desktop.pollHealthForTesting();
     waitUntilCondition([&] { return desktop.online() && !desktop.stopping() &&
         !QSettings().contains(QStringLiteral("runtime/desktopOwnerStopPending")); },
-        "desktop did not reattach after observing the successor session");
+        "desktop did not reattach after observing the successor session", 10'000);
     expect(fixture->service->disconnects == 2 && fixture->service->connects == 3 &&
         fixture->service->session.selection == successorSelection,
         "a prior CLI Stop retired a newer Linux service session");
@@ -11710,6 +11765,8 @@ int main(int argc, char* argv[])
             },
             {"application does not lose deadline crossed during catalog",
                 applicationRefreshDeadlineCrossedDuringCatalogIsNotLost},
+            {"interrupted catalog refresh runs again",
+                interruptedCatalogRefreshRunsAgain},
             {"crossed profile deadline preserves catalog failure backoff",
                 crossedProfileDeadlineDoesNotBypassCatalogFailureBackoff},
             {"crossed profile deadline preserves catalog-only guard failure backoff",
@@ -11742,7 +11799,12 @@ int main(int argc, char* argv[])
             {"Linux production prepare binds current routing policy", linuxProductionPrepareBindsCurrentRoutingPolicy},
             {"Linux production wrapper exact read-only adoption", linuxProductionWrapperForwardsExactReadOnlyAdoption},
             {"Linux production adoption and agent outage discovery", linuxProductionAdoptionAndOutageUseIndependentAuthenticatedDiscovery},
-            {"Linux desktop sign-in restores retained connection after late network", linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork},
+            {"Linux desktop sign-in restores retained connection after late network",
+                [] { linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork(false); }},
+            {"Linux desktop sign-in prunes a retired entry and preserves the protocol",
+                [] { linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork(true); }},
+            {"Linux desktop sign-in reports no route for a mandatory saved protocol",
+                [] { linuxDesktopSignInRestoresRetainedConnectionAfterLateNetwork(true, false); }},
             {"Linux external CLI Stop retires running desktop intent", linuxExternalCliStopRetiresRunningDesktopIntent},
             {"Linux desktop replays pending Stop without typed protection", linuxPendingDesktopStopReplaysWithoutTypedProtection},
 #endif

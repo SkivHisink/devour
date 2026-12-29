@@ -182,6 +182,15 @@ public:
     { return bridge_.serviceStandby(candidates); }
     [[nodiscard]] bool serviceSessionStarting() const noexcept override
     { return bridge_.serviceSessionStarting(); }
+    [[nodiscard]] bool serviceUserStopped() const noexcept override
+    { return bridge_.serviceUserStopped(); }
+    void clearServiceUserStop() override { bridge_.clearServiceUserStop(); }
+    [[nodiscard]] bool adoptServiceOwnedCleanup(bool retainPrimary, bool protectedState) override
+    {
+        if (!bridge_.adoptServiceOwnedCleanup(retainPrimary, protectedState)) return false;
+        instance_.reset();
+        return true;
+    }
     [[nodiscard]] failover::TunnelAgentCapabilities capabilities() const override { return {}; }
     [[nodiscard]] failover::TunnelPrepareResult prepare(const failover::Candidate& candidate) override
     {

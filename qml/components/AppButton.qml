@@ -40,8 +40,9 @@ Button {
             return control.down ? Theme.surfaceInteractive
                 : control.hovered ? Theme.surfaceInteractive : Theme.surfaceElevated
         }
-        border.width: control.highlighted || control.flat ? 0 : 1
-        border.color: control.danger ? Qt.alpha(Theme.danger, 0.6)
+        border.width: control.visualFocus ? 2 : control.highlighted || control.flat ? 0 : 1
+        border.color: control.visualFocus ? Theme.textPrimary
+            : control.danger ? Qt.alpha(Theme.danger, 0.6)
             : control.hovered ? Theme.outlineStrong : Theme.outline
 
         Behavior on color {

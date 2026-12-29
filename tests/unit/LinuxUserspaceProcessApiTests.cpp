@@ -312,6 +312,9 @@ void alternateReadinessRequiresExactChildResponse(ILinuxUserspaceProcessApi& api
 constexpr std::string_view ProbeMessage =
     "[Info] app/observatory: the outbound devour-reality is alive:";
 
+constexpr std::string_view ProbeFailureMessage =
+    "app/observatory: the outbound devour-reality is dead: GET request failed:";
+
 // Ready, then a forged probe line inside a sniff record; the genuine line is
 // written in two parts only after the parent creates `release`.
 int publicFixtureAuthenticationChild(const char* const release)
@@ -326,6 +329,29 @@ int publicFixtureAuthenticationChild(const char* const release)
     if (!writeAll(std::string_view(genuine).substr(0U, 40U))) { return 126; }
     usleep(100000);
     if (!writeAll(std::string_view(genuine).substr(40U))) { return 126; }
+
+    const auto waitFor = [&](const std::string_view suffix) {
+        const auto path = std::string(release) + std::string(suffix);
+        while (access(path.c_str(), F_OK) != 0) { usleep(10000); }
+    };
+    const auto slowProbe = "2026/11/16 10:00:31.000002 [Info] " + std::string(ProbeFailureMessage) +
+        " outbound failed to relay connection: context deadline exceeded\n";
+    waitFor(".slow");
+    if (!writeAll(slowProbe + slowProbe + slowProbe)) return 126;
+    waitFor(".after-slow");
+    if (!writeAll(genuine)) return 126;
+    const auto failure = std::string(ProbeFailureMessage) +
+        " detail with outbound handler report underlying connection failed > "
+        "app/observatory: underlying connection error > "
+        "app/proxyman/outbound: failed to process outbound traffic > "
+        "proxy/vless/outbound: failed to find an available destination > detail\n";
+    waitFor(".single");
+    if (!writeAll("2026/11/16 10:02:01.000002 [Warning] " + failure)) return 126;
+    waitFor(".sustained");
+    if (!writeAll("2026/11/16 10:02:31.000002 [Warning] " + failure) ||
+        !writeAll("2026/11/16 10:03:01.000002 [Error] " + failure)) return 126;
+    waitFor(".restored");
+    if (!writeAll(genuine)) return 126;
     for (;;) { pause(); }
 }
 
@@ -335,6 +361,7 @@ void authenticationEvidence(ILinuxUserspaceProcessApi& api, const Fixture& fixtu
     auto config = configuration(fixture);
     config.arguments = {"--public-fixture-auth-child", release.string()};
     config.authenticatedLogMessage = std::string(ProbeMessage);
+    config.failedProbeLogMessage = std::string(ProbeFailureMessage);
     const auto started = api.start(config, publicConfiguration());
     expect(started && started->started(), "authentication fixture start failed");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -348,7 +375,27 @@ void authenticationEvidence(ILinuxUserspaceProcessApi& api, const Fixture& fixtu
         if (!authenticated) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     }
     (void)unlink(release.c_str());
-    expect(authenticated, "genuine split probe line did not authenticate the engine");
+    expect(authenticated && api.health(started->token).recentProbeSuccess,
+        "genuine split probe line did not authenticate the engine");
+    const auto awaitProbe = [&](const std::string& suffix, const bool success, const bool failed) {
+        const auto path = release.string() + suffix;
+        { std::ofstream create(path); expect(create.good(), "cannot release next probe observation"); }
+        LinuxUserspaceProcessHealth observed;
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            observed = api.health(started->token);
+            if (observed.recentProbeSuccess == success && observed.confirmedProbeFailure == failed) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        (void)unlink(path.c_str());
+        expect(observed.alive && observed.ready && observed.authenticated &&
+            observed.recentProbeSuccess == success && observed.confirmedProbeFailure == failed,
+            "wrong verdict for probe sequence " + suffix);
+    };
+    awaitProbe(".slow", false, false);
+    awaitProbe(".after-slow", true, false);
+    awaitProbe(".single", false, false);
+    awaitProbe(".sustained", false, true);
+    awaitProbe(".restored", true, false);
     expect(api.quiesce(started->token) && !api.health(started->token).authenticated,
         "quiesced engine kept authentication");
     expect(api.stop(started->token), "authentication fixture stop failed");

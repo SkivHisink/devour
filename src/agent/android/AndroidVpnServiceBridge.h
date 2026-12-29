@@ -25,6 +25,7 @@ public:
     [[nodiscard]] protocol::Snapshot requestPreparedPlan(
         profile::SecretBytes plan) const;
     [[nodiscard]] std::optional<protocol::OwnedSnapshot> queryOwnedSession() const;
+    void clearUserStop(std::uint64_t epoch) const;
     [[nodiscard]] protocol::Snapshot requestOwnedStop(
         const protocol::OwnedSnapshot& expected) const;
     [[nodiscard]] protocol::Snapshot requestStart() const;

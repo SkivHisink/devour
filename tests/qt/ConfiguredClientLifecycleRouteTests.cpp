@@ -1007,6 +1007,33 @@ void transportFallbackIsBoundedAndNeverOverridesAnAuthenticatedAnswer()
         "failed origin selection resent a credential to the old door");
 }
 
+void failedSessionRenewalStartsAtAnotherDoorNextTime()
+{
+    using devour::client::ClientApiError;
+    struct Session { ClientApiError apiError; };
+    bool failed = false;
+    unsigned moves = 0U;
+    unsigned calls = 0U;
+    const auto attempt = [&](const ClientApiError answer) {
+        return devour::app::renewSessionThroughNextDoor(failed, [&] { ++moves; },
+            [&] { ++calls; return Session{answer}; }).apiError;
+    };
+    for (const auto broken : {ClientApiError::ServerUnavailable, ClientApiError::RequestTimeout}) {
+        moves = calls = 0U;
+        expect(attempt(broken) == broken && calls == 1U && moves == 0U,
+            "an ambiguous session renewal was replayed within one attempt");
+        expect(attempt(broken) == broken && calls == 2U && moves == 1U,
+            "the next session renewal returned to the door that failed");
+        expect(attempt(ClientApiError::None) == ClientApiError::None && moves == 2U &&
+            attempt(ClientApiError::None) == ClientApiError::None && moves == 2U,
+            "a door that renewed the session was left");
+    }
+    moves = 0U;
+    for (const auto answer : {ClientApiError::Unauthorized, ClientApiError::Revoked, ClientApiError::RateLimited,
+             ClientApiError::TransportFailure, ClientApiError::Cancelled}) (void)attempt(answer);
+    expect(moves == 0U, "an authenticated answer or a local failure moved the session to another door");
+}
+
 void readDoorFallbackKeepsMutationAndTrustBoundaries()
 {
     using devour::client::ClientApiError;
@@ -1224,6 +1251,7 @@ int main(int argc, char** argv)
         {"API survives unavailable agent and unusable tunnel", apiAvailabilityDoesNotDependOnAgentOrAnUnusableTunnel},
         {"key bootstrap hints and restart persistence", keyBootstrapHintsAreBoundedAndNeverContainASecret},
         {"bounded transport fallback keeps authenticated answers", transportFallbackIsBoundedAndNeverOverridesAnAuthenticatedAnswer},
+        {"failed session renewal starts at another door next time", failedSessionRenewalStartsAtAnotherDoorNextTime},
         {"safe read door fallback retains mutation and TLS boundaries", readDoorFallbackKeepsMutationAndTrustBoundaries},
         {"activation rotates after challenge TLS refusal", [] { activationRotatesAfterItsHealthProbePinChanges(false); }},
         {"activation preserves pending completion after TLS refusal", [] { activationRotatesAfterItsHealthProbePinChanges(true); }},

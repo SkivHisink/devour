@@ -135,6 +135,25 @@ namespace {
     return failure;
 }
 
+[[nodiscard]] bool sameCandidateInNewerProfile(
+    const LocalAgentSessionSelection& known,
+    const LocalAgentSessionSelection& observed) noexcept
+{
+    return known.profileId == observed.profileId && known.deviceId == observed.deviceId &&
+        known.candidateId == observed.candidateId && known.manifestVersion < observed.manifestVersion;
+}
+
+// The service keeps a tunnel whose server and credentials a profile refresh
+// repeats, and reports that same generation under the newer version.
+[[nodiscard]] bool keptAcrossRefresh(
+    const std::optional<LocalAgentTunnelIdentity>& known,
+    const LocalAgentTunnelIdentity& observed) noexcept
+{
+    return known && known->generation != 0U && known->generation == observed.generation &&
+        (known->interfaceId == 0U || known->interfaceId == observed.interfaceId) &&
+        sameCandidateInNewerProfile(known->selection, observed.selection);
+}
+
 template<class Result>
 [[nodiscard]] std::string standbyErrorCode(const Result& result)
 {
@@ -194,7 +213,8 @@ template<class Result>
         !result.promoted && !result.protectedTerminal &&
         result.rollbackAttempted && result.rollbackSucceeded && result.oldActiveRetained &&
         result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve &&
-        result.status.active == std::optional<LocalAgentTunnelIdentity>{expectedActive};
+        result.status.active && (*result.status.active == expectedActive ||
+            keptAcrossRefresh(expectedActive, *result.status.active));
 }
 
 [[nodiscard]] bool canRequestProtectionRelease(
@@ -671,8 +691,9 @@ failover::HealthSnapshot LocalAgentVpnAgent::health()
     const bool samePrimary = activeCandidateId_ && observed &&
         observed->profileId == profile_.profileId && observed->deviceId == profile_.deviceId &&
         observed->candidateId == *activeCandidateId_ && observed->manifestVersion >= expected.manifestVersion;
-    if (samePrimary && observed->manifestVersion > profile_.manifestVersion) {
+    if (samePrimary && observed->manifestVersion > profile_.manifestVersion && !result.snapshot->hardFailure) {
         // The service can rebind before the signed lifecycle snapshot reaches this worker.
+        // Only a dead tunnel must not wait for it.
         return {.telemetryAvailable = false};
     }
     const bool boundSample = samePrimary;
@@ -953,7 +974,9 @@ failover::TunnelPrepareResult LocalAgentVpnAgent::prepareStandby(
         return failover::TunnelPrepareResult::failure(
             lastStandbyError_.empty() ? "unavailable" : lastStandbyError_);
     }
-    if (pendingSelection && reserve_ && reserve_->selection == pendingSelection &&
+    if (pendingSelection && reserve_ && reserve_->selection &&
+        (reserve_->selection == pendingSelection ||
+            sameCandidateInNewerProfile(*pendingSelection, *reserve_->selection)) &&
         (reserve_->state == failover::PathState::Preparing ||
             reserve_->state == failover::PathState::Ready)) {
         // A retry may have selected a different candidate while the original
@@ -1128,6 +1151,18 @@ failover::TunnelPromotionResult LocalAgentVpnAgent::promoteStandby(
         operation.active,
         operation.reserve,
         operation.idempotencyKey);
+    if (result.error == LocalAgentError::None && !result.promoted && result.oldActiveRetained &&
+        result.status.detailCode == StandbyProfileSuperseded &&
+        result.status.state == LocalAgentStandbyState::Ready && result.status.active && result.status.reserve &&
+        (*result.status.active == operation.active || keptAcrossRefresh(operation.active, *result.status.active)) &&
+        keptAcrossRefresh(operation.reserve, *result.status.reserve)) {
+        // A refresh came between the last read and this request. The service
+        // started nothing: it only holds the same tunnels under new versions.
+        operation.active = *result.status.active;
+        operation.reserve = *result.status.reserve;
+        operation.idempotencyKey = nextIdempotencyKey("promote-standby:");
+        result = client_.promoteStandby(operation.active, operation.reserve, operation.idempotencyKey);
+    }
     if (result.error == LocalAgentError::Unavailable) {
         if (reconcileStandbyReadOnly() &&
             active_.has_value() && active_->handle == reserveHandle) {
@@ -1306,6 +1341,7 @@ bool LocalAgentVpnAgent::dropStandby(
                 return false;
             }
             applyStandbyStatus(replay.status);
+            settleDroppedPromotion(operation.reserve, replay.status);
             if (pendingStandbyPrepare_ &&
                 pendingStandbyPrepare_->selection == operation.reserve.selection &&
                 replay.status.state == LocalAgentStandbyState::Empty && !replay.status.reserve) {
@@ -1321,6 +1357,7 @@ bool LocalAgentVpnAgent::dropStandby(
         (void)retainUnsettledPrepare();
         return false;
     }
+    settleDroppedPromotion(operation.reserve, result.status);
     if (pendingStandbyPrepare_ &&
         pendingStandbyPrepare_->selection == operation.reserve.selection &&
         result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve) {
@@ -1373,11 +1410,16 @@ failover::HealthSnapshot LocalAgentVpnAgent::health(
         failure.errorCode = "standby_state_mismatch";
         return failure;
     }
-    const auto expectedSelection = *reserve_->selection;
-    const auto expectedIdentity = reserve_->identity;
+    auto expectedSelection = *reserve_->selection;
+    auto expectedIdentity = reserve_->identity;
     const auto sampleStarted = healthClock_();
     const auto result = client_.standbyHealth();
-    if (!result.unanswered) answeringServiceProcess_ = client_.serviceProcess();
+    // A restarted service answers here before it restores the primary.
+    if (!result.unanswered && result.status.active) answeringServiceProcess_ = client_.serviceProcess();
+    if (result.status.reserve && keptAcrossRefresh(expectedIdentity, *result.status.reserve)) {
+        expectedIdentity = result.status.reserve;
+        expectedSelection = expectedIdentity->selection;
+    }
     if (result.status.reserve.has_value() &&
         (result.status.reserve->selection != expectedSelection ||
             (expectedIdentity.has_value() &&
@@ -1691,7 +1733,12 @@ bool LocalAgentVpnAgent::resolvePendingStandbyPrepare(const bool dropFailedPrepa
             pendingStandbyPrepare_.reset();
         }
     };
-    if (reconcileStandbyReadOnly() && reserve_.has_value() &&
+    const bool reconciled = reconcileStandbyReadOnly();
+    if (!pendingStandbyPrepare_) {
+        lastStandbyError_.clear();
+        return true;
+    }
+    if (reconciled && reserve_.has_value() &&
         reserve_->selection == operation.selection) {
         auto replay = client_.prepareStandby(
             operation.selection,
@@ -1774,6 +1821,19 @@ void LocalAgentVpnAgent::preservePendingStandbyPrepareRole()
     };
 }
 
+void LocalAgentVpnAgent::settleDroppedPromotion(
+    const LocalAgentTunnelIdentity& dropped, const LocalAgentStandbyStatus& status)
+{
+    // The confirmed Drop of this very reserve beside its primary proves that
+    // the promotion never happened. Replaying it would block every reserve.
+    if (pendingStandbyPromotion_ && status.state == LocalAgentStandbyState::Empty && !status.reserve &&
+        pendingStandbyPromotion_->reserve.generation == dropped.generation &&
+        pendingStandbyPromotion_->reserve.selection.candidateId == dropped.selection.candidateId &&
+        status.active && status.active->generation == pendingStandbyPromotion_->active.generation &&
+        status.active->selection.candidateId == pendingStandbyPromotion_->active.selection.candidateId)
+        pendingStandbyPromotion_.reset();
+}
+
 bool LocalAgentVpnAgent::resolvePendingStandbyDrop()
 {
     if (!pendingStandbyDrop_.has_value()) {
@@ -1790,6 +1850,7 @@ bool LocalAgentVpnAgent::resolvePendingStandbyDrop()
             return false;
         }
         applyStandbyStatus(replay.status);
+        settleDroppedPromotion(operation.reserve, replay.status);
         if (pendingStandbyPrepare_ && pendingStandbyPrepare_->selection == operation.reserve.selection &&
             replay.status.state == LocalAgentStandbyState::Empty && !replay.status.reserve) {
             pendingStandbyPrepare_.reset();
@@ -1811,6 +1872,7 @@ bool LocalAgentVpnAgent::resolvePendingStandbyDrop()
         return false;
     }
     pendingStandbyDrop_.reset();
+    settleDroppedPromotion(operation.reserve, result.status);
     if (pendingStandbyPrepare_ && pendingStandbyPrepare_->selection == operation.reserve.selection &&
         result.status.state == LocalAgentStandbyState::Empty && !result.status.reserve) {
         pendingStandbyPrepare_.reset();
@@ -1943,8 +2005,9 @@ void LocalAgentVpnAgent::applyStandbyStatus(
             activeCandidateId_ = active_->candidateId;
             reserve_.reset();
         } else if (active_.has_value()) {
-            if ((active_->identity && active_->identity->generation != activeIdentity.generation) ||
-                active_->selection != activeIdentity.selection) {
+            if (!keptAcrossRefresh(active_->identity, activeIdentity) &&
+                ((active_->identity && active_->identity->generation != activeIdentity.generation) ||
+                    active_->selection != activeIdentity.selection)) {
                 active_->connectSequence = 0U;
                 active_->appliedSplitPolicy.reset();
             }
@@ -1970,8 +2033,9 @@ void LocalAgentVpnAgent::applyStandbyStatus(
                 .selection = reserveIdentity.selection,
             };
         } else {
-            if ((reserve_->identity && reserve_->identity->generation != reserveIdentity.generation) ||
-                reserve_->selection != reserveIdentity.selection)
+            if (!keptAcrossRefresh(reserve_->identity, reserveIdentity) &&
+                ((reserve_->identity && reserve_->identity->generation != reserveIdentity.generation) ||
+                    reserve_->selection != reserveIdentity.selection))
                 reserve_->appliedSplitPolicy.reset();
             reserve_->identity = reserveIdentity;
             reserve_->selection = reserveIdentity.selection;
@@ -1987,6 +2051,15 @@ void LocalAgentVpnAgent::applyStandbyStatus(
             if (protocol != candidateProtocols_.end()) {
                 reserve_->protocol = protocol->second;
             }
+        }
+        if (pendingStandbyPrepare_ &&
+            sameCandidateInNewerProfile(pendingStandbyPrepare_->selection, reserveIdentity.selection)) {
+            // Only the final receipt of this Prepare was lost. The service
+            // raises the version of a completed reserve alone, and refuses
+            // the older version from now on.
+            if (reserve_->handle == pendingStandbyPrepare_->handle)
+                reserve_->appliedSplitPolicy = pendingStandbyPrepare_->splitPolicy;
+            pendingStandbyPrepare_.reset();
         }
     } else if (status.state == LocalAgentStandbyState::Empty ||
                status.state == LocalAgentStandbyState::Unavailable) {

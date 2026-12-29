@@ -41,7 +41,7 @@ function Test-Path {param($LiteralPath,$PathType)
     Check ($LiteralPath.EndsWith('bin\devour-vpn-agent.exe') -and $PathType -ceq 'Leaf') 'File probe escaped fixture';return $true
 }
 $script:installedVersion=[version]'0.4.37'
-$script:incomingVersion=[version]'0.7.5'
+$script:incomingVersion=[version]'0.7.6'
 function Get-InstalledAgentVersion {param($Executable)
     if($Executable -ceq $script:installed){return $script:installedVersion}
     Check ($Executable.EndsWith('bin\devour-vpn-agent.exe')) 'Version target escaped fixture'
@@ -114,14 +114,14 @@ try {& ([scriptblock]::Create($prepareText))}catch {$caughtCapture=$_}
 Check ($null -ne $caughtCapture -and -not $script:prepareStopped -and $script:calls.Count -eq 1) 'Refused incoming capture still stopped installed agent or entered maintenance'
 Write-Host 'PASS refused capture leaves installed agent alive before native mutation'
 Reset-R9
-foreach($previous in @('0.6.11','0.7.0','0.7.1','0.7.2','0.7.3','0.7.4')){
+foreach($previous in @('0.6.11','0.7.0','0.7.1','0.7.2','0.7.3','0.7.4','0.7.5')){
     $script:installedVersion=[version]$previous;$script:prepareStopped=$false
     & ([scriptblock]::Create($prepareText))
     Check ($script:cachedAdmission -and -not $script:prepareStopped -and $script:calls.Count -eq 0) 'Forward upgrade cached action did not defer maintenance to the incoming transaction'
-    Write-Host "PASS forward $previous to 0.7.5 cached action leaves the service and its baseline alive"
+    Write-Host "PASS forward $previous to 0.7.6 cached action leaves the service and its baseline alive"
     Reset-R9
 }
-$script:installedVersion=[version]'0.7.6';$script:prepareStopped=$false
+$script:installedVersion=[version]'0.7.7';$script:prepareStopped=$false
 & ([scriptblock]::Create($prepareText))
 Check ($script:prepareStopped -and $script:calls.Count -eq 2) 'Downgrade silently deferred the compatibility maintenance'
 Write-Host 'PASS cached downgrade performs compatibility maintenance'

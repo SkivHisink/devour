@@ -4,8 +4,8 @@ set -eu
 preinst=$1
 prerm=${2:-"${preinst%/*}/prerm"}
 postinst=${3:-"${preinst%/*}/postinst"}
-old_package_version=0.7.4-1
-new_package_version=0.7.5-1
+old_package_version=0.7.5-1
+new_package_version=0.7.6-1
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir -p "$scratch/bin" "$scratch/run/systemd/system" "$scratch/run/devour-network-ownership" \

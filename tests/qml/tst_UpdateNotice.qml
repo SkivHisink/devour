@@ -289,7 +289,7 @@ TestCase {
         const states = [
             ["", "", "", false],
             ["Update", "The VPN reconnects after the update.", "", true],
-            ["Download", "The install command is in Settings.", "devour_0.6.11-1_amd64.deb", false]]
+            ["Download", "The install command is in Settings → About.", "devour_0.6.11-1_amd64.deb", false]]
         for (const [label, caption, download, msi] of states) {
             f.controller.canInstallMsi = msi
             f.controller.directDownloadName = download

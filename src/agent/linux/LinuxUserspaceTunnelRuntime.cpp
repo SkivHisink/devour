@@ -135,7 +135,11 @@ bool isValidLinuxUserspaceProcessConfiguration(
             configuration.startupTimeout > std::chrono::minutes(2) ||
             (!configuration.authenticatedLogMessage.empty() &&
              (!printableArgument(configuration.authenticatedLogMessage) ||
-              configuration.authenticatedLogMessage.size() > 128U))) {
+              configuration.authenticatedLogMessage.size() > 128U)) ||
+            (!configuration.failedProbeLogMessage.empty() &&
+             (configuration.authenticatedLogMessage.empty() ||
+              !printableArgument(configuration.failedProbeLogMessage) ||
+              configuration.failedProbeLogMessage.size() > 128U))) {
             return false;
         }
         return std::ranges::all_of(
@@ -151,12 +155,11 @@ bool isValidLinuxUserspaceProcessConfiguration(
     }
 }
 
-bool isLinuxUserspaceAuthenticationLogLine(
-    std::string_view line, const std::string_view message) noexcept
+namespace {
+
+std::string_view userspaceLogMessage(std::string_view line) noexcept
 {
-    if (message.empty() || line.size() > 4096U) {
-        return false;
-    }
+    if (line.size() > 4096U) return {};
     if (!line.empty() && line.back() == '\r') {
         line.remove_suffix(1U);
     }
@@ -185,11 +188,33 @@ bool isLinuxUserspaceAuthenticationLogLine(
             }
         }
         if (offset >= line.size() || line[offset] != ' ') {
-            return false;
+            return {};
         }
         line.remove_prefix(offset + 1U);
     }
-    if (!line.starts_with(message)) {
+    return line;
+}
+
+} // namespace
+
+std::string_view linuxUserspaceProbeFailureDetail(
+    const std::string_view line, const std::string_view message) noexcept
+{
+    auto text = userspaceLogMessage(line);
+    // Xray's failed probe can inherit the severity of the outbound error.
+    for (const std::string_view prefix : {"[Info] ", "[Warning] ", "[Error] "}) {
+        if (!text.starts_with(prefix)) continue;
+        text.remove_prefix(prefix.size());
+        return !message.empty() && text.starts_with(message) ? text.substr(message.size()) : std::string_view{};
+    }
+    return {};
+}
+
+bool isLinuxUserspaceAuthenticationLogLine(
+    std::string_view line, const std::string_view message) noexcept
+{
+    line = userspaceLogMessage(line);
+    if (message.empty() || !line.starts_with(message)) {
         return false;
     }
     line.remove_prefix(message.size());
@@ -522,6 +547,9 @@ VpnAdapterHealth LinuxUserspaceTunnelRuntime::health(
             .hardFailure = !healthy,
             .rxBytes = interface->receiveBytes,
             .txBytes = interface->transmitBytes,
+            .egressProbeHealthy = healthy && processHealth.recentProbeSuccess,
+            .probeFresh = healthy && processHealth.recentProbeSuccess,
+            .confirmedEgressFailure = healthy && processHealth.confirmedProbeFailure,
         };
     } catch (...) {
         return {.hardFailure = true};

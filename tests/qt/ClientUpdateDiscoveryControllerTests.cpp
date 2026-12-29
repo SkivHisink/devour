@@ -681,6 +681,36 @@ void gitHubScheduleSurvivesDamageAndClockCorrection()
         settle(controller);
         expect(requests == 1 && controller.available(), "a damaged schedule ended update checks");
     }
+    {
+        QTemporaryDir directory;
+        Clock clock;
+        std::atomic<unsigned> requests{0};
+        const auto configuration = githubOptions(directory, clock, requests,
+            R"({"tag_name":"v0.7.0","draft":false,"prerelease":false})");
+        ClientUpdateDiscoveryController controller(configuration);
+        controller.checkDue();
+        settle(controller);
+        expect(requests == 1, "write failure fixture");
+        const auto writable = QFile::permissions(configuration.settingsPath);
+        expect(QFile::setPermissions(configuration.settingsPath, QFileDevice::ReadOwner | QFileDevice::ReadUser),
+            "write failure fixture permissions");
+        // The Linux root account writes past these permissions, so no write fails there.
+        if (QFile probe(configuration.settingsPath); !probe.open(QIODevice::ReadWrite)) {
+            clock.advance(24h);
+            controller.checkDue();
+            settle(controller);
+            expect(requests == 1 && controller.errorCode() == "settings_error", "an unwritable schedule allowed a request");
+            expect(QFile::setPermissions(configuration.settingsPath, writable), "write failure fixture repair");
+            // The file is read again after an hour; the attempt itself still counts.
+            clock.advance(1h);
+            controller.checkDue();
+            settle(controller);
+            clock.advance(5h);
+            controller.checkDue();
+            settle(controller);
+            expect(requests == 2 && controller.errorCode() == "none", "one failed write ended update checks");
+        }
+    }
     QTemporaryDir directory;
     Clock clock;
     std::atomic<unsigned> requests{0};
@@ -1122,6 +1152,15 @@ void githubUpdateInstallsTheLatestRelease()
         controller.checkNow();
         settle(controller);
         expect(controller.version() == QStringLiteral("0.6.11") && controller.errorCode() == QStringLiteral("none"), item.name);
+        // The outcome of one release is not shown beside another, nor while
+        // the next check runs.
+        const auto outcome = item.installed.contains(QStringLiteral("0.6.11"))
+            ? QStringLiteral("cancelled") : QString{};
+        expect(controller.updateStatus() == outcome, item.name);
+        clock.advance(1min);
+        controller.checkNow();
+        expect(controller.busy() && controller.updateStatus() == outcome, item.name);
+        settle(controller);
     }
     // Quit while GitHub is still being asked: nothing is downloaded.
     QTemporaryDir directory;

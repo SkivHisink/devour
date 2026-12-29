@@ -227,8 +227,10 @@ Page {
     function exactSites(text) {
         return text.replace(page.entryPattern, entry => {
             const site = entry.replace(/^https?:\/\//i, "")
-            if (site.indexOf(":") >= 0 || /^[\d.]+(\/\d+)?$/.test(site) || /^\*?\./.test(site)) return entry
-            return "full:" + site.split("/")[0]
+            // Only the host counts: a colon in the path is not a prefix.
+            const host = site.split("/")[0]
+            if (host.indexOf(":") >= 0 || /^[\d.]+(\/\d+)?$/.test(site) || /^\*?\./.test(site)) return entry
+            return "full:" + host
         })
     }
     function openEditor(index) {

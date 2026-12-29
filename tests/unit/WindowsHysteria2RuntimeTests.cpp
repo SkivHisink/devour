@@ -1321,6 +1321,15 @@ void managedPoolKeepsTwoChildrenAndSeparatesRealReserveProof()
     reserveProbe->good = true;
     expect(devour::agent::vpnAdapterReady(pool.health(standby.handle)),
            "fresh engine-bound HTTPS proof did not ready the reserve");
+    // The service raises the version of a reserve that a profile refresh kept.
+    auto refreshed = context;
+    refreshed.refreshStandbyProof = true;
+    ++refreshed.selection.manifestVersion;
+    expect(pool.armStandbyReadiness(standby.handle, refreshed).succeeded() && reserveProbe->refreshCalls == 1U,
+           "a kept Hy2 reserve refused to renew its proof");
+    refreshed.selection.candidateId = "hy2-other";
+    expect(!pool.armStandbyReadiness(standby.handle, refreshed).succeeded() && reserveProbe->refreshCalls == 1U,
+           "another candidate renewed the Hy2 reserve proof");
     reserveProbe->actualExitRegion = "dk";
     const auto independent = pool.health(standby.handle);
     expect(independent.probeFresh && independent.dnsHealthy && independent.egressProbeHealthy &&

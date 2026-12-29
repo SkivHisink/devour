@@ -730,6 +730,18 @@ void recordStandbyProfileBinding(
         left.candidateId == right.candidateId;
 }
 
+// A profile refresh only raises the version of a reserve it keeps. The
+// generation and the interface still name that exact tunnel, so a client that
+// has not read the new version yet can retire it.
+[[nodiscard]] bool namesReserve(const LocalAgentTunnelIdentity& reserve,
+    const LocalAgentTunnelIdentity& requested) noexcept
+{
+    return sameCandidateScope(reserve.selection, requested.selection) &&
+        requested.selection.manifestVersion <= reserve.selection.manifestVersion &&
+        reserve.generation == requested.generation &&
+        (requested.interfaceId == 0U || reserve.interfaceId == requested.interfaceId);
+}
+
 [[nodiscard]] std::uint64_t subtractCounter(
     const std::uint64_t value,
     const std::uint64_t baseline) noexcept
@@ -1410,7 +1422,12 @@ void WindowsWireGuardSession::reconcileProfileRefreshLocked(const StageProfileJo
     const auto reserveVersion = reserveIdentity_ ? reserveIdentity_->selection.manifestVersion : 0U;
     using Phase = diagnostics::StandbyPhase;
     using Reason = diagnostics::StandbyReason;
-    if (previousStage != request.manifestVersion && reserveProfileSupersededLocked()) {
+    // A reserve that an earlier refresh already superseded has been reported
+    // for retirement and must not come back.
+    if (previousStage != request.manifestVersion && reserveVersion == previousStage && rebindReserveLocked(stage)) {
+        recordStandbyProfileBinding(Phase::ProfileRefresh, Reason::ReserveRebound,
+            oldVersion, reserveVersion, request.manifestVersion);
+    } else if (previousStage != request.manifestVersion && reserveProfileSupersededLocked()) {
         if (standbyAsyncState_) {
             std::scoped_lock asyncLock(standbyAsyncState_->mutex);
             if (standbyAsyncState_->generation == reserveWorkerGeneration_ &&
@@ -1448,6 +1465,39 @@ void WindowsWireGuardSession::reconcileProfileRefreshLocked(const StageProfileJo
         recordStandbyProfileBinding(Phase::ProfileRefresh, Reason::ActiveRetained,
             oldVersion, reserveVersion, request.manifestVersion);
     }
+}
+
+// Keeps a Ready reserve whose server and credentials the new profile repeats.
+// Everything else stays superseded: a revoked or changed key must never reach
+// promotion, and a reserve still being created belongs to its worker.
+bool WindowsWireGuardSession::rebindReserveLocked(const StageProfileJournalRecord& stage)
+{
+    const auto& request = stage.request;
+    if (!reserveProfileSupersededLocked() || reservePreparing_ || standbyProtectedTerminal_ ||
+        retiredActiveIdentity_ || !standbyJournal_ || !reserveInstanceBoundLocked() ||
+        !reserveBinding_.configurationDigest ||
+        reserveIdentity_->selection.manifestVersion >= request.manifestVersion ||
+        request.expectedExitRegion != reserveProbeRequest_->expectedExitRegion ||
+        request.operatorEgressProbe != reserveProbeRequest_->operatorEgressProbe) return false;
+    const auto candidate = std::ranges::find(request.candidates, reserveIdentity_->selection.candidateId,
+        &AgentProfileCandidate::id);
+    if (candidate == request.candidates.end() || candidate->protocol != reserveProtocol_ ||
+        candidate->entryCode != reserveBinding_.entryCode ||
+        candidate->faultDomain != reserveBinding_.faultDomain ||
+        candidate->transport != reserveBinding_.transport ||
+        candidate->probePolicy != reserveProbeRequest_->policy) return false;
+    const auto opened = openCredentialEnvelope(*identity_, credentialEnvelopeContext(request, *candidate),
+        candidate->encryptedConfiguration);
+    if (!opened.opened() || configurationDigest(*opened.plaintext) != reserveBinding_.configurationDigest) return false;
+    auto selection = reserveIdentity_->selection;
+    selection.manifestVersion = request.manifestVersion;
+    auto lease = validityLease_;
+    if (admitStandbyProfileLocked(stage, selection, lease) != WindowsWireGuardSessionError::None ||
+        standbyJournal_->rebindReadyReserve(reserveOperationKey_, *reserveIdentity_, request.manifestVersion) !=
+            WindowsWireGuardStandbyJournalError::None) return false;
+    reserveIdentity_->selection = selection;
+    reserveProbeRequest_->selection = std::move(selection);
+    return true;
 }
 
 WindowsWireGuardAdapterResult
@@ -4646,7 +4696,7 @@ WindowsWireGuardSession::standbyHealth(
     const auto* reserveDescriptor = findProtocolDescriptor(reserveProtocol_);
     const bool userspaceProof = usesXray(reserveAdapter_) ||
         (reserveDescriptor && reserveDescriptor->engine == ProtocolEngineKind::Hysteria2);
-    const bool refresh = refreshIdentity && reserveIdentity_ == refreshIdentity && bound;
+    const bool refresh = refreshIdentity && bound && namesReserve(*reserveIdentity_, *refreshIdentity);
     if (refresh && userspaceProof && reserveProbeRequest_) {
         (void)reserveAdapter_->armStandbyReadiness(reserveInstance_, {
             .selection = reserveProbeRequest_->selection,
@@ -5536,16 +5586,16 @@ LocalAgentStandbyResult WindowsWireGuardSession::dropStandby(
     }
     if (standbyJournal_) {
         const auto replayed = standbyJournal_->load();
+        const bool cleanupRetry = replayed.loaded() && replayed.record->acknowledged &&
+            replayed.record->operation == WindowsWireGuardStandbyOperation::DropReserve &&
+            replayed.record->phase == WindowsWireGuardStandbyJournalPhase::ProtectedTerminal &&
+            replayed.record->reserve && namesReserve(*replayed.record->reserve, expectedReserve);
         if (replayed.loaded() &&
-            replayed.record->idempotencyKey == idempotencyKey) {
+            (replayed.record->idempotencyKey == idempotencyKey || cleanupRetry)) {
             if (replayed.record->operation !=
                     WindowsWireGuardStandbyOperation::DropReserve ||
                 !replayed.record->reserve.has_value() ||
-                replayed.record->reserve->selection != expectedReserve.selection ||
-                replayed.record->reserve->generation != expectedReserve.generation ||
-                (expectedReserve.interfaceId != 0U &&
-                    replayed.record->reserve->interfaceId !=
-                        expectedReserve.interfaceId)) {
+                !namesReserve(*replayed.record->reserve, expectedReserve)) {
                 return {
                     .error = LocalAgentError::Rejected,
                     .sessionError =
@@ -5645,10 +5695,7 @@ LocalAgentStandbyResult WindowsWireGuardSession::dropStandby(
             .status = standbyStatusLocked(LocalAgentStandbyState::Empty),
         };
     }
-    if (reserveIdentity_->selection != expectedReserve.selection ||
-        reserveIdentity_->generation != expectedReserve.generation ||
-        (expectedReserve.interfaceId != 0U &&
-            reserveIdentity_->interfaceId != expectedReserve.interfaceId)) {
+    if (!namesReserve(*reserveIdentity_, expectedReserve)) {
         return {
             .error = LocalAgentError::Rejected,
             .sessionError =

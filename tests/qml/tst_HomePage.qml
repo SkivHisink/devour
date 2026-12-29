@@ -55,6 +55,28 @@ TestCase {
         }
     }
 
+    QtObject {
+        id: restoredProtocolPreferences
+        property bool startedAtSignIn: false
+        property bool launchAtSignInAvailable: true
+        property bool launchAtSignIn: false
+        property bool connectOnStart: false
+        property bool startInTray: false
+        property string tunnelProtocol: "wireguard"
+        property string language: ""
+        property string diagnosticsFolder: ""
+        function reset() {}
+    }
+
+    Component {
+        id: restoredProtocolShellComponent
+        App {
+            visible: false
+            applicationController: testDriver.controller
+            preferences: restoredProtocolPreferences
+        }
+    }
+
     // A read-only cached profile awaiting the service's staging authority.
     // Keep the real route model so this UI test verifies retained route data.
     QtObject {
@@ -410,6 +432,11 @@ TestCase {
     }
 
     function test_startupAutoConnectAlreadyReady(data) {
+        // On Linux a Stop withholds the automatic start for the rest of the
+        // process. qml-startup-connect runs this function before any Stop.
+        if (data.expectedConnections === 1 && testDriver.controller.startupConnectBlocked) {
+            skip("an earlier Stop withholds the automatic start")
+        }
         compare(testDriver.controller.clientProfileReady, true)
         compare(testDriver.controller.clientLifecycleBusy, false)
         compare(testDriver.agentConnectCount(), 0)
@@ -432,6 +459,52 @@ TestCase {
         startupShell.suppressAutoConnect = true
         startupShell.quitting = true
         startupPreferences.connectOnStart = true
+    }
+
+    function test_restoredProtocolReachesAdoptedTunnel_data() {
+        return [
+            {tag: "tunnel before window", windowFirst: false, locked: false},
+            {tag: "tunnel after window", windowFirst: true, locked: false},
+            {tag: "service call running", windowFirst: true, locked: true}
+        ]
+    }
+
+    function test_restoredProtocolReachesAdoptedTunnel(data) {
+        if (!data.windowFirst) {
+            testDriver.controller.start()
+            tryCompare(testDriver.controller, "connectionState", "Online")
+        }
+        const shell = createTemporaryObject(restoredProtocolShellComponent, testCase)
+        verify(shell !== null)
+        tryCompare(shell, "protocolRestoreSettled", true)
+        let asked = false
+        let refused = false
+        // The controller refuses a protocol change while it reports a change
+        // of its own, exactly as during a service call.
+        const applyDuringReport = () => {
+            if (asked || !testDriver.controller.online) return
+            asked = true
+            shell.applyRestoredProtocol()
+            refused = testDriver.controller.routePreferenceError === "connection_locked"
+        }
+        if (data.locked) testDriver.controller.connectionChanged.connect(applyDuringReport)
+        if (data.windowFirst) {
+            compare(testDriver.controller.managedProtocolPin, "")
+            testDriver.controller.start()
+            tryCompare(testDriver.controller, "connectionState", "Online")
+        }
+        if (data.locked) {
+            testDriver.controller.connectionChanged.disconnect(applyDuringReport)
+            verify(refused)
+        }
+        // Failover honours the pin shown in settings; the tunnel is not touched.
+        tryCompare(testDriver.controller, "managedProtocolPin", "wireguard")
+        compare(testDriver.controller.eligibleCandidateCount, 2)
+        compare(testDriver.controller.connectionState, "Online")
+        compare(testDriver.agentConnectCount(), 1)
+        shell.quitting = true
+        testDriver.controller.stop()
+        tryCompare(testDriver.controller, "connectionState", "Disconnected")
     }
 
     // Started at sign-in into the tray and then opened by the user: a later
@@ -743,6 +816,27 @@ TestCase {
             startingProfileFixture.clientProfileReady = false
             startingProfileFixture.canStart = false
             startingProfileFixture.startUnavailableReason = "Waiting for profile staging"
+        }
+    }
+
+    function test_stoppingVpnIsNotShownAsReady() {
+        startingProfileFixture.clientProfileReady = true
+        startingProfileFixture.clientServiceStarting = false
+        try {
+            const page = createTemporaryObject(startingProfileHomeComponent, testCase)
+            verify(page !== null)
+            startingProfileFixture.connectionState = "Stopping"
+            compare(findChild(page, "homeStatusTitle").text, "Stopping VPN")
+            compare(findChild(page, "homeStatusDetail").text, "")
+            compare(page.stateBadge, "STOPPING")
+            startingProfileFixture.connectionState = "StopUnconfirmed"
+            compare(page.stateBadge, "WAITING")
+            startingProfileFixture.connectionState = "Disconnected"
+            compare(page.stateBadge, "OFF")
+        } finally {
+            startingProfileFixture.connectionState = "Disconnected"
+            startingProfileFixture.clientServiceStarting = true
+            startingProfileFixture.clientProfileReady = false
         }
     }
 

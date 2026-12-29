@@ -201,6 +201,27 @@ void ownedSessionRoundTripAndMalformedIdentity()
         "explicit counter unavailability could not cross Binder");
 }
 
+void userStopBindsOnlyTheStoppedEpoch()
+{
+    auto state = protocol::encodeResponse({.status = protocol::Status::None,
+        .state = protocol::State::Ready, .consentPrepared = true, .generation = 3U});
+    std::vector<std::uint8_t> bytes{'R', 'B', 'U', 'S', '0', '0', '0', '1'};
+    bytes.insert(bytes.end(), state.begin(), state.end());
+    bytes.resize(protocol::OwnedResponseEnvelopeSize);
+    bytes[28U] = 123U;
+    const auto decoded = protocol::decodeOwnedResponse(bytes);
+    expect(decoded && decoded->userStopEpoch == 123U && decoded->epoch == 0U,
+        "notification Stop did not decode as a separate epoch receipt");
+    bytes[28U] = 0U;
+    expect(!protocol::decodeOwnedResponse(bytes), "zero user Stop epoch accepted");
+    bytes[28U] = 123U;
+    bytes[36U] = 1U;
+    expect(!protocol::decodeOwnedResponse(bytes), "unexpected user Stop payload accepted");
+    bytes[36U] = 0U;
+    bytes[17U] = static_cast<std::uint8_t>(protocol::State::Starting);
+    expect(!protocol::decodeOwnedResponse(bytes), "Starting service accepted as stopped");
+}
+
 void standbyReadinessIsExactAndVersioned()
 {
     protocol::OwnedSnapshot snapshot{
@@ -267,6 +288,7 @@ int main()
             {"malformed responses", malformedResponsesFailClosed},
             {"owned identity and actual counters", ownedSessionRoundTripAndMalformedIdentity},
             {"standby evidence and version bounds", standbyReadinessIsExactAndVersioned},
+            {"notification Stop epoch receipt", userStopBindsOnlyTheStoppedEpoch},
         };
 
     std::size_t passed = 0U;

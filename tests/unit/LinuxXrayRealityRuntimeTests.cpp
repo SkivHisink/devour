@@ -134,12 +134,15 @@ public:
             .ready = active && token == 91U,
             .authenticated = active && token == 91U && (probeAlive ||
                 (alternateProbeAlive && alternateRoutedThroughEntry)),
+            .recentProbeSuccess = probeAlive || alternateProbeAlive,
+            .confirmedProbeFailure = confirmedProbeFailure,
         };
     }
 
     bool active{false};
     // The engine logged its own entry probe response.
     bool probeAlive{false};
+    bool confirmedProbeFailure{false};
     bool alternateProbeAlive{false};
     bool alternateRoutedThroughEntry{false};
     bool sawPolicy{false};
@@ -441,6 +444,14 @@ void openXrayAcceptsIndependentResponseWhenObservatoryFails()
     expect(working.engineHealthy && working.nativeAuthenticated && !working.hardFailure &&
             admission->ready() && !admission->expire() && fixture.network->applyCalls == 1,
         "open Xray kept waiting for its observatory URL after an independent authenticated response");
+    fixture.process->probeAlive = true;
+    fixture.process->alternateProbeAlive = false;
+    fixture.process->confirmedProbeFailure = true;
+    const auto outage = fixture.runtime.health(started.handle);
+    expect(outage.engineHealthy && outage.nativeAuthenticated && !outage.hardFailure &&
+            outage.confirmedEgressFailure && fixture.network->applyCalls == 1 &&
+            fixture.network->removeCalls == 0,
+        "confirmed remote outage was lost or changed native network ownership");
 
     Fixture timedOut;
     const auto expired = std::make_shared<LinuxReadinessAdmission>();

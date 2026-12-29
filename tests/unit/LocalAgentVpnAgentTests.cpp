@@ -958,6 +958,177 @@ void refreshedBridgeRetiresReserveFromSupersededManifest()
         "refreshing the reserve disturbed the primary or left a stale reserve");
 }
 
+void refreshedBridgeKeepsReserveReboundByTheService()
+{
+    enum class Order { ServiceFirst, BridgeFirst, OtherGeneration };
+    for (const auto order : {Order::ServiceFirst, Order::BridgeFirst, Order::OtherGeneration}) {
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        auto binding = profile();
+        LocalAgentVpnAgent bridge(binding, client, ids);
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+        const auto active = bridge.activeTunnel();
+        client.prepareStandbyScript.push_back({.status = readyStandbyStatus()});
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        expect(reserve.prepared() && active && bridge.activeSplitPolicyMatches(*active, {}),
+            "initial reserve was not owned");
+
+        ++binding.manifestVersion;
+        auto rebound = readyStandbyStatus();
+        rebound.active->selection.manifestVersion = binding.manifestVersion;
+        rebound.reserve->selection.manifestVersion = binding.manifestVersion;
+        if (order == Order::OtherGeneration) ++rebound.reserve->generation;
+        client.standbyStatus = rebound;
+        client.standbyHealthSnapshot = LocalAgentHealthSnapshot{.selection = rebound.reserve->selection,
+            .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true};
+        if (order == Order::BridgeFirst) expect(bridge.advanceProfile(binding), "bridge refused the refresh");
+        const auto health = bridge.health(reserve.handle);
+        if (order == Order::OtherGeneration) {
+            expect(health.hardFailure && health.errorCode == "standby_selection_mismatch",
+                "another reserve generation was adopted as the retained tunnel");
+            continue;
+        }
+        expect(health.telemetryAvailable && !health.hardFailure && health.engineHealthy &&
+                bridge.pathState(reserve.handle) == devour::failover::PathState::Ready,
+            "a reserve kept across refresh was reported as failed");
+        if (order == Order::ServiceFirst) expect(bridge.advanceProfile(binding), "bridge refused the refresh");
+        expect(bridge.activeSplitPolicyMatches(*active, {}),
+            "refresh forgot the split policy of the unchanged primary");
+        expect(!bridge.discoverServiceStandby().reserve && client.dropKeys.empty() &&
+                client.prepareStandbyKeys.size() == 1U,
+            "the retained reserve was rediscovered or replaced");
+        expect(bridge.promoteStandby(*active, reserve.handle).promoted &&
+                client.promoteActive.back() == *rebound.active && client.promoteReserve.back() == *rebound.reserve &&
+                bridge.activeSplitPolicyMatches(reserve.handle, {}),
+            "the retained reserve was not promoted under its current identity");
+    }
+}
+
+void promotionFollowsARefreshThatCameJustBefore()
+{
+    enum class Answer { Rebound, ReboundTwice, OtherGeneration };
+    for (const auto answer : {Answer::Rebound, Answer::ReboundTwice, Answer::OtherGeneration}) {
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids);
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+        const auto active = bridge.activeTunnel();
+        client.prepareStandbyScript.push_back({.status = readyStandbyStatus()});
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        client.standbyStatus = readyStandbyStatus();
+        expect(active && reserve.prepared(), "initial reserve was not owned");
+
+        auto rebound = readyStandbyStatus();
+        ++rebound.active->selection.manifestVersion;
+        ++rebound.reserve->selection.manifestVersion;
+        rebound.detailCode = std::string{devour::agent::StandbyProfileSuperseded};
+        if (answer == Answer::OtherGeneration) ++rebound.reserve->generation;
+        const devour::agent::LocalAgentPromotionResult superseded{.status = rebound, .oldActiveRetained = true};
+        client.promoteScript.push_back(superseded);
+        if (answer == Answer::ReboundTwice) client.promoteScript.push_back(superseded);
+        const auto result = bridge.promoteStandby(*active, reserve.handle);
+        if (answer == Answer::OtherGeneration) {
+            expect(!result.promoted && client.promoteKeys.size() == 1U,
+                "another reserve was promoted in place of the requested one");
+            continue;
+        }
+        expect(client.promoteKeys.size() == 2U && client.promoteKeys.front() != client.promoteKeys.back() &&
+                client.promoteActive.back() == *rebound.active && client.promoteReserve.back() == *rebound.reserve,
+            "promotion was not repeated for the same tunnels under their new version");
+        expect(result.promoted == (answer == Answer::Rebound) &&
+                (result.promoted || (result.oldActiveRetained && bridge.activeTunnel() == active)),
+            "a promotion after a refresh did not finish in one repeat");
+    }
+}
+
+void droppedReserveEndsItsLostPromotion()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    bridge.enableKillSwitch();
+    expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+    const auto active = bridge.activeTunnel();
+    client.prepareStandbyScript.push_back({.status = readyStandbyStatus()});
+    const auto reserve = bridge.prepareStandby(reserveCandidate());
+    client.standbyStatus = readyStandbyStatus();
+    client.promoteScript.push_back({.error = LocalAgentError::Unavailable, .status = readyStandbyStatus()});
+    expect(!bridge.promoteStandby(*active, reserve.handle).promoted && client.promoteKeys.size() == 1U,
+        "lost promotion request did not stay pending");
+
+    client.dropScript.push_back({.status = {.state = LocalAgentStandbyState::Empty, .active = activeIdentity()}});
+    expect(bridge.dropStandby(reserve.handle), "reserve with a lost promotion could not be dropped");
+    client.prepareStandbyScript.push_back({.status = readyStandbyStatus()});
+    expect(bridge.prepareStandby(reserveCandidate()).prepared() && client.promoteKeys.size() == 1U &&
+            bridge.activeTunnel() == active,
+        "the promotion of a dropped reserve blocked the next one");
+}
+
+void deadPrimaryIsReportedBeforeItsRefreshArrives()
+{
+    RecordingClient client;
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    bridge.enableKillSwitch();
+    expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+    auto future = selectedCandidate();
+    ++future.manifestVersion;
+    client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{.selection = future, .hardFailure = true}});
+    expect(bridge.health().hardFailure, "a dead primary waited for the new profile to reach the client");
+}
+
+void refreshSettlesReservePrepareWithLostReceipt()
+{
+    for (const bool dropped : {false, true}) {
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        auto binding = profile();
+        LocalAgentVpnAgent bridge(binding, client, ids);
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "initial primary was not connected");
+        const auto active = bridge.activeTunnel();
+        client.prepareStandbyScript.push_back({.error = LocalAgentError::Unavailable});
+        client.prepareStandbyScript.push_back({.error = LocalAgentError::Unavailable});
+        const auto reserve = bridge.prepareStandby(reserveCandidate());
+        expect(active && reserve.handle != 0U &&
+                bridge.pathState(reserve.handle) != devour::failover::PathState::Ready,
+            "a reserve without its receipt was reported as ready");
+        const auto prepares = client.prepareStandbyKeys.size();
+
+        // The service completed the Prepare, then kept the reserve across a refresh.
+        ++binding.manifestVersion;
+        auto rebound = readyStandbyStatus();
+        rebound.active->selection.manifestVersion = binding.manifestVersion;
+        rebound.reserve->selection.manifestVersion = binding.manifestVersion;
+        client.standbyStatus = rebound;
+        client.standbyHealthSnapshot = LocalAgentHealthSnapshot{.selection = rebound.reserve->selection,
+            .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true};
+        expect(bridge.advanceProfile(binding), "bridge refused the refresh");
+        const auto health = bridge.health(reserve.handle);
+        expect(health.telemetryAvailable && !health.hardFailure && health.engineHealthy &&
+                bridge.pathState(reserve.handle) == devour::failover::PathState::Ready &&
+                client.prepareStandbyKeys.size() == prepares,
+            "a completed reserve kept waiting for the receipt of the previous version");
+        if (dropped) {
+            client.dropScript.push_back({.status = LocalAgentStandbyStatus{
+                .state = LocalAgentStandbyState::Empty, .active = rebound.active}});
+            expect(bridge.dropStandby(reserve.handle) && client.dropReserve.back() == *rebound.reserve,
+                "a settled reserve could not be retired");
+            continue;
+        }
+        expect(bridge.promoteStandby(*active, reserve.handle).promoted &&
+                client.promoteReserve.back() == *rebound.reserve &&
+                bridge.activeSplitPolicyMatches(reserve.handle, {}),
+            "a settled reserve was not promoted with its split policy");
+    }
+}
+
 void refreshedBridgeReadsLivePrimaryAndPromotesNewGeneration()
 {
     for (const bool primaryRebound : {true, false}) {
@@ -2887,9 +3058,10 @@ void busyServiceKeepsItsSessionLongerThanAMissingOne()
 {
     using Clock = std::chrono::steady_clock;
     // 0: busy throughout. 1: the service disappears. 2 and 3: it answers
-    // without a verdict. 4: another process took its place. Only the first may
-    // use the long grace.
-    for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U}) {
+    // without a verdict. 4: another process took its place. 5: that process
+    // answered for the reserve before it restored the primary. Only the first
+    // may use the long grace.
+    for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U}) {
         auto now = Clock::time_point{};
         RecordingClient client;
         client.process = 7U;
@@ -2918,7 +3090,16 @@ void busyServiceKeepsItsSessionLongerThanAMissingOne()
             "a slow answer was not told apart from a missing service");
         now += std::chrono::seconds{12};
         if (scenario == 1U) client.process = 0U;
-        if (scenario == 4U) client.process = 8U;
+        if (scenario == 4U || scenario == 5U) client.process = 8U;
+        if (scenario == 5U) {
+            client.standbyHealthScript.push_back({.status = {.state = LocalAgentStandbyState::Empty}});
+            (void)bridge.health(reserve.handle);
+            client.healthScript.push_back(silent);
+            const auto restarted = bridge.health();
+            expect(!restarted.serviceBusy && restarted.errorCode == "service_unavailable_timeout",
+                "a restarted service borrowed the proof of the previous one");
+            continue;
+        }
         const auto [later, laterReserve] = sampleBoth(scenario == 2U
             ? LocalAgentHealthResult{.sessionError = LocalAgentSessionError::HealthUnavailable}
             : scenario == 3U ? LocalAgentHealthResult{.error = LocalAgentError::Unavailable} : silent);
@@ -3878,6 +4059,35 @@ void acknowledgedRollbackCompletesPendingPromotionWithoutReplayLoop()
         "completed rollback replayed command 17 during later maintenance");
 }
 
+void rollbackAfterRefreshEndsPendingPromotion()
+{
+    RecordingClient client;
+    client.standbyCapabilities = standbyCapabilities();
+    DeterministicIds ids;
+    LocalAgentVpnAgent bridge(profile(), client, ids);
+    bridge.enableKillSwitch();
+    const auto active = bridge.prepare(candidate());
+    const auto reserve = bridge.prepareStandby(reserveCandidate());
+    client.standbyStatus = readyStandbyStatus();
+    client.promoteScript.push_back({.error = LocalAgentError::Unavailable});
+    expect(!bridge.promoteStandby(active.handle, reserve.handle).promoted, "lost promotion did not stay pending");
+    auto rebound = readyStandbyStatus();
+    ++rebound.active->selection.manifestVersion;
+    ++rebound.reserve->selection.manifestVersion;
+    client.promoteScript.push_back({
+        .sessionError = LocalAgentSessionError::HealthUnavailable,
+        .adapterErrorCode = "egress_probe_failed",
+        .status = {.state = LocalAgentStandbyState::Empty, .active = rebound.active},
+        .oldActiveRetained = true, .rollbackAttempted = true, .rollbackSucceeded = true,
+    });
+    expect(!bridge.promoteStandby(active.handle, reserve.handle).promoted && client.promoteKeys.size() == 2U,
+        "completed rollback was not read once");
+    client.prepareStandbyScript.push_back({.status = rebound});
+    (void)bridge.prepareStandby(reserveCandidate());
+    expect(client.promoteKeys.size() == 2U && bridge.activeTunnel() == active.handle,
+        "a rollback confirmed under the new version was replayed for ever");
+}
+
 [[nodiscard]] devour::agent::ProtectionSnapshot explicitOwnerReleaseSnapshot()
 {
     devour::agent::ProtectionSnapshot snapshot{
@@ -4127,6 +4337,12 @@ int main()
         {"GUI restart replaces stale service reserve", restartedBridgeDropsStaleStandbyBeforePreparingReplacement},
         {"GUI restart owns or retires the service reserve", restartedControllerOwnsOrRetiresServiceStandby},
         {"manifest refresh replaces a superseded reserve", refreshedBridgeRetiresReserveFromSupersededManifest},
+        {"manifest refresh keeps a reserve rebound by the service", refreshedBridgeKeepsReserveReboundByTheService},
+        {"manifest refresh settles a reserve prepare with a lost receipt", refreshSettlesReservePrepareWithLostReceipt},
+        {"promotion follows a refresh that came just before", promotionFollowsARefreshThatCameJustBefore},
+        {"dropped reserve ends its lost promotion", droppedReserveEndsItsLostPromotion},
+        {"dead primary is reported before its refresh arrives", deadPrimaryIsReportedBeforeItsRefreshArrives},
+        {"rollback after a refresh ends the pending promotion", rollbackAfterRefreshEndsPendingPromotion},
         {"bridge promotes a refreshed reserve beside either live primary binding",
             refreshedBridgeReadsLivePrimaryAndPromotesNewGeneration},
         {

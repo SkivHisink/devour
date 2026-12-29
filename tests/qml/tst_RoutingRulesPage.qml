@@ -1931,6 +1931,9 @@ TestCase {
         }
         compare(add("one.example", true), "add:proxy:one.example:any")
         compare(add("one.example", false), "add:proxy:full:one.example:any")
+        // A colon after the host is part of the address, not a prefix.
+        compare(add("https://two.example/wiki/Help:Contents, three.example/a:b", false),
+            "add:proxy:full:two.example, full:three.example:any")
         // Only plain names change; the separators stay.
         compare(add("a.example, https://b.example/path; 10.0.0.0/8 2001:db8::/32\n*.c.example,geosite:google,keyword:x,192.0.2.1\nregexp:^a, b$\nd.example", false),
             "add:proxy:full:a.example, full:b.example; 10.0.0.0/8 2001:db8::/32\n*.c.example,geosite:google,keyword:x,192.0.2.1\nregexp:^a, b$\nfull:d.example:any")

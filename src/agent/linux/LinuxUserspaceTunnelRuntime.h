@@ -69,6 +69,7 @@ struct LinuxUserspaceProcessConfiguration {
     // carries it (see isLinuxUserspaceAuthenticationLogLine), this process
     // counts as authenticated. Empty = no such evidence.
     std::string authenticatedLogMessage;
+    std::string failedProbeLogMessage;
     // The native launcher exclusively creates and marks this TUN before exec.
     std::string ownedTunnelInterface{};
     std::size_t maximumConfigurationBytes{MaximumTypedProtocolConfigurationBytes};
@@ -86,6 +87,9 @@ struct LinuxUserspaceProcessConfiguration {
 [[nodiscard]] bool isLinuxUserspaceAuthenticationLogLine(
     std::string_view line, std::string_view message) noexcept;
 
+[[nodiscard]] std::string_view linuxUserspaceProbeFailureDetail(
+    std::string_view line, std::string_view message) noexcept;
+
 struct LinuxUserspaceProcessStart {
     std::uint64_t token{0U};
 
@@ -96,6 +100,8 @@ struct LinuxUserspaceProcessHealth {
     bool alive{false};
     bool ready{false};
     bool authenticated{false};
+    bool recentProbeSuccess{false};
+    bool confirmedProbeFailure{false};
 };
 
 // The system implementation validates an exact root-owned executable identity,

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -70,6 +71,7 @@ struct MobileVpnPlatformSnapshot {
     bool engineRunning{false};
     std::uint64_t generation{0U};
     std::optional<MobileVpnOwnedSession> ownedSession;
+    std::uint64_t userStopEpoch{0U};
 };
 
 // Platform implementations own the privileged tunnel lifecycle. A successful
@@ -89,6 +91,7 @@ public:
         profile::SecretBytes) noexcept { return {}; }
     [[nodiscard]] virtual MobileVpnPlatformSnapshot stopOwned(
         const MobileVpnOwnedSession&) noexcept { return stop(); }
+    virtual void clearUserStop(std::uint64_t) noexcept {}
     virtual ~IMobileVpnPlatformRuntime() = default;
 };
 
@@ -100,12 +103,19 @@ class IMobileVpnSessionControl {
 public:
     [[nodiscard]] virtual std::optional<failover::Candidate> serviceOwnedCandidate(
         const std::vector<failover::Candidate>& signedCandidates) = 0;
-    // `restricted`: the user's route choice left part of the profile out.
+    [[nodiscard]] static bool serviceFailoverRestricted(
+        bool explicitEntrySelection, std::size_t eligibleCount, std::size_t candidateCount) noexcept
+    {
+        return explicitEntrySelection || eligibleCount != candidateCount;
+    }
+    // A restricted plan must remain restricted when renewal adds candidates.
     virtual void setServiceFailoverCandidates(
         std::vector<failover::Candidate> candidates, bool restricted = false) = 0;
     [[nodiscard]] virtual MobileVpnStandbyObservation serviceStandby(
         const std::vector<failover::Candidate>&) const { return {}; }
     [[nodiscard]] virtual bool serviceSessionStarting() const noexcept { return false; }
+    [[nodiscard]] virtual bool serviceUserStopped() const noexcept { return false; }
+    virtual void clearServiceUserStop() {}
     virtual ~IMobileVpnSessionControl() = default;
 };
 
@@ -136,6 +146,9 @@ public:
     [[nodiscard]] MobileVpnStandbyObservation serviceStandby(
         const std::vector<failover::Candidate>& signedCandidates) const override;
     [[nodiscard]] bool serviceSessionStarting() const noexcept override;
+    [[nodiscard]] bool serviceUserStopped() const noexcept override;
+    void clearServiceUserStop() override;
+    [[nodiscard]] bool adoptServiceOwnedCleanup(bool retainPrimary, bool protectedState) override;
 
     [[nodiscard]] MobileVpnPlatformSnapshot
     platformSnapshotForTesting() const noexcept;

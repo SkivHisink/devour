@@ -152,6 +152,14 @@ TestCase {
     }
 
     Component {
+        id: aboutComponent
+        AboutPage {
+            anchors.fill: parent
+            applicationController: testDriver.controller
+        }
+    }
+
+    Component {
         id: updatesComponent
         QtObject {
             property string checkState: "idle"
@@ -164,16 +172,21 @@ TestCase {
     }
 
     function test_updateCheckShowsItsStateAndRunsOnRequest() {
-        const row = findChild(settings, "checkForUpdatesRow")
-        verify(row !== null)
+        compare(findChild(settings, "checkForUpdatesRow"), null)
+        compare(findChild(settings, "updateNotice"), null)
         compare(findChild(application, "checkForUpdatesRow"), null)
-        const original = row.updates
+        currentPage = -1
+        const about = createTemporaryObject(aboutComponent, testCase)
+        const row = findChild(about, "checkForUpdatesRow")
+        verify(row !== null)
+        verify(findChild(about, "updateNotice") !== null)
         const updates = createTemporaryObject(updatesComponent, testCase)
         row.updates = updates
         verify(row.visible && row.enabled)
-        // Found without scrolling as soon as Settings opens.
-        tryVerify(() => row.height > 0 && row.mapToItem(settings, 0, row.height).y <= settings.height)
-        compare(row.value, "Installed version: 0.7.2")
+        // Found without scrolling as soon as About opens.
+        tryVerify(() => row.height > 0 && row.mapToItem(about, 0, row.height).y <= about.height)
+        // The installed version already stands right above the row.
+        compare(row.value, "")
         row.clicked()
         compare(updates.checks, 1)
         updates.checkState = "checking"
@@ -192,7 +205,6 @@ TestCase {
         // The signed update feed has no check of its own to run.
         updates.checkState = ""
         verify(!row.visible)
-        row.updates = original
     }
 
     function test_resetIsToldAboutEveryOwnerOfSettings() {
@@ -469,7 +481,14 @@ TestCase {
         // Mode/busy publish before QtQuick.Layouts finishes hiding the Strict
         // warning. Capture settled NoBlocking geometry, not the previous mode.
         verify(waitForPolish(modeChoice), "NoBlocking layout must settle before polling")
-        const height = modeChoice.height
+        // On a busy computer one polish can still carry the previous mode.
+        let height = -1
+        let repeats = 0
+        tryVerify(() => {
+            repeats = modeChoice.height === height ? repeats + 1 : 0
+            height = modeChoice.height
+            return repeats >= 5
+        })
         testDriver.holdNextProtectionPoll()
         testDriver.controller.refreshProtectionStatus()
         tryVerify(function() { return testDriver.protectionPollEntered() })
