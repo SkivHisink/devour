@@ -1159,7 +1159,29 @@ void recordWindowsTunnelProbeObservation(
     }
 }
 
+// Stage 6: a failed check during which this process was woken up late.
+void recordWindowsTunnelProbeStarvation(
+    const WindowsTunnelHealthProbeRequest& request, const SteadyClock::duration late) noexcept
+{
+    using diagnostics::Field;
+    diagnostics::record(diagnostics::Event::TunnelProbe, {
+        {Field::ProbeStage, 6U},
+        {Field::StandbyPhase, request.interfaceBoundStandby
+            ? static_cast<std::uint64_t>(diagnostics::StandbyPhase::Proof) : 0U},
+        {Field::InterfaceLuid, request.interfaceLuid},
+        {Field::DurationMilliseconds, static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(late).count())},
+    });
+}
+
 } // namespace
+
+void matchWindowsTunnelProbeThreadToEngines() noexcept
+{
+    // Lowest inside the above normal class is the base level of a normal one.
+    if (GetPriorityClass(GetCurrentProcess()) == ABOVE_NORMAL_PRIORITY_CLASS)
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+}
 
 WindowsTunnelProbeExitRegion classifyWindowsTunnelProbeExitRegion(
     const std::string_view expected, const std::optional<std::string_view> observed) noexcept
@@ -2127,6 +2149,7 @@ struct WindowsTunnelHealthProbe::State {
 
     void run(const std::stop_token token)
     {
+        matchWindowsTunnelProbeThreadToEngines();
         std::unique_lock lock(mutex);
         while (!token.stop_requested()) {
             condition.wait(lock, [this, token] {
@@ -2146,7 +2169,7 @@ struct WindowsTunnelHealthProbe::State {
             if (currentGeneration != healthyGeneration) {
                 healthySinceArmed = false;
                 healthyGeneration = currentGeneration;
-                firstFailedAt.reset();
+                failureStreak.reset();
             }
             try {
                 if (currentRequest.operatorEgressProbe && !currentRequest.interfaceBoundStandby &&
@@ -2182,6 +2205,7 @@ struct WindowsTunnelHealthProbe::State {
             const auto cycleBudget = currentRequest.interfaceBoundStandby ? WindowsStandbyProbeBudget :
                 currentRequest.fastOutageDetection ? WindowsTunnelProbeActiveBudget : WindowsTunnelProbeCycleTimeout;
             const auto cycleDeadline = cycleStarted + cycleBudget;
+            auto lateWakes = SteadyClock::duration::zero();
             struct Cycle {
                 std::mutex mutex;
                 std::condition_variable condition;
@@ -2232,10 +2256,17 @@ struct WindowsTunnelHealthProbe::State {
                     }).detach();
                 }
                 std::unique_lock cycleLock(cycle->mutex);
-                cycle->condition.wait_until(cycleLock, cycleDeadline, [&] {
+                const auto finished = [&] {
                     return operationStop.stop_requested() || cycle->proofKind != EgressProofKind::None ||
                         cycle->completed == configuration.endpoints.size();
-                });
+                };
+                while (!finished()) {
+                    const auto now = SteadyClock::now();
+                    if (now >= cycleDeadline) break;
+                    const auto due = (std::min)(cycleDeadline, now + WindowsTunnelProbeWakeSample);
+                    if (cycle->condition.wait_until(cycleLock, due) == std::cv_status::timeout)
+                        lateWakes += windowsTunnelProbeLateWake(due, SteadyClock::now());
+                }
                 cycle->cancellation.request_stop();
                 bool skipped = false;
                 bool applicable = false;
@@ -2288,10 +2319,13 @@ struct WindowsTunnelHealthProbe::State {
                     (observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure)
                     ? 0U : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
                 observedAt = SteadyClock::now();
-                if (observed.consecutiveFailures == 0U) firstFailedAt.reset();
-                else if (!firstFailedAt) firstFailedAt = observedAt;
-                observed.sustainedFailure = observed.consecutiveFailures >= 2U && firstFailedAt &&
-                    observedAt - *firstFailedAt >= WindowsTunnelProbeSustainedFailure;
+                if (observed.consecutiveFailures == 0U) failureStreak.reset();
+                else {
+                    const bool starved = windowsTunnelProbeStarved(lateWakes, observedAt - cycleStarted);
+                    if (starved) recordWindowsTunnelProbeStarvation(currentRequest, lateWakes);
+                    failureStreak.failed(observedAt, starved);
+                }
+                observed.sustainedFailure = failureStreak.sustained();
                 snapshot = observed;
                 if (observed.dnsHealthy && observed.egressHealthy && !observed.hardFailure) {
                     lastProofAt = observedAt;
@@ -2325,7 +2359,7 @@ struct WindowsTunnelHealthProbe::State {
     std::optional<WindowsTunnelHealthProbeRequest> request;
     WindowsTunnelHealthProbeSnapshot snapshot;
     SteadyClock::time_point lastProofAt{};
-    std::optional<SteadyClock::time_point> firstFailedAt;
+    WindowsTunnelProbeFailureStreak failureStreak;
     EgressProofKind lastProofKind{EgressProofKind::None};
     bool refreshRequested{false};
     bool cycleRunning{false};

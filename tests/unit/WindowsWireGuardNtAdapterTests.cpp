@@ -2571,6 +2571,29 @@ void nativeDeadlineHasSpecificCodeAndRetainsCleanupDebt()
     expect(adapter.destroy(active.handle).succeeded(), "completed native close debt was not recoverable");
 }
 
+void timedOutCreateIsSettledOnlyAfterItsLateResultIsGone()
+{
+    std::vector<std::string> events;
+    auto api = std::make_shared<FakeApi>(events);
+    auto policy = std::make_shared<FakePolicy>(events);
+    WindowsWireGuardNtAdapter adapter(adapterConfiguration(), api, policy);
+    api->createSucceeds = false;
+    api->creationError = WindowsWireGuardAdapterError::AdapterOperationTimedOut;
+    expect(!adapter.create(candidate(), wireGuardPlaintext()).created(), "late create fixture unexpectedly succeeded");
+    api->nativePending = true;
+    api->adapterPresent = false;
+    expect(!adapter.abandonedCreationSettled(), "a create still running in the driver was reported as finished");
+    api->nativePending = false;
+    api->adapterPresent = true;
+    expect(!adapter.abandonedCreationSettled(), "a late adapter that is still present was reported as removed");
+    api->adapterPresent.reset();
+    expect(!adapter.abandonedCreationSettled(), "an unreadable adapter list was taken for proof");
+    api->adapterPresent = false;
+    expect(adapter.abandonedCreationSettled(), "a finished and removed create kept its slot forever");
+    policy->pendingLuids.push_back(77U);
+    expect(!adapter.abandonedCreationSettled(), "unowned network cleanup was ignored");
+}
+
 void aLateNativeCloseDoesNotRetainCompletedNetworkTeardown()
 {
     std::vector<std::string> events;
@@ -2675,6 +2698,7 @@ int main()
         {"native PnP deadline retains late cleanup", boundedNativeOperationRetainsLateCleanupAuthority},
         {"userspace process liveness per slot", userspaceProcessOwnershipIsPerSlot},
         {"native timeout code and retained debt", nativeDeadlineHasSpecificCodeAndRetainsCleanupDebt},
+        {"timed-out create is settled only after its late result is gone", timedOutCreateIsSettledOnlyAfterItsLateResultIsGone},
         {"late native close releases completed network teardown", aLateNativeCloseDoesNotRetainCompletedNetworkTeardown},
         {"late native DOWN releases only after route rollback", aLateNativeDownReleasesOnlyAfterCompleteRouteRollback},
         {"native close waits for exact DOWN", nativeCloseWaitsForTheExactDownEvenBeforeItsLeaseStarts},

@@ -911,9 +911,9 @@ void dnsUsesFirstSuccessfulCarriedFamilyAndCancelsPendingFamily()
     expect(resolveWindowsTunnelProbeDnsQueries({noA, delayedAaaa}, 5s, detail) == std::vector{ipv6} &&
         delayedAaaa->waits == 1U && delayedAaaa->cancelled,
         "failed first family aborted a successful second native family");
-    expect(windowsTunnelProbeDnsBudget(5s) == 1500ms && windowsTunnelProbeDnsBudget(2s) == 1s &&
+    expect(windowsTunnelProbeDnsBudget(5s) == 2500ms && windowsTunnelProbeDnsBudget(2s) == 1s &&
         windowsTunnelProbeDnsBudget(250ms) == 125ms,
-        "DNS exceeded 1.5s or consumed all remaining HTTPS time");
+        "DNS exceeded 2.5s or consumed all remaining HTTPS time");
     const auto ownA = std::make_shared<DnsQueryFixture>();
     const auto divertedAaaa = std::make_shared<DnsQueryFixture>();
     ownA->completeOnWait = true;
@@ -1484,6 +1484,65 @@ void workerPublishesTwoDistinctFailuresWithinPostOnlineBudget()
         "re-reading one worker failure invented a new cycle");
 }
 
+void starvedFailuresConfirmAnOutageLater()
+{
+    using devour::agent::WindowsTunnelProbeFailureStreak;
+    using devour::agent::windowsTunnelProbeLateWake;
+    using devour::agent::windowsTunnelProbeStarved;
+    const auto start = std::chrono::steady_clock::now();
+    expect(windowsTunnelProbeLateWake(start, start + 20ms) == 0ms &&
+        windowsTunnelProbeLateWake(start, start + 400ms) == 400ms,
+        "ordinary timer granularity was taken for an overloaded computer");
+    expect(!windowsTunnelProbeStarved(0ms, 0ms) && !windowsTunnelProbeStarved(500ms, 5s) &&
+        windowsTunnelProbeStarved(1250ms, 5s), "the share of late wake-ups is judged wrongly");
+
+    WindowsTunnelProbeFailureStreak ordinary;
+    ordinary.failed(start, false);
+    ordinary.failed(start + 15s, false);
+    expect(!ordinary.sustained(), "an outage was confirmed too early");
+    ordinary.failed(start + 16s, false);
+    expect(ordinary.sustained(), "a real outage is confirmed later than before");
+    ordinary.reset();
+    expect(!ordinary.sustained(), "a success kept the earlier outage");
+
+    WindowsTunnelProbeFailureStreak starved;
+    starved.failed(start, false);
+    for (auto at = 5s; at < 45s; at += 5s) {
+        starved.failed(start + at, true);
+        expect(!starved.sustained(), "an overloaded computer confirmed an outage of the path");
+    }
+    starved.failed(start + 45s, true);
+    expect(starved.sustained(), "an outage under constant load was never confirmed");
+
+    WindowsTunnelProbeFailureStreak mixed;
+    mixed.failed(start, false);
+    mixed.failed(start + 5s, true);
+    mixed.failed(start + 16s, false);
+    expect(mixed.sustained(), "one late check delayed a proven outage");
+}
+
+void measuringThreadWaitsLikeAnEngineProcess()
+{
+    const auto level = [] {
+        int value = THREAD_PRIORITY_ERROR_RETURN;
+        std::thread([&value] {
+            devour::agent::matchWindowsTunnelProbeThreadToEngines();
+            value = GetThreadPriority(GetCurrentThread());
+        }).join();
+        return value;
+    };
+    const DWORD before = GetPriorityClass(GetCurrentProcess());
+    const bool raised = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) != FALSE;
+    const int inService = level();
+    const bool ordinary = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) != FALSE;
+    const int elsewhere = level();
+    static_cast<void>(SetPriorityClass(GetCurrentProcess(), before));
+    expect(raised && inService == THREAD_PRIORITY_LOWEST,
+        "the raised service measures late wake-ups ahead of its engines");
+    expect(ordinary && elsewhere == THREAD_PRIORITY_NORMAL,
+        "a process of the normal class lowered its measuring thread");
+}
+
 void asyncRequestWaitUsesOneAbsoluteDeadlineAndCancellation()
 {
     devour::agent::detail::WindowsBoundedWinHttp request;
@@ -1524,6 +1583,8 @@ int main()
         {"live policy validates its own fresh probe cycle", policyValidationUsesAFreshProbeCycle},
         {"public 204 optional region and async submission", realPublic204DoesNotRequirePrivateRegionHeader},
         {"userspace TCP gate rejects local proxy DNS substitution", tcpGateDoesNotUseLocalProxyUdpDnsSubstitution},
+        {"failures of an overloaded computer confirm an outage later", starvedFailuresConfirmAnOutageLater},
+        {"measuring thread waits like an engine process", measuringThreadWaitsLikeAnEngineProcess},
         {"async request absolute deadline and cancellation", asyncRequestWaitUsesOneAbsoluteDeadlineAndCancellation},
         {
             "strict endpoint configuration",

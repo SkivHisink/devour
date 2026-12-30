@@ -743,6 +743,8 @@ public:
         return createRole("create-active:", candidate, std::move(plaintext), activeHandle);
     }
 
+    [[nodiscard]] bool abandonedCreationSettled() noexcept override { return creationSettled; }
+
     [[nodiscard]] bool supportsStandby() const noexcept override
     {
         ++standbySupportCalls;
@@ -960,6 +962,7 @@ public:
     mutable std::size_t capacityCalls{0U}, standbySupportCalls{0U}, activeHandoverSupportCalls{0U}, credentialAdmissionCalls{0U};
     VpnAdapterError createError{VpnAdapterError::None};
     bool quarantineFailedStandbyCreate{false};
+    bool creationSettled{false};
     VpnAdapterError promoteError{VpnAdapterError::None};
     VpnAdapterError suspendError{VpnAdapterError::None};
     VpnAdapterError resumeError{VpnAdapterError::None};
@@ -3142,6 +3145,51 @@ void noHandlePrepareTimeoutRequiresAllRoleCleanupProof()
         fixture.adapter->activeHandle == InvalidVpnInstanceHandle &&
         contains(fixture.adapter->events, "destroy-all"),
         "all-role Stop could not settle unaddressable timeout cleanup");
+}
+
+void finishedLateCreateFreesTheReserveWithoutStoppingTheActiveTunnel()
+{
+    for (const bool canceled : {false, true}) {
+        RealJournalStandbySessionFixture fixture;
+        auto session = fixture.makeSession();
+        fixture.recoverAndConnect(session);
+        const auto active = fixture.adapter->activeHandle;
+        fixture.adapter->createError = VpnAdapterError::AdapterOperationTimedOut;
+        const auto preparing = session.prepareStandby(reserveSelection(), prepareKey('a'));
+        expect(preparing.succeeded() && preparing.status.reserve, "late create fixture did not prepare");
+        const auto reserve = *preparing.status.reserve;
+        if (canceled) {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+            fixture.adapter->onBeforeStandbyCreate = [&] {
+                entered.store(true, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+            };
+            std::thread worker([&] { fixture.executor.runOne(); });
+            const bool started = waitForTrue(entered, std::chrono::seconds(2));
+            const bool dropped = session.dropStandby(reserve, dropKey('a')).succeeded();
+            release.store(true, std::memory_order_release);
+            worker.join();
+            fixture.adapter->onBeforeStandbyCreate = {};
+            expect(started && !dropped, "an unfinished create was reported as dropped");
+        } else {
+            fixture.executor.runOne();
+        }
+        expect(!session.dropStandby(reserve, dropKey('a')).succeeded(),
+            "an unproven late create was reported as cleaned");
+        fixture.adapter->creationSettled = true;
+        expect(session.dropStandby(reserve, dropKey('a')).succeeded() &&
+                session.acknowledgeStandby(dropKey('a')) && fixture.adapter->activeHandle == active &&
+                !contains(fixture.adapter->events, "destroy-all"),
+            "a finished late create kept the reserve blocked or disturbed the active tunnel");
+        fixture.adapter->createError = VpnAdapterError::None;
+        expect(session.prepareStandby(reserveSelection(), prepareKey('b')).succeeded(),
+            "the freed reserve could not be prepared again");
+        fixture.executor.runOne();
+        expect(session.standbyHealth().status.state == LocalAgentStandbyState::Ready &&
+                fixture.adapter->activeHandle == active,
+            "the reserve did not return after a late create had finished");
+    }
 }
 
 void cancelledInflightAmbiguousNoHandlePrepareRetainsTerminalWal()
@@ -5488,6 +5536,8 @@ int main(const int argc, char* argv[])
         {"failed create quarantine handle remains addressable until exact cleanup",
             failedCreateQuarantineHandleRemainsAddressableUntilExactCleanup},
         {"no-handle prepare timeout requires all-role cleanup proof", noHandlePrepareTimeoutRequiresAllRoleCleanupProof},
+        {"finished late create frees the reserve without stopping the active tunnel",
+            finishedLateCreateFreesTheReserveWithoutStoppingTheActiveTunnel},
         {"canceled inflight ambiguous no-handle prepare retains terminal WAL",
             cancelledInflightAmbiguousNoHandlePrepareRetainsTerminalWal},
         {"canceled inflight prepare completes drop after exact cleanup proof",

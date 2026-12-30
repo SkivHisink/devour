@@ -349,6 +349,14 @@ void LocalAgentVpnAgent::disableKillSwitch()
 
 bool LocalAgentVpnAgent::adoptServiceOwnedCleanup(const bool retainPrimary, const bool protectedState)
 {
+    if (!retainPrimary && activeHealthUnavailable_ && activeHealthUnavailable_->outageExpired) {
+        // Reserve requests that the lost service never answered must not hold
+        // the old connection on screen. The next adopted session discovers its
+        // reserve and its primary anew, whatever became of these requests.
+        pendingStandbyPrepare_.reset();
+        pendingStandbyDrop_.reset();
+        pendingStandbyPromotion_.reset();
+    }
     // A service-owned transition is admitted only while the GUI's calls are
     // quiescent. Unresolved GUI receipts are not discarded by a status read.
     if (pendingConnect_ || pendingDisconnectKey_ || pendingReleaseProtectionKey_ || pendingStandbyPrepare_ ||
@@ -378,8 +386,14 @@ bool LocalAgentVpnAgent::adoptServiceSession(const LocalAgentSessionResult& resu
     if (pendingConnect_ || pendingDisconnectKey_ || pendingReleaseProtectionKey_ || pendingStandbyPrepare_ ||
         pendingStandbyDrop_ || pendingStandbyPromotion_ || stopCleanupPending_ || !result.succeeded() ||
         result.state != LocalAgentConnectionState::Connected || !result.selection ||
-        result.selection->profileId != profile_.profileId || result.selection->deviceId != profile_.deviceId ||
-        result.selection->manifestVersion != profile_.manifestVersion) return false;
+        result.selection->profileId != profile_.profileId || result.selection->deviceId != profile_.deviceId) return false;
+    // The service keeps a healthy primary on its older version when a refresh
+    // changes only its credentials. This client may take back exactly the
+    // session it had before; any other session needs the current version.
+    const bool previouslyOwned = (active_ && active_->selection == result.selection) ||
+        (activeHealthUnavailable_ && activeHealthUnavailable_->selection == *result.selection);
+    if (result.selection->manifestVersion != profile_.manifestVersion &&
+        !(previouslyOwned && result.selection->manifestVersion < profile_.manifestVersion)) return false;
     const auto candidate = std::ranges::find(candidates, result.selection->candidateId, &failover::Candidate::id);
     if (candidate == candidates.end() || !descriptorFor(*candidate)) return false;
     const bool generationChanged = generation && observedServiceGeneration_ &&
@@ -772,6 +786,7 @@ failover::HealthSnapshot LocalAgentVpnAgent::unavailableHealth(
         process != 0U && process == answeringServiceProcess_;
     const auto grace = std::chrono::seconds{observation->serviceBusy ? 30 : 10};
     const bool expired = now < observation->since || now - observation->since >= grace;
+    observation->outageExpired = expired && observation->transportUnavailable;
     if (expired && !observation->transportUnavailable) {
         auto failure = failover::HealthSnapshot::hardFailureSample();
         // Local provenance for the selection-bound health grace. A known

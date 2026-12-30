@@ -226,6 +226,10 @@ public:
         return {.error = VpnAdapterError::BackendUnavailable};
     }
 
+    // Positive proof that a create which failed without returning a handle has
+    // finished in the background and left nothing behind. False means unknown.
+    [[nodiscard]] virtual bool abandonedCreationSettled() noexcept { return false; }
+
     [[nodiscard]] virtual VpnAdapterResult promoteStandby(
         VpnInstanceHandle handle) noexcept
     {

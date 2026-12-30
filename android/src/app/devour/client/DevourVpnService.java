@@ -504,6 +504,9 @@ public final class DevourVpnService extends VpnService {
             return;
         }
         closeTunnelLocked(true);
+        // The retired worker may not have taken its start yet; a leftover one
+        // would refuse the start prepared for the next network.
+        DevourVpnPreparedStartRegistry.clear();
         awaitingUnderlay = true;
         terminalStatePublished = false;
         DevourVpnServiceContract.markForegroundService();
@@ -580,9 +583,12 @@ public final class DevourVpnService extends VpnService {
             if (activationThread != null || packetEngine != null || pendingEngine != null) {
                 DevourVpnDiagnostics.event(201, 0,
                         DevourVpnServiceContract.STATUS_INVALID_REQUEST);
-                return Service.START_NOT_STICKY;
+                // A network change can start the recovery worker before this
+                // command arrives. Android still expects the promotion.
+                if (foreground) return Service.START_NOT_STICKY;
+            } else {
+                terminalStatePublished = false;
             }
-            terminalStatePublished = false;
         }
         /*
          * ACTION_START is issued with startForegroundService() on Android O+.
@@ -600,41 +606,40 @@ public final class DevourVpnService extends VpnService {
                 failAndStop(DevourVpnServiceContract.STATUS_INVALID_REQUEST, VpnService.prepare(this) == null);
                 return Service.START_NOT_STICKY;
             }
-            DevourVpnServiceContract.markForegroundService();
-        }
-        if (VpnService.prepare(this) != null) {
-            failAndStop(
-                    DevourVpnServiceContract.STATUS_CONSENT_REQUIRED,
-                    false);
-            return Service.START_NOT_STICKY;
-        }
-        int selectedEngine = DevourVpnPreparedStartRegistry.pendingEngine();
-        DevourVpnDiagnostics.event(200, selectedEngine, DevourVpnServiceContract.STATUS_NONE);
-        if (!DevourNativePacketEngine.isAvailable(selectedEngine)) {
-            synchronized (lifecycleLock) {
-                if (tryNextCandidateLocked()) return Service.START_NOT_STICKY;
+            // The network of this plan was lost before the command arrived.
+            // Its recovery prepares the start and owns the worker.
+            if (awaitingUnderlay || activationThread != null || packetEngine != null || pendingEngine != null) {
+                return Service.START_NOT_STICKY;
             }
-            failAndStop(
-                    DevourVpnServiceContract.STATUS_ENGINE_UNAVAILABLE,
-                    true);
-            return Service.START_NOT_STICKY;
-        }
-        final long generation;
-        final Thread worker;
-        synchronized (lifecycleLock) {
-            generation = ++activationGeneration;
-            worker = new Thread(
+            DevourVpnServiceContract.markForegroundService();
+            if (VpnService.prepare(this) != null) {
+                failAndStop(
+                        DevourVpnServiceContract.STATUS_CONSENT_REQUIRED,
+                        false);
+                return Service.START_NOT_STICKY;
+            }
+            int selectedEngine = DevourVpnPreparedStartRegistry.pendingEngine();
+            DevourVpnDiagnostics.event(200, selectedEngine, DevourVpnServiceContract.STATUS_NONE);
+            if (!DevourNativePacketEngine.isAvailable(selectedEngine)) {
+                if (tryNextCandidateLocked()) return Service.START_NOT_STICKY;
+                failAndStop(
+                        DevourVpnServiceContract.STATUS_ENGINE_UNAVAILABLE,
+                        true);
+                return Service.START_NOT_STICKY;
+            }
+            final long generation = ++activationGeneration;
+            Thread worker = new Thread(
                     () -> finishPreparedActivation(generation),
                     "DevourVpnActivation");
             worker.setDaemon(true);
             activationThread = worker;
-        }
-        try {
-            worker.start();
-        } catch (RuntimeException error) {
-            failAndStop(
-                    DevourVpnServiceContract.STATUS_SYSTEM_FAILURE,
-                    true);
+            try {
+                worker.start();
+            } catch (RuntimeException error) {
+                failAndStop(
+                        DevourVpnServiceContract.STATUS_SYSTEM_FAILURE,
+                        true);
+            }
         }
         return Service.START_NOT_STICKY;
     }
@@ -851,6 +856,7 @@ public final class DevourVpnService extends VpnService {
     private boolean tryNextCandidateLocked() {
         if (ownedPlan == null || ownedPlan.index + 1 >= ownedPlan.handoffs.length) return false;
         closeTunnelLocked(true);
+        DevourVpnPreparedStartRegistry.clear();
         terminalStatePublished = false;
         while (++ownedPlan.index < ownedPlan.handoffs.length) {
             if (!ownedPlan.installCurrent()) continue;
@@ -876,12 +882,17 @@ public final class DevourVpnService extends VpnService {
     }
 
     private boolean activatePreparedTunnel(long generation) {
-        DevourVpnPreparedStartRegistry.PreparedStart start =
-                DevourVpnPreparedStartRegistry.takeStart();
-        if (start == null) {
-            DevourVpnDiagnostics.event(202, 0, DevourVpnServiceContract.STATUS_INVALID_REQUEST);
-            activationFailure = DevourVpnServiceContract.STATUS_INVALID_REQUEST;
-            return false;
+        DevourVpnPreparedStartRegistry.PreparedStart start;
+        synchronized (lifecycleLock) {
+            // A worker stopped before it ran must not consume the start that
+            // was prepared for its successor.
+            if (generation != activationGeneration || terminalStatePublished) return false;
+            start = DevourVpnPreparedStartRegistry.takeStart();
+            if (start == null) {
+                DevourVpnDiagnostics.event(202, 0, DevourVpnServiceContract.STATUS_INVALID_REQUEST);
+                activationFailure = DevourVpnServiceContract.STATUS_INVALID_REQUEST;
+                return false;
+            }
         }
         DevourPreparedPacketSession prepared = start.session;
 

@@ -63,6 +63,8 @@ struct WindowsUserspaceReserveProbeSnapshot {
     std::chrono::steady_clock::time_point lastProofAt{};
     std::uint32_t lastProofError{0U};
     bool sustainedFailure{false};
+    // The computer woke this check late; its failure says little about the path.
+    bool starved{false};
     [[nodiscard]] bool healthy() const noexcept {
         return ready && egressHealthy && domainPathHealthy && !hardFailure;
     }

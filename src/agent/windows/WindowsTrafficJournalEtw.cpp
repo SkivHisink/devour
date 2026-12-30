@@ -380,6 +380,8 @@ private:
         sinkContext_ = context;
         stopping_.store(false, std::memory_order_release);
         thread_ = std::thread([this, consumer = consumer_]() mutable {
+            // Bulk optional work stays at the priority of ordinary programs.
+            (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             const auto result = ProcessTrace(&consumer, 1U, nullptr, nullptr);
             if (!stopping_.load(std::memory_order_acquire)) {
                 failure_.store(result != ERROR_SUCCESS ? result : ERROR_CONNECTION_ABORTED, std::memory_order_release);

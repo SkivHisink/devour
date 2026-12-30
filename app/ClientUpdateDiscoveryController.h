@@ -78,6 +78,8 @@ public:
     void setAnnouncedVersion(const QString& version);
     void checkDue();
     void cancelForQuit();
+    // The installer was started, but this process could not make way for it.
+    void installerExitExpired();
 
     [[nodiscard]] bool canInstallMsi() const;
     [[nodiscard]] QString directDownloadName() const;

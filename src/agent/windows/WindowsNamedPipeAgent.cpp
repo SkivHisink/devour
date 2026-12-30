@@ -873,6 +873,33 @@ struct DiagnosticCallReservation {
     ~DiagnosticCallReservation() { if (held) { DiagnosticIo = false; DiagnosticCallActive.clear(std::memory_order_release); } }
 };
 
+// Set only while a server lane serves an accepted client.
+thread_local const std::function<bool()>* ServerStopping = nullptr;
+struct ServerStopScope {
+    explicit ServerStopScope(const std::function<bool()>& stopping) noexcept
+    { ServerStopping = stopping ? &stopping : nullptr; }
+    ~ServerStopScope() { ServerStopping = nullptr; }
+    ServerStopScope(const ServerStopScope&) = delete;
+    ServerStopScope& operator=(const ServerStopScope&) = delete;
+};
+
+[[nodiscard]] DWORD waitForPipeIo(const HANDLE event, std::chrono::steady_clock::time_point deadline)
+{
+    if (!ServerStopping) return WaitForSingleObject(event, remainingMilliseconds(deadline));
+    constexpr DWORD StopPollMilliseconds = 200U;
+    constexpr auto StopGrace = std::chrono::seconds{1};
+    bool stopping = false;
+    for (;;) {
+        if (!stopping && (*ServerStopping)()) {
+            stopping = true;
+            deadline = (std::min)(deadline, std::chrono::steady_clock::now() + StopGrace);
+        }
+        const DWORD remaining = remainingMilliseconds(deadline);
+        const DWORD waited = WaitForSingleObject(event, stopping ? remaining : (std::min)(remaining, StopPollMilliseconds));
+        if (waited != WAIT_TIMEOUT || remainingMilliseconds(deadline) == 0U) return waited;
+    }
+}
+
 [[nodiscard]] IoResult finishOverlapped(
     const HANDLE pipe,
     std::unique_ptr<PendingOperation>& pending,
@@ -896,8 +923,7 @@ struct DiagnosticCallReservation {
         if (!diagnosticTerminal(*pending, ignored)) DiagnosticRetained = pending.release();
         return IoResult::TimedOut;
     }
-    const DWORD wait = WaitForSingleObject(
-        pending->event.get(), remainingMilliseconds(deadline));
+    const DWORD wait = waitForPipeIo(pending->event.get(), deadline);
     if (wait != WAIT_OBJECT_0) {
         CancelIoEx(pipe, &pending->operation);
         // Cancellation is part of the same deadline. Keep the pre-reserved
@@ -2896,6 +2922,7 @@ WindowsNamedPipeAgentServer::serveOne()
     if (connected != IoResult::Success) {
         return requestDiagnostics.finish(WindowsNamedPipeServerResult::IoFailure);
     }
+    const ServerStopScope stopScope{configuration_.stopping};
     if (configuration_.userScopes)
         requestDiagnostics.policyScope = configuration_.userScopes->beginRequest();
     requestDiagnostics.policyBegun = std::chrono::steady_clock::now();

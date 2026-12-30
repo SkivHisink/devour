@@ -8788,6 +8788,43 @@ void applicationStopQueuedDuringOldTeardownReleasesProtection()
     }
 }
 
+void applicationProfileRevokedDuringOldTeardownIsNotBound()
+{
+    // Binding 42 is replaced by 43. While 42 is torn down the next refresh
+    // reports the device as revoked, so 43 no longer exists afterwards.
+    const auto observation = std::make_shared<ApplicationRefreshObservation>();
+    const auto network = std::make_shared<NetworkObservation>();
+    auto replacement = applicationRefreshProfile(43U);
+    replacement.profileRefreshAfter = std::chrono::system_clock::now() +
+        std::chrono::milliseconds(700);
+    auto controller = applicationWithRefresh(observation, network, replacement);
+    controller->startClientLifecycle();
+    waitForApplicationRefresh([&] { return controller->canStart(); });
+    controller->start();
+    expect(controller->online(), "initial profile did not connect");
+    ApplicationController* const target = controller.get();
+    std::atomic<bool> revokedInTeardown{false};
+    observation->onDisconnect = [&observation, &revokedInTeardown, target] {
+        observation->revokeNextRefresh.store(true);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!revokedInTeardown.load() && std::chrono::steady_clock::now() < deadline) {
+            QMetaObject::invokeMethod(target, [&revokedInTeardown, target] {
+                if (target->clientLifecycleState() == QStringLiteral("revoked")) revokedInTeardown.store(true);
+            }, Qt::BlockingQueuedConnection);
+            QThread::msleep(10);
+        }
+    };
+    waitForApplicationRefresh([&] {
+        return revokedInTeardown.load() && !observation->protectionEnabled;
+    });
+    expect(observation->boundVersions == std::vector<std::uint64_t>{42U} &&
+        observation->connectedVersions == std::vector<std::uint64_t>{42U},
+        "a profile revoked during the old teardown was still bound");
+    expect(!controller->online() && !controller->canStart() && !controller->connectionRequestedForTesting() &&
+        controller->clientLifecycleState() == QStringLiteral("revoked"),
+        "revocation during the old teardown was lost");
+}
+
 void applicationReplacementDoesNotRelaxProtocolPin()
 {
     const auto observation = std::make_shared<ApplicationRefreshObservation>();
@@ -11864,6 +11901,10 @@ int main(int argc, char* argv[])
             {
                 "application Stop queued during old teardown releases protection",
                 applicationStopQueuedDuringOldTeardownReleasesProtection,
+            },
+            {
+                "application does not bind a profile revoked during the old teardown",
+                applicationProfileRevokedDuringOldTeardownIsNotBound,
             },
             {
                 "application route data comes only from the signed profile",

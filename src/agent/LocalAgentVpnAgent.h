@@ -248,6 +248,8 @@ private:
         bool transportUnavailable{false};
         // Every read since then met the same running service without a reply.
         bool serviceBusy{true};
+        // The service stayed unreachable for the whole grace.
+        bool outageExpired{false};
     };
     [[nodiscard]] failover::HealthSnapshot unavailableHealth(
         const LocalAgentSessionSelection& selection,

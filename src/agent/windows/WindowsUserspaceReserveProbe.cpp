@@ -393,10 +393,15 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
                 cycle->condition.notify_all();
             });
         }
+        const auto waitStarted = Clock::now();
+        auto lateWakes = Clock::duration::zero();
         std::unique_lock lock(cycle->mutex);
         while (!stop.stop_requested() && !cycle->healthy &&
-               cycle->completed != configuration.endpoints.size() && nativeApi->monotonicNow() < cycleDeadline)
-            cycle->condition.wait_for(lock, std::chrono::milliseconds(25));
+               cycle->completed != configuration.endpoints.size() && nativeApi->monotonicNow() < cycleDeadline) {
+            const auto due = Clock::now() + std::chrono::milliseconds(25);
+            if (cycle->condition.wait_until(lock, due) == std::cv_status::timeout)
+                lateWakes += windowsTunnelProbeLateWake(due, Clock::now());
+        }
         cycle->cancellation.request_stop();
         WindowsUserspaceReserveProbeSnapshot observed{.ready = true,
             .egressHealthy = cycle->healthy, .domainPathHealthy = cycle->healthy,
@@ -405,7 +410,8 @@ WindowsUserspaceReserveProbeSnapshot observeCycle(
             .processIdentity = identity, .slotEpoch = request.slotEpoch, .lastStage = cycle->lastStage,
             .unanswered = cycle->unanswered == configuration.endpoints.size() && !cycle->hardFailure,
             .lastProofError = cycle->healthy ? 0U :
-                cycle->lastProofError ? cycle->lastProofError : ERROR_TIMEOUT};
+                cycle->lastProofError ? cycle->lastProofError : ERROR_TIMEOUT,
+            .starved = !cycle->healthy && windowsTunnelProbeStarved(lateWakes, Clock::now() - waitStarted)};
         lock.unlock();
         // Production returns immediately; cancelled owners retain the exact
         // process witness, proxy access, native API and WinHTTP buffers.
@@ -457,6 +463,7 @@ struct WindowsUserspaceReserveProbe::State {
         condition.notify_all();
     }
     void run(const std::stop_token stop) {
+        matchWindowsTunnelProbeThreadToEngines();
         std::unique_lock lock(mutex);
         while (!stop.stop_requested()) {
             condition.wait(lock, [&] { return stop.stop_requested() || request.has_value(); });
@@ -471,7 +478,7 @@ struct WindowsUserspaceReserveProbe::State {
                 healthyGeneration = currentGeneration;
                 firstUnansweredAt.reset();
                 unansweredCycles = 0U;
-                firstFailedAt.reset();
+                failureStreak.reset();
             }
             const auto cycleStarted = Clock::now();
             try {
@@ -512,10 +519,9 @@ struct WindowsUserspaceReserveProbe::State {
                 result.sequence = snapshot.sequence + 1U;
                 result.consecutiveFailures = result.healthy() ? 0U
                     : (std::min)(snapshot.consecutiveFailures + 1U, std::size_t{2U});
-                if (result.consecutiveFailures == 0U) firstFailedAt.reset();
-                else if (!firstFailedAt || result.observedAt < snapshot.observedAt) firstFailedAt = result.observedAt;
-                result.sustainedFailure = result.consecutiveFailures >= 2U && firstFailedAt &&
-                    result.observedAt - *firstFailedAt >= WindowsTunnelProbeSustainedFailure;
+                if (result.consecutiveFailures == 0U) failureStreak.reset();
+                else failureStreak.failed(result.observedAt, result.starved);
+                result.sustainedFailure = failureStreak.sustained();
                 if (!result.unanswered) {
                     firstUnansweredAt.reset();
                     unansweredCycles = 0U;
@@ -554,7 +560,7 @@ struct WindowsUserspaceReserveProbe::State {
     std::uint64_t generation{0U};
     std::uint64_t healthyGeneration{0U};
     std::optional<Clock::time_point> firstUnansweredAt;
-    std::optional<Clock::time_point> firstFailedAt;
+    WindowsTunnelProbeFailureStreak failureStreak;
     std::size_t unansweredCycles{0U};
     bool healthySinceArmed{false};
     bool cycleRunning{false};

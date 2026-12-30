@@ -197,6 +197,68 @@ inline constexpr std::chrono::seconds WindowsTunnelProbeOnlineInterval{5};
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveInterval{1800};
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeActiveBudget{5000};
 inline constexpr std::chrono::seconds WindowsTunnelProbeSustainedFailure{16};
+// An overloaded computer wakes the check late and lets its deadlines pass, so
+// a failure then says little about the path. Such failures alone confirm an
+// outage only after this longer time.
+inline constexpr std::chrono::seconds WindowsTunnelProbeStarvedFailure{45};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeWakeSample{100};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeWakeTolerance{60};
+
+// How far a timed wait overshot, ignoring ordinary timer granularity.
+[[nodiscard]] constexpr std::chrono::steady_clock::duration windowsTunnelProbeLateWake(
+    const std::chrono::steady_clock::time_point due,
+    const std::chrono::steady_clock::time_point woke) noexcept
+{
+    return woke - due > WindowsTunnelProbeWakeTolerance ? woke - due : std::chrono::steady_clock::duration::zero();
+}
+
+[[nodiscard]] constexpr bool windowsTunnelProbeStarved(
+    const std::chrono::steady_clock::duration late,
+    const std::chrono::steady_clock::duration elapsed) noexcept
+{
+    return late > std::chrono::steady_clock::duration::zero() && late >= elapsed / 4;
+}
+
+// The service runs above the normal class and its engine processes do not. A
+// thread that measures late wake-ups has to wait for a processor like an
+// engine does; otherwise a starved engine looks like a dead path.
+void matchWindowsTunnelProbeThreadToEngines() noexcept;
+
+// Consecutive failed cycles since the last success.
+class WindowsTunnelProbeFailureStreak {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+    void reset() noexcept { all_ = {}; credible_ = {}; }
+    void failed(const TimePoint observedAt, const bool starved) noexcept
+    {
+        if (all_.count != 0U && observedAt < all_.last) reset();
+        all_.add(observedAt);
+        if (!starved) credible_.add(observedAt);
+    }
+    [[nodiscard]] bool sustained() const noexcept
+    {
+        return credible_.spans(WindowsTunnelProbeSustainedFailure) || all_.spans(WindowsTunnelProbeStarvedFailure);
+    }
+
+private:
+    struct Run {
+        TimePoint first{};
+        TimePoint last{};
+        std::size_t count{0U};
+        void add(const TimePoint at) noexcept
+        {
+            if (count == 0U) first = at;
+            last = at;
+            if (count < 2U) ++count;
+        }
+        [[nodiscard]] bool spans(const std::chrono::seconds duration) const noexcept
+        {
+            return count >= 2U && last - first >= duration;
+        }
+    };
+    Run all_;
+    Run credible_;
+};
 inline constexpr std::chrono::seconds WindowsOperatorProbeRefreshInterval{120};
 inline constexpr std::chrono::seconds WindowsOperatorProbeFreshness{150};
 
@@ -212,7 +274,7 @@ inline constexpr std::chrono::seconds WindowsStandbyProofMaxAge{45};
     std::chrono::steady_clock::time_point observedAt,
     std::chrono::steady_clock::time_point now) noexcept;
 inline constexpr std::chrono::milliseconds WindowsTunnelProbeCycleTimeout{5000};
-inline constexpr std::chrono::milliseconds WindowsTunnelProbeDnsTimeout{1500};
+inline constexpr std::chrono::milliseconds WindowsTunnelProbeDnsTimeout{2500};
 
 [[nodiscard]] constexpr std::chrono::milliseconds windowsTunnelProbeDnsBudget(
     const std::chrono::milliseconds endpointBudget) noexcept {

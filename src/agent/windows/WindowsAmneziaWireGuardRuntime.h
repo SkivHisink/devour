@@ -275,6 +275,7 @@ public:
     [[nodiscard]] VpnInstanceResult startSealedManaged(std::string_view candidateId,
         std::string_view protectedCipherSha256);
     [[nodiscard]] bool cleanupDebtPresent() noexcept;
+    [[nodiscard]] bool helperIdle() noexcept;
     [[nodiscard]] std::wstring_view serviceName() const noexcept { return configuration_.serviceName; }
     [[nodiscard]] const std::filesystem::path& stateDirectory() const noexcept { return configuration_.stateDirectory; }
 

@@ -1472,6 +1472,13 @@ bool WindowsAmneziaWireGuardRuntime::cleanupDebtPresent() noexcept
         return active_.has_value() || !record || *record || !idle || !*idle;
     } catch (...) { return true; }
 }
+bool WindowsAmneziaWireGuardRuntime::helperIdle() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        return api_->serviceIdle(configuration_.serviceName) == std::optional<bool>{true};
+    } catch (...) { return false; }
+}
 
 static bool windowsManagedAwgHelperOwnerContextMatches(
     const protection::JournalRecord& state, const AgentManagedAwgStartRequest& request) noexcept

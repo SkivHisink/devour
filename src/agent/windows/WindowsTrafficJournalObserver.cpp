@@ -167,6 +167,8 @@ struct WindowsTrafficJournalObserver::State {
 
     void run(const std::stop_token stop, const WindowsTrafficJournalOwner recordingOwner) noexcept
     {
+        // Bulk optional work stays at the priority of ordinary programs.
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         std::unique_ptr<EventQueue> queue;
         std::unique_ptr<WindowsTrafficJournalProcessor> processor;
         bool tracing = false;

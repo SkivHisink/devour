@@ -43,6 +43,10 @@ public:
 
     [[nodiscard]] virtual VpnAdapterResult recover() noexcept = 0;
 
+    // Positive proof that a start which failed without a handle left nothing
+    // behind. Must not wait. False means unknown.
+    [[nodiscard]] virtual bool failedStartSettled() noexcept { return false; }
+
     [[nodiscard]] virtual std::vector<VpnInstanceDescriptor>
     instances() const = 0;
 
@@ -73,6 +77,7 @@ public:
     [[nodiscard]] bool supportsStandby() const noexcept override;
     [[nodiscard]] VpnAdapterCapabilitySnapshot capabilitySnapshot() const noexcept override;
     [[nodiscard]] VpnInstanceResult createStandby(const AgentProfileCandidate&, profile::SecretBytes) override;
+    [[nodiscard]] bool abandonedCreationSettled() noexcept override { return runtime_->failedStartSettled(); }
     [[nodiscard]] VpnAdapterResult promoteStandby(VpnInstanceHandle) noexcept override;
     [[nodiscard]] VpnAdapterResult suspendActive(VpnInstanceHandle) noexcept override;
     [[nodiscard]] VpnAdapterResult resumeActive(VpnInstanceHandle) noexcept override;

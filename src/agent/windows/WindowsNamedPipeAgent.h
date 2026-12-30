@@ -255,6 +255,9 @@ struct WindowsNamedPipeServerConfiguration {
     std::chrono::milliseconds maximumDeadlineHorizon{30000};
     std::chrono::milliseconds nativeConnectTimeout{LocalAgentNativeConnectBudget};
     std::chrono::milliseconds nativeCleanupTimeout{LocalAgentNativeCleanupBudget};
+    // True once the service was told to stop. A client that stopped answering
+    // then has a short grace left instead of the whole request budget.
+    std::function<bool()> stopping;
     std::shared_ptr<IProfileValidityClock> validityClock;
     std::shared_ptr<IOpenVpnLanSession> openVpnLanSession;
     // Owner-bound by an admitted Connect/Prepare, read at network commit.

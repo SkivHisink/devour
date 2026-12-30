@@ -903,7 +903,8 @@ int main(int argc, char* argv[])
         [&applicationController] { return applicationController.awaitingDesktopOwnerStop(); },
         [&applicationController] {
             return applicationController.desktopInstallerExitReady() && devour::installer::acknowledgeDesktopUpdateExit();
-        });
+        },
+        [updates] { if (updates) updates->installerExitExpired(); });
     QObject::connect(&applicationController, &devour::app::ApplicationController::connectionChanged,
         &explicitQuit, &devour::app::WindowsDesktopQuit::finishIfStopped, Qt::QueuedConnection);
     QObject::connect(&engine, &QQmlEngine::quit, &explicitQuit, &devour::app::WindowsDesktopQuit::request);

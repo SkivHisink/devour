@@ -82,6 +82,25 @@ void installerExitWaitsForDisconnectDuringElevation()
     }
 }
 
+void expiredInstallerExitKeepsTheWindow()
+{
+    using namespace std::chrono_literals;
+    bool awaitingOwnerStop = true;
+    unsigned acknowledged = 0, expired = 0;
+    WindowsDesktopQuit quit([] {}, [] { return false; }, [&] { return awaitingOwnerStop; },
+        [&] { ++acknowledged; return true; }, [&] { ++expired; });
+    quit.requestInstallerExitWithin(50ms);
+    expect(quit.pending(), "a held installer exit must be pending");
+    QTimer::singleShot(400, &quit, [] { QCoreApplication::exit(6); });
+    expect(QCoreApplication::exec() == 6, "a held installer exit closed the window");
+    expect(expired == 1 && !quit.pending(), "a held installer exit must expire once");
+    awaitingOwnerStop = false;
+    QTimer::singleShot(0, &quit, [&] { quit.finishIfStopped(); });
+    QTimer::singleShot(200, &quit, [] { QCoreApplication::exit(7); });
+    expect(QCoreApplication::exec() == 7 && acknowledged == 0,
+        "a late Stop confirmation closed the window after the installer had refused");
+}
+
 int quitChild(const QString& endpoint, const QString& settingsFile, const QString& scenario)
 {
     using namespace std::chrono_literals;
@@ -300,6 +319,7 @@ int main(int argc,char** argv){
         }
 #ifdef _WIN32
         installerExitWaitsForDisconnectDuringElevation();
+        expiredInstallerExitKeepsTheWindow();
         quitDuringHeldRpcAndRelaunch();
 #endif
         std::cout<<"PASS local sockets: instance health, bounded handoff and Quit during a held RPC; no installed process\n";

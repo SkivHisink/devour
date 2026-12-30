@@ -549,6 +549,8 @@ public:
         const AgentProfileCandidate& candidate,
         profile::SecretBytes plaintext) override;
 
+    [[nodiscard]] bool abandonedCreationSettled() noexcept override;
+
     [[nodiscard]] WindowsWireGuardAdapterResult promoteStandby(
         WindowsWireGuardInstanceHandle handle) noexcept override;
 

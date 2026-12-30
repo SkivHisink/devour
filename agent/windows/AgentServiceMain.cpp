@@ -1106,6 +1106,7 @@ struct UserspaceRuntimeComposition {
                 .maximumDeadlineHorizon = std::chrono::seconds(30),
                 .nativeConnectTimeout = devour::agent::LocalAgentNativeConnectBudget,
                 .nativeCleanupTimeout = devour::agent::LocalAgentNativeCleanupBudget,
+                .stopping = [] { return StopRequested.load(); },
             },
         .identityDirectory =
             std::filesystem::path(std::move(*identityDirectory)),
@@ -2825,6 +2826,7 @@ void serviceWorker()
         };
         const auto startPipeWorker = [&](auto& listener, std::jthread& thread, std::atomic<bool>& failed,
             devour::agent::WindowsNamedPipeServerConfiguration lane, const unsigned laneNumber) {
+            lane.stopping = [] { return StopRequested.load(); };
             // Restart the worker with its existing listener so the name remains owned.
             if (!listener) listener = std::make_shared<devour::agent::WindowsNamedPipeAgentServer>(std::move(lane));
             requirePipeListener(*listener, laneNumber);
@@ -3912,6 +3914,10 @@ void WINAPI serviceMain(DWORD, wchar_t**)
     ServiceStatusHandle = RegisterServiceCtrlHandlerExW(
         ServiceName, serviceControlHandler, nullptr);
     if (ServiceStatusHandle == nullptr) return;
+    // The service answers short control requests and path checks. A desktop
+    // that keeps every processor busy must not make them miss their deadlines.
+    // Engine processes keep the normal class.
+    (void)SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     (void)publishServiceStatus(SERVICE_START_PENDING, NO_ERROR, 5000U);
     try {
         devour::agent::runWindowsAgentServiceWorker([] { serviceWorker(); });

@@ -425,6 +425,7 @@ private:
 
     [[nodiscard]] WindowsWireGuardAdapterResult
     dropReserveInstanceLocked() noexcept;
+    void settleAbandonedStandbyCreationLocked() noexcept;
 
     // Stop completes every role's native/network cleanup before clearing the
     // standby WAL. An in-flight worker remains protected and is retried later.

@@ -7054,7 +7054,9 @@ void ClientOrchestrator::updateConfiguredProfile()
         }
         return;
     }
-    const auto& profile = *clientLifecycle_->connectionProfile();
+    // A copy: the teardown below runs the event loop, and the lifecycle may
+    // drop or replace its profile meanwhile.
+    const auto profile = *clientLifecycle_->connectionProfile();
     const auto localNetworkRoutesRevision=clientLifecycle_->localNetworkRoutesRevision();
     const bool localNetworkRoutesChanged=configuredLocalNetworkRoutesRevision_ != localNetworkRoutesRevision;
     if (!localNetworkRoutesChanged && configuredProfile_ == clientLifecycle_->connectionProfile() &&
@@ -7108,7 +7110,19 @@ void ClientOrchestrator::updateConfiguredProfile()
     // The old selection must no longer reconnect, including when constructing
     // the new client binding fails. Keep only the user's intent for the
     // accepted replacement. An in-app reconnect retains its owned guard.
+    auto previousProfile = configuredProfile_;
     retireConfiguredProfile();
+    if (!clientLifecycle_->profileReady() || clientLifecycle_->connectionProfile() != profile ||
+        clientLifecycle_->connectionCandidates().empty() || !clientLifecycle_->connectionPolicy()) {
+        // This replacement was itself revoked or replaced during the teardown.
+        // Decide again from the current state, still knowing the old binding:
+        // a revocation has to release what it left behind.
+        configuredProfile_ = std::move(previousProfile);
+        updateHealthPolling();
+        publishConnectionChange();
+        if (!lifecycleChangeTimer_.isActive()) lifecycleChangeTimer_.start();
+        return;
+    }
     // What the old binding still holds in the service - its tunnel is gone,
     // its block is not - passes to the replacement whatever the user asked
     // meanwhile. A Stop queued during the old teardown has already cleared

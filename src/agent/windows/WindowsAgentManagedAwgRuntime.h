@@ -63,6 +63,7 @@ public:
     [[nodiscard]] VpnAdapterHealth health(VpnInstanceHandle) noexcept override;
     [[nodiscard]] bool debtClean() noexcept;
     [[nodiscard]] bool recoveryDebtIsolatedToUnownedLegacyRoutes() noexcept;
+    [[nodiscard]] bool failedStartSettled() noexcept override;
     [[nodiscard]] std::wstring_view serviceName() const noexcept { return inner_->serviceName(); }
     [[nodiscard]] const std::filesystem::path& stateDirectory() const noexcept { return inner_->stateDirectory(); }
     [[nodiscard]] const IWindowsWireGuardNetworkPolicy* payloadPolicy() const noexcept { return config_.networkPolicy.get(); }
@@ -92,6 +93,7 @@ private:
     WindowsTrafficJournalOwnedProcess journalProcess_;
     WindowsWireGuardNetworkPlanRole payloadRole_{WindowsWireGuardNetworkPlanRole::Active};
     bool payloadTransitionDebt_{false};
+    bool failedStartDebt_{false};
 };
 // Two separately isolated SCM helpers; handles are allocated in the pool and
 // never alias the independent single-instance runtime handle spaces.
@@ -121,6 +123,7 @@ public:
     [[nodiscard]] VpnAdapterHealth health(VpnInstanceHandle) noexcept override;
     [[nodiscard]] bool debtClean() noexcept;
     [[nodiscard]] bool recoveryDebtIsolatedToUnownedLegacyRoutes() noexcept;
+    [[nodiscard]] bool failedStartSettled() noexcept override;
 private:
     struct Slot { std::shared_ptr<WindowsAgentManagedAwgRuntime> runtime; VpnInstanceHandle handle{0U}; VpnInstanceHandle innerHandle{0U}; };
     [[nodiscard]] VpnInstanceResult startInternal(const AgentProfileCandidate&, const WireGuardConfiguration&, profile::SecretBytes, bool);

@@ -36,6 +36,8 @@ public final class DevourVpnServiceContractTests {
         unexpectedDestructionDoesNotReleaseLease();
         alarmSetupFailureReleasesOnlyTheUnstartedLease();
         staleActivationCannotCreateTunnelAfterStop();
+        networkLossBeforeActivationReleasesThePreparedStart();
+        networkChangeBeforeTheStartCommandKeepsTheConnection();
         stopOwnsTunBeforeNativeTransfer();
         repeatedQueriesNeverPollSystemConsent();
         pendingConsentRequestsDoNotPollOrReopenDialog();
@@ -48,7 +50,7 @@ public final class DevourVpnServiceContractTests {
         cancelledQueuedConsentNeverOpensDialog();
         oldQueuedConsentCannotLaunchForSuccessor();
         staleConsentDispatchFailureCannotClobberSuccessor();
-        System.out.println("32/32 Java Android VpnService contract tests passed");
+        System.out.println("34/34 Java Android VpnService contract tests passed");
     }
 
     private static void cancelledQueuedConsentNeverOpensDialog() {
@@ -292,7 +294,80 @@ public final class DevourVpnServiceContractTests {
         activate.setAccessible(true);
         expect(!(Boolean) activate.invoke(service, 1L) && ParcelFileDescriptor.lastConstructed() == null,
                 "cancelled old activation created a TUN after its generation was stopped");
-        expect(allZero(payload), "stale activation kept its prepared secrets");
+        expect(DevourVpnPreparedStartRegistry.pendingEngine() != 0,
+                "stopped worker consumed the start prepared for its successor");
+        service.onDestroy();
+        DevourVpnServiceContract.markStopped(service);
+        expect(DevourVpnPreparedStartRegistry.pendingEngine() == 0,
+                "Stop kept an unconsumed prepared start");
+    }
+
+    private static void set(Object target, String name, Object value) throws Exception {
+        java.lang.reflect.Field field = DevourVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+
+    private static Object get(Object target, String name) throws Exception {
+        java.lang.reflect.Field field = DevourVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    private static DevourVpnPlan ownedPlan(Network network) throws Exception {
+        byte[] signed = DevourProtocolHandoffTestFixture.withValidity(
+                DevourProtocolHandoffTestFixture.wrapWireGuardForRenewal(),
+                System.currentTimeMillis() / 1000L, android.os.SystemClock.elapsedRealtime());
+        byte[] identity = new byte[32];
+        identity[0] = 1;
+        DevourVpnPlan plan = DevourVpnPlan.validateOwned(new byte[][] {signed},
+                new byte[][] {identity.clone()}, new byte[][] {identity.clone()}, new Network[] {network});
+        expect(plan != null, "network loss plan fixture rejected");
+        return plan;
+    }
+
+    private static void networkChangeBeforeTheStartCommandKeepsTheConnection() throws Exception {
+        for (boolean recovering : new boolean[] {false, true}) {
+            DevourVpnPreparedStartRegistry.clear();
+            VpnService.setConsentRequiredForContract(false);
+            DevourVpnService service = new DevourVpnService();
+            DevourVpnPlan plan = ownedPlan(new Network());
+            set(service, "ownedPlan", plan);
+            Thread worker = new Thread();
+            if (recovering) set(service, "activationThread", worker);
+            else set(service, "awaitingUnderlay", true);
+            service.onStartCommand(new Intent(service, DevourVpnService.class)
+                    .setAction(DevourVpnService.ACTION_START), 0, 1);
+            expect(get(service, "ownedPlan") == plan && !(Boolean) get(service, "terminalStatePublished"),
+                    "start command ended a connection whose network had just changed");
+            expect((Boolean) get(service, "foreground"),
+                    "start command skipped the promotion that Android requires");
+            expect(get(service, "activationThread") == (recovering ? worker : null),
+                    "start command competed with the recovery worker");
+            set(service, "activationThread", null);
+            service.stopFromOwner();
+            service.onDestroy();
+            DevourVpnServiceContract.markStopped(service);
+        }
+    }
+
+    private static void networkLossBeforeActivationReleasesThePreparedStart() throws Exception {
+        DevourVpnPreparedStartRegistry.clear();
+        byte[] payload = validPayload();
+        expect(DevourVpnPreparedStartRegistry.installOwned(payload, routeToken(), ignored -> new Network()),
+                "network loss fixture failed");
+        DevourVpnService service = new DevourVpnService();
+        Network lost = new Network();
+        DevourVpnPlan plan = ownedPlan(lost);
+        set(service, "ownedPlan", plan);
+        set(service, "currentUnderlay", lost);
+        Method loss = DevourVpnService.class.getDeclaredMethod("lostUnderlay", Network.class);
+        loss.setAccessible(true);
+        loss.invoke(service, lost);
+        expect(DevourVpnPreparedStartRegistry.pendingEngine() == 0,
+                "lost network kept a prepared start that blocks the recovery start");
+        expect(plan.installCurrent(), "recovery on the next network could not prepare its start");
+        service.stopFromOwner();
         service.onDestroy();
         DevourVpnServiceContract.markStopped(service);
     }

@@ -1500,6 +1500,26 @@ bool WindowsWireGuardSession::rebindReserveLocked(const StageProfileJournalRecor
     return true;
 }
 
+void WindowsWireGuardSession::settleAbandonedStandbyCreationLocked() noexcept
+{
+    if (!standbyAsyncState_ || !reserveAdapter_ || reserveInstance_ != InvalidWindowsWireGuardInstanceHandle) return;
+    const auto ambiguous = [this] {
+        return standbyAsyncState_->cleanupAmbiguous && !standbyAsyncState_->inFlight &&
+            standbyAsyncState_->created.handle == InvalidWindowsWireGuardInstanceHandle &&
+            standbyAsyncState_->generation == reserveWorkerGeneration_ &&
+            standbyAsyncState_->idempotencyKey == reserveOperationKey_;
+    };
+    {
+        std::scoped_lock asyncLock(standbyAsyncState_->mutex);
+        if (!ambiguous()) return;
+    }
+    // The engine finished the abandoned create and removed its result. The
+    // reserve can be cleaned on its own, without stopping the active tunnel.
+    if (!reserveAdapter_->abandonedCreationSettled()) return;
+    std::scoped_lock asyncLock(standbyAsyncState_->mutex);
+    if (ambiguous()) standbyAsyncState_->cleanupAmbiguous = false;
+}
+
 WindowsWireGuardAdapterResult
 WindowsWireGuardSession::dropReserveInstanceLocked() noexcept
 {
@@ -1509,6 +1529,7 @@ WindowsWireGuardSession::dropReserveInstanceLocked() noexcept
     windowsRouteDiagnosticContext.roleGeneration = reserveIdentity_ ? reserveIdentity_->generation : 0U;
     bool createInFlight = false;
     bool cleanupAmbiguous = false;
+    settleAbandonedStandbyCreationLocked();
     if (standbyAsyncState_) {
         std::scoped_lock asyncLock(standbyAsyncState_->mutex);
         if (reservePreparing_ &&
@@ -5578,6 +5599,7 @@ LocalAgentStandbyResult WindowsWireGuardSession::dropStandby(
         };
     }
     bool cleanupAmbiguous = false;
+    settleAbandonedStandbyCreationLocked();
     if (reserveInstance_ == InvalidWindowsWireGuardInstanceHandle && standbyAsyncState_) {
         std::scoped_lock asyncLock(standbyAsyncState_->mutex);
         cleanupAmbiguous = standbyAsyncState_->generation == reserveWorkerGeneration_ &&

@@ -448,6 +448,30 @@ void foreignVersionCandidateAndSuccessorCannotBeAdoptedOrStopped()
         "stale Stop disconnected successor epoch");
 }
 
+void reopenedAppKeepsControlOfAnOlderVersionOfItsOwnTunnel()
+{
+    auto observation = std::make_shared<PlatformObservation>();
+    observation->current = {.state = mobile::MobileVpnPlatformState::Active,
+        .error = mobile::MobileVpnPlatformError::None, .trafficContained = true,
+        .engineRunning = true, .generation = 10U, .ownedSession = exactOwner()};
+    mobile::MobileVpnAgent agent(
+        {.profileId = "22222222-2222-4222-8222-222222222222",
+         .deviceId = "33333333-3333-4333-8333-333333333333", .manifestVersion = 8U},
+        client(true), std::make_unique<EmptyEndpointPreparer>(),
+        std::make_unique<FakePlatform>(observation));
+    const std::vector<devour::failover::Candidate> candidates{
+        {.id = "candidate-a", .entryCode = "ENX-01", .protocol = "wg_adaptive"}};
+    const auto adopted = agent.serviceOwnedCandidate(candidates);
+    expect(adopted && adopted->id == "candidate-a" && agent.health().isOnline() &&
+        observation->startCalls == 0 && observation->ownedStopCalls == 0 && observation->stopCalls == 0,
+        "reopened app lost the running tunnel of the previous profile version");
+    agent.disconnect();
+    expect(observation->ownedStopCalls == 1 && observation->stopCalls == 0 &&
+        observation->lastOwnedStop->manifestVersion == 7U && !agent.ownedServiceSessionPresent() &&
+        observation->current.state == mobile::MobileVpnPlatformState::Ready,
+        "Stop did not end the tunnel of the previous profile version");
+}
+
 void standbyRequiresCurrentSignedDifferentEntryAndBothNativeProofs()
 {
     auto observation = std::make_shared<PlatformObservation>();
@@ -652,6 +676,7 @@ int main(int argc, char** argv)
         notificationStopRetiresOnlyItsOwnerWithoutCallingPlatformStop();
         explicitEntrySelectionsRemainRestrictedWhenTheyCoverTheRoster();
         foreignVersionCandidateAndSuccessorCannotBeAdoptedOrStopped();
+        reopenedAppKeepsControlOfAnOlderVersionOfItsOwnTunnel();
         standbyRequiresCurrentSignedDifferentEntryAndBothNativeProofs();
         renewedSessionKeepsResidentOwnership(false);
         renewedSessionKeepsResidentOwnership(true);

@@ -3210,6 +3210,50 @@ void pipeOpenTimeConsumesTheSameAbsoluteRequestBudget()
         "opening the pipe renewed the request deadline before native dispatch/response");
 }
 
+void serviceStopDoesNotWaitForASilentClient()
+{
+    using namespace devour::agent;
+    using namespace std::chrono_literals;
+    struct Status final : IProtectionControl {
+        protection::Generation captureGeneration() const noexcept override { return {}; }
+        LocalAgentWireResponse handle(const AuthenticatedDiagnosticActor&, const LocalAgentWireRequest& request,
+            const protection::Generation&, const std::function<LocalAgentWireResponse()>&) override {
+            return {.requestId = request.context.requestId, .session = LocalAgentSessionResult{}};
+        }
+    };
+    const auto identity = testIdentity();
+    const auto pipeName = uniquePipeName();
+    std::atomic<bool> stopping{false};
+    WindowsNamedPipeAgentServer server({.pipeName = pipeName, .allowedClientSid = identity.sid,
+        .allowedClientImageSha256 = identity.clientHash,
+        .capabilities = {.available = true, .protocolVersion = LocalAgentProtocolVersion,
+            .maximumRequestBytes = MaximumAgentRequestBytes},
+        .acceptTimeout = 5s, .requestTimeout = 20s, .stopping = [&] { return stopping.load(); },
+        .protectionControl = std::make_shared<Status>()});
+    expect(server.prepareListener(), "silent client fixture could not listen");
+    const UniqueHandle silent(CreateFileW(pipeName.c_str(), FILE_GENERIC_READ | FILE_WRITE_DATA, 0U,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+    expect(silent.get() != INVALID_HANDLE_VALUE, "silent client could not connect");
+    WindowsNamedPipeServerResult result{WindowsNamedPipeServerResult::Served};
+    std::atomic<bool> finished{false};
+    std::jthread serving([&] { result = server.serveOne(); finished = true; });
+    std::this_thread::sleep_for(500ms);
+    expect(!finished.load(), "a silent client was dropped before the service was stopped");
+    const auto stopped = std::chrono::steady_clock::now();
+    stopping = true;
+    serving.join();
+    expect(result != WindowsNamedPipeServerResult::Served && std::chrono::steady_clock::now() - stopped < 8s,
+        "service stop waited for a silent client");
+
+    std::jthread last([&] { result = server.serveOne(); });
+    WindowsNamedPipeAgentClient agent({.pipeName = pipeName, .expectedServerSid = identity.sid,
+        .expectedServerImageSha256 = identity.clientHash, .connectTimeout = 2s, .requestTimeout = 5s});
+    const auto status = agent.sessionStatus();
+    last.join();
+    expect(status.error == LocalAgentError::None && result == WindowsNamedPipeServerResult::Served,
+        "an answering client was refused while the service stopped");
+}
+
 void coldTeardownAndSerialAdmissionLeaveTimeForReplacementConnect()
 {
     using namespace devour::agent;
@@ -6768,6 +6812,7 @@ int main(const int argc, char* argv[])
             {"owner Release compatibility with old protection lane refusal", ownerReleaseFallsBackAfterOldServiceLaneRefusal},
             {"command39 capability refusal differs from lost reply", protectedDisconnectCapabilityRefusalDiffersFromLostReply},
             {"pipe open consumes the original absolute budget", pipeOpenTimeConsumesTheSameAbsoluteRequestBudget},
+            {"service stop does not wait for a silent client", serviceStopDoesNotWaitForASilentClient},
             {"cold teardown and serial admission leave time for replacement Connect", coldTeardownAndSerialAdmissionLeaveTimeForReplacementConnect},
             {"old own clock failure repairs through fresh authenticated proof", oldOwnedClockFailureRecoversThroughFreshAuthenticatedProof},
             {"post-prepare stage failures are terminal and retain signed version floor",

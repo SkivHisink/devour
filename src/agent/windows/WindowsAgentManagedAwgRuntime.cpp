@@ -337,6 +337,10 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
 {
     std::scoped_lock lock(mutex_);
     WindowsManagedAwgDiagnosticScope diagnosticScope;
+    const auto refusedByDebt = [this]() -> VpnInstanceResult {
+        failedStartDebt_ = true;
+        return {.error = VpnAdapterError::CleanupFailure};
+    };
     try {
         if (inner_->connectCancelled()) return {.error = VpnAdapterError::AdapterCreationFailure};
         if (active_ != InvalidVpnInstanceHandle) return {.error = VpnAdapterError::AlreadyActive};
@@ -345,18 +349,18 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
         if (!config_.library.requireAgentManagedFirewall ||
             !isCanonicalSha256(config_.helperExecutableSha256) || !verifyCapability(true) ||
             wireGuard.peer.endpointHostname) return {.error = VpnAdapterError::BackendUnavailable};
-        if (inner_->cleanupDebtPresent()) return {.error = VpnAdapterError::CleanupFailure};
+        if (inner_->cleanupDebtPresent()) return refusedByDebt();
         const auto previous = journal_->load();
         if (previous.error != WindowsManagedAwgStoreError::NotFound &&
             (!previous.loaded() || previous.interruptedWrite || agentManagedAwgReleaseBlocked(*previous.record)))
-            return {.error = VpnAdapterError::CleanupFailure};
+            return refusedByDebt();
         const auto owner = config_.ownerContext(candidate.id);
         const auto guid = windowsAmneziaWireGuardAdapterGuid(inner_->serviceName());
         const auto appId = endpoint_->inspectApplicationId(config_.helperExecutablePath, config_.helperExecutableSha256);
         if (!owner || !guid || !appId || previous.generationFloor == (std::numeric_limits<std::uint64_t>::max)())
             return {.error = VpnAdapterError::BackendUnavailable};
         const auto exists = network_->adapterExists(*guid);
-        if (!exists || *exists) return {.error = VpnAdapterError::CleanupFailure};
+        if (!exists || *exists) return refusedByDebt();
         AgentManagedAwgStartRequest request;
         request.agentOwnsPayload = config_.networkPolicy != nullptr;
         if (request.agentOwnsPayload) quick = neutralQuickConfiguration(quick);
@@ -445,6 +449,7 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
             return failStartLocked(started.error);
         }
         active_ = started.handle;
+        failedStartDebt_ = false;
         if (inner_->connectCancelled()) return failStartLocked(VpnAdapterError::AdapterCreationFailure);
         payloadRole_ = standby ? WindowsWireGuardNetworkPlanRole::Standby : WindowsWireGuardNetworkPlanRole::Active;
         payloadTransitionDebt_ = false;
@@ -570,7 +575,23 @@ VpnInstanceResult WindowsAgentManagedAwgRuntime::startManagedInternal(const Agen
 }
 VpnInstanceResult WindowsAgentManagedAwgRuntime::failStartLocked(const VpnAdapterError reason) noexcept
 {
-    return {.error = cleanupLocked().succeeded() ? reason : VpnAdapterError::CleanupFailure};
+    failedStartDebt_ = !cleanupLocked().succeeded();
+    return {.error = failedStartDebt_ ? VpnAdapterError::CleanupFailure : reason};
+}
+bool WindowsAgentManagedAwgRuntime::failedStartSettled() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!failedStartDebt_) return true;
+        // The caller holds the session. Finish the cleanup only when the
+        // helper and its adapter are already gone, so that nothing waits here.
+        const WindowsManagedAwgDiagnosticScope diagnosticScope;
+        const auto guid = windowsAmneziaWireGuardAdapterGuid(inner_->serviceName());
+        if (!guid || !inner_->helperIdle() || !managedAwgAdapterAbsent(*network_, *guid) ||
+            !cleanupLocked().succeeded()) return false;
+        failedStartDebt_ = false;
+        return true;
+    } catch (...) { return false; }
 }
 VpnAdapterResult WindowsAgentManagedAwgRuntime::cleanupLocked() noexcept
 {
@@ -1011,6 +1032,11 @@ bool WindowsAgentManagedAwgRuntimePool::debtClean() noexcept
     const bool primary = slots_[0].runtime->debtClean();
     const bool reserve = slots_[1].runtime->debtClean();
     return primary && reserve;
+}
+bool WindowsAgentManagedAwgRuntimePool::failedStartSettled() noexcept
+{
+    std::scoped_lock lock(mutex_);
+    return std::all_of(slots_.begin(), slots_.end(), [](const auto& slot) { return slot.runtime->failedStartSettled(); });
 }
 bool WindowsAgentManagedAwgRuntimePool::recoveryDebtIsolatedToUnownedLegacyRoutes() noexcept
 {

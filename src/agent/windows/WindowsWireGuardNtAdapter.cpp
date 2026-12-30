@@ -1476,6 +1476,37 @@ WindowsWireGuardAdapterResult WindowsWireGuardNtAdapter::destroy(
     }
 }
 
+bool WindowsWireGuardNtAdapter::abandonedCreationSettled() noexcept
+{
+    try {
+        std::scoped_lock lock(mutex_);
+        // A timed-out create keeps its native call counted until the worker
+        // has closed the late adapter.
+        if (!api_->available() || api_->adapterOperationsPending() ||
+            !networkPolicy_->journalHealthy() || networkPolicy_->hasReplacementDebt()) {
+            return false;
+        }
+        for (const std::uint64_t pending : networkPolicy_->pendingInterfaceLuids()) {
+            if (std::ranges::none_of(slots_, [pending](const Slot& slot) {
+                    return slot.adapter != nullptr && slot.luid == pending;
+                }) && !networkPolicy_->isIsolatedUserspaceRetirementLuid(pending)) {
+                return false;
+            }
+        }
+        for (std::size_t index = 0U; index < slots_.size(); ++index) {
+            const Slot& slot = slots_[index];
+            if (slot.reserved || (slot.adapter == nullptr && slot.luid.has_value())) return false;
+            if (slot.adapter != nullptr) continue;
+            const auto exists = api_->adapterExists(
+                windowsWireGuardInstanceAdapterName(configuration_.adapterName, index));
+            if (!exists || *exists) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 WindowsWireGuardAdapterResult WindowsWireGuardNtAdapter::promoteStandby(
     const WindowsWireGuardInstanceHandle handle) noexcept
 {

@@ -3157,6 +3157,94 @@ void refusedReserveReadIsNotAVerdictAboutTheReserve()
     }
 }
 
+void outageTakesBackThePrimaryThatKeptItsOlderVersion()
+{
+    using Clock = std::chrono::steady_clock;
+    auto now = Clock::time_point{};
+    RecordingClient client;
+    DeterministicIds ids;
+    auto binding = profile();
+    LocalAgentVpnAgent bridge(binding, client, ids, [&] { return now; });
+    bridge.enableKillSwitch();
+    expect(bridge.connect(candidate()).connected, "older primary connect fixture failed");
+    const auto older = selectedCandidate();
+    const auto healthy = [&] {
+        client.healthScript.push_back({.snapshot = LocalAgentHealthSnapshot{.selection = older,
+            .engineHealthy = true, .nativeAuthenticated = true, .rxObserved = true, .rxBytes = 1U}});
+        return bridge.health().isOnline();
+    };
+    expect(healthy(), "older primary health fixture failed");
+    // The refresh rotates the credential of this server: the service leaves
+    // the running primary on its version, the client moves on.
+    ++binding.manifestVersion;
+    expect(bridge.advanceProfile(binding) && healthy(), "a refresh lost the running primary");
+
+    expect(bridge.health().errorCode == "service_unavailable", "older primary outage fixture failed");
+    now += std::chrono::seconds{64};
+    expect(bridge.health().errorCode == "service_unavailable_timeout" &&
+            bridge.adoptServiceOwnedCleanup(false, false) && !bridge.activeTunnel(),
+        "older primary outage was not presented");
+    const LocalAgentSessionResult live{.state = LocalAgentConnectionState::Connected, .selection = older};
+    for (const auto change : {0, 1, 2}) {
+        auto foreign = live;
+        if (change == 0) foreign.selection->candidateId = reserveCandidate().id;
+        else if (change == 1) --foreign.selection->manifestVersion;
+        else foreign.selection->manifestVersion = binding.manifestVersion + 1U;
+        expect(!bridge.adoptServiceSession(foreign, {candidate(), reserveCandidate()}),
+            "a session that this client never owned was adopted with another version");
+    }
+    expect(bridge.adoptServiceSession(live, {candidate()}) && bridge.activeTunnel(),
+        "the window could not take back its own working connection");
+    expect(bridge.adoptServiceSession(live, {candidate()}), "a repeated discovery lost the older primary");
+    expect(healthy() && client.connectKeys.size() == 1U && client.disconnectKeys.empty(),
+        "taking back the older primary changed the connection");
+    LocalAgentVpnAgent stranger(binding, client, ids, [&] { return now; });
+    expect(!stranger.adoptServiceSession(live, {candidate()}), "a new client adopted an older version");
+}
+
+void outageRetiresUnansweredReserveRequests()
+{
+    using Clock = std::chrono::steady_clock;
+    for (const auto request : {0, 1, 2}) {
+        auto now = Clock::time_point{};
+        RecordingClient client;
+        client.standbyCapabilities = standbyCapabilities();
+        DeterministicIds ids;
+        LocalAgentVpnAgent bridge(profile(), client, ids, [&] { return now; });
+        bridge.enableKillSwitch();
+        expect(bridge.connect(candidate()).connected, "unanswered reserve connect fixture failed");
+        const auto active = bridge.activeTunnel();
+        if (request == 0) {
+            client.prepareStandbyScript.push_back({.error = LocalAgentError::Unavailable});
+            expect(!bridge.prepareStandby(reserveCandidate()).prepared(), "unanswered Prepare fixture failed");
+        } else {
+            const auto reserve = bridge.prepareStandby(reserveCandidate());
+            expect(active && reserve.prepared(), "unanswered reserve fixture failed");
+            client.standbyStatus = readyStandbyStatus();
+            if (request == 1) {
+                client.dropScript.push_back({.error = LocalAgentError::Unavailable, .status = readyStandbyStatus()});
+                expect(!bridge.dropStandby(reserve.handle), "unanswered Drop fixture failed");
+            } else {
+                client.promoteScript.push_back({.error = LocalAgentError::Unavailable, .status = readyStandbyStatus()});
+                expect(!bridge.promoteStandby(*active, reserve.handle).promoted, "unanswered Promote fixture failed");
+            }
+        }
+        expect(bridge.health().errorCode == "service_unavailable" && !bridge.adoptServiceOwnedCleanup(false, false),
+            "a short silence discarded an unanswered reserve request");
+        now += std::chrono::seconds{64};
+        expect(bridge.health().errorCode == "service_unavailable_timeout" &&
+                !bridge.adoptServiceOwnedCleanup(true, true) &&
+                bridge.adoptServiceOwnedCleanup(false, false) && bridge.tunnels().empty(),
+            "an unanswered reserve request held the lost connection on screen");
+        const auto selection = selectedCandidate();
+        const LocalAgentSessionResult restored{.state = LocalAgentConnectionState::Connected, .selection = selection};
+        expect(bridge.adoptServiceSession(restored, {candidate(), reserveCandidate()}) && bridge.activeTunnel(),
+            "an unanswered reserve request blocked the restored connection");
+        expect(client.connectKeys.size() == 1U && client.disconnectKeys.empty() && client.releaseKeys.empty(),
+            "retiring reserve requests changed the connection");
+    }
+}
+
 void agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession()
 {
     using Clock = std::chrono::steady_clock;
@@ -4429,6 +4517,8 @@ int main()
         {"busy service keeps its session longer than a missing one", busyServiceKeepsItsSessionLongerThanAMissingOne},
         {"refused reserve read is not a verdict about the reserve", refusedReserveReadIsNotAVerdictAboutTheReserve},
         {"agent outage stays read-only and explicit Stop wins", agentServiceOutageNeverSynthesizesStopAndFreshProofRestoresTheSession},
+        {"an outage takes back the primary that kept its older version", outageTakesBackThePrimaryThatKeptItsOlderVersion},
+        {"an outage retires unanswered reserve requests", outageRetiresUnansweredReserveRequests},
         {"retained session outage reconciles outside cold scope", retainedSessionOutageReconcilesOutsideColdScope},
         {"repeated read-only adoption preserves health deadline and handle",
             repeatedReadOnlyAdoptionPreservesTheOriginalHealthDeadlineAndHandle},

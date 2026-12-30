@@ -24,9 +24,11 @@ class WindowsDesktopQuit final : public QObject {
 public:
     WindowsDesktopQuit(std::function<void()> stop, std::function<bool()> stopping,
         std::function<bool()> awaitingOwnerStop = [] { return false; },
-        std::function<bool()> acknowledgeInstallerExit = [] { return true; })
+        std::function<bool()> acknowledgeInstallerExit = [] { return true; },
+        std::function<void()> installerExitExpired = [] {})
         : stop_(std::move(stop)), stopping_(std::move(stopping)), awaitingOwnerStop_(std::move(awaitingOwnerStop)),
-          acknowledgeInstallerExit_(std::move(acknowledgeInstallerExit)) {}
+          acknowledgeInstallerExit_(std::move(acknowledgeInstallerExit)),
+          installerExitExpired_(std::move(installerExitExpired)) {}
 
     [[nodiscard]] bool pending() const noexcept { return pending_ || installerExitRequested_; }
 
@@ -47,10 +49,18 @@ public:
         finishIfStopped();
     }
 
-    void requestInstallerExit()
+    void requestInstallerExit() { requestInstallerExitWithin(InstallerExitBudget); }
+
+    void requestInstallerExitWithin(const std::chrono::milliseconds budget)
     {
         installerExitRequested_ = true;
         finishIfStopped();
+        // The installer refuses after its own wait. An exit that is still held
+        // by an unsettled Stop must not close the window after that refusal.
+        QTimer::singleShot(budget, this, [this] {
+            if (!std::exchange(installerExitRequested_, false) || pending_) return;
+            installerExitExpired_();
+        });
     }
 
     void finishIfStopped()
@@ -73,6 +83,8 @@ private:
     // Let the independent status and Release exchange start even on a quick
     // second click. Never extend the deadline on a later Quit.
     static constexpr std::chrono::milliseconds RepeatBudget{1200};
+    // Shorter than the 30 s wait of waitForDesktopUpdateExit in DevourMsiGuard.cpp.
+    static constexpr std::chrono::milliseconds InstallerExitBudget{20'000};
     static constexpr std::chrono::milliseconds DiagnosticFlushLead{250};
     static constexpr std::chrono::milliseconds DiagnosticFlushBudget{200};
 
@@ -112,6 +124,7 @@ private:
     std::function<bool()> stopping_;
     std::function<bool()> awaitingOwnerStop_;
     std::function<bool()> acknowledgeInstallerExit_;
+    std::function<void()> installerExitExpired_;
     Clock::time_point started_;
     bool pending_{false};
     bool stopDispatched_{false};

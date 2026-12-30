@@ -525,7 +525,10 @@ bool MobileVpnAgent::matchesProfile(const MobileVpnOwnedSession& session) const
     const bool continuing = ownedSession_ && session.epoch == ownedSession_->epoch &&
         session.profileBinding == ownedSession_->profileBinding &&
         session.manifestVersion >= ownedSession_->manifestVersion;
-    if (!continuing && session.manifestVersion != profile_.manifestVersion) return false;
+    // The service can keep a tunnel of an earlier version of this same profile
+    // when a renewal cannot replace it in place. An app process that starts
+    // later still owns that tunnel; a newer version is never taken on trust.
+    if (!continuing && session.manifestVersion > profile_.manifestVersion) return false;
     const auto digest = profile::sha256("Devour.MobileProfileLease.v1:" + profile_.profileId + ":" + profile_.deviceId);
     if (!digest) return false;
     constexpr std::string_view Hex{"0123456789abcdef"};
@@ -568,6 +571,9 @@ std::optional<failover::Candidate> MobileVpnAgent::serviceOwnedCandidate(
         acceptedGeneration_ != lastSnapshot_.generation;
     activeSelection_ = selectionFor(*candidate);
     ownedSession_ = lastSnapshot_.ownedSession;
+    // A refusal of the older lease must not invalidate the newer staged one.
+    if (ownedSession_->manifestVersion < profile_.manifestVersion)
+        activeSelection_->manifestVersion = ownedSession_->manifestVersion;
     acceptedGeneration_ = lastSnapshot_.generation;
     protectionRequested_ = true;
     pendingConsentCandidate_.reset();

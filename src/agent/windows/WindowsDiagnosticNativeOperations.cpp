@@ -41,6 +41,7 @@ using Tls = WindowsDiagnosticTlsStatus;
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t BufferLimit = 32768;
 constexpr std::size_t HeaderLimit = 8192;
+constexpr auto DnsResendInterval = std::chrono::milliseconds(400);
 
 struct Ip {
     bool ipv6{false};
@@ -911,11 +912,21 @@ struct WindowsDiagnosticNativeOperations::Implementation {
         return offset == bytes.size() && call.allowed();
     }
 
-    WindowsDiagnosticIoTransfer receive(Call& call, IWindowsDiagnosticSocket& socket, std::span<std::uint8_t> out) {
+    // With quietUntil, WouldBlock reports silence up to that moment while the
+    // call itself still has time.
+    WindowsDiagnosticIoTransfer receive(Call& call, IWindowsDiagnosticSocket& socket, std::span<std::uint8_t> out,
+        const std::optional<Clock::time_point> quietUntil = std::nullopt) {
+        auto budget = call.budget;
+        if (quietUntil) budget.stageDeadline = (std::min)(budget.stageDeadline,*quietUntil);
         for (unsigned attempt=0;attempt<128 && call.allowed();++attempt) {
             auto transfer = socket.receive(out);
             if (!call.allowed()) return {};
-            if (transfer.status == Io::WouldBlock) { if (socket.wait(false,call.budget) != Io::Complete) return {}; continue; }
+            if (transfer.status == Io::WouldBlock) {
+                const auto waited = socket.wait(false,budget);
+                if (waited == Io::Complete) continue;
+                if (quietUntil && waited == Io::Closed && call.allowed()) return {Io::WouldBlock};
+                return {};
+            }
             if (transfer.bytes > out.size()) return {};
             return transfer;
         }
@@ -931,16 +942,28 @@ struct WindowsDiagnosticNativeOperations::Implementation {
                 if (parseIp(source)->ipv6 != target->ipv6 || !call.allowed()) continue;
                 auto socket = connect(call,network,source,resolver,true); if (!socket) continue;
                 std::vector<std::string> addresses; std::array<std::uint16_t,2> ids{};
+                std::array<std::vector<std::uint8_t>,2> packets;
                 const unsigned questions = egress ? 1U : 2U;
                 for (unsigned q=0;q<questions;++q) {
                     if (!call.allowed() || !platform->randomTransactionId(ids[q]) || !call.allowed() || (q && ids[q]==ids[0])) return {};
-                    if (!sendAll(call,*socket,query(endpoint.asciiHost,q ? 28U : 1U,ids[q]),true)) return {};
+                    packets[q] = query(endpoint.asciiHost,q ? 28U : 1U,ids[q]);
+                    if (!sendAll(call,*socket,packets[q],true)) return {};
                 }
+                auto resendAt = clock->now() + DnsResendInterval;
                 std::array<std::uint8_t,4096> answer{};
                 // A/AAAA share a deadline and are issued before waiting. A
                 // usable family does not wait for the absent other family.
                 for (unsigned attempt=0; attempt<16 && call.allowed(); ++attempt) {
-                    const auto transfer = receive(call,*socket,answer);
+                    const auto transfer = receive(call,*socket,answer,resendAt);
+                    if (transfer.status == Io::WouldBlock) {
+                        // One lost datagram must not decide the whole check.
+                        // The same transaction is repeated inside its deadline.
+                        bool resent = true;
+                        for (unsigned q=0;q<questions && resent;++q) resent = sendAll(call,*socket,packets[q],true);
+                        if (!resent) break;
+                        resendAt = clock->now() + DnsResendInterval;
+                        continue;
+                    }
                     if (transfer.status != Io::Complete || !transfer.bytes) break;
                     if (transfer.truncated || transfer.receivedInterfaceIndex != network.interfaceIndex ||
                         !sameIp(transfer.receivedLocalAddress,source) || !sameIp(transfer.senderAddress,resolver) || transfer.senderPort != 53) continue;

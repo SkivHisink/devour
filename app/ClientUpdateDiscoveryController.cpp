@@ -710,6 +710,16 @@ QString ClientUpdateDiscoveryController::updateStatus() const
     return {};
 }
 
+void ClientUpdateDiscoveryController::installerExitExpired()
+{
+    if (quitting_ || !busy_ || msiStatus_ != GitHubMsiStatus::Confirming) return;
+    busy_ = false;
+    msiStatus_ = GitHubMsiStatus::LaunchFailed;
+    updatePercent_ = 0;
+    emit changed();
+    schedule();
+}
+
 void ClientUpdateDiscoveryController::cancelForQuit()
 {
     const std::lock_guard lock(handoffMutex_);

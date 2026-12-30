@@ -81,6 +81,8 @@ struct Script {
     bool bindOkay{true}, interfaceOkay{true}, sourceOkay{true}, peerOkay{true}, routeOkay{true}, socketOkay{true}, tlsOkay{true}, validationOkay{true};
     bool nonblockingConnect{false}, connectCompleted{true}, partialSends{false}, expireOnWait{false}, handshakeOversize{false}, decryptUnsupported{false};
     bool receiveWouldBlockOnce{false};
+    // Datagrams sent before the first answer arrives; the earlier ones are lost.
+    unsigned lostDatagrams{0};
     std::string http="HTTP/1.1 204 No Content\r\n\r\n";
     std::size_t httpChunk{32768};
     std::chrono::milliseconds openDelay{0};
@@ -113,7 +115,7 @@ public:
         if (script_->receiveWouldBlockOnce && !blockedOnce_) { blockedOnce_=true; return {Io::WouldBlock}; }
         std::vector<std::uint8_t> bytes;
         if (datagram_) {
-            if (questions_.empty()) return {Io::WouldBlock};
+            if (questions_.empty() || questions_.size()<=script_->lostDatagrams) return {Io::WouldBlock};
             unsigned which=script_->dnsMode==DnsMode::Aaaa && questions_.size()>1 ? 1U : 0U;
             if (questions_.size()>1 && script_->dnsMode==DnsMode::AaaaThenA) which=script_->receivedDns==0 ? 1U : 0U;
             if (questions_.size()>1 && script_->dnsMode==DnsMode::AThenAaaa) which=script_->receivedDns==0 ? 0U : 1U;
@@ -135,6 +137,11 @@ public:
     Io wait(bool, const WindowsDiagnosticBudget& budget) noexcept override {
         script_->events.push_back("wait");
         if (budget.stop.stop_requested()) return Io::Closed;
+        if (datagram_ && questions_.size()<=script_->lostDatagrams) {
+            const auto until=(std::min)(budget.jobDeadline,budget.stageDeadline);
+            if (until>script_->clock->now()) script_->clock->advance(std::chrono::ceil<std::chrono::milliseconds>(until-script_->clock->now()));
+            return Io::Closed;
+        }
         if (script_->expireOnWait) { script_->clock->advance(3000ms); return Io::Closed; }
         script_->clock->advance(1ms); return Io::Complete;
     }
@@ -313,6 +320,22 @@ void unavailableDnsFamilyKeepsSiblingQuestionPending() {
     const auto aaaa=ipv6.operations->resolve(ipv6.network,ipv6.endpoint,ipv6.budget());
     expect(aaaa.verdict.outcome==Outcome::Passed && aaaa.addresses==std::vector<std::string>{"2001:0db8:0000:0000:0000:0000:0000:0003"} &&
         ipv6.script->receivedDns==2 && ipv6.script->packets==2,"A-first discarded pending usable AAAA on IPv6-only tunnel");
+}
+
+void lostDatagramIsRepeatedInsideTheSameDeadline() {
+    Fixture lost; lost.script->lostDatagrams=2;
+    const auto started=lost.script->clock->now();
+    const auto result=lost.operations->resolve(lost.network,lost.endpoint,lost.budget());
+    expect(result.verdict.outcome==Outcome::Passed && result.addresses==std::vector<std::string>{"11.20.30.40"} &&
+        lost.script->packets==4 && lost.script->opened==1 && lost.script->clock->now()-started<1s,
+        "one lost DNS exchange decided the whole check");
+    Fixture canary; canary.script->lostDatagrams=1; canary.script->dnsMode=DnsMode::StandbyCanary;
+    expect(canary.operations->proveStandbyUdpEgress(canary.network,canary.budget()).outcome==Outcome::Passed && canary.script->packets==2,
+        "one lost datagram refused the reserve proof");
+    Fixture silent; silent.script->lostDatagrams=1000; const auto begun=silent.script->clock->now();
+    expect(silent.operations->resolve(silent.network,silent.endpoint,silent.budget()).verdict.outcome==Outcome::TimedOut &&
+        silent.script->clock->now()-begun<=3001ms && silent.script->packets<=16 && silent.script->closed==1,
+        "an unanswered resolver outlived its deadline or was flooded");
 }
 
 void egressUsesOnlyEligibleConfiguredResolver() {
@@ -511,6 +534,7 @@ int main() {
         {"binding before packets",bindingPrecedesPackets},{"unavailable and untrusted prerequisites",unavailableAndPreconditionsMakeNoPackets},
         {"binding failures without fallback",bindingFailuresDoNotFallbackOrSend},{"DNS owner and ancillary evidence",dnsUsesVerifiedOwnerAndAncillaryEvidence},
         {"unavailable DNS family retains sibling",unavailableDnsFamilyKeepsSiblingQuestionPending},
+        {"lost datagram is repeated inside the same deadline",lostDatagramIsRepeatedInsideTheSameDeadline},
         {"configured eligible egress only",egressUsesOnlyEligibleConfiguredResolver},{"IPv6 family and mapped rejection",ipv6IsFamilyBoundWithoutMappedFallback},
         {"absolute deadline and cancellation",deadlineAndCancellationNeverReanchor},{"actual HTTPS204 trust and partial IO",actualHttps204RequiresTrustBeforeApplicationBytes},
         {"production certificate arguments and status",exactCertificateArgumentsAndStatusAreFailClosed},{"pin adds to complete CA validation",genuineOptionalPinAddsToFullValidation},

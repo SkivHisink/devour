@@ -1023,6 +1023,12 @@ void githubMsiCancellationAndLaunchSignals()
         std::this_thread::sleep_for(1ms);
     }
     expect(launched == 1 && attempts == 2, "launch success requests installer handoff exactly once");
+    msi.installerExitExpired();
+    expect(msi.updateStatus() == QStringLiteral("launch_failed") && msi.canInstallMsi() && msi.canCheck(),
+        "an expired handoff must offer the update again");
+    msi.startMsiUpdate();
+    settle(msi);
+    expect(attempts == 3 && launched == 1, "the update must be repeatable after an expired handoff");
 }
 
 void githubQuitCancelsBeforeElevation()

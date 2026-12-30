@@ -1178,6 +1178,37 @@ void persistentPostStopReleaseFailureRetainsOwnedDebt()
         "retained persistent failure could not be paid by a later Stop");
 }
 
+void failedReserveStartSettlesOnceItsAdapterIsGone()
+{
+    Harness h;
+    AmneziaWireGuardAdapter adapter(std::shared_ptr<IAmneziaWireGuardRuntime>(std::shared_ptr<void>{}, &h.runtime));
+    h.network->proof.exact = false;
+    h.network->adapterExistsSequence = {false};
+    h.network->adapterExistsValue = true;
+    expect(h.runtime.startManaged(candidate(), wireGuard(), secret("quick-config")).error == VpnAdapterError::CleanupFailure,
+        "a failed start with a lingering adapter was reported as clean");
+    const auto before = std::chrono::steady_clock::now();
+    const auto stops = h.runtimeApi->stopCalls;
+    expect(!adapter.abandonedCreationSettled(), "a lingering adapter was taken for a finished cleanup");
+    h.runtimeApi->serviceIdleValue = false;
+    h.network->adapterExistsValue = false;
+    expect(!adapter.abandonedCreationSettled(), "a running helper was taken for a finished cleanup");
+    expect(h.runtimeApi->stopCalls == stops && std::chrono::steady_clock::now() - before < std::chrono::seconds(1),
+        "the check waited for a helper or an adapter that is still going away");
+    h.runtimeApi->serviceIdleValue = true;
+    expect(adapter.abandonedCreationSettled() && h.runtime.debtClean(),
+        "the failed start blocked its slot after everything was gone");
+
+    h.network->proof.exact = true;
+    h.runtimeApi->helperLife->live = true; // The next start owns a fresh live helper.
+    const auto started = h.runtime.startManaged(candidate(), wireGuard(), secret("quick-config"));
+    expect(started.created(), "the settled slot refused the next start");
+    const auto liveStops = h.runtimeApi->stopCalls;
+    expect(adapter.abandonedCreationSettled() && h.runtimeApi->stopCalls == liveStops &&
+        h.runtime.candidateId(started.handle) == CandidateId, "the check stopped a tunnel that is in use");
+    expect(h.runtime.stopAll().succeeded(), "settled fixture did not stop");
+}
+
 void unownedLegacyRouteIsRetiredAfterOwnedAdapterDisappears()
 {
     Harness primary;
@@ -1522,6 +1553,7 @@ int main()
         {"empty and completed AWG Stop retries absence", postStopTransientCleanupAlsoCoversEmptyAndCompletedJournals},
         {"stopped recovered AWG helper revokes endpoint despite delayed adapter absence", stoppedRecoveredHelperRevokesEndpointDespiteDelayedAdapterAbsence},
         {"persistent AWG Stop failure stays protected and bounded", persistentPostStopReleaseFailureRetainsOwnedDebt},
+        {"failed AWG reserve start settles once its adapter is gone", failedReserveStartSettlesOnceItsAdapterIsGone},
         {"legacy route retirement permits next AWG generation", unownedLegacyRouteIsRetiredAfterOwnedAdapterDisappears},
         {"dead active helper promotion", deadActiveHelperDoesNotPreventReservePromotion},
         {"bounded delayed payload readback", payloadReadbackRetriesOnlyAfterSuccessfulRouteCommit},
